@@ -57,6 +57,10 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var sources: [CustomSource] = []
     @Published private(set) var statuses: [String: Status] = [:]
     @Published private(set) var updateNotices: [String: LXScriptRuntime.UpdateNotice] = [:]
+    /// Source ID → whether the loaded script declares `search` (or
+    /// `musicSearch`) on any platform. Absent while the script has not
+    /// loaded yet. The settings page reads this for the search badge.
+    @Published private(set) var supportsSearch: [String: Bool] = [:]
 
     private var runtimes: [String: LXScriptRuntime] = [:]
     private var loading: [String: Task<LXScriptRuntime.Capabilities, Error>] = [:]
@@ -222,6 +226,7 @@ final class CustomSourceStore: ObservableObject {
         sources.removeAll { $0.id == id }
         statuses[id] = nil
         updateNotices[id] = nil
+        supportsSearch[id] = nil
         save()
     }
 
@@ -270,6 +275,7 @@ final class CustomSourceStore: ObservableObject {
                 throw LXScriptRuntime.RuntimeError.notLoaded
             }
             runtimes[id] = runtime
+            supportsSearch[id] = !runtime.searchablePlatforms.isEmpty
             statuses[id] = capabilities.isEmpty ? .failed(String(localized: "脚本没有声明可用的平台")) : .ready
             if let index = sources.firstIndex(where: { $0.id == id }), sources[index].capabilities != capabilities {
                 sources[index].capabilities = capabilities
@@ -292,6 +298,7 @@ final class CustomSourceStore: ObservableObject {
         runtimes.removeValue(forKey: id)?.close()
         statuses[id] = .idle
         updateNotices[id] = nil
+        supportsSearch[id] = nil
     }
 
     private func save() {

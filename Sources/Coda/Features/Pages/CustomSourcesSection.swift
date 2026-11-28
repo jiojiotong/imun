@@ -158,6 +158,8 @@ struct CustomSourcesSection: View {
             if count < 2 { setReordering(false) }
         }
         #endif
+
+        recommendedSection
     }
 
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
@@ -182,6 +184,7 @@ struct CustomSourcesSection: View {
                                 .foregroundStyle(.secondary)
                         }
                         status(source)
+                        searchBadge(source)
                     }
                 }
                 if let notice = store.updateNotices[source.id] {
@@ -331,12 +334,71 @@ struct CustomSourcesSection: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕"]
+    /// Search badge: "支持搜索" when the loaded script declares `search`
+    /// (or `musicSearch`) on any platform, "仅换地址" when it only declares
+    /// `musicUrl`. Nothing shows before the script has loaded.
+    @ViewBuilder
+    private func searchBadge(_ source: CustomSource) -> some View {
+        if let supports = store.supportsSearch[source.id] {
+            Text(supports ? String(localized: "支持搜索") : String(localized: "仅换地址"))
+                .font(Theme.Typography.caption)
+                .foregroundStyle(supports ? Theme.accent : .secondary)
+        }
+    }
+
+    /// One-tap import of the three sources this app is tested with:
+    /// 非常刀 and 溯音 find songs, 长青 swaps in playable addresses.
+    /// Importing reuses the normal link import, so a re-import replaces
+    /// the existing source of the same name.
+    private var recommendedSection: some View {
+        Section {
+            ForEach(Self.recommendedSources, id: \.url) { item in
+                let imported = isImported(item.url)
+                Button { presentation.importLink(item.url) } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                            Text(item.note)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(imported ? String(localized: "已导入") : String(localized: "导入"))
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(imported ? .secondary : Theme.accent)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .modifier(AccountActionStyle())
+                .disabled(imported || presentation.isImporting)
+            }
+        } header: {
+            Text("推荐音源")
+        } footer: {
+            Text("这三个是已经实测过的组合：非常刀和溯音负责搜歌，长青负责换地址。导入后在上面开启即可使用。")
+        }
+    }
+
+    private static let recommendedSources: [(name: String, note: String, url: String)] = [
+        (String(localized: "非常刀"), String(localized: "搜歌主力，网易云/酷我/咪咕/汽水"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js"),
+        (String(localized: "溯音"), String(localized: "搜歌备份，酷我/咪咕"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js"),
+        (String(localized: "长青"), String(localized: "仅换地址，网易云/QQ/酷狗/酷我/咪咕"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/changqing/latest.js"),
+    ]
+
+    private func isImported(_ url: String) -> Bool {
+        store.sources.contains { $0.sourceURL == url }
+    }
+
+    private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕", "qs": "汽水"]
 
     /// "网易云、QQ 音乐 · 最高 flac".
     static func capabilitySummary(_ capabilities: [String: [String]]?) -> String? {
         guard let capabilities, !capabilities.isEmpty else { return nil }
-        let order = ["wy", "tx", "kg", "kw", "mg"]
+        let order = ["wy", "tx", "kg", "kw", "mg", "qs"]
         let names = order.filter { capabilities[$0] != nil }.compactMap { platformNames[$0] }
         let best = CustomUnblockSource.tokenOrder.last { token in capabilities.values.contains { $0.contains(token) } }
         return names.joined(separator: "、") + (best.map { " · 最高 \($0)" } ?? "")

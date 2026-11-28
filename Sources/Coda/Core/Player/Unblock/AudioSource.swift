@@ -78,6 +78,12 @@ struct UnblockQuery: Sendable, Hashable {
     var qqMediaMid: String? = nil
     var kugouHash: String? = nil
     var kugouAlbumAudioID: String? = nil
+    /// The LX platform and song ID the track came from custom-source search
+    /// with (e.g. "kw" / "MUSIC_228908"). `CustomUnblockSource.musicInfo`
+    /// asks the script for an address with these, so no official lookup is
+    /// needed to play a search result.
+    var lxPlatform: String? = nil
+    var lxPlatformID: String? = nil
 
     init(track: Track) {
         let platform = track.platformSong.map { MusicProvider(rawValue: $0.source.rawValue) ?? .netease } ?? .netease
@@ -93,16 +99,21 @@ struct UnblockQuery: Sendable, Hashable {
             qqMediaMid = song.qqMediaMid
             kugouHash = song.kugouHash
             kugouAlbumAudioID = song.kugouAlbumAudioId
+            lxPlatform = song.lxPlatform
+            lxPlatformID = song.lxPlatformID
         }
     }
 
-    init(origin: MusicProvider, title: String, artists: [String], album: String, durationMS: Int, neteaseID: Int? = nil) {
+    init(origin: MusicProvider, title: String, artists: [String], album: String, durationMS: Int, neteaseID: Int? = nil,
+         lxPlatform: String? = nil, lxPlatformID: String? = nil) {
         self.origin = origin
         self.title = title
         self.artists = artists
         self.album = album
         self.durationMS = durationMS
         self.neteaseID = neteaseID
+        self.lxPlatform = lxPlatform
+        self.lxPlatformID = lxPlatformID
     }
 
     var keyword: String {

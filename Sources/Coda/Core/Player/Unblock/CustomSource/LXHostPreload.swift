@@ -151,7 +151,7 @@ globalThis.__coda_setup__ = (key, scriptInfo) => {
 
   // Events.
   const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' }
-  const PLATFORMS = ['kw', 'kg', 'tx', 'wy', 'mg']
+  const PLATFORMS = ['kw', 'kg', 'tx', 'wy', 'mg', 'qs']
   let requestHandler = null
   let isInited = false
   let isAlerted = false
@@ -176,9 +176,17 @@ globalThis.__coda_setup__ = (key, scriptInfo) => {
     if (!requestHandler) return fail('The script did not register a request handler')
     try {
       Promise.resolve(requestHandler.call(globalThis.lx, { source, action, info })).then(result => {
-        if (action !== 'musicUrl') throw new Error('Unsupported action')
-        if (typeof result !== 'string' || result.length > 4096 || !/^https?:/i.test(result)) throw new Error('Invalid music URL')
-        send('reply', { id, ok: true, url: result })
+        if (action === 'musicUrl') {
+          if (typeof result !== 'string' || result.length > 4096 || !/^https?:/i.test(result)) throw new Error('Invalid music URL')
+          send('reply', { id, ok: true, url: result })
+          return
+        }
+        if (action === 'search' || action === 'musicSearch') {
+          if (!Array.isArray(result)) throw new Error('Invalid search results')
+          send('reply', { id, ok: true, results: result })
+          return
+        }
+        throw new Error('Unsupported action')
       }).catch(fail)
     } catch (err) {
       fail(err)

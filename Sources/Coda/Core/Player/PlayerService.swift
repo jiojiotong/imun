@@ -538,6 +538,34 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.reset()
     }
 
+    /// Plays tracks found through custom-source search. The queue may mix
+    /// LX platforms (wy/kw/mg/qs), so the current-provider guard in
+    /// `play(tracks:source:)` does not apply; every track carries its
+    /// platform ID and its audio resolves only through the unblock chain
+    /// (see `startPlaying` / `resolveSource`).
+    func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
+        guard !tracks.isEmpty else { return }
+        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
+        isFMMode = false
+        queue = tracks
+        self.source = .none
+        playNextList.removeAll()
+        let startTrack = track ?? tracks[0]
+        queueOrderSelector?.reset()
+        switch queueOrder {
+        case .listed:
+            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+        case .shuffled:
+            reshuffle(keeping: startTrack)
+            currentIndex = 0
+        case .autoMix:
+            reorderForAutoMix(keeping: startTrack)
+            currentIndex = 0
+        }
+        startPlaying(activeQueue[currentIndex])
+        qishuiContinuation.reset()
+    }
+
     func playQishuiScene(_ scene: QishuiListeningScene) {
         guard MusicProviderContext.shared.current == .qishui, pendingQishuiScene != scene else { return }
         pause()
@@ -1341,7 +1369,11 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+        // Source-only tracks (found through custom-source search) carry no
+        // platform account and may mix LX platforms; their audio resolves
+        // through the unblock chain only.
+        guard track.platformSong?.lxPlatform != nil
+                || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -1444,7 +1476,10 @@ final class PlayerService: ObservableObject {
         let quality = settings.audioQuality.rawValue
         let isNetease = MusicProviderContext.shared.current == .netease
         var data: SongURLData?
-        if track.platformSong?.source == .qishui {
+        if track.platformSong?.lxPlatform != nil {
+            // Source-only track: skip the official attempts entirely; the
+            // unblock chain below resolves it through the custom sources.
+        } else if track.platformSong?.source == .qishui {
             do { data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.preferredPlaybackQuality.rawValue).first }
             catch {
                 onFailure?(error)
@@ -1457,7 +1492,7 @@ final class PlayerService: ObservableObject {
         } else {
             data = try? await NeteaseAPI.songURL(ids: [track.id], level: quality).first
         }
-        if !isNetease, data?.url == nil, quality != AudioQuality.standard.rawValue {
+        if track.platformSong?.lxPlatform == nil, !isNetease, data?.url == nil, quality != AudioQuality.standard.rawValue {
             data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.rawValue).first
         }
         var url: URL?

@@ -33,10 +33,10 @@ struct CustomUnblockSource: UnblockSource {
                 lastError = error
                 continue
             }
-            for platform in Self.platforms(for: query.origin, declared: capabilities) {
+            for platform in Self.platforms(for: query, declared: capabilities) {
                 try Task.checkCancellation()
                 do {
-                    guard let info = try await Self.musicInfo(platform: platform, query: query) else { continue }
+                    guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
                     let token = Self.token(for: quality, declared: capabilities[platform] ?? [])
                     let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
                     if let stream = await Self.stream(address, durationMS: query.durationMS) { return stream }
@@ -64,15 +64,24 @@ struct CustomUnblockSource: UnblockSource {
 
     // MARK: - Platforms and tiers
 
-    static func platforms(for origin: MusicProvider, declared: LXScriptRuntime.Capabilities) -> [String] {
-        let own: String? = switch origin {
+    static func platforms(for query: UnblockQuery, declared: LXScriptRuntime.Capabilities) -> [String] {
+        let own: String? = switch query.origin {
         case .netease: "wy"
         case .qq: "tx"
         case .kugou: "kg"
-        case .qishui, .bodian: nil
+        case .qishui: "qs"
+        case .bodian: "kw"
         }
-        let order = (own.map { [$0] } ?? []) + searchablePlatforms.filter { $0 != own }
-        return order.filter { declared[$0] != nil }
+        // The platform the track was found on goes first, then its own
+        // platform, then the official-search platforms, then the remaining
+        // LX-only platforms — all filtered to what the script declares.
+        var order: [String] = []
+        if let lx = query.lxPlatform { order.append(lx) }
+        if let own { order.append(own) }
+        order += searchablePlatforms.filter { $0 != own && $0 != query.lxPlatform }
+        order += ["kw", "mg", "qs"].filter { !order.contains($0) }
+        var seen = Set<String>()
+        return order.filter { declared[$0] != nil && seen.insert($0).inserted }
     }
 
     /// The highest declared token not above the wanted tier; the lowest when
@@ -92,8 +101,32 @@ struct CustomUnblockSource: UnblockSource {
 
     // MARK: - Song IDs
 
-    /// The LX `musicInfo` for one platform, or nil when Coda cannot find the song there.
-    static func musicInfo(platform: String, query: UnblockQuery) async throws -> [String: Any]? {
+    /// The platform song ID the track already carries, if any. `neteaseID`
+    /// is deliberately NOT used for NetEase: it is the catalog identifier,
+    /// not the NetEase song ID, and the official lookup that used to resolve
+    /// it is gone (imun has no platform accounts).
+    static func carriedID(for platform: String, query: UnblockQuery) -> String? {
+        switch platform {
+        case "wy":
+            return query.lxPlatform == "wy" ? query.lxPlatformID : nil
+        case "tx":
+            return query.qqMid ?? (query.lxPlatform == "tx" ? query.lxPlatformID : nil)
+        case "kg":
+            return query.kugouHash ?? (query.lxPlatform == "kg" ? query.lxPlatformID : nil)
+        case "kw", "mg", "qs":
+            return query.lxPlatform == platform ? query.lxPlatformID : nil
+        default:
+            return nil
+        }
+    }
+
+    /// The LX `musicInfo` for one platform, built only from IDs the track
+    /// already carries (from custom-source search). No official lookup runs
+    /// here: a platform without a carried ID simply has no address to ask
+    /// for, and the next platform in `platforms(for:declared:)` is tried.
+    /// Scripts read the ID through `songmid`/`id` (`hash` for KuGou).
+    static func musicInfo(platform: String, query: UnblockQuery) -> [String: Any]? {
+        guard let id = carriedID(for: platform, query: query), !id.isEmpty else { return nil }
         var info: [String: Any] = [
             "name": query.title,
             "singer": query.artists.joined(separator: "、"),
@@ -106,44 +139,18 @@ struct CustomUnblockSource: UnblockSource {
             "_types": [:] as [String: Any],
             "typeUrl": [:] as [String: Any],
         ]
+        info["songmid"] = id
+        info["id"] = id
         switch platform {
-        case "wy":
-            guard let id = try await NeteaseSongLookup.shared.songID(for: query) else { return nil }
-            info["songmid"] = String(id)
         case "tx":
-            var mid = query.origin == .qq ? query.qqMid : nil
-            var mediaMid = query.origin == .qq ? query.qqMediaMid : nil
-            var songID = query.origin == .qq ? query.platformSongID : nil
-            if mid == nil {
-                let api = await UnblockSessionPool.shared.qqAPI()
-                let song = try await UnblockMatchCache.shared.song(.qq, query) {
-                    try await api.searchSongs(keyword: query.keyword, limit: 10)
-                }
-                mid = song?.qqMid
-                mediaMid = song?.qqMediaMid
-                songID = song?.id
-            }
-            guard let mid else { return nil }
-            info["songmid"] = mid
-            info["strMediaMid"] = mediaMid ?? mid
-            info["songId"] = songID ?? 0
+            info["strMediaMid"] = query.qqMediaMid ?? id
+            info["songId"] = query.platformSongID ?? 0
         case "kg":
-            var hash = query.origin == .kugou ? query.kugouHash : nil
-            var albumAudioID = query.origin == .kugou ? query.kugouAlbumAudioID : nil
-            if hash == nil {
-                let api = await UnblockSessionPool.shared.kugouAPI()
-                let song = try await UnblockMatchCache.shared.song(.kugou, query) {
-                    try await api.searchSongs(keyword: query.keyword, limit: 10)
-                }
-                hash = song?.kugouHash
-                albumAudioID = song?.kugouAlbumAudioId
-            }
-            guard let hash else { return nil }
-            info["hash"] = hash.uppercased()
-            info["songmid"] = albumAudioID ?? hash.uppercased()
-            info["albumAudioId"] = albumAudioID ?? ""
+            info["hash"] = id.uppercased()
+            info["songmid"] = query.kugouAlbumAudioID ?? id.uppercased()
+            info["albumAudioId"] = query.kugouAlbumAudioID ?? ""
         default:
-            return nil
+            break
         }
         return info
     }

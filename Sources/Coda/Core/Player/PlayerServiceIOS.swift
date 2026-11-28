@@ -462,6 +462,29 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.reset()
     }
 
+    /// Plays tracks found through custom-source search. The queue may mix
+    /// LX platforms (wy/kw/mg/qs), so the current-provider guard in
+    /// `play(tracks:source:)` does not apply; every track carries its
+    /// platform ID and its audio resolves only through the unblock chain
+    /// (see `startPlaying` / `resolveAndLoad`).
+    func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
+        guard !tracks.isEmpty else { return }
+        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
+        isFMMode = false
+        queue = tracks
+        self.source = .none
+        playNextList.removeAll()
+        let startTrack = track ?? tracks[0]
+        if shuffleEnabled {
+            reshuffle(keeping: startTrack)
+            currentIndex = 0
+        } else {
+            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+        }
+        startPlaying(activeQueue[currentIndex])
+        qishuiContinuation.reset()
+    }
+
     func playQishuiScene(_ scene: QishuiListeningScene) {
         guard MusicProviderContext.shared.current == .qishui, pendingQishuiScene != scene else { return }
         pause()
@@ -1157,7 +1180,11 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+        // Source-only tracks (found through custom-source search) carry no
+        // platform account and may mix LX platforms; their audio resolves
+        // through the unblock chain only.
+        guard track.platformSong?.lxPlatform != nil
+                || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -1231,7 +1258,8 @@ final class PlayerService: ObservableObject {
         // Resolve the real highest tier before choosing a local cache key. A
         // lower-tier prefetch must never silently override "always highest".
         var highestSource: SongURLData?
-        if settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.source != .qishui {
+        if settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.lxPlatform == nil,
+           track.platformSong?.source != .qishui {
             highestSource = try? await NeteaseAPI.preferredSongURL(id: track.id,
                 quality: settings.preferredPlaybackQuality, alwaysHighest: true)
             guard generation == resolveGeneration else { return }
@@ -1292,7 +1320,9 @@ final class PlayerService: ObservableObject {
         do {
             if let highestSource {
                 data = highestSource
-            } else {
+            } else if track.platformSong?.lxPlatform == nil {
+                // Source-only tracks skip the official attempt entirely:
+                // `data` stays nil and the unblock path below resolves them.
                 data = try await NeteaseAPI.preferredSongURL(id: track.id,
                     quality: SettingsManager.shared.preferredPlaybackQuality,
                     alwaysHighest: SettingsManager.shared.alwaysHighestAudioQuality)

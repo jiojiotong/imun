@@ -5,6 +5,56 @@ import JavaScriptCore
 import os.log
 import Security
 
+/// One search hit, as a custom-source script returns it. `id` is the
+/// platform song ID the script's `musicUrl` needs; `meta` is the script's
+/// `meta` object flattened to strings (e.g. `"mg.id"`, `"wy.id"`,
+/// `"picture"`), because some scripts (Migu) only put the real ID there
+/// while the top-level `id` is a synthetic placeholder.
+struct LXSearchResult: Sendable {
+    let name: String
+    let singer: String
+    let albumName: String
+    let id: String
+    let source: String
+    let interval: String
+    let picture: String?
+    let meta: [String: String]
+
+    init(json: [String: Any]) {
+        name = json["name"] as? String ?? ""
+        singer = json["singer"] as? String ?? ""
+        albumName = json["albumName"] as? String ?? (json["album"] as? String ?? "")
+        switch json["id"] {
+        case let text as String: id = text
+        case let number as NSNumber: id = number.stringValue
+        default: id = ""
+        }
+        source = json["source"] as? String ?? ""
+        interval = json["interval"] as? String ?? ""
+        picture = json["picture"] as? String ?? json["img"] as? String
+            ?? (json["meta"] as? [String: Any])?["picture"] as? String
+        var meta: [String: String] = [:]
+        if let raw = json["meta"] as? [String: Any] {
+            for (key, value) in raw {
+                switch value {
+                case let text as String:
+                    meta[key] = text
+                case let number as NSNumber:
+                    meta[key] = number.stringValue
+                case let dict as [String: Any]:
+                    for (innerKey, innerValue) in dict {
+                        if let text = innerValue as? String { meta["\(key).\(innerKey)"] = text }
+                        else if let number = innerValue as? NSNumber { meta["\(key).\(innerKey)"] = number.stringValue }
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        self.meta = meta
+    }
+}
+
 /// Runs one imported LX Music custom-source script in its own JavaScript
 /// context. The script only sees `globalThis.lx` from `LXHostPreload`; network
 /// access goes through an ephemeral, cookie-free session owned here.
@@ -46,6 +96,10 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     let name: String
     var onUpdateNotice: (@Sendable (UpdateNotice) -> Void)?
+    /// Platforms whose declared actions include `search` or `musicSearch`,
+    /// from the script's `inited` event. Set on `queue` and stable once
+    /// `load` returns; read-only afterwards.
+    private(set) var searchablePlatforms: Set<String> = []
 
     private let queue = DispatchQueue(label: "wow.caicai.coda.custom-source")
     private let session: URLSession
@@ -53,6 +107,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var context: JSContext?
     private var initContinuation: CheckedContinuation<Capabilities, Error>?
     private var calls: [String: CheckedContinuation<String, Error>] = [:]
+    private var searchCalls: [String: CheckedContinuation<[LXSearchResult], Error>] = [:]
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
 
@@ -133,6 +188,50 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
     }
 
+    /// Asks the script to search one platform. Tries `search` first; when
+    /// the script rejects that action as unsupported (some scripts only
+    /// declare `musicSearch`, e.g. 全豆要), retries with `musicSearch`.
+    func search(platform: String, keyword: String, page: Int = 1) async throws -> [LXSearchResult] {
+        do {
+            return try await callSearch(action: "search", platform: platform, keyword: keyword, page: page)
+        } catch {
+            guard Self.isUnsupportedAction(error) else { throw error }
+            return try await callSearch(action: "musicSearch", platform: platform, keyword: keyword, page: page)
+        }
+    }
+
+    private func callSearch(action: String, platform: String, keyword: String, page: Int) async throws -> [LXSearchResult] {
+        let id = UUID().uuidString
+        let payload: [String: Any] = [
+            "id": id, "source": platform, "action": action,
+            "info": ["keyword": keyword, "page": page, "limit": 20],
+        ]
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[LXSearchResult], Error>) in
+                queue.async { [self] in
+                    guard context != nil, !isClosed else {
+                        continuation.resume(throwing: RuntimeError.notLoaded)
+                        return
+                    }
+                    searchCalls[id] = continuation
+                    callJS("call", payload)
+                    queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
+                        self?.finishSearch(id, .failure(RuntimeError.requestTimedOut))
+                    }
+                }
+            }
+        } onCancel: {
+            queue.async { [weak self] in self?.finishSearch(id, .failure(CancellationError())) }
+        }
+    }
+
+    /// Whether the error means "this script does not implement that action",
+    /// as opposed to a failed search (no results, network error).
+    private static func isUnsupportedAction(_ error: Error) -> Bool {
+        let message = ((error as? RuntimeError)?.errorDescription ?? error.localizedDescription).lowercased()
+        return message.contains("不支持") || message.contains("not support") || message.contains("unsupported")
+    }
+
     /// Stops every request and releases the context.
     func close() {
         queue.async { [self] in
@@ -141,6 +240,7 @@ final class LXScriptRuntime: @unchecked Sendable {
             tasks.removeAll()
             finishInit(.failure(RuntimeError.notLoaded))
             for id in Array(calls.keys) { finishCall(id, .failure(RuntimeError.notLoaded)) }
+            for id in Array(searchCalls.keys) { finishSearch(id, .failure(RuntimeError.notLoaded)) }
             context = nil
         }
     }
@@ -156,6 +256,10 @@ final class LXScriptRuntime: @unchecked Sendable {
 
     private func finishCall(_ id: String, _ result: Result<String, Error>) {
         calls.removeValue(forKey: id)?.resume(with: result)
+    }
+
+    private func finishSearch(_ id: String, _ result: Result<[LXSearchResult], Error>) {
+        searchCalls.removeValue(forKey: id)?.resume(with: result)
     }
 
     private func takeException(_ context: JSContext) -> String? {
@@ -227,18 +331,36 @@ final class LXScriptRuntime: @unchecked Sendable {
         case "inited":
             let sources = data["sources"] as? [String: Any] ?? [:]
             var capabilities: Capabilities = [:]
+            var searchable: Set<String> = []
             for (platform, value) in sources {
-                guard let value = value as? [String: Any],
-                      (value["actions"] as? [String] ?? []).contains("musicUrl") else { continue }
+                guard let value = value as? [String: Any] else { continue }
+                let actions = value["actions"] as? [String] ?? []
+                if actions.contains("search") || actions.contains("musicSearch") {
+                    searchable.insert(platform)
+                }
+                guard actions.contains("musicUrl") else { continue }
                 capabilities[platform] = value["qualitys"] as? [String] ?? []
             }
+            searchablePlatforms = searchable
             finishInit(.success(capabilities))
         case "reply":
             guard let id = data["id"] as? String else { return }
-            if data["ok"] as? Bool == true, let url = data["url"] as? String {
-                finishCall(id, .success(url))
+            if data["ok"] as? Bool == true {
+                if let url = data["url"] as? String {
+                    finishCall(id, .success(url))
+                } else if let results = data["results"] as? [Any] {
+                    // A malformed item is dropped, not fatal to the search.
+                    let parsed = results.compactMap { $0 as? [String: Any] }.map(LXSearchResult.init(json:))
+                    finishSearch(id, .success(parsed))
+                } else {
+                    let error = RuntimeError.script(String(localized: "音源没有返回有效数据"))
+                    finishCall(id, .failure(error))
+                    finishSearch(id, .failure(error))
+                }
             } else {
-                finishCall(id, .failure(RuntimeError.script(data["error"] as? String ?? String(localized: "音源没有返回有效地址"))))
+                let error = RuntimeError.script(data["error"] as? String ?? String(localized: "音源没有返回有效地址"))
+                finishCall(id, .failure(error))
+                finishSearch(id, .failure(error))
             }
         case "request":
             perform(data)

@@ -79,6 +79,13 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let kugouQualityHashes: [String: String]?
     let qishui: QishuiTrackReference?
     var bodian: BodianTrackReference? = nil
+    /// LX-only platform code and song ID (e.g. "kw" / "MUSIC_228908") for
+    /// tracks found through custom-source search. Platforms without a
+    /// provider of their own in the app (Kuwo, Migu, Qishui search results)
+    /// carry their ID here so `CustomUnblockSource.musicInfo` can ask the
+    /// script for an address without any official lookup.
+    let lxPlatform: String?
+    let lxPlatformID: String?
     let kugouCloud: KugouCloudReference?
     /// 付费/VIP 标记（网易云：0 免费、1 VIP、4 付费单曲；QQ：0 免费、非 0 付费）
     let fee: Int
@@ -94,7 +101,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
-    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, bodian: BodianTrackReference? = nil, fee: Int = 0) {
+    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, bodian: BodianTrackReference? = nil, lxPlatform: String? = nil, lxPlatformID: String? = nil, fee: Int = 0) {
         self.id = id
         self.name = name
         self.artists = artists
@@ -113,6 +120,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         self.kugouQualityHashes = kugouQualityHashes
         self.qishui = qishui
         self.bodian = bodian
+        self.lxPlatform = lxPlatform
+        self.lxPlatformID = lxPlatformID
         self.kugouCloud = kugouCloud
         self.fee = fee
     }
@@ -120,6 +129,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     init?(json: [String: Any]) {
         qishui = nil
         kugouCloud = nil
+        lxPlatform = nil
+        lxPlatformID = nil
         guard let id = json["id"] as? Int else { return nil }
         self.id = id
         name = json["name"] as? String ?? ""
@@ -152,7 +163,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         fee = json["fee"] as? Int ?? 0
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, bodian, fee }
+    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, bodian, lxPlatform, lxPlatformID, fee }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -174,6 +185,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         kugouQualityHashes = try c.decodeIfPresent([String: String].self, forKey: .kugouQualityHashes)
         qishui = try c.decodeIfPresent(QishuiTrackReference.self, forKey: .qishui)
         bodian = try c.decodeIfPresent(BodianTrackReference.self, forKey: .bodian)
+        lxPlatform = try c.decodeIfPresent(String.self, forKey: .lxPlatform)
+        lxPlatformID = try c.decodeIfPresent(String.self, forKey: .lxPlatformID)
         kugouCloud = try c.decodeIfPresent(KugouCloudReference.self, forKey: .kugouCloud)
         fee = try c.decodeIfPresent(Int.self, forKey: .fee) ?? 0
     }
