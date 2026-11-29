@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/icon.png" width="128" alt="Coda 图标">
+  <img src="docs/assets/icon.png" width="128" alt="imun 图标">
 </p>
 
-<h1 align="center">Coda</h1>
+<h1 align="center">imun</h1>
 
 <h3 align="center">好的音乐，没有“围墙”</h3>
 
@@ -163,17 +163,17 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/Wow-CaiCai/Coda/releases) 获取最新版本，更新内容见 [CHANGELOG](CHANGELOG.md)。
+前往 [Releases](https://github.com/jiojiotong/imun/releases) 获取最新版本，更新内容见 [CHANGELOG](CHANGELOG.md)。
 
 - **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。应用内置自动更新。
 - **iPhone / iPad**：提供未签名 IPA，可通过 AltStore 或 SideStore 安装，并添加源以接收更新。
 
 ## 站在开源的肩膀上
 
-以下开源仓库让 Coda 成为可能；方式为「参考」的仓库仅作为接口协议或视觉参考，未复制源码：
+以下开源仓库让 imun 成为可能；方式为「参考」的仓库仅作为接口协议或视觉参考，未复制源码：
 
 
-| 仓库                                                                                                                                                                                                                                                        | 在 Coda 中的作用                        | 方式 |
+| 仓库                                                                                                                                                                                                                                                        | 在 imun 中的作用                        | 方式 |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ------ |
 | [missuo/kumone](https://github.com/missuo/kumone)                                                                                                                                                                                                           | 上游项目                                | 使用 |
 | [youshen2/MeloX](https://github.com/youshen2/MeloX)                                                                                                                                                                                                         | 逐字歌词解析、同步与滚动动效            | 使用 |
@@ -197,4 +197,4 @@
 | [lyswhut/lx-music-mobile](https://github.com/lyswhut/lx-music-mobile)                                                                                                                                                                                       | 自定义音源脚本协议                       | 参考 |
 | [jiajia2222/Moumusic](https://github.com/jiajia2222/Moumusic)                                                                                                                                                                                               | 自定义音源导入与 JavaScriptCore 承载      | 参考 |
 
-Coda 以 [AGPL-3.0-or-later](LICENSE) 发布；部分改编文件保留原许可证，并在文件头以 `SPDX-License-Identifier` 标明。
+imun 以 [AGPL-3.0-or-later](LICENSE) 发布；部分改编文件保留原许可证，并在文件头以 `SPDX-License-Identifier` 标明。
