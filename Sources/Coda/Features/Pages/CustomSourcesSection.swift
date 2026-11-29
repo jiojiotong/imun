@@ -400,8 +400,9 @@ struct CustomSourcesSection: View {
         }
     }
 
-    /// One-tap import of the three sources this app is tested with:
-    /// 非常刀 and 溯音 find songs, 长青 swaps in playable addresses.
+    /// One-tap import of the four sources this app is tested with:
+    /// 非常刀 and 溯音 find songs, 星海 and K×H play them (K×H is the
+    /// backup that returns real audio for restricted songs).
     /// Importing reuses the normal link import, so a re-import replaces
     /// the existing source of the same name.
     private var recommendedSection: some View {
@@ -430,7 +431,7 @@ struct CustomSourcesSection: View {
         } header: {
             Text("推荐音源")
         } footer: {
-            Text("这三个是已经实测过的组合：非常刀和溯音负责搜歌，长青负责换地址。导入后在上面开启即可使用。")
+            Text("这四个是已经实测过的组合：非常刀和溯音负责搜歌，星海和 K×H 负责播歌（K×H 专治受限歌，给的是无损大文件）。导入后在上面开启即可使用。")
         }
     }
 
@@ -439,8 +440,10 @@ struct CustomSourcesSection: View {
          "https://raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js"),
         (String(localized: "溯音"), String(localized: "搜歌备份，酷我/咪咕"),
          "https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js"),
-        (String(localized: "长青"), String(localized: "仅换地址，网易云/QQ/酷狗/酷我/咪咕"),
-         "https://raw.githubusercontent.com/pdone/lx-music-source/main/changqing/latest.js"),
+        (String(localized: "星海"), String(localized: "播歌备份，酷我为主"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/xinghai/latest.js"),
+        (String(localized: "K×H"), String(localized: "播歌备份，受限歌拿真音频"),
+         "https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V260817/%E6%8E%A8%E8%8D%90/K%C3%97H%E6%B5%8B%E8%AF%95%20v1.7.17.js"),
     ]
 
     private func isImported(_ url: String) -> Bool {

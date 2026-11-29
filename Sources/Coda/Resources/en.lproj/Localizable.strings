@@ -624,3 +624,9 @@
 "%@ 个已是最新" = "%@ up to date";
 "%@ 个更新失败" = "%@ failed to update";
 "%@ 个无来源链接" = "%@ without a source link";
+
+// Recommended sources (batch 9)
+"星海" = "Xinghai";
+"播歌备份，酷我为主" = "Playback backup, Kuwo first";
+"播歌备份，受限歌拿真音频" = "Playback backup, real audio for restricted songs";
+"这四个是已经实测过的组合：非常刀和溯音负责搜歌，星海和 K×H 负责播歌（K×H 专治受限歌，给的是无损大文件）。导入后在上面开启即可使用。" = "These four are the tested combination: Feichangdao and Suyin find songs, Xinghai and K×H play them (K×H handles restricted songs, serving lossless files). Import them and enable them above.";
