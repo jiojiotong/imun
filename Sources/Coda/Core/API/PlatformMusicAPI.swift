@@ -222,6 +222,17 @@ final class PlatformMusicAPI {
         guard let song = catalog.songs[id], source(song.source) == provider else { throw MusicProviderError.missingTrack }
         return song
     }
+
+    /// Whether the catalog song came from a custom source search: it
+    /// carries an LX platform id (`lxPlatform`) and has no platform
+    /// account to like, download, or report on. Unlike `song(_:)`, this
+    /// does not require the song's carrier provider to be the current
+    /// one — a Kuwo result rides the bodian carrier even when the user
+    /// is signed into Qishui. Songs never registered in the catalog
+    /// (the direct-construct fallback in aggregated search) return false.
+    func isSourceOnlyTrack(_ id: Int) -> Bool {
+        catalog.songs[id]?.lxPlatform != nil
+    }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
         let kind = item.qishui?.radio != nil || item.isQQRadio == true ? "radio" : (chart ? "chart" : "playlist")

@@ -238,10 +238,23 @@ final class AccountStore: ObservableObject {
     }
 
     func isLiked(_ trackID: Int) -> Bool {
-        likedTrackIDs.contains(trackID)
+        likedTrackIDs.contains(trackID) || ImunLikedTracks.shared.isLiked(trackID)
     }
 
     func toggleLike(trackID: Int) async {
+        // Songs from custom sources have no platform account to like on:
+        // the like lives on this device only (see ImunLikedTracks). This
+        // runs before the login and provider guards below, which do not
+        // apply to local likes. A source-only track that is already in
+        // the account liked set (liked on an earlier build through the
+        // Qishui account) keeps the platform path, so unliking it still
+        // tells the server; other tracks take the unchanged path.
+        if PlatformMusicAPI.shared.isSourceOnlyTrack(trackID), !likedTrackIDs.contains(trackID) {
+            _ = ImunLikedTracks.shared.toggle(trackID)
+            libraryRevision += 1
+            NowPlayingManager.shared.refreshLikeState()
+            return
+        }
         guard provider.supportsFavoriteChanges else { return }
         guard isLoggedIn else {
             ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))

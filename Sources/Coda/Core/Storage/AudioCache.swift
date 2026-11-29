@@ -72,6 +72,13 @@ actor AudioCache {
     static let shared = AudioCache()
     static let defaultMaximumSizeMB = 500
 
+    /// A completed entry older than this is a temporary buffer, not
+    /// something to keep: the player purges it on launch. The age is
+    /// measured from `AudioCacheMetadata.completedAt` (when the file
+    /// finished downloading), not the file modification date — reads
+    /// touch the mtime, so it cannot tell age.
+    static let temporaryEntryMaxAge: TimeInterval = 24 * 60 * 60
+
     private let fileManager: FileManager
     private let cacheDirectory: URL
     private let partialDirectory: URL
@@ -80,6 +87,11 @@ actor AudioCache {
     private var leases: [UUID: URL] = [:]
     private var clearAfterRelease: Set<URL> = []
     private var maximumSizeMB = AudioCache.defaultMaximumSizeMB
+    /// Track ids exempt from expiry and (until nothing else is left) from
+    /// size eviction — the device-local liked tracks
+    /// (`ImunLikedTracks`). Owners of the liked set keep this current via
+    /// `setProtectedTrackIDs`; the cache never reads liked state itself.
+    private var protectedTrackIDs: Set<Int> = []
 
     /// Where the cache lives, for storage accounting.
     nonisolated var directory: URL { cacheDirectory }
@@ -252,6 +264,31 @@ actor AudioCache {
         try enforce(maximumBytes: Int64(self.maximumSizeMB) * 1_000_000)
     }
 
+    /// Replaces the set of track ids exempt from expiry and size eviction.
+    func setProtectedTrackIDs(_ ids: Set<Int>) {
+        protectedTrackIDs = ids
+    }
+
+    /// Removes completed entries older than `maxAge`, except protected and
+    /// in-use (leased) ones. Returns how many entries were removed.
+    /// Leased entries are skipped, not deferred: a track playing right now
+    /// keeps its file, and the next launch purge picks it up if it is
+    /// still expired then. Partial (incomplete) files are not entries and
+    /// are untouched here; `removeInactivePartialFiles` handles those.
+    @discardableResult
+    func purgeExpired(maxAge: TimeInterval = temporaryEntryMaxAge) throws -> Int {
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        var removed = 0
+        for entry in try completedEntries() {
+            guard entry.metadata.completedAt < cutoff,
+                  !protectedTrackIDs.contains(entry.metadata.trackID),
+                  !leases.values.contains(entry.fileURL) else { continue }
+            try removeEntry(entry)
+            removed += 1
+        }
+        return removed
+    }
+
     func usage() throws -> CacheUsage {
         try removeInactivePartialFiles()
         let entries = try completedEntries()
@@ -287,8 +324,22 @@ actor AudioCache {
             (entry, try allocatedSize(of: entry.fileURL), try modificationDate(of: entry.fileURL))
         }
         var bytes = entries.reduce(into: Int64(0)) { $0 += $1.1 }
-        for (entry, entryBytes, _) in entries.sorted(by: { $0.2 < $1.2 }) where bytes > maximumBytes {
-            guard !leases.values.contains(entry.fileURL) else { continue }
+        // Liked entries are evicted last: first drop everything else,
+        // oldest first; only if still over budget, drop liked entries the
+        // same way. Leased files are never evicted in either pass.
+        // (An entry older than `temporaryEntryMaxAge` is normally already
+        // gone — `purgeExpired` runs on launch — so this pass only matters
+        // for entries that aged past a day inside one session.)
+        let ordered = entries.sorted(by: { $0.2 < $1.2 })
+        for (entry, entryBytes, _) in ordered where bytes > maximumBytes {
+            guard !protectedTrackIDs.contains(entry.metadata.trackID),
+                  !leases.values.contains(entry.fileURL) else { continue }
+            try removeEntry(entry)
+            bytes -= entryBytes
+        }
+        for (entry, entryBytes, _) in ordered where bytes > maximumBytes {
+            guard protectedTrackIDs.contains(entry.metadata.trackID),
+                  !leases.values.contains(entry.fileURL) else { continue }
             try removeEntry(entry)
             bytes -= entryBytes
         }

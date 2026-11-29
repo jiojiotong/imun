@@ -267,6 +267,11 @@ final class PlayerService: ObservableObject {
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Void, Never>)?
     private var consecutiveFailures = 0
     private var attemptedUnblockSources: Set<AudioSourceID> = []
+    /// The resolve generation that already spent its one custom-source
+    /// re-admission after an engine failure (see
+    /// `handleUnblockItemFailure`), so a second failure gives up instead
+    /// of looping. Same idiom as `itemRetryGeneration`.
+    private var customUnblockRetryGeneration: Int?
     @Published private(set) var currentUnblockSourceID: AudioSourceID?
     /// The resolve generation that already spent its one reload after a
     /// failed item, so a reload that fails too gives up instead of looping.
@@ -389,7 +394,15 @@ final class PlayerService: ObservableObject {
         // trims to that on every release; a cache-only session must not lose
         // songs on the way.
         if SettingsManager.shared.enableAudioCache {
-            Task { try? await AudioCache.shared.enforce(maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB()) }
+            // Temporary buffers older than a day are dropped on launch;
+            // liked tracks are exempt (see AudioCache.protectedTrackIDs).
+            // Same trigger as the size enforce below, no background timer.
+            let protectedTrackIDs = ImunLikedTracks.shared.likedTrackIDs
+            Task {
+                await AudioCache.shared.setProtectedTrackIDs(protectedTrackIDs)
+                _ = try? await AudioCache.shared.purgeExpired()
+                try? await AudioCache.shared.enforce(maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB())
+            }
         }
         restoreState()
         // Restoring a paused session does not call startPlaying. Its lyrics
@@ -440,6 +453,16 @@ final class PlayerService: ObservableObject {
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
+        // A queue of source-only tracks (found through custom-source search)
+        // mixes LX platforms and carries no platform account, so the
+        // current-provider guard below does not apply: hand it straight to
+        // `playSourcedTracks`. This is the path every search-row tap takes
+        // (`TrackListView` always calls `play(tracks:source:)`), and the
+        // path `playTrack` takes for a single track outside the queue.
+        if tracks.allSatisfy({ $0.platformSong?.lxPlatform != nil }) {
+            playSourcedTracks(tracks, startAt: track)
+            return
+        }
         let provider = MusicProviderContext.shared.current
         guard tracks.allSatisfy({ ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue }) else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
@@ -1625,6 +1648,20 @@ final class PlayerService: ObservableObject {
         guard isPlaying else {
             return
         }
+
+        // The first resolve already recorded .custom in
+        // attemptedUnblockSources, so a plain retry would only see the
+        // official sources — useless for a source-only track. Re-admit
+        // .custom once so the retry asks the scripts for a fresh
+        // (re-signed) address. One-shot per generation: if the fresh
+        // address fails in the engine too, the song is skipped instead of
+        // retried forever.
+        if customUnblockRetryGeneration == generation {
+            handleUnplayable(track)
+            return
+        }
+        customUnblockRetryGeneration = generation
+        attemptedUnblockSources.remove(.custom)
 
         Task {
             let loaded = await resolveAndLoadUnblocked(

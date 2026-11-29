@@ -35,15 +35,21 @@ struct CustomUnblockSource: UnblockSource {
             }
             for platform in Self.platforms(for: query, declared: capabilities) {
                 try Task.checkCancellation()
-                do {
-                    guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
-                    let token = Self.token(for: quality, declared: capabilities[platform] ?? [])
-                    let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
-                    if let stream = await Self.stream(address, durationMS: query.durationMS) { return stream }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    lastError = error
+                guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
+                // A tier is a per-track lottery: a dead 320k link must not
+                // hide a live 128k link for the same song on the same
+                // platform, so step down one tier at a time before moving
+                // on to the next platform.
+                for token in Self.tokens(for: quality, declared: capabilities[platform] ?? []) {
+                    try Task.checkCancellation()
+                    do {
+                        let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
+                        if let stream = await Self.stream(address, durationMS: query.durationMS) { return stream }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        lastError = error
+                    }
                 }
             }
         }
@@ -97,6 +103,16 @@ struct CustomUnblockSource: UnblockSource {
         let known = tokenOrder.filter(declared.contains)
         guard !known.isEmpty, let limit = tokenOrder.firstIndex(of: wanted) else { return wanted }
         return known.last { tokenOrder.firstIndex(of: $0)! <= limit } ?? known[0]
+    }
+
+    /// Quality tokens to try for one platform, highest first: the token
+    /// for the wanted tier, then one step down at a time to 128k.
+    /// `token(for:)` itself is unchanged.
+    static func tokens(for quality: AudioQuality, declared: [String]) -> [String] {
+        let first = token(for: quality, declared: declared)
+        guard let top = tokenOrder.firstIndex(of: first) else { return [first] }
+        let below = tokenOrder[0...top].reversed().filter(declared.contains)
+        return below.isEmpty ? [first] : below
     }
 
     // MARK: - Song IDs
@@ -172,10 +188,23 @@ struct CustomUnblockSource: UnblockSource {
 
     /// Reads the first bytes of the address to learn its format and size, and
     /// drops previews: a short file over a full-length track reads as a very
-    /// low bitrate. Servers that refuse the probe still get to play.
+    /// low bitrate. Servers that refuse the probe still get to play — unless
+    /// they answered 4xx/5xx, which is a definite dead link (see `probe`).
     static func stream(_ address: String, durationMS: Int) async -> UnblockStream? {
         guard let url = URL(string: address) else { return nil }
-        guard let probe = await probe(url) else { return UnblockStream(url: url, quality: nil) }
+        let outcome = await probe(url)
+        if case .dead = outcome {
+            // The server answered 4xx/5xx: this address is dead. Return
+            // nil so the caller tries the next tier or the next source
+            // instead of handing the player a link that can never load.
+            return nil
+        }
+        guard case .live(let probe) = outcome else {
+            // No HTTP response at all (network error, timeout, DNS
+            // failure): the address may still play, keep the old behavior
+            // of returning it as-is.
+            return UnblockStream(url: url, quality: nil)
+        }
         let seconds = Double(durationMS) / 1000
         let bitrate = AudioQualityOption.estimatedBitrate(byteCount: probe.byteCount, durationSeconds: seconds)
         if let bitrate, bitrate < minimumBitrate { return nil }
@@ -193,19 +222,34 @@ struct CustomUnblockSource: UnblockSource {
         let byteCount: Double?
     }
 
-    private static func probe(_ url: URL) async -> Probe? {
+    /// What the address probe found. `.dead` is only used when the server
+    /// actually answered 4xx/5xx; anything else without a usable response
+    /// is `.unreachable`, which the caller treats as "maybe playable".
+    private enum ProbeOutcome {
+        case unreachable
+        case dead
+        case live(Probe)
+    }
+
+    private static func probe(_ url: URL) async -> ProbeOutcome {
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+              let http = response as? HTTPURLResponse else { return .unreachable }
+        guard (200...299).contains(http.statusCode) else {
+            // A 4xx/5xx answer is a definite dead link. Other non-2xx
+            // codes (the session follows redirects, so a 3xx here is not
+            // evidence the file is gone) leave the address alone.
+            return (400...599).contains(http.statusCode) ? .dead : .unreachable
+        }
         var header = Data()
         do {
             for try await byte in bytes {
                 header.append(byte)
                 if header.count == 42 { break }
             }
-        } catch { return nil }
+        } catch { return .unreachable }
         let total: Double?
         if http.statusCode == 206,
            let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -216,6 +260,6 @@ struct CustomUnblockSource: UnblockSource {
         } else {
             total = nil
         }
-        return Probe(header: header, byteCount: total)
+        return .live(Probe(header: header, byteCount: total))
     }
 }

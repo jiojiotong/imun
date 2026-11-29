@@ -31,31 +31,37 @@ struct ImunMode: Identifiable, Hashable {
         return artists.isEmpty ? keywords : artists
     }
 
+    // Keywords are measured, not guessed: every word below returned hits
+    // on 非常刀 kw (2026-11-29, see batch3/IMPLEMENTATION.md). Generic
+    // mood words ("热门", "流行", "快乐", "DJ", "电音", "助眠" …) return
+    // 0 hits on kw and must not be used — a mode whose keywords all miss
+    // builds an empty queue. If a word stops returning hits, replace it
+    // with a measured one; do not invent a new generic word.
     static let all: [ImunMode] = [
         .init(id: "default", title: String(localized: "默认推荐"), icon: "sparkles",
-              keywords: ["热门", "流行"], sort: .asReturned),
+              keywords: ["周杰伦", "陈奕迅", "热门歌曲"], sort: .asReturned),
         .init(id: "familiar", title: String(localized: "熟悉模式"), icon: "heart.fill",
-              keywords: ["周杰伦", "林俊杰", "陈奕迅"], sort: .familiar),
+              keywords: ["周杰伦", "筷子兄弟", "陈奕迅"], sort: .familiar),
         .init(id: "fresh", title: String(localized: "新鲜模式"), icon: "leaf.fill",
-              keywords: ["新歌", "热门"], sort: .shuffled),
+              keywords: ["新歌", "薛之谦", "热门歌曲"], sort: .shuffled),
         .init(id: "chill", title: String(localized: "Chill 放松"), icon: "cloud.moon.fill",
-              keywords: ["轻音乐", "纯音乐", "钢琴曲"], sort: .asReturned),
+              keywords: ["纯音乐", "钢琴曲", "班得瑞"], sort: .asReturned),
         .init(id: "happy", title: String(localized: "快乐时光"), icon: "sun.max.fill",
-              keywords: ["快乐", "开心"], sort: .asReturned),
+              keywords: ["筷子兄弟", "小苹果", "最炫民族风"], sort: .asReturned),
         .init(id: "emo", title: String(localized: "深夜 EMO"), icon: "moon.fill",
-              keywords: ["伤感", "深夜", "失恋"], sort: .asReturned),
+              keywords: ["伤感", "失恋", "薛之谦"], sort: .asReturned),
         .init(id: "sleep", title: String(localized: "助眠模式"), icon: "bed.double.fill",
-              keywords: ["助眠", "轻音乐", "摇篮曲"], sort: .asReturned),
+              keywords: ["班得瑞", "纯音乐", "梦中的婚礼"], sort: .asReturned),
         .init(id: "dj", title: String(localized: "DJ 模式"), icon: "hifispeaker.fill",
-              keywords: ["DJ", "电音"], sort: .asReturned),
+              keywords: ["嗨曲", "DJ舞曲", "电音版"], sort: .asReturned),
         .init(id: "workout", title: String(localized: "动感健身"), icon: "figure.run",
-              keywords: ["动感", "健身", "运动"], sort: .asReturned),
+              keywords: ["动感", "运动", "最炫民族风"], sort: .asReturned),
         .init(id: "douyin", title: String(localized: "抖音漫游"), icon: "music.note",
-              keywords: ["抖音热门", "热门"], sort: .asReturned),
+              keywords: ["热门歌曲", "小苹果"], sort: .asReturned),
         .init(id: "shower", title: String(localized: "洗澡"), icon: "shower.fill",
-              keywords: ["洗澡歌", "快乐"], sort: .asReturned),
+              keywords: ["洗澡", "小苹果"], sort: .asReturned),
         .init(id: "electronic", title: String(localized: "电音"), icon: "waveform",
-              keywords: ["电音", "电子音乐"], sort: .asReturned),
+              keywords: ["Alan Walker", "电音版", "电子"], sort: .asReturned),
     ]
 }
 

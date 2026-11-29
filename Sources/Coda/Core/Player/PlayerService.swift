@@ -182,6 +182,11 @@ final class PlayerService: ObservableObject {
     /// tried for it, so a stream that dies mid-song moves on to the next one.
     @Published private(set) var currentUnblockSourceID: AudioSourceID?
     private var attemptedUnblockSources: Set<AudioSourceID> = []
+    /// The resolve generation that already spent its one custom-source
+    /// re-admission after a mid-stream failure (see
+    /// `retryNextUnblockSource`), so a second failure gives up instead of
+    /// looping. Same idiom as iOS `itemRetryGeneration`.
+    private var customUnblockRetryGeneration: Int?
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
     let lyricsCursor = LyricsCursor()
@@ -511,6 +516,16 @@ final class PlayerService: ObservableObject {
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
+        // A queue of source-only tracks (found through custom-source search)
+        // mixes LX platforms and carries no platform account, so the
+        // current-provider guard below does not apply: hand it straight to
+        // `playSourcedTracks`. This is the path every search-row tap takes
+        // (`TrackListView` always calls `play(tracks:source:)`), and the
+        // path `playTrack` takes for a single track outside the queue.
+        if tracks.allSatisfy({ $0.platformSong?.lxPlatform != nil }) {
+            playSourcedTracks(tracks, startAt: track)
+            return
+        }
         let provider = MusicProviderContext.shared.current
         guard tracks.allSatisfy({ ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue }) else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
@@ -1809,7 +1824,18 @@ final class PlayerService: ObservableObject {
     /// already tried and resume where it stopped.
     private func retryNextUnblockSource(_ track: Track, generation: Int, resumeAt: TimeInterval) -> Bool {
         guard let failed = currentUnblockSourceID else { return false }
+        // The first resolve already recorded .custom in
+        // attemptedUnblockSources, so a plain retry would only see the
+        // official sources — useless for a source-only track. Re-admit
+        // .custom once so the retry asks the scripts for a fresh address.
+        // One-shot per generation: if the fresh address fails mid-stream
+        // too, return false so the caller skips the song instead of
+        // looping. (Insert first, then remove: when the failed source
+        // itself is .custom, the removal is what re-admits it.)
+        guard customUnblockRetryGeneration != generation else { return false }
+        customUnblockRetryGeneration = generation
         attemptedUnblockSources.insert(failed)
+        attemptedUnblockSources.remove(.custom)
         currentUnblockSourceID = nil
         unblockSource = nil
         engine.stop(deck: activeDeck)

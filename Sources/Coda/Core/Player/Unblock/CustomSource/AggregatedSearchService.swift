@@ -141,7 +141,14 @@ enum AggregatedSearchService {
         } catch {
             return []
         }
-        let platforms = runtime.searchablePlatforms.sorted()
+        // 汽水 (qs) hits are unplayable and dropped before they can enter
+        // the merge: the only upstream that serves qs addresses
+        // (qishuiH5GetUrl) is rejected by the server's version check
+        // (status 1000062, no audio), and no other source declares qs, so
+        // a qs hit can never resolve to a stream. Filtering here — before
+        // dedupe — also keeps a qs copy from shadowing a playable kw/wy/mg
+        // copy of the same song.
+        let platforms = runtime.searchablePlatforms.sorted().filter { $0 != "qs" }
         guard !platforms.isEmpty else { return [] }
         return await withTaskGroup(of: [SourcedTrack].self) { group in
             for platform in platforms {
@@ -242,6 +249,11 @@ enum AggregatedSearchService {
 final class ImunModePlayer: ObservableObject {
     @Published private(set) var pendingModeID: String?
     @Published private(set) var playingModeID: String?
+    /// Set when the user taps a mode with no custom source enabled: the home
+    /// page shows an alert pointing at Settings → 自定义音源 → 推荐音源.
+    /// (A tap with sources enabled but no hits keeps the old
+    /// "此场景暂无推荐歌曲" toast.)
+    @Published var showsNoSourceAlert = false
 
     private var modeTrackIDs: Set<Int> = []
     private var playTask: Task<Void, Never>?
@@ -263,6 +275,15 @@ final class ImunModePlayer: ObservableObject {
 
     func play(_ mode: ImunMode) {
         playTask?.cancel()
+        // No enabled source means no search can run: say so instead of
+        // searching and reporting "此场景暂无推荐歌曲". The check reads the
+        // stored list, so it works before any script has loaded.
+        guard CustomSourceStore.shared.hasEnabledSources else {
+            pendingModeID = nil
+            playingModeID = nil
+            showsNoSourceAlert = true
+            return
+        }
         pendingModeID = mode.id
         playingModeID = nil
         playTask = Task { [weak self] in

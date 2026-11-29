@@ -258,7 +258,7 @@ extension StorageItem {
     var detail: String {
         switch self {
         case .cache(.imageCache): String(localized: "浏览时加载的封面与图片。删除后保留已下载歌曲的封面。")
-        case .cache: String(localized: "暂存最近播放的歌曲，包括汽水音乐解密后的音频，不含已下载音乐。")
+        case .cache: String(localized: "暂存最近播放的歌曲，包括音乐源解析后的音频，不含已下载音乐。临时缓冲 1 天后自动清除，收藏的歌曲优先保留。")
         case .appData(let kind): kind.detail
         }
     }
