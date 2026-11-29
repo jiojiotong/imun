@@ -24,11 +24,13 @@ struct QueuePrefetchSource {
     /// custom-source stream is stored as `.unblock("自定义音源")`, so a
     /// cache hit restores the unblock routing instead of looking like an
     /// official file. Defaults to `.netease`, the previous behaviour.
-    let source: AudioCacheSource = .netease
+    let source: AudioCacheSource
 
     /// Explicit initializer: the memberwise one is not relied on, so a
     /// caller can always pass `source` (the build proved the synthesized
-    /// one does not accept it).
+    /// one does not accept it). The default lives on the parameter, not
+    /// on the property: a `let` with an inline default may not be
+    /// assigned again inside `init`.
     init(url: URL, servedQuality: String?, byteCount: Int64, fileExtension: String?, source: AudioCacheSource = .netease) {
         self.url = url
         self.servedQuality = servedQuality
