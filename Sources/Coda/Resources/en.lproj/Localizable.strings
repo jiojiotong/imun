@@ -219,7 +219,6 @@
 "较高" = "Higher";
 "极高" = "Extreme";
 "无损" = "Lossless";
-"普通" = "Standard";
 "高解析" = "Hi-Res";
 "无损与 Hi-Res 需要黑胶 VIP，未开通时自动回落到可用音质" = "Lossless and Hi-Res require VIP; falls back automatically otherwise";
 "外观" = "Appearance";
@@ -613,3 +612,15 @@
 "暂存最近播放的歌曲，包括音乐源解析后的音频，不含已下载音乐。临时缓冲 1 天后自动清除，收藏的歌曲优先保留。" = "Recently played songs, including audio resolved from music sources. Temporary buffers are cleared after 1 day; liked songs are kept.";
 "偏好设置、播放队列与系统生成的启动快照。" = "Preferences, playback queue, and system launch snapshots.";
 "可删除的项目会在需要时重新获取或生成；最近 10 分钟内写入的歌曲与临时文件会暂时保留。账号资料在退出登录后删除，下载索引随已下载歌曲一同删除。" = "Deletable items are fetched or rebuilt when needed. Songs and temporary files written in the last 10 minutes are kept for now. Account details are removed when you sign out, and the download index is removed with downloaded songs.";
+
+// Custom source updates (batch 8)
+"已是最新" = "Up to date";
+"已更新" = "Updated";
+"已更新到 %@" = "Updated to %@";
+"更新失败：%@" = "Update failed: %@";
+"无来源链接，无法检查更新" = "No source link; cannot check for updates";
+"上游改名了，请手动重新导入" = "The source was renamed upstream; please re-import it manually";
+"已更新 %@ 个" = "Updated %@";
+"%@ 个已是最新" = "%@ up to date";
+"%@ 个更新失败" = "%@ failed to update";
+"%@ 个无来源链接" = "%@ without a source link";

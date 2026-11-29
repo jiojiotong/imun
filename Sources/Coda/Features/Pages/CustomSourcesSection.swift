@@ -134,7 +134,13 @@ struct CustomSourcesSection: View {
                 actionLabel("从剪贴板导入音源", systemImage: "square.and.arrow.down")
             }
             .modifier(AccountActionStyle())
+            Button { Task { await checkUpdates() } } label: {
+                actionLabel("检查更新", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .modifier(AccountActionStyle())
+            .disabled(store.sources.isEmpty || store.isCheckingUpdates)
             if presentation.isImporting { ProgressView("正在导入音源…") }
+            if store.isCheckingUpdates { ProgressView("正在检查更新…") }
         } header: {
             HStack {
                 Text("自定义音源")
@@ -184,6 +190,7 @@ struct CustomSourcesSection: View {
                                 .foregroundStyle(.secondary)
                         }
                         status(source)
+                        updateOutcome(source)
                         searchBadge(source)
                     }
                 }
@@ -323,6 +330,53 @@ struct CustomSourcesSection: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// The last update-check outcome for this row, if a check has run.
+    @ViewBuilder
+    private func updateOutcome(_ source: CustomSource) -> some View {
+        if let outcome = store.updateOutcomes[source.id] {
+            switch outcome.kind {
+            case .upToDate:
+                Text("已是最新")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            case .updated:
+                let version = outcome.newVersion.trimmingCharacters(in: .whitespaces)
+                if version.isEmpty || version == outcome.oldVersion {
+                    Text("已更新")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.accent)
+                } else {
+                    let versionText = (version.first.map { $0 == "v" || $0 == "V" } == true) ? version : "v\(version)"
+                    Text("已更新到 \(versionText)")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.accent)
+                }
+            case .failed:
+                Text("更新失败：\(outcome.message ?? "")")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            case .noSource:
+                Text("无来源链接，无法检查更新")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Runs the update check and reports the counts in one toast.
+    private func checkUpdates() async {
+        guard !store.isCheckingUpdates else { return }
+        let result = await store.checkForUpdates()
+        var parts: [String] = []
+        if result.updated > 0 { parts.append(String(localized: "已更新 \(result.updated) 个")) }
+        if result.upToDate > 0 { parts.append(String(localized: "\(result.upToDate) 个已是最新")) }
+        if result.failed > 0 { parts.append(String(localized: "\(result.failed) 个更新失败")) }
+        if result.noSource > 0 { parts.append(String(localized: "\(result.noSource) 个无来源链接")) }
+        guard !parts.isEmpty else { return }
+        ToastCenter.shared.show(parts.joined(separator: "，"))
     }
 
     /// "v1.2 · 作者"; versions already spelled with a leading v keep it once.

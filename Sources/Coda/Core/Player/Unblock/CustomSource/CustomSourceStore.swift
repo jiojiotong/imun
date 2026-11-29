@@ -37,6 +37,17 @@ final class CustomSourceStore: ObservableObject {
         case failed(String)
     }
 
+    /// The outcome of one source-update check.
+    struct SourceUpdateOutcome: Equatable, Sendable {
+        enum Kind: Equatable { case upToDate, updated, failed, noSource }
+        let kind: Kind
+        /// The version before the check; the new version after an update.
+        let oldVersion: String
+        let newVersion: String
+        /// Failure reason for `.failed`, nil otherwise.
+        let message: String?
+    }
+
     enum ImportError: LocalizedError {
         case empty, tooLarge, notScript, invalidURL, download(Int)
 
@@ -57,6 +68,10 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var sources: [CustomSource] = []
     @Published private(set) var statuses: [String: Status] = [:]
     @Published private(set) var updateNotices: [String: LXScriptRuntime.UpdateNotice] = [:]
+    /// One source-update check outcome per source, shown under its row.
+    @Published private(set) var updateOutcomes: [String: SourceUpdateOutcome] = [:]
+    /// True while a check-for-updates run is in flight.
+    @Published private(set) var isCheckingUpdates = false
     /// Source ID → whether the loaded script declares `search` (or
     /// `musicSearch`) on any platform. Absent while the script has not
     /// loaded yet. The settings page reads this for the search badge.
@@ -119,6 +134,7 @@ final class CustomSourceStore: ObservableObject {
             sources.append(source)
         }
         unload(source.id)
+        updateOutcomes[source.id] = nil
         save()
         return source
     }
@@ -190,6 +206,56 @@ final class CustomSourceStore: ObservableObject {
         return try await importScript(data, fileName: url.lastPathComponent, sourceURL: url.absoluteString)
     }
 
+    // MARK: - Updates
+
+    /// Re-downloads every source that remembers where it came from and
+    /// replaces it in place when the script changed (same `upsert` as a
+    /// manual re-import, so order and on/off state are kept and the
+    /// identity cache is dropped by `save()`). Runs the downloads
+    /// concurrently; returns the counts for the summary toast.
+    func checkForUpdates() async -> (updated: Int, upToDate: Int, failed: Int, noSource: Int) {
+        guard !isCheckingUpdates else { return (0, 0, 0, 0) }
+        isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
+        let targets = sources
+        var updated = 0, upToDate = 0, failed = 0, noSource = 0
+        await withTaskGroup(of: (String, SourceUpdateOutcome).self) { group in
+            for source in targets {
+                group.addTask {
+                    guard let address = source.sourceURL else {
+                        return (source.id, SourceUpdateOutcome(kind: .noSource, oldVersion: source.version, newVersion: source.version, message: nil))
+                    }
+                    do {
+                        let fresh = try await self.importOnline(address)
+                        if fresh.id != source.id {
+                            // Upstream renamed the script: upsert added a
+                            // second source instead of replacing. Take it
+                            // back out rather than leaving a duplicate.
+                            self.remove(fresh.id)
+                            return (source.id, SourceUpdateOutcome(kind: .failed, oldVersion: source.version, newVersion: source.version, message: String(localized: "上游改名了，请手动重新导入")))
+                        }
+                        if fresh.script == source.script {
+                            return (source.id, SourceUpdateOutcome(kind: .upToDate, oldVersion: source.version, newVersion: fresh.version, message: nil))
+                        }
+                        return (source.id, SourceUpdateOutcome(kind: .updated, oldVersion: source.version, newVersion: fresh.version, message: nil))
+                    } catch {
+                        return (source.id, SourceUpdateOutcome(kind: .failed, oldVersion: source.version, newVersion: source.version, message: error.localizedDescription))
+                    }
+                }
+            }
+            for await (id, outcome) in group {
+                updateOutcomes[id] = outcome
+                switch outcome.kind {
+                case .updated: updated += 1
+                case .upToDate: upToDate += 1
+                case .failed: failed += 1
+                case .noSource: noSource += 1
+                }
+            }
+        }
+        return (updated, upToDate, failed, noSource)
+    }
+
     /// Reads `@name`, `@version` and similar tags from the leading comment block.
     nonisolated static func header(of script: String) -> [String: String] {
         guard let start = script.range(of: "/*"), let end = script.range(of: "*/", range: start.upperBound..<script.endIndex),
@@ -226,6 +292,7 @@ final class CustomSourceStore: ObservableObject {
         sources.removeAll { $0.id == id }
         statuses[id] = nil
         updateNotices[id] = nil
+        updateOutcomes[id] = nil
         supportsSearch[id] = nil
         save()
     }

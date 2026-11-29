@@ -313,6 +313,10 @@ final class PlayerService: ObservableObject {
     private enum ResolvedURLLoadResult {
         case loaded
         case superseded
+        /// The address resolved, but the asset itself is not the song:
+        /// a few seconds of spoken copyright notice for a track that
+        /// should be minutes long. Nothing was played.
+        case rejected
     }
 
     private init() {
@@ -1324,15 +1328,23 @@ final class PlayerService: ObservableObject {
                             currentUnblockSourceID = .custom
                         }
                     }
-                    _ = await installResolvedAsset(
+                    // A cached notice must not play either: fall through
+                    // to the official attempt instead of returning.
+                    if case .rejected = await installResolvedAsset(
                         AVURLAsset(url: cached.fileURL),
                         for: track,
                         generation: generation,
                         durationMS: nil,
                         cacheLease: lease,
                         resumeAt: resumeAt
-                    )
-                    return
+                    ) {
+                        currentUnblockSourceID = nil
+                        unblockSource = nil
+                        externalQualityTitle = nil
+                        servedQuality = nil
+                    } else {
+                        return
+                    }
                 }
             } catch {
                 print("Audio cache lookup failed: \(error)")
@@ -1349,6 +1361,7 @@ final class PlayerService: ObservableObject {
 
         var data: SongURLData?
         var qishuiRefusal: Error?
+        var triedUnblock = false
         do {
             if let highestSource {
                 data = highestSource
@@ -1398,6 +1411,7 @@ final class PlayerService: ObservableObject {
 
         // NetEase refused the request. Try other providers.
         if resolvedURL == nil || data?.freeTrialInfo != nil {
+            triedUnblock = true
             if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
         }
         guard generation == resolveGeneration else { return }
@@ -1434,7 +1448,17 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
-        _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
+        let officialLoad = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
+        if case .rejected = officialLoad {
+            // The official address was not the song (a spoken copyright
+            // notice, not audio of the track): try the custom sources
+            // before saying it cannot play.
+            guard generation == resolveGeneration else { return }
+            if !triedUnblock,
+               await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
+            guard generation == resolveGeneration else { return }
+            handleUnplayable(track, reason: qishuiRefusal?.localizedDescription)
+        }
     }
 
     private func resolveAndLoadUnblocked(
@@ -1538,14 +1562,16 @@ final class PlayerService: ObservableObject {
                     currentUnblockSourceID = .custom
                 }
             }
-            _ = await installResolvedAsset(
+            if case .rejected = await installResolvedAsset(
                 AVURLAsset(url: cached.fileURL),
                 for: track,
                 generation: generation,
                 durationMS: nil,
                 cacheLease: lease,
                 resumeAt: resumeAt
-            )
+            ) {
+                return false
+            }
             return true
         } catch {
             print("Audio cache fallback lookup failed: \(error)")
@@ -1578,6 +1604,34 @@ final class PlayerService: ObservableObject {
             if let cacheLease { releaseAudioCacheLease(cacheLease) }
             if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
             return .superseded
+        }
+        // A resolved address is not always the song: a restricted track
+        // can come back as a few seconds of spoken copyright notice
+        // ("only plays in the Kugou player"), and the probe cannot always
+        // tell — it passes an address through when it cannot measure a
+        // bitrate. Measure the asset itself before anything plays: a real
+        // song is minutes long, a notice is seconds. Anything that cannot
+        // be measured, and any trial preview, plays as before.
+        if !isTrial, track.durationMS > 60_000 {
+            let url = asset.url
+            let actualSeconds: Double = await withTaskGroup(of: Double.self) { group in
+                group.addTask {
+                    guard let duration = try? await AVURLAsset(url: url).load(.duration) else { return -1 }
+                    let seconds = duration.seconds
+                    return seconds.isFinite && seconds >= 0 ? seconds : -1
+                }
+                group.addTask {
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { }
+                    return -1
+                }
+                defer { group.cancelAll() }
+                return await group.next() ?? -1
+            }
+            if actualSeconds >= 0, actualSeconds < 15 {
+                if let cacheLease { releaseAudioCacheLease(cacheLease) }
+                if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+                return .rejected
+            }
         }
         clearEngine()
         releaseCurrentPlaybackResources()
