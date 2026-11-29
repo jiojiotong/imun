@@ -10,7 +10,7 @@ struct KugouLivePlaylistTests {
     @Test func createAddReadBackAndRemoveScratchPlaylist() async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "wow.caicai.coda.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
+        process.arguments = ["find-generic-password", "-s", "top.anyther.imun.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
         let pipe = Pipe(); process.standardOutput = pipe; process.standardError = Pipe()
         try process.run()
         let raw = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
@@ -28,10 +28,10 @@ struct KugouLivePlaylistTests {
         }
         let credentials = try JSONDecoder().decode([String: String].self, from: bytes)
         let api = KugouMusicAPI(playlistCredentials: credentials)
-        let playlist = try await api.createPlaylist(name: "Coda诊断-\(UUID().uuidString.prefix(8))", isPrivate: true)
+        let playlist = try await api.createPlaylist(name: "imun诊断-\(UUID().uuidString.prefix(8))", isPrivate: true)
         do {
             let hash = "F351CC2E22A89E83CC2B7FADBBE0D5A2"
-            let song = ProviderSong(id: -1, name: "Coda protocol check", artists: "", album: "", coverURL: nil, duration: 0,
+            let song = ProviderSong(id: -1, name: "imun protocol check", artists: "", album: "", coverURL: nil, duration: 0,
                 source: .kugou, kugouHash: hash, kugouAlbumAudioId: "502869095", kugouAlbumId: "71455238")
             try await api.addSongs(listID: playlist.id, songs: [song])
             // Cloud-list writes become visible to reads after a short propagation delay.

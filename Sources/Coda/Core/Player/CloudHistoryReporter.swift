@@ -18,7 +18,7 @@ final class CloudHistoryReporter {
         var submitted = false
     }
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "cloud-history")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "cloud-history")
     private var active: Session?
     private var submission: Task<Void, Never>?
 

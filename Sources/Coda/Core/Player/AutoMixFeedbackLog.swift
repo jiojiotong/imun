@@ -2,7 +2,7 @@
 import Foundation
 
 // The listening-feedback corpus: one JSON object per line in
-// `~/Library/Application Support/Coda/automix-feedback.jsonl`.
+// `~/Library/Application Support/top.anyther.imun/automix-feedback.jsonl`.
 //
 // A listening test produces one durable thing — somebody's verdict on a
 // particular hand-over — and until now that lived in a notebook, if anywhere.

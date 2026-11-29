@@ -329,7 +329,7 @@ enum TransitionPlanner {
         /// nothing is quieter than anything else. Here it is only ever a cut
         /// applied on top of the master, and the library is nowhere near it.
         /// Measured over the 157 cached analyses on the listening machine
-        /// (`~/Library/Caches/Coda/Audio/*.analysis.json`, 2026-09-02):
+        /// (`~/Library/Caches/top.anyther.imun/Audio/*.analysis.json`, 2026-09-02):
         ///
         /// | | min | p10 | median | p90 | max |
         /// |---|---|---|---|---|---|

@@ -3,14 +3,14 @@ import Foundation
 import Testing
 @testable import CodaCore
 
-/// 用本机 Coda Dev 的酷狗账号只读调用首页相关接口。账号只放在内存里，不写回钥匙串；
+/// 用本机 imun Dev 的酷狗账号只读调用首页相关接口。账号只放在内存里，不写回钥匙串；
 /// 只输出成功与否、数量和标题。设置 CODA_KUGOU_LIVE_ACCOUNT_AUDIT=1 时运行。
 @Suite("Kugou logged-in home audit", .enabled(if: ProcessInfo.processInfo.environment["CODA_KUGOU_LIVE_ACCOUNT_AUDIT"] == "1"))
 struct KugouLiveAccountProbeTests {
     private static func devCredentials() throws -> [String: String] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "wow.caicai.coda.dev.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
+        process.arguments = ["find-generic-password", "-s", "top.anyther.imun.dev.music-accounts", "-a", "beans.kugou.auth.v2", "-w"]
         let pipe = Pipe(); process.standardOutput = pipe; process.standardError = Pipe()
         try process.run()
         let raw = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()

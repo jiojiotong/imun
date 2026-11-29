@@ -6,7 +6,7 @@ import os
 /// operations require NetEase. See MusicServiceCatalog for the complete contract.
 enum NeteaseAPI {
     private static var client: NeteaseClient { .shared }
-    private static let playbackLog = Logger(subsystem: "wow.caicai.coda", category: "netease-playback")
+    private static let playbackLog = Logger(subsystem: "top.anyther.imun", category: "netease-playback")
 
     private static func eapi<T: Decodable>(
         _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]

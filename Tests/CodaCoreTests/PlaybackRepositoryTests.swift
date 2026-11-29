@@ -46,7 +46,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         let first = SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture", payload: DecodeProbe("AAAA"))
         try await repository.write(first, domain: .preferences, connectionID: connection)
-        let file = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/preferences.json")
+        let file = root.appendingPathComponent("imun/Devices/\(device.uuidString)/preferences.json")
         let originalDate = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         let counter = Mutex(0)
         try await DecodeProbe.$onDecode.withValue({ counter.withLock { $0 += 1 } }) {
@@ -101,7 +101,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         let first = SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture", payload: try session(count: queueSize))
         try await repository.writePlayback(first, connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let queue = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         let queueBytes = try Data(contentsOf: queue)
         let modified = try queue.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
@@ -113,7 +113,7 @@ struct PlaybackRepositoryTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 1)
         #expect(try Data(contentsOf: queue) == queueBytes)
         #expect(try queue.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified)
-        let cursor = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/playback.json")
+        let cursor = root.appendingPathComponent("imun/Devices/\(device.uuidString)/playback.json")
         let cursorBytes = try Data(contentsOf: cursor)
         print("Playback repository fixture: \(queueSize) tracks, queue \(queueBytes.count) bytes, checkpoint \(cursorBytes.count) bytes")
         #expect(cursorBytes.count < 2048)
@@ -156,7 +156,7 @@ struct PlaybackRepositoryTests {
         let old = try session(progress: 10, count: 2)
         try await writer.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture", payload: old),
                                        connectionID: connection)
-        let pointer = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/playback.json")
+        let pointer = root.appendingPathComponent("imun/Devices/\(device.uuidString)/playback.json")
         let oldPointer = try Data(contentsOf: pointer)
         #expect(try await restoredSession(from: reader, connection: connection) == old)
         let next = try session(progress: 90, count: 8, accountID: 99)
@@ -169,7 +169,7 @@ struct PlaybackRepositoryTests {
         #expect(try await restoredSession(from: reader, connection: connection) == old)
         try newPointer.write(to: pointer, options: .atomic)
         let revision = try #require(record.payload?.queueRevision)
-        let queue = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues/\(revision.uuidString).json")
+        let queue = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues/\(revision.uuidString).json")
         let delayed = root.appendingPathComponent("delayed.json")
         try FileManager.default.moveItem(at: queue, to: delayed)
         let pending = try await reader.readPlayback(connectionID: connection)
@@ -203,7 +203,7 @@ struct PlaybackRepositoryTests {
         let first = try session(count: 426)
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                        deviceName: "Fixture", payload: first), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let file = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         let bytes = try Data(contentsOf: file)
         let modified = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
@@ -233,7 +233,7 @@ struct PlaybackRepositoryTests {
         let original = try session(count: 426)
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                        deviceName: "Fixture", payload: original), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let file = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         let bytes = try Data(contentsOf: file)
         let modified = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
@@ -270,7 +270,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture",
                                                        payload: try session()), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let pointer = folder.deletingLastPathComponent().appendingPathComponent("playback.json")
         // Cover a warm publication cache, reconnect, and a new repository instance.
         for (offset, writer) in [repository, repository, restarted].enumerated() {
@@ -312,7 +312,7 @@ struct PlaybackRepositoryTests {
         let value = try session()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                        deviceName: "Fixture", payload: value), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let file = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         let pointer = folder.deletingLastPathComponent().appendingPathComponent("playback.json")
         let bytes = try Data(contentsOf: pointer)
@@ -342,7 +342,7 @@ struct PlaybackRepositoryTests {
         let value = try session()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                        deviceName: "Fixture", payload: value), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let file = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         let pointer = folder.deletingLastPathComponent().appendingPathComponent("playback.json")
         try Data("broken".utf8).write(to: damage == "queue" ? file : pointer, options: .atomic)
@@ -368,11 +368,11 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                        deviceName: "Fixture", payload: try session()), connectionID: connection)
-        let pointer = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/playback.json")
+        let pointer = root.appendingPathComponent("imun/Devices/\(device.uuidString)/playback.json")
         let checkpoint = try JSONDecoder().decode(SyncRecord<PlaybackCheckpoint>.self, from: Data(contentsOf: pointer))
         let id = try #require(checkpoint.payload?.queueRevision)
         let file = ["owner", "queue-reference", "account"].contains(field)
-            ? root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues/\(id.uuidString).json") : pointer
+            ? root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues/\(id.uuidString).json") : pointer
         // Warm the cache before modifying a file outside the repository API.
         _ = try await restoredSession(from: repository, connection: connection)
         var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
@@ -408,7 +408,7 @@ struct PlaybackRepositoryTests {
             try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device),
                                                           deviceName: "Fixture", payload: value), connectionID: connection)
         }
-        let folder = root.appendingPathComponent("Coda/Devices/\(devices[1].uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(devices[1].uuidString)/Queues")
         let file = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         try Data("broken".utf8).write(to: file, options: .atomic)
         // A fresh repository cannot satisfy discovery from a warmed queue cache.
@@ -435,13 +435,13 @@ struct PlaybackRepositoryTests {
         _ = try await repository.connect(to: root, connectionID: connection)
         let device = UUID()
         let otherDevice = UUID()
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         for (revision, owner) in [(1, device), (2, device), (3, otherDevice)] {
             try await repository.writePlayback(SyncRecord(revision: .init(counter: UInt64(revision), deviceID: owner),
                                                            deviceName: "Fixture", payload: try session(count: revision)), connectionID: connection)
         }
         let oldFiles = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        let otherFolder = root.appendingPathComponent("Coda/Devices/\(otherDevice.uuidString)/Queues")
+        let otherFolder = root.appendingPathComponent("imun/Devices/\(otherDevice.uuidString)/Queues")
         let other = try #require(FileManager.default.contentsOfDirectory(at: otherFolder, includingPropertiesForKeys: nil).first)
         for file in oldFiles + [other] {
             try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-8 * 24 * 60 * 60)], ofItemAtPath: file.path)
@@ -471,7 +471,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture",
                                                        payload: try session()), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let locked = folder.appendingPathComponent("\(UUID()).json")
         let removable = folder.appendingPathComponent("\(UUID()).json")
         let oldDate = Date().addingTimeInterval(-8 * 24 * 60 * 60)
@@ -513,7 +513,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture",
                                                        payload: try session()), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let orphan = folder.appendingPathComponent("\(UUID()).json")
         try Data().write(to: orphan)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-8 * 24 * 60 * 60)],
@@ -545,7 +545,7 @@ struct PlaybackRepositoryTests {
         let device = UUID()
         try await repository.writePlayback(SyncRecord(revision: .init(counter: 1, deviceID: device), deviceName: "Fixture",
                                                        payload: try session()), connectionID: connection)
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)/Queues")
         let orphan = folder.appendingPathComponent("\(UUID()).json")
         try Data().write(to: orphan)
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-8 * 24 * 60 * 60)],

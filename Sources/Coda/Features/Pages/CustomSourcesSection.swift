@@ -74,7 +74,7 @@ final class CustomSourcesPresentation: ObservableObject {
 }
 
 /// Settings → 自定义音源: scripts the user imports in the LX Music custom-source
-/// format. Coda ships none; enabled scripts are tried, top to bottom, before
+/// format. imun ships none; enabled scripts are tried, top to bottom, before
 /// the platform accounts when a track cannot play on its own platform.
 struct CustomSourcesSection: View {
     @ObservedObject private var store = CustomSourceStore.shared
@@ -148,7 +148,7 @@ struct CustomSourcesSection: View {
                 #endif
             }
         } footer: {
-            Text("Coda 不提供、也不推荐任何音源，导入的脚本及其访问的服务由你自行选择并承担责任，请遵守所在地法律法规。")
+            Text("imun 不提供、也不推荐任何音源，导入的脚本及其访问的服务由你自行选择并承担责任，请遵守所在地法律法规。")
         }
         .disabled(presentation.isImporting)
         .onPreferenceChange(SourceRowFrames.self) { rowFrames = $0 }

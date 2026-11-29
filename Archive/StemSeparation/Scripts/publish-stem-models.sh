@@ -12,7 +12,7 @@
 #
 #   Scripts/publish-stem-models.sh [models-dir]
 #
-# Default models-dir: ~/Library/Application Support/wow.caicai.coda.dev/Models
+# Default models-dir: ~/Library/Application Support/top.anyther.imun.dev/Models
 #
 # Prerequisites: `gh` authenticated with write access to XerWandeRer/coda, and
 # both files already built locally (Scripts/fetch-4stem-checkpoint.sh for the
@@ -24,7 +24,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/Scripts/app-identity.sh"
 TAG="stem-models-v1"
-MODELS_DIR="${1:-$HOME/Library/Application Support/wow.caicai.coda.dev/Models}"
+MODELS_DIR="${1:-$HOME/Library/Application Support/top.anyther.imun.dev/Models}"
 
 VOCALS="$MODELS_DIR/mel_roformer_vocals.safetensors"
 FOUR_STEM="$MODELS_DIR/bs_roformer_4stem.safetensors"

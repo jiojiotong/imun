@@ -1,4 +1,4 @@
-# Coda — developer entry points.
+# imun — developer entry points.
 #
 # `make configure` selects which capabilities the iOS build ships with. CarPlay is
 # opt-in because its entitlement needs per-app approval from Apple, so the default

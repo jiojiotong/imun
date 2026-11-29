@@ -3,11 +3,11 @@ import Foundation
 /// The user's imported custom sources, as one unblock source. Each enabled
 /// script is tried in list order; within a script, the track's own platform
 /// goes first (with its own song ID), then NetEase, QQ Music and KuGou, whose
-/// song IDs Coda can find by search.
+/// song IDs imun can find by search.
 struct CustomUnblockSource: UnblockSource {
     let id = AudioSourceID.custom
 
-    /// Platforms Coda can supply a song ID for, in fallback order.
+    /// Platforms imun can supply a song ID for, in fallback order.
     static let searchablePlatforms = ["wy", "tx", "kg"]
     /// LX quality tokens from lowest to highest.
     static let tokenOrder = ["128k", "320k", "flac", "flac24bit"]

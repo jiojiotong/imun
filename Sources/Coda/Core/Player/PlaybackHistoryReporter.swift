@@ -19,7 +19,7 @@ final class PlaybackHistoryReporter {
         let startedAt: Date
     }
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "playback-history")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "playback-history")
     private let client: NeteaseClient
     private let upload: (NeteasePlaybackLog.Song, NeteasePlaybackLog.Event, Int, Bool) async throws -> Void
     private var submission: Task<Void, Never>?

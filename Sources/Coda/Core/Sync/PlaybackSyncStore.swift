@@ -8,7 +8,7 @@ struct PlaybackSyncStore {
         let records: [SyncRecord<PlaybackCheckpoint>]
         let counter: UInt64
     }
-    private let log = Logger(subsystem: "wow.caicai.coda", category: "playback-sync-store")
+    private let log = Logger(subsystem: "top.anyther.imun", category: "playback-sync-store")
     private struct PublishedQueue {
         let revision: UUID
         let snapshot: PlaybackQueueSnapshot

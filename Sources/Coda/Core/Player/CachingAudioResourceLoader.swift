@@ -166,10 +166,10 @@ final class CachingAudioResourceLoader: NSObject {
         self.assetURL = assetURL
 
         let delegateQueue = OperationQueue()
-        delegateQueue.name = "wow.caicai.coda.CachingAudioResourceLoader"
+        delegateQueue.name = "top.anyther.imun.CachingAudioResourceLoader"
         delegateQueue.maxConcurrentOperationCount = 1
         self.delegateQueue = delegateQueue
-        resourceLoaderQueue = DispatchQueue(label: "wow.caicai.coda.CachingAudioResourceLoader.Asset")
+        resourceLoaderQueue = DispatchQueue(label: "top.anyther.imun.CachingAudioResourceLoader.Asset")
 
         super.init()
 

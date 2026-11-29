@@ -2,7 +2,7 @@
 
 [返回平台总览](music-platforms.md)
 
-更新：2026-11-10。本文由 `Sources/Coda/Core/API/MusicServiceCatalog.swift` 的能力契约生成，并在 Mac 版 Coda Dev 中逐平台核对过首页、精选、搜索标签、侧栏与云盘页（见 [music-platforms.md](music-platforms.md#mac-实测记录)）。界面用 `MusicProvider.supports(_:)` 决定功能是否出现；网络入口沿用 `NeteaseAPI` 名称兼容旧调用，内部按当前平台路由到 `PlatformMusicAPI`（QQ / 酷狗）或 `QishuiMusicAPI`（汽水）。未接入的功能不得退回其他平台，也不得伪装成等价接口。
+更新：2026-11-10。本文由 `Sources/Coda/Core/API/MusicServiceCatalog.swift` 的能力契约生成，并在 Mac 版 imun Dev 中逐平台核对过首页、精选、搜索标签、侧栏与云盘页（见 [music-platforms.md](music-platforms.md#mac-实测记录)）。界面用 `MusicProvider.supports(_:)` 决定功能是否出现；网络入口沿用 `NeteaseAPI` 名称兼容旧调用，内部按当前平台路由到 `PlatformMusicAPI`（QQ / 酷狗）或 `QishuiMusicAPI`（汽水）。未接入的功能不得退回其他平台，也不得伪装成等价接口。
 
 汽水的接口审计见 [qishui-netease-api-comparison.md](../archive/qishui-netease-api-comparison.md)，各轮接入与验证见 [qishui-integration.md](../development/qishui-integration.md)；酷狗云端能力见 [kugou-cloud-library.md](../development/kugou-cloud-library.md)。
 

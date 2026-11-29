@@ -30,7 +30,7 @@ struct SyncedLogin: Codable, Equatable {
         guard accountID > 0, cookies["MUSIC_U"]?.isEmpty == false else { throw SyncError.invalidRecord }
     }
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "login-sync")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "login-sync")
 
     static func availableAccounts(in records: [SyncRecord<Self>], excluding deviceID: UUID) -> [SyncRecord<Self>] {
         // Resolve each device's deletion marker before collapsing duplicate accounts.

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The app's on-disk homes, so every store spells the `Coda/…` folder once.
+/// The app's on-disk homes, so every store spells the `<namespace>/…` folder once.
 enum CodaDirectories {
     /// `~/Library/Application Support/<bundle identifier>/<sub>`, created on first use.
     static func applicationSupport(_ sub: String? = nil) -> URL {

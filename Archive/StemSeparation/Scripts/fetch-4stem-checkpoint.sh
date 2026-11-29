@@ -14,7 +14,7 @@
 #
 #   Scripts/fetch-4stem-checkpoint.sh [models-dir]
 #
-# Default models-dir: ~/Library/Application Support/wow.caicai.coda.dev/Models
+# Default models-dir: ~/Library/Application Support/top.anyther.imun.dev/Models
 #
 # Licence: the checkpoint is MIT, from
 # ZFTurbo/Music-Source-Separation-Training. Coda itself is AGPL-3.0-or-later and
@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-MODELS_DIR="${1:-$HOME/Library/Application Support/wow.caicai.coda.dev/Models}"
+MODELS_DIR="${1:-$HOME/Library/Application Support/top.anyther.imun.dev/Models}"
 TARGET="$MODELS_DIR/bs_roformer_4stem.safetensors"
 
 UPSTREAM_URL="https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.12/model_bs_roformer_ep_17_sdr_9.6568.ckpt"

@@ -2272,7 +2272,7 @@ final class PlayerService: ObservableObject {
 
     private static var stateFileURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Coda", isDirectory: true)
+            .appendingPathComponent("imun", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         return support.appendingPathComponent("player-state.json")
     }
@@ -2281,6 +2281,6 @@ final class PlayerService: ObservableObject {
 
 #if os(iOS)
 import os
-private let zzLog = Logger(subsystem: "wow.caicai.coda.zz", category: "seek")
+private let zzLog = Logger(subsystem: "top.anyther.imun.zz", category: "seek")
 func zzTrace(_ m: String) { zzLog.notice("ZZ \(m, privacy: .public)") }
 #endif

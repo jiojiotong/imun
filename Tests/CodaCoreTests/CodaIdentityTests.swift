@@ -5,16 +5,16 @@ import Testing
 @Suite("Coda product isolation")
 struct CodaIdentityTests {
     @Test func releasesAndDevelopmentHaveSeparateNamespaces() {
-        #expect(CodaIdentity.namespace(for: "wow.caicai.coda") == "wow.caicai.coda")
-        #expect(CodaIdentity.namespace(for: "wow.caicai.coda.dev") == "wow.caicai.coda.dev")
-        #expect(CodaIdentity.namespace(for: "sb.moe.kumone.dev") == "wow.caicai.coda")
-        #expect(CodaIdentity.namespace(for: nil) == "wow.caicai.coda")
+        #expect(CodaIdentity.namespace(for: "top.anyther.imun") == "top.anyther.imun")
+        #expect(CodaIdentity.namespace(for: "top.anyther.imun.dev") == "top.anyther.imun.dev")
+        #expect(CodaIdentity.namespace(for: "sb.moe.kumone.dev") == "top.anyther.imun")
+        #expect(CodaIdentity.namespace(for: nil) == "top.anyther.imun")
         #expect(CodaPaths.applicationSupport.lastPathComponent == CodaIdentity.namespace)
         #expect(CodaPaths.imageCache.path.contains(CodaIdentity.namespace + "/images"))
     }
 
     @Test func unreleasedRepositoryHasAnUnderstandableResponse() throws {
-        let url = try #require(URL(string: "https://api.github.com/repos/Wow-CaiCai/Coda/releases/latest"))
+        let url = try #require(URL(string: "https://api.github.com/repos/jiojiotong/imun/releases/latest"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil))
         #expect(throws: ReleaseChecker.UpdateError.self) {
             try ReleaseChecker.parseLatest(data: Data(), response: response)
@@ -22,9 +22,9 @@ struct CodaIdentityTests {
     }
 
     @Test func newReleaseUsesCodaAsset() throws {
-        let url = try #require(URL(string: "https://api.github.com/repos/Wow-CaiCai/Coda/releases/latest"))
+        let url = try #require(URL(string: "https://api.github.com/repos/jiojiotong/imun/releases/latest"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
-        let payload = Data(#"{"tag_name":"v0.1.1","html_url":"https://github.com/Wow-CaiCai/Coda/releases/tag/v0.1.1","assets":[{"name":"Coda-iOS-0.1.1.ipa","browser_download_url":"https://github.com/Wow-CaiCai/Coda/releases/download/v0.1.1/Coda-iOS-0.1.1.ipa"}]}"#.utf8)
+        let payload = Data(#"{"tag_name":"v0.1.1","html_url":"https://github.com/jiojiotong/imun/releases/tag/v0.1.1","assets":[{"name":"Coda-iOS-0.1.1.ipa","browser_download_url":"https://github.com/jiojiotong/imun/releases/download/v0.1.1/Coda-iOS-0.1.1.ipa"}]}"#.utf8)
         let release = try ReleaseChecker.parseLatest(data: payload, response: response)
         #expect(release.version == "0.1.1")
         #expect(release.ipaURL?.lastPathComponent == "Coda-iOS-0.1.1.ipa")
@@ -36,7 +36,7 @@ struct CodaIdentityTests {
         let old = MusicAccountManager.LoginTransfer(format: "kumone-login", version: 1, accounts: [account])
         let text = String(decoding: try encoder.encode(old), as: UTF8.self)
         #expect(throws: (any Error).self) { try MusicAccountManager.decodeLoginTransfer(text) }
-        let current = MusicAccountManager.LoginTransfer(format: "coda-login", version: 1, accounts: [account])
+        let current = MusicAccountManager.LoginTransfer(format: "imun-login", version: 1, accounts: [account])
         let accepted = try MusicAccountManager.decodeLoginTransfer(String(decoding: try encoder.encode(current), as: UTF8.self))
         #expect(accepted.accounts.first?.id == "netease:42")
     }

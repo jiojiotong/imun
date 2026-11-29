@@ -30,8 +30,8 @@ import time
 
 root, identity, bundle_id = sys.argv[1:]
 source = root + '/.build/app/Coda.app'
-destination = '/Applications/Coda Dev.app'
-process_pattern = '^/Applications/Coda Dev.app/Contents/MacOS/Coda$'
+destination = '/Applications/imun Dev.app'
+process_pattern = '^/Applications/imun Dev.app/Contents/MacOS/Coda$'
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
@@ -74,14 +74,14 @@ def normalize_linkedit(data):
     return bytes(data)
 
 with tempfile.TemporaryDirectory(prefix='.coda-dev-', dir='/Applications') as temporary:
-    staged = temporary + '/Coda Dev.app'
+    staged = temporary + '/imun Dev.app'
     backup = temporary + '/previous.app'
     shutil.copytree(source, staged, symlinks=True)
     plist = staged + '/Contents/Info.plist'
     with open(plist, 'rb') as stream:
         info = plistlib.load(stream)
-    info.update(CFBundleIdentifier=bundle_id, CFBundleName='Coda Dev',
-                CFBundleDisplayName='Coda Dev')
+    info.update(CFBundleIdentifier=bundle_id, CFBundleName='imun Dev',
+                CFBundleDisplayName='imun Dev')
     with open(plist, 'wb') as stream:
         plistlib.dump(info, stream)
     run('codesign', '--force', '--deep', '--sign', identity, staged)
@@ -121,6 +121,6 @@ with tempfile.TemporaryDirectory(prefix='.coda-dev-', dir='/Applications') as te
         raise
     if was_running:
         run('open', destination)
-    print('Installed Coda Dev; identifier, certificate signature and executable verified.')
+    print('Installed imun Dev; identifier, certificate signature and executable verified.')
     print(requirement.strip())
 PY

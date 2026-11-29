@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install Coda Dev over an explicitly selected Network transport; never launch it.
+"""Install imun Dev over an explicitly selected Network transport; never launch it.
 
 Requires the locally installed pymobiledevice3 package. No USB fallback or pairing changes.
 """
@@ -21,7 +21,7 @@ async def deploy(app: Path, udid: str) -> None:
                     if line.startswith('CODA_BUNDLE_IDENTIFIER ='))
     expected = identity + '.dev'
     if info.get('CFBundleIdentifier') != expected:
-        raise RuntimeError('Expected a signed Coda Dev app bundle')
+        raise RuntimeError('Expected a signed imun Dev app bundle')
     device = await usbmux.select_device(udid, connection_type='Network')
     if device is None:
         raise RuntimeError('iPad Network connection unavailable; USB fallback is disabled')

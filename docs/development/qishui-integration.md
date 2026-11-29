@@ -112,7 +112,7 @@
 
 部署按用户后续指示先限定为 Mac 开发版，保留开发版标识、证书签名和用户数据；未向 iPhone、iPad、模拟器部署，未启动真机自动化。
 
-Mac 已执行 `bash Scripts/deploy-mac-dev.sh debug`，覆盖安装至 `/Applications/Coda Dev.app`。脚本确认安装副本标识为 `wow.caicai.coda.dev`，使用现有 Apple Development 证书签名，并对去除签名后的可执行文件与本次构建作一致性校验；安装后深度严格签名校验通过。应用未运行，未额外启动。
+Mac 已执行 `bash Scripts/deploy-mac-dev.sh debug`，覆盖安装至 `/Applications/imun Dev.app`。脚本确认安装副本标识为 `top.anyther.imun.dev`，使用现有 Apple Development 证书签名，并对去除签名后的可执行文件与本次构建作一致性校验；安装后深度严格签名校验通过。应用未运行，未额外启动。
 
 ## 使用入口
 

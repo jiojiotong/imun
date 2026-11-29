@@ -19,7 +19,7 @@ import os
 enum NeteaseCDNHost {
 
     private static let suffix = ".music.126.net"
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-source")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "audio-source")
 
     /// How long a host that failed to connect is skipped in favour of its
     /// twin. Short enough that moving to a network where it works again

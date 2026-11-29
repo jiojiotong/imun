@@ -80,7 +80,7 @@
 
 ### Improved
 
-- Separate bundle identifiers, data, caches and Keychain services for release (`wow.caicai.coda`) and development (`wow.caicai.coda.dev`) builds, so Coda never touches Kumone data.
+- Separate bundle identifiers, data, caches and Keychain services for release (`top.anyther.imun`) and development (`top.anyther.imun.dev`) builds, so Coda never touches Kumone data.
 - The Mac build is ad-hoc signed and not notarized; see the install notes for the first launch.
 
 ---
@@ -95,5 +95,5 @@
 
 ### 改进
 
-- 正式版（`wow.caicai.coda`）与开发版（`wow.caicai.coda.dev`）使用独立的应用标识、数据、缓存与钥匙串。
+- 正式版（`top.anyther.imun`）与开发版（`top.anyther.imun.dev`）使用独立的应用标识、数据、缓存与钥匙串。
 - Mac 版采用 ad-hoc 签名且未经公证，首次打开请参考安装说明。

@@ -15,7 +15,7 @@ public struct CodaApp: App {
     public init() {}
 
     public var body: some Scene {
-        Window("Coda", id: "main") {
+        Window("imun", id: "main") {
             MainWindow()
                 .environmentObject(player)
                 .environmentObject(account)

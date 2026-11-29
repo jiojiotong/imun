@@ -2,9 +2,9 @@
 
 [返回架构说明](README.md)
 
-Coda 在同一套界面中接入网易云音乐、QQ 音乐、酷狗音乐和汽水音乐。各平台共用现有页面与组件，仅切换数据和可用功能；功能是否出现由 `MusicServiceCatalog` 的能力契约决定。
+imun 在同一套界面中接入网易云音乐、QQ 音乐、酷狗音乐和汽水音乐。各平台共用现有页面与组件，仅切换数据和可用功能；功能是否出现由 `MusicServiceCatalog` 的能力契约决定。
 
-<p align="center"><img src="../assets/platform-capabilities.png" alt="Coda 四平台能力总览" width="100%"></p>
+<p align="center"><img src="../assets/platform-capabilities.png" alt="imun 四平台能力总览" width="100%"></p>
 
 <p align="center"><sub>能力总览图：<a href="../assets/platform-capabilities.html">platform-capabilities.html</a> 为源文件，重新生成方式见文件头注释。</sub></p>
 
@@ -81,12 +81,12 @@ Coda 在同一套界面中接入网易云音乐、QQ 音乐、酷狗音乐和汽
 - **云盘**：网易云支持列表、上传、删除；酷狗支持列表、容量、播放、分片上传（含秒传）和删除；QQ 为只读列表（`WeiyunMusicRead.GetMatchAudio`）；汽水没有云盘。
 - **下载**：只提供完整且可校验的曲库音频（酷狗校验大小、MD5、时长）；云盘内容不提供下载。
 - **音质**：网易云、酷狗、汽水接入音质切换，QQ 暂未接入；四档名称与码率显示规则见 [unified-audio-quality.md](unified-audio-quality.md)（该文以网易云、QQ、酷狗为例）。
-- **平台无关的能力**由 Coda 播放器统一提供，与所选平台无关：AutoMix、分轨分离、响度补偿、音频频谱、AirPlay、CarPlay、罗马音与假名、跨源解锁、桌面歌词、偏好与播放进度同步。跨设备**账号**同步（`accountSync`）目前仅网易云。
+- **平台无关的能力**由 imun 播放器统一提供，与所选平台无关：AutoMix、分轨分离、响度补偿、音频频谱、AirPlay、CarPlay、罗马音与假名、跨源解锁、桌面歌词、偏好与播放进度同步。跨设备**账号**同步（`accountSync`）目前仅网易云。
 - 平台接口不是官方承诺稳定的开放 API，账号会员与版权最终由各平台播放接口决定；不把网易云的会员判断套用到其他平台。
 
 ## 补齐记录（2026-11-10）
 
-本轮把“上游已有接口、Coda 未接入”的功能补进能力契约和界面（QQ 除外）：
+本轮把“上游已有接口、imun 未接入”的功能补进能力契约和界面（QQ 除外）：
 
 | 平台 | 新接入 | 验证情况 |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ Coda 在同一套界面中接入网易云音乐、QQ 音乐、酷狗音乐和汽
 
 ## Mac 实测记录
 
-日期：2026-11-10。在 Mac 版 Coda Dev 中，用已登录的四个账号逐个切换，只做读取，未对任何账号执行写入、创建、删除或收藏。
+日期：2026-11-10。在 Mac 版 imun Dev 中，用已登录的四个账号逐个切换，只做读取，未对任何账号执行写入、创建、删除或收藏。
 
 | 检查项 | 网易云 | QQ 音乐 | 酷狗 | 汽水 |
 | --- | --- | --- | --- | --- |

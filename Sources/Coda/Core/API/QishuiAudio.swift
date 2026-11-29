@@ -5,7 +5,7 @@ import CommonCrypto
 import Foundation
 
 enum QishuiAudio {
-    static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Coda-Qishui-Audio", isDirectory: true)
+    static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("imun-Qishui-Audio", isDirectory: true)
 
     static func localURL(_ url: URL) -> URL? {
         let path = url.standardizedFileURL

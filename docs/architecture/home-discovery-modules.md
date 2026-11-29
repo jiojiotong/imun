@@ -6,7 +6,7 @@
 
 ## 接口映射
 
-以下均为网易云内部接口路径，由 Coda 现有客户端执行加密、携带当前账号 Cookie；不是额外部署的第三方 API 服务。
+以下均为网易云内部接口路径，由 imun 现有客户端执行加密、携带当前账号 Cookie；不是额外部署的第三方 API 服务。
 
 | 用途 | 加密与路径 | 参数 | 读取数据 |
 | --- | --- | --- | --- |
@@ -51,4 +51,4 @@
 - [MeloX 首页兜底策略](https://github.com/youshen2/MeloX/blob/main/MeloX/Features/Home/HomeRecommendationFallbackLoader.swift)
 - [MeloX 资源结构](https://github.com/youshen2/MeloX/blob/main/MeloX/Core/Models/Home/HomePageResourceModels.swift)
 
-Coda 独立实现数据解析、缓存和渲染，接口及模块契约参考上述公开源码；未引入 MeloX 的页面或卡片实现。
+imun 独立实现数据解析、缓存和渲染，接口及模块契约参考上述公开源码；未引入 MeloX 的页面或卡片实现。

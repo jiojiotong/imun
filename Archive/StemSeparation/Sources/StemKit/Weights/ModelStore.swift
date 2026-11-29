@@ -182,8 +182,8 @@ public struct ModelStore: Sendable {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
         // StemKit is independent of CodaCore; follow the same bundle namespace.
-        let namespace = Bundle.main.bundleIdentifier == "wow.caicai.coda.dev"
-            ? "wow.caicai.coda.dev" : "wow.caicai.coda"
+        let namespace = Bundle.main.bundleIdentifier == "top.anyther.imun.dev"
+            ? "top.anyther.imun.dev" : "top.anyther.imun"
         return base.appendingPathComponent(namespace + "/Models", isDirectory: true)
     }
 

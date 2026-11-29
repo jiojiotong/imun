@@ -82,16 +82,16 @@ NOTES_JSON="$(
 
 cat <<JSON
 {
-  "name": "Coda",
+  "name": "imun",
   "subtitle": "多平台原生音乐客户端 · Native music client",
-  "description": "Coda 是独立维护的原生音乐客户端，支持网易云音乐、QQ 音乐、酷狗音乐与汽水音乐，各平台能力不同。iOS IPA 未签名，需通过适用的侧载签名工具安装。\n\nAn independently maintained native music client for NetEase Cloud Music, QQ Music, KuGou and Qishui. Service capabilities vary. The iOS IPA requires signing before installation.",
+  "description": "imun 是独立维护的原生音乐客户端，支持网易云音乐、QQ 音乐、酷狗音乐与汽水音乐，各平台能力不同。iOS IPA 未签名，需通过适用的侧载签名工具安装。\n\nAn independently maintained native music client for NetEase Cloud Music, QQ Music, KuGou and Qishui. Service capabilities vary. The iOS IPA requires signing before installation.",
   "iconURL": "$ICON_URL",
   "website": "https://github.com/$REPO",
   "tintColor": "$TINT",
   "featuredApps": ["$BUNDLE_ID"],
   "apps": [
     {
-      "name": "Coda",
+      "name": "imun",
       "bundleIdentifier": "$BUNDLE_ID",
       "developerName": "$DEVELOPER_NAME",
       "subtitle": "多平台原生音乐客户端 · Native music client",

@@ -5,7 +5,7 @@ import Foundation
 /// `on`, `send`, `utils`), forwarding everything that needs the network or
 /// native crypto to `LXScriptRuntime` through a keyed bridge.
 ///
-/// Written for Coda after the protocol LX Music defines for custom sources
+/// Written for imun after the protocol LX Music defines for custom sources
 /// (lyswhut/lx-music-mobile, Apache-2.0); no upstream code is copied.
 enum LXHostPreload {
     static let script = #"""

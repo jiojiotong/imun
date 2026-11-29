@@ -60,7 +60,7 @@ struct SyncTests {
         let clock = SyncRevisionClock(defaults: defaults, deviceID: device, deviceName: "Local")
         try await initialPreferencesSync.synchronize(reading: true, repository: repository, connectionID: connection, clock: clock)
         #expect(settings.showLyricsTranslation && settings.lyricsAnnotation == .romaji)
-        let localPreferencesFile = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/preferences.json")
+        let localPreferencesFile = root.appendingPathComponent("imun/Devices/\(device.uuidString)/preferences.json")
         let publishedData = try Data(contentsOf: localPreferencesFile)
         defaults.writeCountsByKey.withLock { $0.removeAll() }
         let restoredPreferencesSync = PreferencesSync(defaults: defaults, settings: settings)
@@ -139,7 +139,7 @@ struct SyncTests {
         let connection = UUID()
         let bookmark = try await repository.connect(to: root, connectionID: connection)
         await repository.disconnect(connectionID: connection)
-        let folder = root.appendingPathComponent("Coda")
+        let folder = root.appendingPathComponent("imun")
         var saved = bookmark
         switch failure {
         case "invalid-bookmark": saved = Data("invalid bookmark".utf8)
@@ -158,7 +158,7 @@ struct SyncTests {
         await service.connect(to: replacement)
         #expect(service.connected && service.enabled && service.errorMessage == nil)
         #expect(defaults.data(forKey: "sync.directoryBookmark") != saved)
-        #expect(FileManager.default.fileExists(atPath: replacement.appendingPathComponent("Coda/repository.json").path))
+        #expect(FileManager.default.fileExists(atPath: replacement.appendingPathComponent("imun/repository.json").path))
         await service.disable()
     }
 
@@ -187,7 +187,7 @@ struct SyncTests {
         await service.connect(to: root)
         #expect(service.sessions.count == 1 && service.logins.count == 1)
         let bookmark = defaults.data(forKey: "sync.directoryBookmark")
-        let folder = root.appendingPathComponent("Coda")
+        let folder = root.appendingPathComponent("imun")
         try FileManager.default.removeItem(at: folder)
         if replacedWithFile { try Data("not a directory".utf8).write(to: folder) }
         await service.synchronizeNow()
@@ -223,7 +223,7 @@ struct SyncTests {
         let service = SyncService(defaults: defaults, deviceIdentity: { device }, playbackContext: { (session, currentAccount) })
         await service.connect(to: root)
         #expect(service.connected)
-        let file = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/playback.json")
+        let file = root.appendingPathComponent("imun/Devices/\(device.uuidString)/playback.json")
         if let accountID, accountID > 0, sessionAccountID == accountID {
             #expect(FileManager.default.fileExists(atPath: file.path))
         } else {
@@ -270,7 +270,7 @@ struct SyncTests {
         let loginSync = LoginSync()
         let clock = SyncRevisionClock(defaults: defaults, deviceID: device, deviceName: "Local")
         try await loginSync.read(repository: repository, connectionID: connection, clock: clock)
-        let loginFile = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/login.json")
+        let loginFile = root.appendingPathComponent("imun/Devices/\(device.uuidString)/login.json")
         try Data("broken".utf8).write(to: loginFile, options: .atomic)
         try await loginSync.read(repository: repository, connectionID: connection, clock: clock)
         _ = try await loginSync.publish(repository: repository, connectionID: connection, clock: clock)
@@ -328,7 +328,7 @@ struct SyncTests {
         let connection = UUID()
         _ = try await repository.connect(to: root, connectionID: connection)
         let device = UUID()
-        let file = root.appendingPathComponent("Coda/Devices/\(device.uuidString)/login.json")
+        let file = root.appendingPathComponent("imun/Devices/\(device.uuidString)/login.json")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let legacy = """
         {"deviceName":"Mac","payload":{"accountID":42,"keyID":"\(UUID().uuidString)","nickname":"Fixture",\
@@ -371,10 +371,10 @@ struct SyncTests {
             try await repository.writePlayback(SyncRecord(revision: .init(counter: 50, deviceID: device),
                                                            deviceName: "Fixture", payload: session), connectionID: connection)
         }
-        let folder = root.appendingPathComponent("Coda/Devices/\(local.uuidString)/Queues")
+        let folder = root.appendingPathComponent("imun/Devices/\(local.uuidString)/Queues")
         let queue = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
         try FileManager.default.removeItem(at: queue)
-        let remoteFile = root.appendingPathComponent("Coda/Devices/\(remote.uuidString)/playback.json")
+        let remoteFile = root.appendingPathComponent("imun/Devices/\(remote.uuidString)/playback.json")
         let remoteBytes = try Data(contentsOf: remoteFile)
         let service = SyncService(defaults: defaults, deviceIdentity: { local }, playbackContext: { (nil, nil) })
         await service.connect(to: root)
@@ -424,7 +424,7 @@ struct SyncTests {
         for record in [good, bad] {
             try await repository.write(record, domain: .login, connectionID: connection)
         }
-        let file = root.appendingPathComponent("Coda/Devices/\(bad.id.uuidString)/login.json")
+        let file = root.appendingPathComponent("imun/Devices/\(bad.id.uuidString)/login.json")
         if failure == "malformed" {
             try Data("invalid JSON".utf8).write(to: file)
         } else if failure == "newer" {
@@ -470,7 +470,7 @@ struct SyncTests {
         await service.connect(to: root)
         #expect(service.connected)
         #expect(service.sessions.map(\.id) == [remote])
-        let files = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Coda/Devices").path)
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("imun/Devices").path)
         #expect(Set(files) == Set([identity.uuidString, remote.uuidString]))
         await service.disable()
         await repository.disconnect(connectionID: connection)
@@ -556,7 +556,7 @@ struct SyncTests {
             try await repository.write(SyncRecord(revision: .init(counter: 31, deviceID: device),
                                                    deviceName: "Fixture", payload: login), domain: .login, connectionID: connection)
         }
-        let brokenFile = root.appendingPathComponent("Coda/Devices/\(remote.uuidString)/\(domain.rawValue).json")
+        let brokenFile = root.appendingPathComponent("imun/Devices/\(remote.uuidString)/\(domain.rawValue).json")
         try Data("invalid JSON".utf8).write(to: brokenFile, options: .atomic)
         let service = SyncService(defaults: defaults, deviceIdentity: { local })
         await service.connect(to: root)
@@ -598,7 +598,7 @@ struct SyncTests {
         await service.connect(to: root)
         await service.setForeground(false)
         playbackReads = 0
-        let folder = root.appendingPathComponent("Coda/Devices/\(device.uuidString)")
+        let folder = root.appendingPathComponent("imun/Devices/\(device.uuidString)")
         try Data("broken".utf8).write(to: folder.appendingPathComponent("playback.json"), options: .atomic)
         let saved = defaults.data(forKey: "sync.preferences")
         var notifications = 0
@@ -637,7 +637,7 @@ struct SyncTests {
         identities.continuation.finish()
         #expect(service.connected && service.errorMessage == nil)
         #expect(!FileManager.default.fileExists(atPath: oldFolder.path))
-        #expect(FileManager.default.fileExists(atPath: newFolder.appendingPathComponent("Coda/Devices/\(device.uuidString)/preferences.json").path))
+        #expect(FileManager.default.fileExists(atPath: newFolder.appendingPathComponent("imun/Devices/\(device.uuidString)/preferences.json").path))
         await service.disable()
     }
 
@@ -790,7 +790,7 @@ struct SyncTests {
         let login = SyncedLogin(accountID: 42, nickname: "Fixture", cookies: ["MUSIC_U": "synthetic-session"])
         let record = SyncRecord(revision: .init(counter: 1, deviceID: UUID()), deviceName: "Mac", payload: login)
         try await repository.write(record, domain: .login, connectionID: connection)
-        let device = root.appendingPathComponent("Coda/Devices/\(record.id.uuidString)")
+        let device = root.appendingPathComponent("imun/Devices/\(record.id.uuidString)")
         #expect(try FileManager.default.contentsOfDirectory(atPath: device.path) == ["login.json"])
         let received = try await repository.read(.login, as: SyncedLogin.self, connectionID: connection)
         let imported = SyncedLogin.availableAccounts(in: received, excluding: UUID())
@@ -1011,14 +1011,14 @@ struct SyncTests {
         let record = SyncRecord(revision: .init(counter: 5, deviceID: UUID()), deviceName: "Mac", payload: SyncedPreferences())
         try await repository.write(record, domain: .preferences, connectionID: firstConnection)
         await repository.disconnect(connectionID: firstConnection)
-        let original = root.appendingPathComponent("Coda")
+        let original = root.appendingPathComponent("imun")
         let renamed = root.appendingPathComponent("Renamed")
         try FileManager.default.moveItem(at: original, to: renamed)
         let connection = UUID()
         _ = try await repository.connect(to: renamed, connectionID: connection)
         let records = try await repository.read(.preferences, as: SyncedPreferences.self, connectionID: connection)
         #expect(records.map(\.id) == [record.id])
-        #expect(!FileManager.default.fileExists(atPath: renamed.appendingPathComponent("Coda").path))
+        #expect(!FileManager.default.fileExists(atPath: renamed.appendingPathComponent("imun").path))
 
         let file = renamed.appendingPathComponent("Devices").appendingPathComponent(record.id.uuidString)
             .appendingPathComponent("preferences.json")

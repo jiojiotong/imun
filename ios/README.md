@@ -1,4 +1,4 @@
-# Coda iOS / iPadOS
+# imun iOS / iPadOS
 
 支持 iOS/iPadOS 16+；使用 Xcode 打开 `CodaIOS.xcworkspace`，选择 `CodaIOS` Scheme。
 
@@ -6,14 +6,14 @@ iPhone 和 iPad 共用 `Sources/iOS&iPadOS/CodaIOSApp.swift` 作为 App 入口�
 
 CarPlay 单元测试源码位于根目录的 `Tests/CodaIOSCoreTests`，使用 `CodaIOSCoreTests` Scheme。界面测试源码位于 `CodaIOSUITests`，使用 `CodaIOS` Scheme。两个模拟器测试入口分别是 `make ios-test` 和 `make ios-uitest`，可以通过 `IOS_DESTINATION` 指定目标。
 
-正式版标识为 `wow.caicai.coda`。开发安装通过构建参数覆盖为 `wow.caicai.coda.dev`，显示 Coda Dev，不修改项目默认团队配置。
+正式版标识为 `top.anyther.imun`。开发安装通过构建参数覆盖为 `top.anyther.imun.dev`，显示 imun Dev，不修改项目默认团队配置。
 
 ```sh
 xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS -configuration Debug \
   -destination 'generic/platform=iOS' -derivedDataPath /tmp/coda-device-build \
   -allowProvisioningUpdates DEVELOPMENT_TEAM="$CODA_DEVELOPMENT_TEAM" \
-  PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev \
-  INFOPLIST_KEY_CFBundleDisplayName='Coda Dev' build
+  PRODUCT_BUNDLE_IDENTIFIER=top.anyther.imun.dev \
+  INFOPLIST_KEY_CFBundleDisplayName='imun Dev' build
 ```
 
 命令在仓库根目录执行。签名团队需匹配有效证书和设备描述文件；安装说明与设备约定见 [AGENTS.md](../AGENTS.md)。iPad 必须显式选择 Network 连接，无线不可用时停止该设备部署并报告。安装后不启动 App、测试 Runner 或辅助功能检查；不卸载 Kumone。

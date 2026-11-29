@@ -5,7 +5,7 @@ import Foundation
 enum ReleaseChecker {
     enum UpdateError: LocalizedError {
         case noRelease
-        var errorDescription: String? { "Coda 暂无已发布版本，请稍后再检查更新。" }
+        var errorDescription: String? { "imun 暂无已发布版本，请稍后再检查更新。" }
     }
 
     struct Release {

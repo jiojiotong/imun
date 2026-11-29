@@ -54,7 +54,7 @@ struct SyncRecord<Payload: Codable>: Codable, Identifiable {
 ### Shared folder
 
 ```text
-Coda/
+imun/
 ├── repository.json                                     # Repository metadata
 └── Devices/
     ├── <Device-UUID-A>/                                # Device A's namespace
@@ -79,7 +79,7 @@ Local playback restore
 └── player-state.json
 
 Sync folder (iCloud Drive / user-authorized folder)
-└── Coda/
+└── imun/
     └── ...
 ```
 
@@ -238,4 +238,4 @@ Sync folder (iCloud Drive / user-authorized folder)
 
 > [!TIP]
 > **Local debugging cleanup**
-> If you changed the data format or tested with damaged files during development, turn sync off and delete the `Coda/` folder inside the sync folder. This device's playback restore data (`player-state.json`) lives in the sandbox and is not lost.
+> If you changed the data format or tested with damaged files during development, turn sync off and delete the `imun/` folder inside the sync folder. This device's playback restore data (`player-state.json`) lives in the sandbox and is not lost.

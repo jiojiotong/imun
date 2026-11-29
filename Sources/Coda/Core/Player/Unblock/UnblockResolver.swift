@@ -24,7 +24,7 @@ enum UnblockResolver {
     /// Qishui runs after the others and needs time to fetch and decrypt.
     static let qishuiTimeout: TimeInterval = 20
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-source")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "audio-source")
     private static let parallelSources: [any UnblockSource] = [
         CustomUnblockSource(), NeteaseUnblockSource(), QQUnblockSource(), KugouUnblockSource(),
     ]

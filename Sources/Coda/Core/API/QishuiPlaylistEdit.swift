@@ -3,7 +3,7 @@ import Foundation
 
 // Protocol: libresoda src/soda/playlist_edit.rs and search.rs (HEAD, 2026-11);
 // see docs/development/qishui-integration.md. Request bodies follow the
-// official PC client IDL that libresoda documents; Coda writes its own Swift.
+// official PC client IDL that libresoda documents; imun writes its own Swift.
 extension QishuiMusicAPI {
     /// Successful PC writes may omit `status_code` and only return `status_info`.
     nonisolated static func mutationSucceeded(_ body: [String: Any]) -> Bool {

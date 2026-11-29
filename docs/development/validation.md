@@ -11,8 +11,8 @@
 ## 构建与身份
 
 - Swift Package 构建通过；Xcode 能识别 CodaIOS 工程、工作区、Scheme 和本地功能包。
-- iOS Debug 真机构建通过，使用本地配置的 Developer Team；构建产物标识 wow.caicai.coda.dev，显示名称 Coda Dev。
-- Release 构建设置核对：正式标识 wow.caicai.coda，显示名称 Coda；未将本机团队写入项目默认配置。
+- iOS Debug 真机构建通过，使用本地配置的 Developer Team；构建产物标识 top.anyther.imun.dev，显示名称 imun Dev。
+- Release 构建设置核对：正式标识 top.anyther.imun，显示名称 imun；未将本机团队写入项目默认配置。
 - Mac Metal 资源已按原脚本获取并通过固定 SHA-256 校验。应用包包含图标、隐私清单和许可说明。
 - Mac 安装包未配置 SUFeedURL、SUPublicEDKey，SUEnableAutomaticChecks 为 false；未使用原作者的更新密钥或更新渠道。
 
@@ -20,8 +20,8 @@
 
 | 平台 | 结果 |
 |---|---|
-| Mac | 已安装 /Applications/Coda Dev.app，固定 Apple Development 签名、开发标识及去签名后的可执行文件哈希验证通过；首次安装未启动 |
-| iPhone | devicectl 安装成功，已从设备元数据核对 wow.caicai.coda.dev、Coda Dev、版本 0.1.0 / build 1；未启动 |
+| Mac | 已安装 /Applications/imun Dev.app，固定 Apple Development 签名、开发标识及去签名后的可执行文件哈希验证通过；首次安装未启动 |
+| iPhone | devicectl 安装成功，已从设备元数据核对 top.anyther.imun.dev、imun Dev、版本 0.1.0 / build 1；未启动 |
 | iPad | pymobiledevice3 显式选择 Network 安装成功，已通过同一无线会话核对安装版本 build 1；未启动，无 USB 回退 |
 | iOS 模拟器 | 检查时无已启动设备，按约定跳过构建和安装 |
 

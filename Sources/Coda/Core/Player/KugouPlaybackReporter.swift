@@ -59,7 +59,7 @@ final class KugouPlaybackReporter {
             self.song = song; self.binding = binding; self.startedAt = startedAt; self.transport = transport
         }
     }
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "kugou-playback")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "kugou-playback")
     private let binding: () -> String?
     private let clock: () -> TimeInterval
     private let now: () -> Date

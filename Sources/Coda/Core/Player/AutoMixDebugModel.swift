@@ -294,7 +294,7 @@ struct AutoMixOverrides: Equatable, Codable {
     /// here that changes nothing about what is played. On, the engine records
     /// every fader/rate/transport write into a ring, runs a stall watchdog, and
     /// judges two behavioural sentinels; each finished seam (and each alarm)
-    /// spills the ring into `Application Support/Coda/seamtraces`.
+    /// spills the ring into `Application Support/top.anyther.imun/seamtraces`.
     ///
     /// False in the struct, like every other flag, so `AutoMixOverrides()` still
     /// mirrors `Config.standard` byte for byte — and true on the listening

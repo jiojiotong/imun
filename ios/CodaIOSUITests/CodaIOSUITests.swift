@@ -301,7 +301,7 @@ final class CodaIOSUITests: XCTestCase {
 
         func releaseLoading() {
             CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                CFNotificationName(rawValue: "wow.caicai.coda.ui-tests.release-skeletons" as CFString),
+                CFNotificationName(rawValue: "top.anyther.imun.ui-tests.release-skeletons" as CFString),
                 nil, nil, true)
         }
 

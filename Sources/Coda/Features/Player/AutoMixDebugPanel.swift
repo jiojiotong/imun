@@ -346,7 +346,7 @@ struct AutoMixDebugPanel: View {
                            \.verboseEngineTrace)
             if model.overrides.verboseEngineTrace {
                 DebugRow("trace", "every fader / rate / schedule write, dumped to"
-                         + " Application Support/Coda/seamtraces at each seam,"
+                         + " Application Support/top.anyther.imun/seamtraces at each seam,"
                          + " stall or alarm")
                 Button {
                     PlayerService.shared.dumpEngineTrace(reason: "manual")

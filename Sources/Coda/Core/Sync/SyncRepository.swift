@@ -13,7 +13,7 @@ actor SyncRepository {
     private var connectionID: UUID?
     private var conflicts: [String: [NSFileVersion]] = [:]
     private var presenter: SyncDirectoryPresenter?
-    private let log = Logger(subsystem: "wow.caicai.coda", category: "sync-repository")
+    private let log = Logger(subsystem: "top.anyther.imun", category: "sync-repository")
     private struct FileStamp: Equatable {
         let identity: any NSObjectProtocol
         let generation: any NSObjectProtocol
@@ -290,11 +290,11 @@ actor SyncRepository {
             if FileManager.default.fileExists(atPath: url.path) {
                 do {
                     let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url))
-                    guard manifest.application == "Coda" else { throw SyncError.invalidRecord }
+                    guard manifest.application == "imun" else { throw SyncError.invalidRecord }
                     guard manifest.schemaVersion == 1 else { throw SyncError.newerVersion }
                 } catch is DecodingError { throw SyncError.invalidRecord }
             } else {
-                let manifest = Manifest(application: "Coda", schemaVersion: 1)
+                let manifest = Manifest(application: "imun", schemaVersion: 1)
                 try JSONEncoder().encode(manifest).write(to: url, options: .atomic)
             }
         }

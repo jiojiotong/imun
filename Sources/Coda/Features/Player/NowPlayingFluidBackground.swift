@@ -125,7 +125,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
     let queue: MTLCommandQueue?
     private let pipeline: MTLRenderPipelineState?
     private let slots = DispatchSemaphore(value: 3)
-    private static let logger = Logger(subsystem: "wow.caicai.coda", category: "ArtworkFlow")
+    private static let logger = Logger(subsystem: "top.anyther.imun", category: "ArtworkFlow")
 
     struct Uniforms {
         var size: SIMD2<Float>
@@ -395,7 +395,7 @@ final class ArtworkFlowFrameProducer: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "wow.caicai.coda.artwork-flow", qos: .userInitiated,
+    private let queue = DispatchQueue(label: "top.anyther.imun.artwork-flow", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
     private let available = DispatchSemaphore(value: 1)
 

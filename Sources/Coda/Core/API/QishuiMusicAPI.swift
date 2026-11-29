@@ -204,7 +204,7 @@ final class QishuiMusicAPI: ObservableObject {
         destination.scheme = "https"
         destination.host = "bff-pc.qishui.com"
         destination.path = "/light/invoke/scan_login"
-        destination.queryItems = [.init(name: "token", value: token), .init(name: "os", value: "Windows"), .init(name: "computer_name", value: "Coda Dev")]
+        destination.queryItems = [.init(name: "token", value: token), .init(name: "os", value: "Windows"), .init(name: "computer_name", value: "imun Dev")]
         // A token containing '+' must round-trip through form-style URL parsers.
         destination.percentEncodedQuery = destination.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = destination.url else { throw QishuiError.invalidResponse }

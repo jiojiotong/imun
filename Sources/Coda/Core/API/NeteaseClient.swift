@@ -32,7 +32,7 @@ final class NeteaseClient: @unchecked Sendable {
         return NeteaseClient()
     }()
 
-    private static let log = Logger(subsystem: "wow.caicai.coda", category: "api")
+    private static let log = Logger(subsystem: "top.anyther.imun", category: "api")
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 

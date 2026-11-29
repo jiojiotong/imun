@@ -62,7 +62,7 @@ struct KugouCloudChangesLiveTests {
 
     /// Prefers the dev app's login, then the release app's; only a logged-in record is used.
     static func credentials() throws -> [String: String] {
-        for service in ["wow.caicai.coda.dev.music-accounts", "wow.caicai.coda.music-accounts"] {
+        for service in ["top.anyther.imun.dev.music-accounts", "top.anyther.imun.music-accounts"] {
             if let values = try? credentials(service: service), values["token"]?.isEmpty == false { return values }
         }
         throw URLError(.userAuthenticationRequired)

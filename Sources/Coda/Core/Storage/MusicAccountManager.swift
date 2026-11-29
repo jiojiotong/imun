@@ -121,7 +121,7 @@ final class MusicAccountManager: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .empty: return "没有可导出的登录数据，请先登录账号。"
-            case .invalid: return "剪贴板中没有有效的 Coda 登录数据，或数据版本不受支持。"
+            case .invalid: return "剪贴板中没有有效的 imun 登录数据，或数据版本不受支持。"
             }
         }
     }
@@ -131,7 +131,7 @@ final class MusicAccountManager: ObservableObject {
         guard !accounts.isEmpty else { throw TransferError.empty }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(LoginTransfer(format: "coda-login", version: 1, accounts: accounts))
+        let data = try encoder.encode(LoginTransfer(format: "imun-login", version: 1, accounts: accounts))
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -139,7 +139,7 @@ final class MusicAccountManager: ObservableObject {
     static func decodeLoginTransfer(_ text: String) throws -> LoginTransfer {
         guard text.utf8.count <= 5_000_000,
               let transfer = try? JSONDecoder().decode(LoginTransfer.self, from: Data(text.utf8)),
-              transfer.format == "coda-login", transfer.version == 1,
+              transfer.format == "imun-login", transfer.version == 1,
               !transfer.accounts.isEmpty, transfer.accounts.count <= 100 else { throw TransferError.invalid }
         return transfer
     }

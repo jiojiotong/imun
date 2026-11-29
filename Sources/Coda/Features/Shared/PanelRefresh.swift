@@ -45,7 +45,7 @@ private enum SkeletonLayoutUITestGate {
         guard ProcessInfo.processInfo.environment["CODA_UI_TEST_SKELETONS"] == "1" else { return false }
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in
             Task { @MainActor in releasePending() }
-        }, "wow.caicai.coda.ui-tests.release-skeletons" as CFString, nil, .deliverImmediately)
+        }, "top.anyther.imun.ui-tests.release-skeletons" as CFString, nil, .deliverImmediately)
         return true
     }()
 

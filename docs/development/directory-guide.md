@@ -1,4 +1,4 @@
-# Coda 工程目录说明
+# imun 工程目录说明
 
 本说明对应本仓库。原 Kumone 工程目录保留作迁移前备份。
 
@@ -86,7 +86,7 @@ Coda/
 | `AGENTS.md` | 播放器界面、测试限制和设备部署约定 |
 | `LICENSE` | 项目许可证（AGPL-3.0-or-later） |
 | `COPYING` | GPL-3.0 全文，MeloX 改编文件适用 |
-| `CHANGELOG.md` | Coda 版本变更记录，发布流程从中提取发行说明 |
+| `CHANGELOG.md` | imun 版本变更记录，发布流程从中提取发行说明 |
 | `.gitignore` | 排除编译产物、个人状态及本地凭据 |
 
 ## 常用操作入口
@@ -107,8 +107,8 @@ iOS 使用 Xcode 打开 `ios/CodaIOS.xcworkspace`，选择 `CodaIOS`。iPad 的�
 
 工程目录保存代码、配置和文档；实际登录资料、离线音乐与缓存位于系统应用资料目录或 iOS 沙盒中。
 
-- 正式版应用标识为 `wow.caicai.coda`，开发版为 `wow.caicai.coda.dev`。
-- Mac 开发版安装在 `/Applications/Coda Dev.app`，其应用资料位于 `~/Library/Application Support/wow.caicai.coda.dev`，缓存位于对应标识的缓存目录。
+- 正式版应用标识为 `top.anyther.imun`，开发版为 `top.anyther.imun.dev`。
+- Mac 开发版安装在 `/Applications/imun Dev.app`，其应用资料位于 `~/Library/Application Support/top.anyther.imun.dev`，缓存位于对应标识的缓存目录。
 - 正式版、开发版及原 Kumone 的本地资料相互隔离；不应通过搬动源码目录来迁移账号或下载内容。
 - `.build` 是可重新生成的构建缓存；`dist/validation` 保存本次验证证据，需要留存时先备份。二者都不作为源码提交。
 - `ThirdPartyNotices`、许可证文件和 `Package.resolved` 保存工程依赖及来源记录。

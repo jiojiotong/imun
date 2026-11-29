@@ -2368,7 +2368,7 @@ final class PlaybackEngine: @unchecked Sendable {
         return (CodaDirectories.applicationSupport("taps"), stamp)
     }
 
-    /// `~/Library/Application Support/Coda/taps/<stamp>-<label>.caf`.
+    /// `~/Library/Application Support/top.anyther.imun/taps/<stamp>-<label>.caf`.
     private static func tapCaptureURL(label: String) -> URL {
         let (dir, stamp) = tapCaptureDirectoryAndStamp()
         return dir.appendingPathComponent("\(stamp)-\(label).caf")
