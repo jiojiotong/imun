@@ -92,16 +92,22 @@ struct AppleMusicLyricsColumn: View {
 
     private let anchor = UnitPoint(x: 0.5, y: 0.36)
 
-    private func primaryFontSize(width: CGFloat) -> CGFloat {
-        min(48, max(36, 36 + (width - 600) * 0.035))
+    private func primaryFontSize(width: CGFloat, referenceStyle: Bool = false) -> CGFloat {
+        if referenceStyle { return 20 }
+        return min(48, max(36, 36 + (width - 600) * 0.035))
     }
 
     var body: some View {
         GeometryReader { viewport in
-            let fontSize = primaryFontSize(width: viewport.size.width)
+            #if os(iOS)
+            let usesReferenceLyricsStyle = UIDevice.current.userInterfaceIdiom == .phone && viewport.size.width < 600
+            #else
+            let usesReferenceLyricsStyle = false
+            #endif
+            let fontSize = primaryFontSize(width: viewport.size.width, referenceStyle: usesReferenceLyricsStyle)
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: stackAlignment, spacing: 25 * fontSize / 36) {
+                    LazyVStack(alignment: stackAlignment, spacing: usesReferenceLyricsStyle ? 36 : 25 * fontSize / 36) {
                         Color.clear.frame(height: viewport.size.height * anchor.y)
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             let row = AppleMusicLyricRow(
@@ -782,11 +788,13 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var opacity: Double {
         if isActive || isSeekTarget { return 1 }
+        if centered { return 0.4 }
         if isBrowsing || contrast == .increased { return 0.72 }
         return distance < 0 ? 0.30 : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
     }
 
     private var blur: CGFloat {
+        if centered { return 0 }
         guard !isActive, !isSeekTarget, !isBrowsing, contrast != .increased,
               !blurGate.suppressed else { return 0 }
         return min(3.5, CGFloat(abs(distance)) * 0.65)
@@ -795,7 +803,7 @@ private struct AppleMusicLyricRow: View, Equatable {
     private var annotationFont: Font {
         let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
         #if os(iOS)
-        let size = UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
+        let size: CGFloat = centered ? 14 : UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
         #else
         // Match iOS Callout and Title 3 at the default text size.
         let size: CGFloat = showsRomanization ? 16 : 20
@@ -818,6 +826,9 @@ private struct AppleMusicLyricRow: View, Equatable {
     }
 
     var body: some View {
+        // Batch 4: no maxWidth frame and no Rectangle contentShape here — the
+        // button hugs the lyric text, so taps on blank space beside a short
+        // centered line fall through instead of seeking to it.
         Button(action: seek) {
             VStack(alignment: centered ? .center : .leading, spacing: 0) {
                 romanization
@@ -838,17 +849,15 @@ private struct AppleMusicLyricRow: View, Equatable {
             .foregroundStyle(.white)
             .multilineTextAlignment(centered ? .center : .leading)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
             .opacity(opacity)
-            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: centered ? .center : .leading)
+            .scaleEffect(centered || isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: centered ? .center : .leading)
             // A transparent shadow still costs an offscreen pass per visible row.
-            .shadow(color: .white.opacity(isActive ? 0.14 : 0), radius: isActive ? 12 : 0)
+            .shadow(color: .white.opacity(isActive && !centered ? 0.14 : 0), radius: isActive && !centered ? 12 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
             .blur(radius: blur)
             // Drop blur instantly when a transition starts; ease it back afterwards.
             .animation(reduceMotion || blurGate.suppressed ? nil : .timingCurve(0.33, 0, 0.2, 0.1, duration: 0.12), value: blur)
-            .contentShape(Rectangle())
         }
         .buttonStyle(LyricPressButtonStyle(isSeekTarget: isSeekTarget))
         .accessibilityAddTraits(isActive ? [.isSelected] : [])

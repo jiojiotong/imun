@@ -76,3 +76,116 @@ struct SleepTimerMenu: View {
         return Formatters.duration(max(0, deadline.timeIntervalSinceNow))
     }
 }
+
+/// The sleep-timer sheet: an Apple Clock-style hour/minute wheel picker
+/// (DatePicker wheel), not the old fixed 15/30/45/60/90 list.
+/// The picked date's hour/minute components are the duration;
+/// "开始" is disabled at 0h 0m so schedule(afterMinutes:)'s
+/// precondition(minutes > 0) can never fire from the UI.
+struct SleepTimerWheelSheet: View {
+    @ObservedObject private var player: PlayerService
+    @ObservedObject private var sleepTimer: SleepTimer
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedDate: Date =
+        Calendar.current.date(bySettingHour: 0, minute: 30, second: 0, of: Date()) ?? Date()
+
+    init(player: PlayerService) {
+        _player = ObservedObject(wrappedValue: player)
+        _sleepTimer = ObservedObject(wrappedValue: player.sleepTimer)
+    }
+
+    private var totalMinutes: Int {
+        let components = Calendar.current.dateComponents([.hour, .minute], from: selectedDate)
+        return (components.hour ?? 0) * 60 + (components.minute ?? 0)
+    }
+
+    private var activeStatus: String? {
+        switch sleepTimer.state {
+        case .inactive:
+            return nil
+        case .countdown(let deadline):
+            return String.localizedStringWithFormat(
+                String(localized: "剩余 %@"),
+                Formatters.duration(max(0, deadline.timeIntervalSinceNow))
+            )
+        case .endOfCurrentTrack:
+            return String(localized: "将在当前歌曲结束时停止")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 24) {
+                if let activeStatus {
+                    Text(activeStatus)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                DatePicker("睡眠定时", selection: $selectedDate, displayedComponents: [.hourAndMinute])
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                Button("开始") {
+                    sleepTimer.schedule(afterMinutes: totalMinutes)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(totalMinutes == 0 || !player.hasCurrentTrack)
+                Button {
+                    sleepTimer.scheduleAtEndOfCurrentTrack()
+                    dismiss()
+                } label: {
+                    Label("当前歌曲结束时停止", systemImage: "music.note")
+                }
+                .disabled(!player.hasCurrentTrack)
+                if sleepTimer.state.isActive {
+                    Button("取消睡眠定时", role: .destructive) {
+                        sleepTimer.cancel()
+                        dismiss()
+                    }
+                }
+            }
+            .padding()
+            .navigationTitle("睡眠定时")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+/// The transport row's sleep-timer button (iOS). Lives in the shuffle slot;
+/// the loop modes live on the single three-state loop button (§2.3).
+/// Holds its own @ObservedObject on sleepTimer so the icon follows state
+/// (reading player.sleepTimer.state through the environment object alone
+/// would not re-render on change).
+struct SleepTimerTransportButton: View {
+    @ObservedObject private var player: PlayerService
+    @ObservedObject private var sleepTimer: SleepTimer
+    var size: CGFloat = 17
+    var width: CGFloat
+    var height: CGFloat = 64
+    @State private var showsSheet = false
+
+    init(player: PlayerService, size: CGFloat = 17, width: CGFloat, height: CGFloat = 64) {
+        _player = ObservedObject(wrappedValue: player)
+        _sleepTimer = ObservedObject(wrappedValue: player.sleepTimer)
+        self.size = size
+        self.width = width
+        self.height = height
+    }
+
+    var body: some View {
+        PlayerTransportButton(icon: sleepTimer.state.isActive ? "timer.circle.fill" : "timer",
+                              label: "睡眠定时", size: size, width: width, height: height,
+                              active: sleepTimer.state.isActive) {
+            showsSheet = true
+        }
+        .sheet(isPresented: $showsSheet) {
+            SleepTimerWheelSheet(player: player)
+        }
+    }
+}

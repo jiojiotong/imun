@@ -116,6 +116,30 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         .accessibilityLabel("下拉关闭播放页")
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
                 }
+                #if os(iOS)
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    // Batch 4: the player is a modal cover, not a navigation
+                    // push, so the system offers no left-edge swipe back.
+                    // This 24pt strip covers only the portrait page margin
+                    // (the portrait content inset is 24pt) and dismisses on
+                    // a rightward swipe. simultaneousGesture keeps the
+                    // cover's own vertical drag-to-dismiss working.
+                    Color.clear
+                        .frame(width: 24)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                                .onEnded { value in
+                                    guard value.translation.width > 80,
+                                          abs(value.translation.height) < 50 else { return}
+                                    dismiss()
+                                         }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight:.infinity, alignment:.leading)
+                        .accessibilityHidden(true)
+                }
+                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

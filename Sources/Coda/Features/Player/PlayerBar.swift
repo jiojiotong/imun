@@ -468,6 +468,20 @@ struct PlayerTransportControls: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            #if os(iOS)
+            if player.isFMMode {
+                PlayerTransportButton(
+                    icon: "trash",
+                    label: "不喜欢",
+                    size: 17 * glyphScale, width: width / 5, height: height
+                ) {
+                    player.fmTrash()
+                }
+            } else {
+                SleepTimerTransportButton(player: player,
+                                          size: 17 * glyphScale, width: width / 5, height: height)
+            }
+            #else
             PlayerTransportButton(
                 icon: player.isFMMode ? "trash" : orderIcon,
                 label: player.isFMMode ? "不喜欢" : "随机播放",
@@ -476,6 +490,7 @@ struct PlayerTransportControls: View {
             ) {
                 if player.isFMMode { player.fmTrash() } else { cycleOrder() }
             }
+            #endif
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, disabled: player.isFMMode, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
@@ -484,10 +499,17 @@ struct PlayerTransportControls: View {
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, action: player.next)
+            #if os(iOS)
+            PlayerTransportButton(icon: player.loopMode.icon,
+                                  label: player.loopMode.title, size: 17 * glyphScale, width: width / 5, height: height,
+                                  active: player.repeatMode != .off || player.shuffleEnabled, disabled: player.isFMMode,
+                                  action: player.cycleLoopMode)
+            #else
             PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
                                   label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off, disabled: player.isFMMode,
                                   action: player.cycleRepeatMode)
+            #endif
         }
     }
 }

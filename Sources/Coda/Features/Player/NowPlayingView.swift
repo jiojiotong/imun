@@ -224,10 +224,30 @@ struct NowPlayingView: View {
         #endif
     }
 
-    private var backdrop: some View {
+
+    @ViewBuilder
+        private var backdrop: some View {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone && usesPortraitLyricsInterface && !portraitShowsArtwork {
+            // Batch 4: the lyrics page uses the reference's fixed neutral gray
+            // instead of the artwork-driven fluid backdrop. Sampled from the
+            // reference screenshot: top #7A787D, bottom #A2A0A5.
+            LinearGradient(
+                colors: [Color(red: 0.48, green: 0.47, blue: 0.49),
+                         Color(red: 0.64, green: 0.63, blue: 0.65)],
+                startPoint: .top, endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        } else {
+            NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
+                                      colors: colors, playing: player.isPlaying)
+                .environment(\.colorScheme, backgroundColorScheme)
+        }
+        #else
         NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
                                   colors: colors, playing: player.isPlaying)
             .environment(\.colorScheme, backgroundColorScheme)
+        #endif
     }
 
     #if os(iOS)
@@ -403,14 +423,6 @@ struct NowPlayingView: View {
             .onChange(of: player.currentTrack?.id) { _ in restartPortraitControlsIdleTimer() }
             .onChange(of: player.isPlaying) { _ in registerPortraitControlsActivity() }
             .onChange(of: playerVoiceOverEnabled) { _ in registerPortraitControlsActivity() }
-            .task(id: portraitControlsActivityGeneration) {
-                guard !showsArtwork, player.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
-                      !playerVoiceOverEnabled, !portraitControlsInteractionActive else { return }
-                do { try await Task.sleep(for: .seconds(3)) }
-                catch { return }
-                guard !Task.isCancelled, usesPortraitLyricsInterface else { return }
-                setPortraitControlsVisible(false)
-            }
     }
 
     private func portraitLayoutContent(size: CGSize) -> some View {
@@ -833,33 +845,21 @@ struct NowPlayingView: View {
         portraitControlsActivityGeneration &+= 1
     }
 
-    /// A tap on blank lyric space toggles the controls. Hiding by hand also
-    /// works while paused; VoiceOver keeps them visible.
+    /// Batch 4: the controls no longer hide, so a tap on blank lyric space
+    /// only re-shows them (a no-op while they are already visible).
+    /// Kept as the single target for the lyric-column background tap,
+    /// the landscape background tap and the lyrics interface's onInteraction.
     private func togglePortraitControlsFromTap() {
-        guard !portraitControlsCollapsed, usesPortraitLyricsInterface, !playerVoiceOverEnabled,
-              !portraitControlsInteractionActive else {
-            registerPortraitControlsActivity()
-            return
-        }
-        portraitControlsActivityGeneration &+= 1
-        withAnimation(portraitInterfaceAnimation(duration: 0.34)) {
-            portraitControlsCollapsed = true
-        }
+        registerPortraitControlsActivity()
     }
 
     private func setPortraitControlsVisible(_ visible: Bool) {
-        if visible {
-            registerPortraitControlsActivity()
-        } else {
-            guard player.isPlaying, usesPortraitLyricsInterface, !playerVoiceOverEnabled,
-                  !portraitControlsCollapsed, !portraitControlsInteractionActive else { return }
-            portraitControlsActivityGeneration &+= 1
-            withAnimation(portraitInterfaceAnimation(duration: 0.34)) {
-                portraitControlsCollapsed = true
-            }
-        }
+        // Batch 4: the controls no longer auto-hide (no idle timer, no scroll
+        // hide, no blank-tap hide). Hide requests from the scroll observer
+        // and the old idle task are ignored; show requests still reveal.
+        guard visible else { return }
+        registerPortraitControlsActivity()
     }
-
     private func portraitUtilityBar(allowsArtwork: Bool) -> some View {
         HStack(spacing: 0) {
             CurrentPlaybackDeviceButton()
@@ -1534,8 +1534,16 @@ private struct NowPlayingTrackInfoRow: View {
 
     private var subtitleFont: Font {
         if let metadataScale { return .system(size: 15 * metadataScale) }
-        return usesPortraitHeaderSizing ? .title3 : Theme.Typography.secondary
+        return usesPortraitHeaderSizing ? .system(size: 17) : Theme.Typography.secondary
     }
+    /// Batch 4: the reference's artist line reads as white 0.36 over the
+    /// darker header background (measured rendered RGB #ACABB0 over ~#7E).
+    /// iPad/Mac keep 0.62.
+    #if os(iOS)
+    private var artistLinkOpacity: Double { UIDevice.current.userInterfaceIdiom == .phone ? 0.36 : 0.62 }
+    #else
+    private var artistLinkOpacity: Double { 0.62 }
+    #endif
 
     var body: some View {
         Group {
@@ -1594,7 +1602,7 @@ private struct NowPlayingTrackInfoRow: View {
                 NowPlayingTrackDestinationLinks(
                     track: track,
                     font: subtitleFont,
-                    color: .white.opacity(0.62),
+                    color: .white.opacity(artistLinkOpacity),
                     onOpenDestination: onOpenDestination
                 )
             }
@@ -1758,10 +1766,6 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
         }
-        #if os(iOS)
-        Divider()
-        SleepTimerMenu(player: player)
-        #endif
         Divider()
         if track.album.id != 0 {
             let album = track.album
@@ -1797,10 +1801,6 @@ struct NowPlayingTrackMoreMenu: View {
             Label("复制链接", systemImage: "link")
         }
 
-        #if os(iOS)
-        Divider()
-        SleepTimerMenu(player: player)
-        #endif
 
         Divider()
         LyricsSourceMenu()
