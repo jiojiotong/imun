@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 env:
-  APP_NAME: Coda
+  APP_NAME: imun
   SPARKLE_VERSION: "2.9.5"
   SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
   CODA_SPARKLE_PUBLIC_ED_KEY: ${{ vars.CODA_SPARKLE_PUBLIC_ED_KEY }}
@@ -21,7 +21,7 @@ jobs:
         with:
           fetch-depth: 0 # full history: build number = commit count
 
-      - name: Validate Coda release credentials
+      - name: Validate imun release credentials
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -42,7 +42,7 @@ jobs:
             echo "::notice::No Developer ID credentials; the Mac app will be ad-hoc signed and not notarized."
             echo "MAC_SIGNING=adhoc" >> "$GITHUB_ENV"
           else
-            for key in $SIGNING_KEYS; do [ -z "${!key}" ] && echo "Missing Coda release credential: $key" >&2; done
+            for key in $SIGNING_KEYS; do [ -z "${!key}" ] && echo "Missing imun release credential: $key" >&2; done
             exit 1
           fi
           # Sparkle updates need both halves of the EdDSA key pair, or neither.
