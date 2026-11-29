@@ -20,6 +20,11 @@ struct QueuePrefetchSource {
     /// Zero when the server did not say.
     let byteCount: Int64
     let fileExtension: String?
+    /// Which source the bytes came from, for the cache record: a
+    /// custom-source stream is stored as `.unblock("自定义音源")`, so a
+    /// cache hit restores the unblock routing instead of looking like an
+    /// official file. Defaults to `.netease`, the previous behaviour.
+    let source: AudioCacheSource = .netease
 }
 
 /// Fills the song cache with the next few songs while the network is free, so
@@ -165,7 +170,7 @@ final class QueuePrefetcher {
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
-                                                 source: .netease, fileExtension: fileExtension, maximumSizeMB: limitMB)
+                                                 source: source.source, fileExtension: fileExtension, maximumSizeMB: limitMB)
         do {
             try fileManager.removeItem(at: session.partialFileURL)
             try fileManager.moveItem(at: temporary, to: session.partialFileURL)
@@ -209,13 +214,46 @@ final class QueuePrefetcher {
     }
 
     /// NetEase's own file at the chosen quality. Trials and songs it refuses
-    /// are left to playback, which knows how to fall back.
+    /// are left to the custom-source fallback below, not to playback alone:
+    /// a trial-only official track or a source-only track would otherwise
+    /// never be prefetched, and the next song would start cold.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         await PlatformMusicAPI.shared.restore(track)
-        guard let data = try await NeteaseAPI.songURL(ids: [track.id], level: quality).first,
-              data.freeTrialInfo == nil, let string = data.url,
-              let url = track.remotePlaybackURL(string) else { return nil }
-        return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
+        if let data = try await NeteaseAPI.songURL(ids: [track.id], level: quality).first,
+           data.freeTrialInfo == nil, let string = data.url,
+           let url = track.remotePlaybackURL(string) {
+            return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
+        }
+        // NetEase will not serve this one, so resolve it through the
+        // imported sources. This is the same preference-driven resolve
+        // playback uses (lossless races flac in parallel, standard walks
+        // 128k first), so the prefetched file matches what playback would
+        // have fetched for the same track.
+        return await resolveCustomSongURL(track: track, quality: quality)
+    }
+
+    /// A gray or source-only track, resolved through the imported custom
+    /// sources. Called directly — not through `UnblockResolver` — so a
+    /// prefetch miss is never remembered in `UnblockFailureMemory` (a
+    /// remembered miss would make the real playback attempt skip the
+    /// custom source for ten minutes), and a remembered miss never blocks
+    /// the prefetch either. Failures return nil, so one unavailable song
+    /// only consumes its slot in the window. The cache entry is marked
+    /// `.unblock("自定义音源")`, mirroring what playback writes for an
+    /// unblocked stream, so a cache hit restores the unblock routing.
+    /// `byteCount` is 0 up front: the size is only known once the file is
+    /// downloaded, and the window check after the download uses the real
+    /// size. The `quality` argument is the cache-key quality playback
+    /// will ask for; the tier choice itself comes from the user's
+    /// source-quality preference inside `CustomUnblockSource.resolve`,
+    /// which ignores the quality it is passed.
+    private static func resolveCustomSongURL(track: Track, quality: String) async -> QueuePrefetchSource? {
+        guard let stream = try? await CustomUnblockSource().resolve(
+            UnblockQuery(track: track),
+            quality: AudioQuality(rawValue: quality) ?? .exhigh
+        ) else { return nil }
+        return .init(url: stream.url, servedQuality: stream.quality?.rawValue, byteCount: 0, fileExtension: nil,
+                     source: .unblock(AudioSourceID.custom.displayName))
     }
 
     /// Track metadata and artwork a cached song shows offline, like a download.

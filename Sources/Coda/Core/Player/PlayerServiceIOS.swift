@@ -719,7 +719,8 @@ final class PlayerService: ObservableObject {
                 // A gray track switches tiers on the source that is serving it.
                 let resolution = await UnblockResolver.resolve(
                     track, quality: settings.preferredPlaybackQuality,
-                    excluding: Set(AudioSourceID.allCases).subtracting([sourceID]))
+                    excluding: Set(AudioSourceID.allCases).subtracting([sourceID]),
+                    purpose: .qualitySwitch)
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
                 guard let resolved = resolution.source else {
@@ -1409,7 +1410,20 @@ final class PlayerService: ObservableObject {
             ) {
                 return
             }
-            handleUnplayable(track, reason: qishuiRefusal?.localizedDescription)
+            // When the identity search came back empty for this exact
+            // song, say so: Qishui's trial-fragment line would blame the
+            // membership, but the real cause is that no custom source
+            // knows this recording. Anything else keeps the old reason.
+            // Reading clears the record, so it can never be blamed on
+            // the next song.
+            let reason: String?
+            if let emptyTitle = CustomUnblockSource.takeEmptyIdentitySearchTitle(),
+               emptyTitle == track.name {
+                reason = "音乐源里没找到这首歌"
+            } else {
+                reason = qishuiRefusal?.localizedDescription
+            }
+            handleUnplayable(track, reason: reason)
             return
         }
 

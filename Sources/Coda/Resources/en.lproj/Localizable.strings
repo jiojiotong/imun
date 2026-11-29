@@ -219,6 +219,7 @@
 "较高" = "Higher";
 "极高" = "Extreme";
 "无损" = "Lossless";
+"普通" = "Standard";
 "高解析" = "Hi-Res";
 "无损与 Hi-Res 需要黑胶 VIP，未开通时自动回落到可用音质" = "Lossless and Hi-Res require VIP; falls back automatically otherwise";
 "外观" = "Appearance";

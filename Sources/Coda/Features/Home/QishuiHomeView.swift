@@ -5,6 +5,7 @@ struct QishuiHomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openDestination) private var openDestination
     @StateObject private var modePlayer = ImunModePlayer()
+    @ObservedObject private var settings = SettingsManager.shared
     @StateObject private var charts = HomeViewModel.qishui
     @ObservedObject private var discovery = HomeDiscoveryModel.shared
     private let layout = PhonePageLayout()
@@ -47,6 +48,11 @@ struct QishuiHomeView: View {
     /// the results; the grid below owns the pending/selected state.
     private var listeningModes: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+            Picker("", selection: $settings.sourceQualityPreference) {
+                Text(String(localized: "无损")).tag(SourceQualityPreference.lossless)
+                Text(String(localized: "普通")).tag(SourceQualityPreference.standard)
+            }
+            .pickerStyle(.segmented)
             ImunModeGrid(player: modePlayer)
         }
         .padding(.horizontal, layout.contentInset)

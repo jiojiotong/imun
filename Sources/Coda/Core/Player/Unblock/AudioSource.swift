@@ -138,6 +138,12 @@ protocol UnblockSource: Sendable {
     func isSignedIn() async -> Bool
     /// A full-length stream of the same recording, or nil when there is none.
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream?
+    /// The same lookup, told why it is being asked: the player's quality
+    /// menu (`.qualitySwitch`) names the tier explicitly, while initial
+    /// playback follows the source's own preference. Sources that do not
+    /// distinguish purposes use the default implementation, which ignores
+    /// the purpose and resolves the tier it was asked for.
+    func resolve(_ query: UnblockQuery, quality: AudioQuality, purpose: UnblockResolver.Purpose) async throws -> UnblockStream?
     /// Every tier this source serves for the recording, titled like the platform menus.
     func qualityOptions(_ query: UnblockQuery) async throws -> [AudioQualityOption]
 }

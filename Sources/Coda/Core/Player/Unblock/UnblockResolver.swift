@@ -11,6 +11,9 @@ enum UnblockResolver {
         case playback
         /// Prefetch skips Qishui, which downloads the whole file up front.
         case prefetch
+        /// The player's quality menu picked a tier explicitly: the tier it
+        /// was asked for is the tier to serve, not a standing preference.
+        case qualitySwitch
     }
 
     struct Resolution {
@@ -43,7 +46,7 @@ enum UnblockResolver {
 
         var attempted = Set<AudioSourceID>()
         if !ordered.isEmpty {
-            let (winner, failed) = await race(ordered, query: query, quality: quality)
+            let (winner, failed) = await race(ordered, query: query, quality: quality, purpose: purpose)
             attempted.formUnion(failed)
             if let winner {
                 attempted.insert(winner.id)
@@ -55,7 +58,7 @@ enum UnblockResolver {
               !Task.isCancelled, await lastSource.isAvailable()
         else { return Resolution(source: nil, attemptedSources: attempted) }
         attempted.insert(lastSource.id)
-        let stream = await attempt(lastSource, query: query, quality: quality, timeout: qishuiTimeout)
+        let stream = await attempt(lastSource, query: query, quality: quality, purpose: purpose, timeout: qishuiTimeout)
         return Resolution(source: stream.map { ResolvedAudioSource(id: lastSource.id, url: $0.url, quality: $0.quality, bitrate: $0.bitrate, title: $0.title) },
                           attemptedSources: attempted)
     }
@@ -85,12 +88,13 @@ enum UnblockResolver {
     private static func race(
         _ sources: [any UnblockSource],
         query: UnblockQuery,
-        quality: AudioQuality
+        quality: AudioQuality,
+        purpose: Purpose
     ) async -> (ResolvedAudioSource?, Set<AudioSourceID>) {
         await withTaskGroup(of: Event.self) { group in
             for (index, source) in sources.enumerated() {
                 group.addTask {
-                    .finished(index, await attempt(source, query: query, quality: quality, timeout: sourceTimeout))
+                    .finished(index, await attempt(source, query: query, quality: quality, purpose: purpose, timeout: sourceTimeout))
                 }
             }
             group.addTask {
@@ -127,11 +131,12 @@ enum UnblockResolver {
         _ source: any UnblockSource,
         query: UnblockQuery,
         quality: AudioQuality,
+        purpose: Purpose,
         timeout: TimeInterval
     ) async -> UnblockStream? {
         if await UnblockFailureMemory.shared.remembersMiss(source.id, query) { return nil }
         do {
-            let stream = try await withTimeout(timeout) { try await source.resolve(query, quality: quality) }
+            let stream = try await withTimeout(timeout) { try await source.resolve(query, quality: quality, purpose: purpose) }
             if stream == nil, !Task.isCancelled {
                 await UnblockFailureMemory.shared.rememberMiss(source.id, query)
             }
@@ -162,6 +167,14 @@ enum UnblockResolver {
             guard let result = try await group.next() else { return nil }
             return result
         }
+    }
+}
+
+extension UnblockSource {
+    /// Sources that do not distinguish purposes resolve the tier they were
+    /// asked for; only `CustomUnblockSource` reads the purpose.
+    func resolve(_ query: UnblockQuery, quality: AudioQuality, purpose: UnblockResolver.Purpose) async throws -> UnblockStream? {
+        try await resolve(query, quality: quality)
     }
 }
 
