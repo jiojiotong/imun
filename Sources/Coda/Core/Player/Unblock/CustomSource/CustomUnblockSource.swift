@@ -29,6 +29,14 @@ struct CustomUnblockSource: UnblockSource {
     static let identityCacheDefaultsKey = "imun.identityCache"
     /// Cap on persisted identity entries; the oldest go first.
     static let identityCacheLimit = 500
+    /// Seconds a failed "song x source x platform" stays skipped (batch 12,
+    /// Alger `CacheManager` failed cache): the shared kw backend blinks for
+    /// minutes at a time, so a platform that just failed is not hammered on
+    /// the next resolve; 60 seconds later it is tried again on its own.
+    static let failedAttemptTTL: TimeInterval = 60
+    /// Seconds to wait before retrying one failed `musicURL` call (batch 12,
+    /// Alger `RetryHelper` with fewer retries: one retry, not two).
+    static let musicURLRetryDelay: TimeInterval = 1
 
     func isAvailable() async -> Bool {
         await CustomSourceStore.shared.hasEnabledSources
@@ -90,6 +98,10 @@ struct CustomUnblockSource: UnblockSource {
             }
         }
         let ids = await CustomSourceStore.shared.enabledSources.map(\.id)
+        // Failed-attempt key base: the same normalized "title||artist" the
+        // identity cache uses, so a recording is recognised across launches
+        // and across the official-track / search-result shapes.
+        let songKey = Self.identityCacheKey(for: query)
         var lastError: Error?
         // A stream whose probe never answered: keep it as a fallback and
         // keep looking for a probe-confirmed one. Only when nothing live
@@ -115,6 +127,14 @@ struct CustomUnblockSource: UnblockSource {
             }
             for platform in Self.platforms(for: query, declared: capabilities) {
                 try Task.checkCancellation()
+                // Batch 12: this song x source x platform failed within the
+                // last minute (see the catch below) — skip it on this
+                // resolve instead of hammering the same blinking backend.
+                // The check runs once per platform, before the tier loop,
+                // so recording a failure mid-loop never cuts short the
+                // tiers still to try in this same resolve.
+                let failedKey = "\(songKey)||\(sourceID)||\(platform)"
+                if Self.failedCache.isFailed(failedKey) { continue }
                 guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
                 // A tier is a per-track lottery: a dead 320k link must not
                 // hide a live 128k link for the same song on the same
@@ -129,7 +149,18 @@ struct CustomUnblockSource: UnblockSource {
                         return fallback
                     }
                     do {
-                        let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
+                        // No retry once a fallback stream is in hand: a
+                        // second attempt that hangs would burn the remaining
+                        // budget and the race would throw the fallback away
+                        // with the cancellation.
+                        let rawAddress = try await Self.musicURLWithRetry(
+                            runtime: runtime, platform: platform, quality: token,
+                            musicInfo: info, resolveStart: resolveStart,
+                            allowRetry: fallback == nil)
+                        // Batch 12: some scripts answer with an API endpoint
+                        // (302 / JSON) instead of a playable URL — resolve it
+                        // to the real address before the probe sees it.
+                        let address = try await Self.resolveAudioUrl(rawAddress)
                         switch try await Self.checkedStream(address, durationMS: probeDurationMS) {
                         case .live(let stream):
                             return stream
@@ -141,6 +172,13 @@ struct CustomUnblockSource: UnblockSource {
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
+                        // Batch 12: remember this song x source x platform
+                        // for a minute — the next resolve skips it (see the
+                        // check at the top of the platform loop). A dead
+                        // address from `checkedStream` does not land here:
+                        // that is a dead link, not a failing backend, and
+                        // the next tier is still worth trying.
+                        Self.failedCache.record(failedKey)
                         lastError = error
                     }
                 }
@@ -532,6 +570,129 @@ struct CustomUnblockSource: UnblockSource {
             guard let data = try? JSONEncoder().encode(stored) else { return }
             UserDefaults.standard.set(data, forKey: CustomUnblockSource.identityCacheDefaultsKey)
         }
+    }
+
+    // MARK: - Batch 12: retry, failed cache, API-endpoint URLs (Alger)
+
+    /// One retry of a failed `musicURL` call, after `musicURLRetryDelay`.
+    /// Only for fast failures: a hanging call is cut off by the race's
+    /// cancellation instead (it surfaces as `CancellationError`, which is
+    /// rethrown without retrying). No retry past the resolve time budget —
+    /// the race would cancel the second attempt anyway.
+    private static func musicURLWithRetry(
+        runtime: LXScriptRuntime, platform: String, quality: String,
+        musicInfo: [String: Any], resolveStart: Date, allowRetry: Bool
+    ) async throws -> String {
+        do {
+            return try await runtime.musicURL(platform: platform, quality: quality, musicInfo: musicInfo)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard allowRetry,
+                  Date().timeIntervalSince(resolveStart) < Self.resolveTimeBudget else { throw error }
+            try await Task.sleep(nanoseconds: UInt64(Self.musicURLRetryDelay * 1_000_000_000))
+            try Task.checkCancellation()
+            return try await runtime.musicURL(platform: platform, quality: quality, musicInfo: musicInfo)
+        }
+    }
+
+    private static let failedCache = FailedAttemptCache()
+
+    /// "Song x source x platform" failures, remembered for
+    /// `failedAttemptTTL` so a blinking backend is not hammered on every
+    /// resolve. In-memory only, like Alger's failed cache: a restart (or
+    /// the 60 seconds passing) clears it, so a source is never judged dead
+    /// for longer than a minute. Same lock pattern as `IdentityCache`.
+    private final class FailedAttemptCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: Date] = [:]
+
+        func isFailed(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let at = entries[key] else { return false }
+            if Date().timeIntervalSince(at) < CustomUnblockSource.failedAttemptTTL { return true }
+            entries.removeValue(forKey: key)
+            return false
+        }
+
+        func record(_ key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries[key] = Date()
+            let cutoff = Date().addingTimeInterval(-CustomUnblockSource.failedAttemptTTL)
+            entries = entries.filter { $0.value > cutoff }
+        }
+    }
+
+    private static let resolveSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 5
+        return URLSession(configuration: configuration)
+    }()
+
+    /// Turns an API-endpoint answer into a playable URL (Alger
+    /// `LxMusicStrategy.resolveAudioUrl`). Scripts sometimes return an
+    /// endpoint instead of audio: a 302 whose `Location` is the file, or a
+    /// JSON body carrying the URL. Anything unrecognised — or any failure —
+    /// returns the original address untouched, so the probe (which already
+    /// follows redirects) still gets its chance. Only cancellation throws.
+    private static func resolveAudioUrl(_ address: String) async throws -> String {
+        guard let url = URL(string: address),
+              address.contains("/api/") || (address.contains("?") && address.contains("type=url"))
+        else { return address }
+        // HEAD first: a 302 Location is the answer without downloading a body.
+        do {
+            var head = URLRequest(url: url, timeoutInterval: 3)
+            head.httpMethod = "HEAD"
+            head.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            let (_, headResponse) = try await resolveSession.data(for: head)
+            if let http = headResponse as? HTTPURLResponse,
+               (300...399).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location"), !location.isEmpty {
+                return URL(string: location, relativeTo: url)?.absoluteString ?? location
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // HEAD refused (405 and friends) is not evidence: fall through
+            // to GET, which follows redirects on its own.
+        }
+        try Task.checkCancellation()
+        do {
+            var get = URLRequest(url: url, timeoutInterval: 5)
+            get.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await resolveSession.data(for: get)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else { return address }
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if contentType.contains("audio/") || contentType.contains("application/octet-stream") {
+                return http.url?.absoluteString ?? address
+            }
+            if contentType.contains("json"), let extracted = Self.audioURL(fromJSONData: data) {
+                return extracted
+            }
+            return address
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return address
+        }
+    }
+
+    /// Pulls a URL out of a JSON body: `url`, `data.url`, then the other
+    /// field names Alger accepts (`audio_url` / `link` / `src`).
+    private static func audioURL(fromJSONData data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let url = json["url"] as? String, !url.isEmpty { return url }
+        if let nested = json["data"] as? [String: Any],
+           let url = nested["url"] as? String, !url.isEmpty { return url }
+        for key in ["audio_url", "link", "src"] {
+            if let url = json[key] as? String, !url.isEmpty { return url }
+        }
+        return nil
     }
 
     // MARK: - Stream check
