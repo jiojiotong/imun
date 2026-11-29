@@ -1314,6 +1314,14 @@ final class PlayerService: ObservableObject {
                     if case .unblock(let source) = cached.metadata.source {
                         unblockSource = source
                         externalQualityTitle = cachedQualityTitle(cached, track: track)
+                        // The cache stores the winner's display name, not
+                        // its id; only the custom source's name maps back
+                        // unambiguously. Restoring it keeps quality
+                        // switches and mid-play failures on the unblock
+                        // path instead of falling back to the official one.
+                        if source == AudioSourceID.custom.displayName {
+                            currentUnblockSourceID = .custom
+                        }
                     }
                     _ = await installResolvedAsset(
                         AVURLAsset(url: cached.fileURL),
@@ -1353,8 +1361,12 @@ final class PlayerService: ObservableObject {
         } catch {
             guard generation == resolveGeneration else { return }
             if track.platformSong?.source == .qishui {
-                // Without membership or rights, look for the song elsewhere.
-                guard (error as? QishuiError)?.invitesUnblock == true else {
+                // Any Qishui refusal — preview-only, no membership, no
+                // rights, or a login/signing failure — falls through to the
+                // unblock path below, where the custom sources resolve the
+                // full track. Only when unblock also fails does
+                // handleUnplayable run (with this refusal as the reason).
+                guard error is QishuiError else {
                     isPlaying = false
                     ToastCenter.shared.show(error.localizedDescription)
                     return
@@ -1506,6 +1518,11 @@ final class PlayerService: ObservableObject {
             if case .unblock(let source) = cached.metadata.source {
                 unblockSource = source
                 externalQualityTitle = cachedQualityTitle(cached, track: track)
+                // Same display-name mapping as the cache hit above: only
+                // the custom source's name maps back to an id.
+                if source == AudioSourceID.custom.displayName {
+                    currentUnblockSourceID = .custom
+                }
             }
             _ = await installResolvedAsset(
                 AVURLAsset(url: cached.fileURL),
@@ -1649,19 +1666,19 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        // The first resolve already recorded .custom in
-        // attemptedUnblockSources, so a plain retry would only see the
-        // official sources — useless for a source-only track. Re-admit
-        // .custom once so the retry asks the scripts for a fresh
-        // (re-signed) address. One-shot per generation: if the fresh
-        // address fails in the engine too, the song is skipped instead of
-        // retried forever.
+        // Re-admit the source that just served the failed stream, so the
+        // retry asks it for a fresh (re-signed) address. Re-admitting
+        // .custom unconditionally used to be the rule, but when another
+        // source won the first race that is useless: Custom already
+        // returned nil there and its miss is remembered for 10 minutes.
+        // One-shot per generation: if the fresh address fails in the
+        // engine too, the song is skipped instead of retried forever.
         if customUnblockRetryGeneration == generation {
             handleUnplayable(track)
             return
         }
         customUnblockRetryGeneration = generation
-        attemptedUnblockSources.remove(.custom)
+        attemptedUnblockSources.remove(sourceID)
 
         Task {
             let loaded = await resolveAndLoadUnblocked(

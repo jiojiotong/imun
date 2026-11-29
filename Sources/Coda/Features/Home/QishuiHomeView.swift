@@ -1,15 +1,20 @@
 import SwiftUI
 
 struct QishuiHomeView: View {
+    @EnvironmentObject private var account: AccountStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openDestination) private var openDestination
     @StateObject private var modePlayer = ImunModePlayer()
+    @StateObject private var charts = HomeViewModel.qishui
+    @ObservedObject private var discovery = HomeDiscoveryModel.shared
     private let layout = PhonePageLayout()
 
     var body: some View {
         ScenePreservingScrollView {
             LazyVStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 listeningModes
+                HomeToplistsSection(model: charts, contentInset: layout.contentInset)
+                HomeDiscoverySections(model: discovery, songRows: false)
                 PlayerClearanceSpacer()
             }
             .pageHeaderTopPadding(layout.contentInset)
@@ -17,6 +22,16 @@ struct QishuiHomeView: View {
         }
         .background(Theme.LikedMusic.background(colorScheme))
         .appRootNavigationTitle(String(localized: "推荐"))
+        .panelRefresh(key: "qishuiHome") { force in
+            #if os(macOS)
+            // The restored account is published before its library finishes.
+            // PanelRefresh restarts when the scope becomes available.
+            guard account.offlineScope != nil else { return }
+            #endif
+            async let rankings: Void = charts.load(loggedIn: account.isLoggedIn, force: force)
+            await discovery.load(loggedIn: account.isLoggedIn, force: force)
+            _ = await rankings
+        }
         .alert("还没导入音源", isPresented: $modePlayer.showsNoSourceAlert) {
             Button("去导入音源") {
                 openDestination(.sidebar(.settings))

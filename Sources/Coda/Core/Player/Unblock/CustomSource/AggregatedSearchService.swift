@@ -134,6 +134,25 @@ enum AggregatedSearchService {
         return Array(dedupe(found, keyword: keyword).prefix(limit))
     }
 
+    /// Searches several keywords at once, in parallel, and merges the hits.
+    /// The fan-out lives here — not in the @MainActor mode player — so the
+    /// keyword tasks run on the cooperative pool instead of serializing on
+    /// the main actor. Callers dedupe and order the merged hits themselves.
+    /// Hits come back in keyword order, not completion order, so the merged
+    /// queue is deterministic from one tap to the next.
+    static func search(keywords: [String], limit: Int = searchLimit) async -> [SourcedTrack] {
+        let keywords = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !keywords.isEmpty else { return [] }
+        return await withTaskGroup(of: (Int, [SourcedTrack]).self) { group in
+            for (index, keyword) in keywords.enumerated() {
+                group.addTask { (index, await Self.search(keyword: keyword, limit: limit)) }
+            }
+            var byIndex: [(Int, [SourcedTrack])] = []
+            for await partial in group { byIndex.append(partial) }
+            return byIndex.sorted { $0.0 < $1.0 }.flatMap { $0.1 }
+        }
+    }
+
     private static func search(source: CustomSource, keyword: String) async -> [SourcedTrack] {
         let runtime: LXScriptRuntime
         do {
@@ -268,6 +287,18 @@ final class ImunModePlayer: ObservableObject {
                     guard let self else { return }
                     if let track, modeTrackIDs.contains(track.id) { return }
                     playingModeID = nil
+                    // A track outside the mode queue means the user started
+                    // something else while a mode search was still running:
+                    // stop that search, or it would finish and steal the
+                    // song just tapped. Safe: the mode's own start sets
+                    // modeTrackIDs synchronously right after
+                    // playSourcedTracks, with no suspension between, so the
+                    // hop back to the main actor can never land in between
+                    // and cancel the mode's own playback.
+                    if pendingModeID != nil {
+                        playTask?.cancel()
+                        pendingModeID = nil
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -309,13 +340,14 @@ final class ImunModePlayer: ObservableObject {
     }
 
     private func tracks(for mode: ImunMode) async throws -> [Track] {
-        var found: [SourcedTrack] = []
-        for keyword in mode.keywordsForPlayback() {
-            try Task.checkCancellation()
-            found += await AggregatedSearchService.search(keyword: keyword, limit: 10)
-            if found.count >= 20 { break }
-        }
-        let deduped = AggregatedSearchService.dedupe(found, keyword: mode.keywordsForPlayback().first ?? "")
+        let keywords = mode.keywordsForPlayback()
+        try Task.checkCancellation()
+        // Keywords run in parallel: the old serial loop paid one full search
+        // round per keyword (~11s for three). There is no mid-way stop any
+        // more — the merged hits are deduped and cut to 30 below, as before.
+        let found = await AggregatedSearchService.search(keywords: keywords, limit: 10)
+        try Task.checkCancellation()
+        let deduped = AggregatedSearchService.dedupe(found, keyword: keywords.first ?? "")
         let ordered = mode.sort == .shuffled ? deduped.shuffled() : deduped
         return AggregatedSearchService.tracks(for: Array(ordered.prefix(30)))
     }

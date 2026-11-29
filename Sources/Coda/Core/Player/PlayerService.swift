@@ -1498,8 +1498,10 @@ final class PlayerService: ObservableObject {
             do { data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.preferredPlaybackQuality.rawValue).first }
             catch {
                 onFailure?(error)
-                // Without membership or rights, look for the song elsewhere.
-                guard (error as? QishuiError)?.invitesUnblock == true else { return nil }
+                // Any Qishui refusal falls through to the unblock chain
+                // below, where the custom sources resolve the full track;
+                // only when that also fails does resolveSource return nil.
+                guard error is QishuiError else { return nil }
             }
         } else if isNetease || settings.alwaysHighestAudioQuality {
             data = try? await NeteaseAPI.preferredSongURL(id: track.id,
@@ -1824,18 +1826,16 @@ final class PlayerService: ObservableObject {
     /// already tried and resume where it stopped.
     private func retryNextUnblockSource(_ track: Track, generation: Int, resumeAt: TimeInterval) -> Bool {
         guard let failed = currentUnblockSourceID else { return false }
-        // The first resolve already recorded .custom in
-        // attemptedUnblockSources, so a plain retry would only see the
-        // official sources — useless for a source-only track. Re-admit
-        // .custom once so the retry asks the scripts for a fresh address.
-        // One-shot per generation: if the fresh address fails mid-stream
-        // too, return false so the caller skips the song instead of
-        // looping. (Insert first, then remove: when the failed source
-        // itself is .custom, the removal is what re-admits it.)
+        // Re-admit the source that just failed, so the retry asks it for a
+        // fresh (re-signed) address. Re-admitting .custom unconditionally
+        // used to be the rule, but when another source won the first race
+        // that is useless: Custom already returned nil there and its miss
+        // is remembered for 10 minutes. One-shot per generation: if the
+        // fresh address fails mid-stream too, return false so the caller
+        // skips the song instead of looping.
         guard customUnblockRetryGeneration != generation else { return false }
         customUnblockRetryGeneration = generation
-        attemptedUnblockSources.insert(failed)
-        attemptedUnblockSources.remove(.custom)
+        attemptedUnblockSources.remove(failed)
         currentUnblockSourceID = nil
         unblockSource = nil
         engine.stop(deck: activeDeck)

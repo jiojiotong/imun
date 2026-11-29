@@ -13,6 +13,13 @@ struct CustomUnblockSource: UnblockSource {
     static let tokenOrder = ["128k", "320k", "flac", "flac24bit"]
     /// Streams below this are previews or placeholders, not the track.
     static let minimumBitrate: Double = 96_000
+    /// Seconds of the race's 8-second source budget the loops may spend
+    /// before handing back the fallback they already found.
+    static let resolveTimeBudget: TimeInterval = 6
+    /// Seconds the identity search may take: it runs inside the same 8
+    /// seconds, and a 12-second platform timeout would otherwise eat the
+    /// whole budget before the source loop even starts.
+    static let identityTimeout: TimeInterval = 5
 
     func isAvailable() async -> Bool {
         await CustomSourceStore.shared.hasEnabledSources
@@ -21,14 +28,47 @@ struct CustomUnblockSource: UnblockSource {
     func isSignedIn() async -> Bool { false }
 
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
+        // The race in UnblockResolver caps one source at 8 seconds, so the
+        // loops below must not run past ~6 seconds: past that point the race
+        // would cancel us anyway, and the fallback already found would be
+        // thrown away with the cancellation.
+        let resolveStart = Date()
+        // Official tracks carry no LX platform ID, so there is nothing to
+        // ask the scripts for yet. Look the recording up once in the custom
+        // sources (cached per song) and resolve with the ID that comes back;
+        // the loops below then run exactly as they do for search results.
+        var query = query
+        // Bitrate probes estimate against the track length; the source's own
+        // duration (when the identity lookup found one) is closer to the
+        // file actually served than the official length.
+        var probeDurationMS = query.durationMS
+        if !Self.hasCarriedID(query) {
+            if let found = try await Self.resolveIdentity(for: query) {
+                query.lxPlatform = found.platform
+                query.lxPlatformID = found.id
+                if found.durationMS > 0 { probeDurationMS = found.durationMS }
+            }
+        }
         let ids = await CustomSourceStore.shared.enabledSources.map(\.id)
         var lastError: Error?
+        // A stream whose probe never answered: keep it as a fallback and
+        // keep looking for a probe-confirmed one. Only when nothing live
+        // turns up is the fallback handed to the player — it may still play,
+        // so the old "no response returns as-is" guarantee is kept.
+        var fallback: UnblockStream?
         for sourceID in ids {
             try Task.checkCancellation()
+            // Past the time budget with a fallback in hand: hand it over
+            // instead of opening another source the race would cancel.
+            if fallback != nil, Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget {
+                return fallback
+            }
             let runtime: LXScriptRuntime
             let capabilities: LXScriptRuntime.Capabilities
             do {
                 (runtime, capabilities) = try await CustomSourceStore.shared.runtime(for: sourceID)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastError = error
                 continue
@@ -42,9 +82,22 @@ struct CustomUnblockSource: UnblockSource {
                 // on to the next platform.
                 for token in Self.tokens(for: quality, declared: capabilities[platform] ?? []) {
                     try Task.checkCancellation()
+                    // Past the time budget with a fallback in hand: hand it
+                    // over instead of opening another candidate the race
+                    // would cancel before it answers.
+                    if fallback != nil, Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget {
+                        return fallback
+                    }
                     do {
                         let address = try await runtime.musicURL(platform: platform, quality: token, musicInfo: info)
-                        if let stream = await Self.stream(address, durationMS: query.durationMS) { return stream }
+                        switch try await Self.checkedStream(address, durationMS: probeDurationMS) {
+                        case .live(let stream):
+                            return stream
+                        case .unreachable(let stream):
+                            if fallback == nil { fallback = stream }
+                        case .dead:
+                            break
+                        }
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -53,6 +106,7 @@ struct CustomUnblockSource: UnblockSource {
                 }
             }
         }
+        if let fallback { return fallback }
         // An error means "try again later"; only a clean miss is remembered.
         if let lastError { throw lastError }
         return nil
@@ -176,45 +230,194 @@ struct CustomUnblockSource: UnblockSource {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 
+    // MARK: - Identity lookup for official tracks
+
+    /// Whether the track already carries an ID any platform can be asked
+    /// with. Search results carry one (`lxPlatform`/`lxPlatformID`, or a
+    /// QQ/KuGou ID); official tracks carry none, so they need one identity
+    /// lookup before the source loop can ask for anything.
+    private static func hasCarriedID(_ query: UnblockQuery) -> Bool {
+        // An empty-string ID is no ID at all: musicInfo refuses it, so it
+        // must not count as "carried" or the lookup is skipped and every
+        // platform comes back empty.
+        ["wy", "tx", "kg", "kw", "mg", "qs"].contains { carriedID(for: $0, query: query)?.isEmpty == false }
+    }
+
+    /// Cache key: normalized "title‖artist", so the same recording reuses
+    /// one lookup for the life of the process.
+    private static func identityCacheKey(for query: UnblockQuery) -> String {
+        let title = AggregatedSearchService.normalized(query.title)
+        let artist = query.artists.first.map { AggregatedSearchService.normalized($0) } ?? ""
+        return "\(title)‖\(artist)"
+    }
+
+    private static let identityCache = IdentityCache()
+
+    /// Clears cached identity lookups: called when the source list changes,
+    /// so a recording is never stuck with an ID from a source that is gone.
+    static func clearIdentityCache() {
+        identityCache.removeAll()
+    }
+
+    /// Finds the recording in the custom sources and returns the platform
+    /// song ID the scripts need, plus the source's own duration for the
+    /// bitrate probe. Exact title + artist first, then exact title only;
+    /// anything else returns nil — a fuzzy pick would hand the player a
+    /// different song under this track's name. A miss is not cached: the
+    /// sources may answer later. The lookup runs once per song; repeats
+    /// hit the cache above.
+    ///
+    /// The search is capped at `identityTimeout`: the race gives this
+    /// source 8 seconds in total, and a 12-second platform timeout would
+    /// otherwise eat the whole budget before the source loop starts.
+    /// A timed-out search counts as no identity, not an error.
+    private static func resolveIdentity(for query: UnblockQuery) async throws -> (platform: String, id: String, durationMS: Int)? {
+        let key = identityCacheKey(for: query)
+        if let cached = identityCache.get(key) { return cached }
+        try Task.checkCancellation()
+        let hits: [SourcedTrack]
+        do {
+            hits = try await Self.withTimeout(Self.identityTimeout) {
+                await AggregatedSearchService.search(keyword: query.title, limit: 10)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+        try Task.checkCancellation()
+        let wantTitle = titleCore(query.title)
+        let wantArtist = query.artists.first.map { AggregatedSearchService.normalized($0) } ?? ""
+        let exactPair = !wantArtist.isEmpty ? hits.first {
+            titleCore($0.title) == wantTitle
+                && AggregatedSearchService.normalized($0.artist) == wantArtist
+        } : nil
+        // Only an exact title match is accepted: a fuzzy pick would hand the
+        // player a different song under this track's name. (The merged hits
+        // are already ordered exact-title-first, so the first exact hit is
+        // the right one.)
+        let pick = exactPair
+            ?? hits.first { titleCore($0.title) == wantTitle }
+        guard let pick else { return nil }
+        let found = (platform: pick.platform, id: pick.platformSongID, durationMS: pick.durationMS)
+        identityCache.set(key, found)
+        return found
+    }
+
+    /// The comparable core of a title: version markers are stripped from
+    /// both sides before comparing ("晴天 (Live)" and "晴天" are the same
+    /// recording), so a versioned title still matches its plain form. Only
+    /// bracketed groups, "feat./ft." tails and a trailing " - Remaster…"
+    /// tail are removed; the core itself must still match exactly, so a
+    /// different song never matches.
+    private static func titleCore(_ raw: String) -> String {
+        var text = raw
+        // Bracketed version markers: (Live), [Remaster], （现场）, 【DJ版】.
+        text = text.replacingOccurrences(
+            of: "\\s*[\\(\\[（【][^\\)\\]）】]*[\\)\\]）】]",
+            with: "", options: .regularExpression)
+        // "feat. X" / "ft. X" / "featuring X" tails.
+        text = text.replacingOccurrences(
+            of: "\\s*(feat\\.?|ft\\.?|featuring)\\b.*$",
+            with: "", options: [.regularExpression, .caseInsensitive])
+        // Trailing " - Remaster…" / " - Live…" tails.
+        text = text.replacingOccurrences(
+            of: "\\s+-\\s*(remaster(ed)?|live|acoustic|demo|instrumental)\\b.*$",
+            with: "", options: [.regularExpression, .caseInsensitive])
+        return AggregatedSearchService.normalized(text)
+    }
+
+    /// Runs `operation` with a deadline: whichever finishes first wins, the
+    /// other is cancelled. A timeout throws `TimeoutError.timedOut`.
+    private static func withTimeout<T: Sendable>(_ seconds: TimeInterval, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw TimeoutError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw TimeoutError.timedOut }
+            return result
+        }
+    }
+
+    private enum TimeoutError: Error {
+        case timedOut
+    }
+
+    /// Process-lifetime cache for identity lookups. `resolve` can run on
+    /// several tracks at once (prefetch), so the dictionary sits behind a lock.
+    private final class IdentityCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (platform: String, id: String, durationMS: Int)] = [:]
+
+        func get(_ key: String) -> (platform: String, id: String, durationMS: Int)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ key: String, _ value: (platform: String, id: String, durationMS: Int)) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries[key] = value
+        }
+
+        func removeAll() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll()
+        }
+    }
+
     // MARK: - Stream check
 
     private static let probeSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 6
+        configuration.timeoutIntervalForRequest = 2
         return URLSession(configuration: configuration)
     }()
+
+    /// What the address probe found, with the outcome attached so the caller
+    /// can tell a confirmed-live address from one that never answered.
+    private enum StreamCheck {
+        case live(UnblockStream)
+        case unreachable(UnblockStream)
+        case dead
+    }
 
     /// Reads the first bytes of the address to learn its format and size, and
     /// drops previews: a short file over a full-length track reads as a very
     /// low bitrate. Servers that refuse the probe still get to play — unless
     /// they answered 4xx/5xx, which is a definite dead link (see `probe`).
-    static func stream(_ address: String, durationMS: Int) async -> UnblockStream? {
-        guard let url = URL(string: address) else { return nil }
-        let outcome = await probe(url)
+    private static func checkedStream(_ address: String, durationMS: Int) async throws -> StreamCheck {
+        guard let url = URL(string: address) else { return .dead }
+        let outcome = try await probe(url)
         if case .dead = outcome {
             // The server answered 4xx/5xx: this address is dead. Return
             // nil so the caller tries the next tier or the next source
             // instead of handing the player a link that can never load.
-            return nil
+            return .dead
         }
         guard case .live(let probe) = outcome else {
             // No HTTP response at all (network error, timeout, DNS
             // failure): the address may still play, keep the old behavior
             // of returning it as-is.
-            return UnblockStream(url: url, quality: nil)
+            return .unreachable(UnblockStream(url: url, quality: nil))
         }
         let seconds = Double(durationMS) / 1000
         let bitrate = AudioQualityOption.estimatedBitrate(byteCount: probe.byteCount, durationSeconds: seconds)
-        if let bitrate, bitrate < minimumBitrate { return nil }
+        if let bitrate, bitrate < minimumBitrate { return .dead }
         let served = AudioQualityCheck.flacTier(header: probe.header)
             ?? AudioQualityCheck.lossyTier(bitrate: bitrate.map { $0 * 0.95 })
         let title = served.map {
             AudioQualityOption.unifiedTitle(quality: $0, reportedBitrate: nil,
                                             byteCount: probe.byteCount, durationSeconds: seconds)
         }
-        return UnblockStream(url: url, quality: served, bitrate: bitrate.map { Int($0) }, title: title)
+        return .live(UnblockStream(url: url, quality: served, bitrate: bitrate.map { Int($0) }, title: title))
     }
 
     private struct Probe {
@@ -231,12 +434,21 @@ struct CustomUnblockSource: UnblockSource {
         case live(Probe)
     }
 
-    private static func probe(_ url: URL) async -> ProbeOutcome {
-        var request = URLRequest(url: url, timeoutInterval: 6)
+    private static func probe(_ url: URL) async throws -> ProbeOutcome {
+        // Two seconds is enough: live and dead answers arrive in under a
+        // second in practice, and a hanging server used to burn the full
+        // old 6s on every candidate before the player ever heard a note.
+        var request = URLRequest(url: url, timeoutInterval: 2)
         request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard let (bytes, response) = try? await probeSession.bytes(for: request),
-              let http = response as? HTTPURLResponse else { return .unreachable }
+              let http = response as? HTTPURLResponse else {
+            // A cancelled probe looks exactly like a dead network: tell the
+            // two apart, or a cancelled resolve would hand back a fallback
+            // stream instead of stopping.
+            try Task.checkCancellation()
+            return .unreachable
+        }
         guard (200...299).contains(http.statusCode) else {
             // A 4xx/5xx answer is a definite dead link. Other non-2xx
             // codes (the session follows redirects, so a 3xx here is not
@@ -249,7 +461,10 @@ struct CustomUnblockSource: UnblockSource {
                 header.append(byte)
                 if header.count == 42 { break }
             }
-        } catch { return .unreachable }
+        } catch {
+            try Task.checkCancellation()
+            return .unreachable
+        }
         let total: Double?
         if http.statusCode == 206,
            let range = http.value(forHTTPHeaderField: "Content-Range"),

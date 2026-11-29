@@ -308,5 +308,10 @@ final class CustomSourceStore: ObservableObject {
         } catch {
             Self.log.error("save error=\(error.localizedDescription, privacy: .public)")
         }
+        // Every source change (add/remove/reorder/toggle/capabilities)
+        // funnels through here, so this is the one place to drop the
+        // identity cache: a cached platform ID may belong to a source
+        // that was just edited or switched off.
+        CustomUnblockSource.clearIdentityCache()
     }
 }
