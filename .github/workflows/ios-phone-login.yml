@@ -1,5 +1,6 @@
 name: iOS unsigned IPA (phone login)
 
+
 on:
   workflow_dispatch:
   push:
@@ -8,8 +9,10 @@ on:
       - "Sources/**"
       - ".github/workflows/ios-phone-login.yml"
 
+
 permissions:
   contents: read
+
 
 jobs:
   build-ipa:
@@ -17,6 +20,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
 
       - name: Build unsigned iOS IPA
         run: |
@@ -29,10 +33,11 @@ jobs:
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           mkdir -p "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Coda-iOS-phone-login.ipa" Payload)
-          ls -lh Coda-iOS-phone-login.ipa
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Imun-iOS.ipa" Payload)
+          ls -lh Imun-iOS.ipa
+
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Coda-iOS-phone-login
-          path: Coda-iOS-phone-login.ipa
+          name: Imun-iOS
+          path: Imun-iOS.ipa
