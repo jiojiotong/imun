@@ -25,6 +25,17 @@ struct QueuePrefetchSource {
     /// cache hit restores the unblock routing instead of looking like an
     /// official file. Defaults to `.netease`, the previous behaviour.
     let source: AudioCacheSource = .netease
+
+    /// Explicit initializer: the memberwise one is not relied on, so a
+    /// caller can always pass `source` (the build proved the synthesized
+    /// one does not accept it).
+    init(url: URL, servedQuality: String?, byteCount: Int64, fileExtension: String?, source: AudioCacheSource = .netease) {
+        self.url = url
+        self.servedQuality = servedQuality
+        self.byteCount = byteCount
+        self.fileExtension = fileExtension
+        self.source = source
+    }
 }
 
 /// Fills the song cache with the next few songs while the network is free, so

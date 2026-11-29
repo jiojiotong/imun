@@ -365,7 +365,7 @@ struct CustomUnblockSource: UnblockSource {
             defer { group.cancelAll() }
             var fallbackByIndex: [Int: UnblockStream] = [:]
             var remaining = candidates.count
-            tierLoop: for await event in group {
+            tierLoop: for try await event in group {
                 switch event {
                 case .candidate(let index, let outcome):
                     remaining -= 1
