@@ -231,7 +231,11 @@ final class CustomSourceStore: ObservableObject {
                             // Upstream renamed the script: upsert added a
                             // second source instead of replacing. Take it
                             // back out rather than leaving a duplicate.
-                            self.remove(fresh.id)
+                            // Task-group children do not inherit the store's
+                            // MainActor isolation: the synchronous `remove`
+                            // needs an `await` hop to the actor (the
+                            // `importOnline` call above already has one).
+                            await self.remove(fresh.id)
                             return (source.id, SourceUpdateOutcome(kind: .failed, oldVersion: source.version, newVersion: source.version, message: String(localized: "上游改名了，请手动重新导入")))
                         }
                         if fresh.script == source.script {
