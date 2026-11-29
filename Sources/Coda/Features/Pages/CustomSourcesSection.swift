@@ -164,8 +164,6 @@ struct CustomSourcesSection: View {
             if count < 2 { setReordering(false) }
         }
         #endif
-
-        recommendedSection
     }
 
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
@@ -398,56 +396,6 @@ struct CustomSourcesSection: View {
                 .font(Theme.Typography.caption)
                 .foregroundStyle(supports ? Theme.accent : .secondary)
         }
-    }
-
-    /// One-tap import of the four sources this app is tested with:
-    /// 非常刀 and 溯音 find songs, 星海 and K×H play them (K×H is the
-    /// backup that returns real audio for restricted songs).
-    /// Importing reuses the normal link import, so a re-import replaces
-    /// the existing source of the same name.
-    private var recommendedSection: some View {
-        Section {
-            ForEach(Self.recommendedSources, id: \.url) { item in
-                let imported = isImported(item.url)
-                Button { presentation.importLink(item.url) } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name)
-                            Text(item.note)
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(imported ? String(localized: "已导入") : String(localized: "导入"))
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(imported ? .secondary : Theme.accent)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .modifier(AccountActionStyle())
-                .disabled(imported || presentation.isImporting)
-            }
-        } header: {
-            Text("推荐音源")
-        } footer: {
-            Text("这四个是已经实测过的组合：非常刀和溯音负责搜歌，星海和 K×H 负责播歌（K×H 专治受限歌，给的是无损大文件）。导入后在上面开启即可使用。")
-        }
-    }
-
-    private static let recommendedSources: [(name: String, note: String, url: String)] = [
-        (String(localized: "非常刀"), String(localized: "搜歌主力，网易云/酷我/咪咕/汽水"),
-         "https://raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js"),
-        (String(localized: "溯音"), String(localized: "搜歌备份，酷我/咪咕"),
-         "https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js"),
-        (String(localized: "星海"), String(localized: "播歌备份，酷我为主"),
-         "https://raw.githubusercontent.com/pdone/lx-music-source/main/xinghai/latest.js"),
-        (String(localized: "K×H"), String(localized: "播歌备份，受限歌拿真音频"),
-         "https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V260817/%E6%8E%A8%E8%8D%90/K%C3%97H%E6%B5%8B%E8%AF%95%20v1.7.17.js"),
-    ]
-
-    private func isImported(_ url: String) -> Bool {
-        store.sources.contains { $0.sourceURL == url }
     }
 
     private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕", "qs": "汽水"]

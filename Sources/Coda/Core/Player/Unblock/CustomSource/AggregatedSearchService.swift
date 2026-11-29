@@ -269,7 +269,7 @@ final class ImunModePlayer: ObservableObject {
     @Published private(set) var pendingModeID: String?
     @Published private(set) var playingModeID: String?
     /// Set when the user taps a mode with no custom source enabled: the home
-    /// page shows an alert pointing at Settings → 自定义音源 → 推荐音源.
+    /// page shows an alert pointing at Settings → 自定义音源.
     /// (A tap with sources enabled but no hits keeps the old
     /// "此场景暂无推荐歌曲" toast.)
     @Published var showsNoSourceAlert = false

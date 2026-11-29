@@ -39,11 +39,6 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     }
 }
 
-enum SourceQualityPreference: String, CaseIterable {
-    case standard = "standard"
-    case lossless = "lossless"
-}
-
 enum AppAppearance: String, CaseIterable, Identifiable {
     case auto, light, dark
 
@@ -92,7 +87,6 @@ final class SettingsManager: ObservableObject {
     /// the key the same way.
     enum Keys {
         static let quality = "settings.audioQuality"
-        static let sourceQualityPreference = "imun.sourceQualityPreference"
         static let highestQuality = "settings.alwaysHighestAudioQuality"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
@@ -123,10 +117,6 @@ final class SettingsManager: ObservableObject {
 
     @Published var audioQuality: AudioQuality {
         didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
-    }
-
-    @Published var sourceQualityPreference: SourceQualityPreference {
-        didSet { UserDefaults.standard.set(sourceQualityPreference.rawValue, forKey: Keys.sourceQualityPreference) }
     }
 
     @Published var alwaysHighestAudioQuality: Bool {
@@ -291,7 +281,6 @@ final class SettingsManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
-        sourceQualityPreference = defaults.string(forKey: Keys.sourceQualityPreference).flatMap(SourceQualityPreference.init) ?? .standard
         alwaysHighestAudioQuality = defaults.bool(forKey: Keys.highestQuality)
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         // A size somebody chose stays chosen; the untouched default becomes automatic.
