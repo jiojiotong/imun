@@ -139,8 +139,14 @@ struct CustomSourcesSection: View {
             }
             .modifier(AccountActionStyle())
             .disabled(store.sources.isEmpty || store.isCheckingUpdates)
+            Button { Task { await checkHealth() } } label: {
+                actionLabel("检测音源", systemImage: "magnifyingglass")
+            }
+            .modifier(AccountActionStyle())
+            .disabled(store.sources.isEmpty || !store.hasEnabledSources || store.isCheckingHealth)
             if presentation.isImporting { ProgressView("正在导入音源…") }
             if store.isCheckingUpdates { ProgressView("正在检查更新…") }
+            if store.isCheckingHealth { ProgressView("正在检测音源…") }
         } header: {
             HStack {
                 Text("自定义音源")
@@ -164,6 +170,8 @@ struct CustomSourcesSection: View {
             if count < 2 { setReordering(false) }
         }
         #endif
+
+        recommendedSection
     }
 
     private func actionLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
@@ -189,6 +197,7 @@ struct CustomSourcesSection: View {
                         }
                         status(source)
                         updateOutcome(source)
+                        healthResult(source)
                         searchBadge(source)
                     }
                 }
@@ -377,6 +386,40 @@ struct CustomSourcesSection: View {
         ToastCenter.shared.show(parts.joined(separator: "，"))
     }
 
+    /// The last health-check outcome for this row, if a check has run.
+    @ViewBuilder
+    private func healthResult(_ source: CustomSource) -> some View {
+        if let result = store.healthResults[source.id] {
+            switch result.kind {
+            case .ok:
+                Text("检测正常 · \(result.message)")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(Theme.accent)
+            case .failed:
+                Text("检测失败：\(result.message)")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            case .skipped:
+                Text("未检测：\(result.message)")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Runs the health check and reports the counts in one toast.
+    private func checkHealth() async {
+        guard !store.isCheckingHealth else { return }
+        let result = await store.checkHealth()
+        var parts: [String] = []
+        if result.ok > 0 { parts.append(String(localized: "\(result.ok) 个正常")) }
+        if result.failed > 0 { parts.append(String(localized: "\(result.failed) 个失效")) }
+        if result.skipped > 0 { parts.append(String(localized: "\(result.skipped) 个未检测")) }
+        guard !parts.isEmpty else { return }
+        ToastCenter.shared.show(parts.joined(separator: "，"))
+    }
+
     /// "v1.2 · 作者"; versions already spelled with a leading v keep it once.
     static func detail(_ source: CustomSource) -> String? {
         let version = source.version.trimmingCharacters(in: .whitespaces)
@@ -396,6 +439,56 @@ struct CustomSourcesSection: View {
                 .font(Theme.Typography.caption)
                 .foregroundStyle(supports ? Theme.accent : .secondary)
         }
+    }
+
+    /// One-tap import of the four sources this app is tested with:
+    /// 非常刀 and 溯音 find songs, 星海 and K×H play them (K×H is the
+    /// backup that returns real audio for restricted songs).
+    /// Importing reuses the normal link import, so a re-import replaces
+    /// the existing source of the same name.
+    private var recommendedSection: some View {
+        Section {
+            ForEach(Self.recommendedSources, id: \.url) { item in
+                let imported = isImported(item.url)
+                Button { presentation.importLink(item.url) } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                            Text(item.note)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(imported ? String(localized: "已导入") : String(localized: "导入"))
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(imported ? .secondary : Theme.accent)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .modifier(AccountActionStyle())
+                .disabled(imported || presentation.isImporting)
+            }
+        } header: {
+            Text("推荐音源")
+        } footer: {
+            Text("这四个是已经实测过的组合：非常刀和溯音负责搜歌，星海和 K×H 负责播歌（K×H 专治受限歌，给的是无损大文件）。导入后在上面开启即可使用。")
+        }
+    }
+
+    private static let recommendedSources: [(name: String, note: String, url: String)] = [
+        (String(localized: "非常刀"), String(localized: "搜歌主力，网易云/酷我/咪咕/汽水"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js"),
+        (String(localized: "溯音"), String(localized: "搜歌备份，酷我/咪咕"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/suyin/latest.js"),
+        (String(localized: "星海"), String(localized: "播歌备份，酷我为主"),
+         "https://raw.githubusercontent.com/pdone/lx-music-source/main/xinghai/latest.js"),
+        (String(localized: "K×H"), String(localized: "播歌备份，受限歌拿真音频"),
+         "https://raw.githubusercontent.com/Macrohard0001/lx-ikun-music-sources/main/V260817/%E6%8E%A8%E8%8D%90/K%C3%97H%E6%B5%8B%E8%AF%95%20v1.7.17.js"),
+    ]
+
+    private func isImported(_ url: String) -> Bool {
+        store.sources.contains { $0.sourceURL == url }
     }
 
     private static let platformNames = ["wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕", "qs": "汽水"]

@@ -8,7 +8,7 @@ import Foundation
 /// script's `meta.<platform>.id` when it has one (Migu only puts the real
 /// ID there; its top-level `id` is a synthetic placeholder), else the
 /// top-level `id`.
-struct SourcedTrack: Sendable, Hashable, Codable {
+struct SourcedTrack: Sendable, Hashable {
     let title: String
     let artist: String
     let album: String
@@ -244,7 +244,9 @@ enum AggregatedSearchService {
         }
     }
 
-    private static func withTimeout<T: Sendable>(
+    /// Internal (not private) so the source health check can bound its
+    /// probes with the same timeout the aggregate search uses.
+    static func withTimeout<T: Sendable>(
         _ seconds: TimeInterval, _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
@@ -257,26 +259,6 @@ enum AggregatedSearchService {
             guard let result = try await group.next() else { throw AggregatedSearchError.timedOut }
             return result
         }
-    }
-}
-
-/// The last good queue per mode, persisted so a mode still plays when the
-/// search backend comes back empty (it flaps: whole minutes return 0 hits
-/// for every keyword). A fresh non-empty queue replaces the cache; an empty
-/// search never overwrites it. No expiry: a stale queue beats silence, and
-/// every tap tries the live search first anyway.
-enum ModeQueueCache {
-    private static func key(for modeID: String) -> String { "imun.modeQueueCache.\(modeID)" }
-
-    static func save(_ tracks: [SourcedTrack], modeID: String) {
-        guard let data = try? JSONEncoder().encode(Array(tracks.prefix(30))) else { return }
-        UserDefaults.standard.set(data, forKey: key(for: modeID))
-    }
-
-    static func load(modeID: String) -> [SourcedTrack]? {
-        guard let data = UserDefaults.standard.data(forKey: key(for: modeID)),
-              let tracks = try? JSONDecoder().decode([SourcedTrack].self, from: data) else { return nil }
-        return tracks
     }
 }
 
@@ -341,23 +323,11 @@ final class ImunModePlayer: ObservableObject {
             guard let self else { return }
             defer { if pendingModeID == mode.id { pendingModeID = nil } }
             do {
-                let sourced = try await self.sourcedTracks(for: mode)
+                let tracks = try await self.tracks(for: mode)
                 try Task.checkCancellation()
-                // The search backend flaps: when it comes back empty, play
-                // the mode's last good queue instead of showing nothing.
-                // A fresh non-empty queue replaces the cache; an empty one
-                // never overwrites it.
-                let tracks: [Track]
-                if sourced.isEmpty {
-                    guard let cached = ModeQueueCache.load(modeID: mode.id), !cached.isEmpty else {
-                        ToastCenter.shared.show(String(localized: "此场景暂无推荐歌曲"))
-                        return
-                    }
-                    tracks = AggregatedSearchService.tracks(for: cached)
-                    ToastCenter.shared.show(String(localized: "这次没搜到歌，播上次的"))
-                } else {
-                    ModeQueueCache.save(sourced, modeID: mode.id)
-                    tracks = AggregatedSearchService.tracks(for: sourced)
+                guard !tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "此场景暂无推荐歌曲"))
+                    return
                 }
                 ImunListeningHistory.record(artists: tracks.compactMap { $0.artists.first?.name })
                 PlayerService.shared.playSourcedTracks(tracks)
@@ -371,10 +341,7 @@ final class ImunModePlayer: ObservableObject {
         }
     }
 
-    /// Searches the mode's keywords and returns the hits as `SourcedTrack`s
-    /// (not yet registered in the catalog): the caller decides whether they
-    /// are played as-is, or the cached queue should stand in.
-    private func sourcedTracks(for mode: ImunMode) async throws -> [SourcedTrack] {
+    private func tracks(for mode: ImunMode) async throws -> [Track] {
         let keywords = mode.keywordsForPlayback()
         try Task.checkCancellation()
         // Keywords run in parallel: the old serial loop paid one full search
@@ -384,6 +351,6 @@ final class ImunModePlayer: ObservableObject {
         try Task.checkCancellation()
         let deduped = AggregatedSearchService.dedupe(found, keyword: keywords.first ?? "")
         let ordered = mode.sort == .shuffled ? deduped.shuffled() : deduped
-        return Array(ordered.prefix(30))
+        return AggregatedSearchService.tracks(for: Array(ordered.prefix(30)))
     }
 }

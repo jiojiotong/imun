@@ -48,6 +48,14 @@ final class CustomSourceStore: ObservableObject {
         let message: String?
     }
 
+    /// The outcome of one health check for one source, shown under its row.
+    struct SourceHealthResult: Equatable, Sendable {
+        enum Kind: Equatable { case ok, failed, skipped }
+        let kind: Kind
+        /// "搜到 3 首" / "拿到播放地址" / the failure or skip reason.
+        let message: String
+    }
+
     enum ImportError: LocalizedError {
         case empty, tooLarge, notScript, invalidURL, download(Int)
 
@@ -72,6 +80,10 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var updateOutcomes: [String: SourceUpdateOutcome] = [:]
     /// True while a check-for-updates run is in flight.
     @Published private(set) var isCheckingUpdates = false
+    /// One health-check outcome per source, shown under its row.
+    @Published private(set) var healthResults: [String: SourceHealthResult] = [:]
+    /// True while a health-check run is in flight.
+    @Published private(set) var isCheckingHealth = false
     /// Source ID → whether the loaded script declares `search` (or
     /// `musicSearch`) on any platform. Absent while the script has not
     /// loaded yet. The settings page reads this for the search badge.
@@ -135,6 +147,7 @@ final class CustomSourceStore: ObservableObject {
         }
         unload(source.id)
         updateOutcomes[source.id] = nil
+        healthResults[source.id] = nil
         save()
         return source
     }
@@ -260,6 +273,81 @@ final class CustomSourceStore: ObservableObject {
         return (updated, upToDate, failed, noSource)
     }
 
+    /// Probes every enabled source (see `SourceHealth` for what each kind
+    /// is probed with). Returns how many came back 正常 / 失效 / 未检测,
+    /// for the summary toast. Results land in `healthResults` as they
+    /// arrive, so the rows update live. Disabled sources are skipped:
+    /// they are not used, so nothing is reported or counted for them.
+    func checkHealth() async -> (ok: Int, failed: Int, skipped: Int) {
+        guard !isCheckingHealth else { return (0, 0, 0) }
+        isCheckingHealth = true
+        defer { isCheckingHealth = false }
+        let targets = enabledSources
+
+        // Phase 1: search-capable sources probe themselves; playback-only
+        // sources defer (their `result` is nil) until phase 2 has probe
+        // tracks to offer them.
+        var outcomes: [SourceHealth.ProbeOutcome] = []
+        var probeHits: [SourcedTrack] = []
+        var written: [SourceHealthResult] = []
+        await withTaskGroup(of: SourceHealth.ProbeOutcome.self) { group in
+            for source in targets {
+                group.addTask { await SourceHealth.probe(source: source) }
+            }
+            for await outcome in group {
+                outcomes.append(outcome)
+                if let result = outcome.result, isStillCurrent(outcome.id, originals: targets) {
+                    healthResults[outcome.id] = result
+                    written.append(result)
+                }
+                probeHits += outcome.hits
+            }
+        }
+
+        // Phase 2: playback-only sources ask for an address for a probe track.
+        let deferred = outcomes.filter { $0.result == nil }
+        if !deferred.isEmpty {
+            await withTaskGroup(of: SourceHealth.ProbeOutcome.self) { group in
+                for outcome in deferred {
+                    guard let source = targets.first(where: { $0.id == outcome.id }) else { continue }
+                    let hits = probeHits
+                    group.addTask { await SourceHealth.playbackProbe(source: source, hits: hits) }
+                }
+                for await outcome in group {
+                    outcomes.append(outcome)
+                    if let result = outcome.result, isStillCurrent(outcome.id, originals: targets) {
+                        healthResults[outcome.id] = result
+                        written.append(result)
+                    }
+                }
+            }
+        }
+
+        var ok = 0, failed = 0, skipped = 0
+        for result in written {
+            switch result.kind {
+            case .ok: ok += 1
+            case .failed: failed += 1
+            case .skipped: skipped += 1
+            }
+        }
+        return (ok, failed, skipped)
+    }
+
+    /// Whether the source is still the same enabled script this check
+    /// started with. A source deleted or switched off mid-check, or
+    /// re-imported under the same id with a new script, must not receive
+    /// the in-flight probe's result: the deleted row is gone, a
+    /// switched-off row shows no result, and the new script was never
+    /// probed.
+    private func isStillCurrent(_ id: String, originals: [CustomSource]) -> Bool {
+        guard let original = originals.first(where: { $0.id == id }),
+              let current = sources.first(where: { $0.id == id }),
+              current.isEnabled,
+              current.script == original.script else { return false }
+        return true
+    }
+
     /// Reads `@name`, `@version` and similar tags from the leading comment block.
     nonisolated static func header(of script: String) -> [String: String] {
         guard let start = script.range(of: "/*"), let end = script.range(of: "*/", range: start.upperBound..<script.endIndex),
@@ -281,7 +369,12 @@ final class CustomSourceStore: ObservableObject {
     func setEnabled(_ id: String, _ enabled: Bool) {
         guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
         sources[index].isEnabled = enabled
-        if !enabled { unload(id) }
+        if !enabled {
+            unload(id)
+            // A disabled source shows no health result: the last check's
+            // verdict must not linger under a switched-off row.
+            healthResults[id] = nil
+        }
         save()
         Task { await UnblockFailureMemory.shared.removeAll() }
     }
@@ -297,6 +390,7 @@ final class CustomSourceStore: ObservableObject {
         statuses[id] = nil
         updateNotices[id] = nil
         updateOutcomes[id] = nil
+        healthResults[id] = nil
         supportsSearch[id] = nil
         save()
     }
