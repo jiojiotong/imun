@@ -9,9 +9,41 @@ enum QishuiAudio {
 
     static func localURL(_ url: URL) -> URL? {
         let path = url.standardizedFileURL
+        let stem = path.deletingPathExtension().lastPathComponent
         guard url.isFileURL, path.deletingLastPathComponent().path == directory.standardizedFileURL.path,
-              path.pathExtension == "m4a", path.deletingPathExtension().lastPathComponent.count == 64 else { return nil }
+              path.pathExtension == "m4a", stem.count == 64, stem.allSatisfy({ $0.isHexDigit }) else { return nil }
         return path
+    }
+
+    /// Removes decrypted songs older than `maxAge` from the temporary
+    /// directory and returns how many were removed. Batch 14: the
+    /// decrypted directory had no size cap and no automatic expiry — every
+    /// tier `prepare()` ever wrote stayed until the user cleared the song
+    /// cache by hand. Same 24-hour age as `AudioCache.purgeExpired`, and
+    /// safe to run at launch: nothing is playing yet, and a file prepared
+    /// in this session is always younger than the cutoff, so playback that
+    /// already resolved re-opens its file instead of re-downloading it.
+    /// Files that do not look like decrypted songs (anything `localURL`
+    /// would reject) are left alone.
+    @discardableResult
+    static func purgeStale(maxAge: TimeInterval = 24 * 60 * 60) -> Int {
+        let manager = FileManager.default
+        guard let children = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return 0 }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        var removed = 0
+        for child in children {
+            guard localURL(child) != nil else { continue }
+            let modified = (try? child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            guard modified < cutoff else { continue }
+            do {
+                try manager.removeItem(at: child)
+                removed += 1
+            } catch {
+                print("Qishui audio could not remove stale file \(child.lastPathComponent): \(error)")
+            }
+        }
+        return removed
     }
 
     static func key(from playAuth: String) throws -> Data {

@@ -408,6 +408,11 @@ final class PlayerService: ObservableObject {
                 try? await AudioCache.shared.enforce(maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB())
             }
         }
+        // Batch 14: the decrypted official-route files live outside
+        // AudioCache and never expired on their own. This runs even when the
+        // song cache is off: prepare() writes decrypted files regardless of
+        // that setting, so gating the purge on it would let them pile up.
+        Task { _ = QishuiAudio.purgeStale() }
         restoreState()
         // Restoring a paused session does not call startPlaying. Its lyrics
         // still need to load before the player is opened for the first time.
