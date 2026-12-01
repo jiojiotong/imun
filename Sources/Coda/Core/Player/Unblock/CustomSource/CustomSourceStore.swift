@@ -52,7 +52,7 @@ final class CustomSourceStore: ObservableObject {
     struct SourceHealthResult: Equatable, Sendable {
         enum Kind: Equatable { case ok, failed, skipped }
         let kind: Kind
-        /// "搜到 3 首" / "拿到播放地址" / the failure or skip reason.
+        /// "搜到 3 首，地址可播" / "拿到播放地址，可播" / the failure or skip reason.
         let message: String
     }
 

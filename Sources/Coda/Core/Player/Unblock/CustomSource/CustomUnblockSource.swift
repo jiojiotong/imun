@@ -801,4 +801,91 @@ struct CustomUnblockSource: UnblockSource {
         }
         return .live(Probe(header: header, byteCount: total))
     }
+
+    // MARK: - Strict address verification (health check)
+
+    /// A dedicated session for address verification: 6 seconds, like
+    /// Coda's probeURL. Playback's `probeSession` stays at 2 seconds —
+    /// a hanging server must not burn 6s on every playback candidate.
+    private static let verificationSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 6
+        return URLSession(configuration: configuration)
+    }()
+
+    /// Strictly verifies one playback address: it must answer 2xx, be
+    /// audio iOS can play, and not be a preview/placeholder file. This
+    /// is the health check's verdict — unlike `checkedStream`, a failure
+    /// here means "dead", never "maybe playable". Ported from Coda's
+    /// `probeURL`, so the two apps report the same verdicts for the
+    /// same source.
+    static func probeURL(_ address: String, durationMS: Int) async -> URLProbeOutcome {
+        guard let url = URL(string: address),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return .invalidURL }
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await verificationSession.bytes(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            return .timeout
+        } catch {
+            return .network(SourceHealth.oneLine(error.localizedDescription))
+        }
+        guard let http = response as? HTTPURLResponse else {
+            return .network(URLError(.badServerResponse).localizedDescription)
+        }
+        guard (200...299).contains(http.statusCode) else { return .deadHTTP(status: http.statusCode) }
+        // Content-type gate: the URL suffix first, the MIME type when the
+        // server sends none. The label prefers the suffix (".ogg") so the
+        // row can name the format.
+        let mimeType = http.mimeType?.lowercased()
+        let suffix = url.pathExtension.lowercased()
+        if ["ogg", "opus", "ogv", "webm"].contains(suffix) {
+            return .notAudio(contentType: ".\(suffix)")
+        }
+        if let mimeType, mimeType == "audio/ogg" || mimeType == "audio/opus" || mimeType.hasPrefix("video/") {
+            return .notAudio(contentType: mimeType)
+        }
+        // Read the first bytes, like probe(_:) does; a failure here is a
+        // timeout or a network error, not a bad address.
+        do {
+            var count = 0
+            for try await _ in bytes {
+                count += 1
+                if count == 42 { break }
+            }
+        } catch let error as URLError where error.code == .timedOut {
+            return .timeout
+        } catch {
+            return .network(SourceHealth.oneLine(error.localizedDescription))
+        }
+        // Placeholder gate: a short file over a full-length track reads as a
+        // very low bitrate (the 181 KB voice clip for a 4-minute song is
+        // ~6 kbps). Total size comes from Content-Range (206) or
+        // Content-Length (200), same as probe(_:); unknown size skips the gate.
+        let total: Double?
+        if http.statusCode == 206,
+           let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let size = range.split(separator: "/").last.flatMap({ Double($0) }) {
+            total = size
+        } else if http.statusCode == 200, http.expectedContentLength > 0 {
+            total = Double(http.expectedContentLength)
+        } else {
+            total = nil
+        }
+        if let total {
+            if durationMS > 0 {
+                let seconds = Double(durationMS) / 1000
+                if seconds > 0, total * 8 / seconds < minimumBitrate { return .placeholder }
+            } else if total < Double(SourceHealth.placeholderByteFloor) {
+                return .placeholder
+            }
+        }
+        return .playable(byteCount: total, contentType: http.mimeType)
+    }
 }
