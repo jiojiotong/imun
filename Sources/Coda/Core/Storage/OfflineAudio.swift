@@ -58,8 +58,12 @@ struct OfflineAudioDescriptor: Codable, Equatable {
     let duration: TimeInterval
 
     func validate() throws {
-        let validTrack = (identity.source == "netease" && identity.trackID > 0)
-            || (identity.source == "kugou" && identity.trackID < 0 && identity.accountScope.hasPrefix("kugou:"))
+        guard let provider = MusicProvider(rawValue: identity.source), provider.supportsDownloads else {
+            throw OfflineAudioError.invalidResource
+        }
+        let validTrack = provider == .netease
+            ? identity.trackID > 0
+            : identity.trackID < 0 && identity.accountScope.hasPrefix("\(identity.source):")
         guard !identity.accountScope.isEmpty, validTrack, !identity.quality.isEmpty,
               identity.contentMD5.count == 32,
               identity.contentMD5.allSatisfy({ $0.isASCII && $0.isHexDigit }),

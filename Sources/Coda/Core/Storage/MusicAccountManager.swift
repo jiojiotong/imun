@@ -9,6 +9,19 @@ struct MusicAccount: Codable, Identifiable {
     var credentials: [String: String]
     var membership: MusicMembershipSnapshot? = nil
     var avatarURL: String? = nil
+
+    /// Stable view-task revision without exposing credential values in the UI
+    /// identity or depending on Swift's per-process `hashValue` seed.
+    var credentialRevision: Int {
+        var canonical = ""
+        for key in credentials.keys.sorted() {
+            canonical += key
+            canonical += "="
+            canonical += credentials[key] ?? ""
+            canonical += "&"
+        }
+        return StableMusicID.positive(canonical)
+    }
 }
 
 enum MusicAccountValidity: String {
@@ -145,7 +158,7 @@ final class MusicAccountManager: ObservableObject {
     }
 
     /// Validate the entire payload before writing; importing never replaces the active session.
-    func importLoginData(_ text: String) throws -> Int {
+    func importLoginData(_ text: String) async throws -> Int {
         guard !isSwitching else { throw MusicProviderError.unsupported }
         let transfer = try Self.decodeLoginTransfer(text)
         var seen = Set<String>()
@@ -168,6 +181,9 @@ final class MusicAccountManager: ObservableObject {
             case .kugou:
                 let uid = (item.credentials["userid"] ?? item.credentials["user_id"] ?? "").filter(\.isNumber)
                 guard uid == item.userID, item.credentials["token"]?.isEmpty == false else { throw TransferError.invalid }
+                guard try await KugouMusicAPI.shared.loginValidity(credentials: item.credentials) == .valid else {
+                    throw TransferError.invalid
+                }
             }
         }
         // Capture current credentials in the same write so a storage failure is atomic.
@@ -304,9 +320,14 @@ final class MusicAccountManager: ObservableObject {
 
     func select(_ item: MusicAccount) async throws {
         guard !isSwitching, item.id != currentID else { return }
-        try rememberCurrent()
         isSwitching = true
         defer { isSwitching = false }
+        if item.provider == .kugou {
+            guard try await KugouMusicAPI.shared.loginValidity(credentials: item.credentials) == .valid else {
+                throw ProviderRequestError.unknown("酷狗登录已失效，请重新扫码登录")
+            }
+        }
+        try rememberCurrent()
         // Persist before replacing a session; keychain failure leaves the current login intact.
         switch item.provider {
         case .netease: try NeteaseClient.shared.replaceAuthentication(with: item.credentials)
@@ -326,6 +347,10 @@ final class MusicAccountManager: ObservableObject {
             guard QishuiMusicAPI.string(verified["id"]) == credentials["userid"] else { throw QishuiError.expiredLogin }
         } else if provider == .bodian {
             guard try await BodianMusicAPI.shared.validity(credentials: credentials) == .valid else { throw BodianError.authRequired }
+        } else if provider == .kugou {
+            guard try await KugouMusicAPI.shared.loginValidity(credentials: credentials) == .valid else {
+                throw ProviderRequestError.unknown("酷狗登录已失效，请重新扫码登录")
+            }
         }
         try Task.checkCancellation()
         try rememberCurrent()
@@ -373,6 +398,9 @@ final class MusicAccountManager: ObservableObject {
             guard QishuiMusicAPI.string(verified["id"]) == credentials["userid"] else { throw QishuiError.expiredLogin }
             userID = credentials["userid"] ?? ""
         case .kugou:
+            guard try await KugouMusicAPI.shared.loginValidity(credentials: credentials) == .valid else {
+                throw ProviderRequestError.unknown("酷狗登录已失效，请重新扫码登录")
+            }
             userID = credentials["userid"] ?? ""
         case .bodian:
             guard try await BodianMusicAPI.shared.validity(credentials: credentials) == .valid else { throw BodianError.authRequired }

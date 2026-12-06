@@ -52,10 +52,12 @@ struct MusicAccountsSection: View {
             .modifier(AccountActionStyle())
             .disabled(manager.isSwitching)
             Button {
-                do {
-                    let count = try manager.importLoginData(Platform.pasteboardString ?? "")
-                    ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中切换" : "当前账号已登录，无需重复导入")
-                } catch { presentation.errorMessage = error.localizedDescription }
+                Task { @MainActor in
+                    do {
+                        let count = try await manager.importLoginData(Platform.pasteboardString ?? "")
+                        ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中切换" : "当前账号已登录，无需重复导入")
+                    } catch { presentation.errorMessage = error.localizedDescription }
+                }
             } label: {
                 actionLabel("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
             }
@@ -63,7 +65,7 @@ struct MusicAccountsSection: View {
             .disabled(manager.isSwitching)
             if manager.isSwitching { ProgressView("正在切换账号…") }
         }
-        .task(id: "\(manager.currentID ?? "guest")|\(manager.accounts.map { "\($0.id):\($0.credentials.hashValue)" }.sorted().joined(separator: "|"))") {
+        .task(id: "\(manager.currentID ?? "guest")|\(manager.accounts.map { "\($0.id):\($0.credentialRevision)" }.sorted().joined(separator: "|"))") {
             do { try manager.rememberCurrent() } catch { presentation.errorMessage = error.localizedDescription }
             await manager.refreshMemberships()
         }

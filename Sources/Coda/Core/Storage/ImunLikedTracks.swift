@@ -26,19 +26,51 @@ import Foundation
 final class ImunLikedTracks {
     static let shared = ImunLikedTracks()
 
-    private static let storageKey = "imun.likedTrackIDs"
+    private static let legacyStorageKey = "imun.likedTrackIDs"
+    private static let scopedStorageKey = "imun.likedTrackIDs.scoped"
+    private static let legacyScope = "__legacy_device_likes__"
 
-    private(set) var likedTrackIDs: Set<Int> {
-        didSet { save() }
-    }
+    /// The currently active account/platform's local likes. The old build
+    /// stored one global set, which leaked source-only likes across accounts.
+    private(set) var likedTrackIDs: Set<Int> = []
+    private var scoped: [String: Set<Int>] = [:]
+    private var activeScope = "guest"
+    private var legacyWasAssigned = false
 
     private init() {
-        let stored = UserDefaults.standard.array(forKey: Self.storageKey) as? [Int] ?? []
-        likedTrackIDs = Set(stored)
+        if let data = UserDefaults.standard.data(forKey: Self.scopedStorageKey),
+           let stored = try? JSONDecoder().decode([String: [Int]].self, from: data) {
+            scoped = stored.mapValues { Set($0) }
+            legacyWasAssigned = true
+        } else {
+            let legacy = Set(UserDefaults.standard.array(forKey: Self.legacyStorageKey) as? [Int] ?? [])
+            if !legacy.isEmpty { scoped[Self.legacyScope] = legacy }
+        }
     }
 
-    func isLiked(_ trackID: Int) -> Bool {
-        likedTrackIDs.contains(trackID)
+    /// Activates a provider/account scope and migrates the one-time legacy
+    /// device set to the first scope seen by this build.
+    func activate(scope: String) {
+        let normalized = scope.isEmpty ? "guest" : scope
+        // During an authenticated account switch the profile is briefly nil.
+        // Do not consume the legacy device set into a temporary `:pending`
+        // scope; wait until the real account scope is known.
+        if !legacyWasAssigned, !normalized.hasSuffix(":pending"),
+           let legacy = scoped.removeValue(forKey: Self.legacyScope), !legacy.isEmpty {
+            scoped[normalized, default: []].formUnion(legacy)
+            legacyWasAssigned = true
+            UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
+        }
+        activeScope = normalized
+        likedTrackIDs = scoped[normalized, default: []]
+        save()
+        publishCache()
+    }
+
+    func isLiked(_ trackID: Int) -> Bool { likedTrackIDs.contains(trackID) }
+    func isLiked(_ trackID: Int, scope: String) -> Bool {
+        if scope == activeScope { return likedTrackIDs.contains(trackID) }
+        return scoped[scope, default: []].contains(trackID)
     }
 
     /// Toggles the local like. Returns the new state (true = liked).
@@ -52,14 +84,21 @@ final class ImunLikedTracks {
             likedTrackIDs.insert(trackID)
             liked = true
         }
-        // Keep the cache's exemption set current. The task reads the set
-        // fresh at execution time, so a burst of toggles still ends on the
-        // latest set (MainActor tasks run in creation order).
-        Task { await AudioCache.shared.setProtectedTrackIDs(ImunLikedTracks.shared.likedTrackIDs) }
+        scoped[activeScope] = likedTrackIDs
+        save()
+        publishCache()
         return liked
     }
 
     private func save() {
-        UserDefaults.standard.set(likedTrackIDs.sorted(), forKey: Self.storageKey)
+        let encoded = scoped.mapValues { $0.sorted() }
+        if let data = try? JSONEncoder().encode(encoded) {
+            UserDefaults.standard.set(data, forKey: Self.scopedStorageKey)
+        }
+    }
+
+    private func publishCache() {
+        let ids = likedTrackIDs
+        Task { await AudioCache.shared.setProtectedTrackIDs(ids) }
     }
 }

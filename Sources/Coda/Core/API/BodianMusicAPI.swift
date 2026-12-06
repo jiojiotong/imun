@@ -522,7 +522,12 @@ final class BodianMusicAPI {
         switch quality {
         case .standard?, .higher?: return ("mp3", "128kmp3", .standard)
         case .exhigh?: return ("mp3", "320kmp3", .exhigh)
-        default: return ("flac", "2000kflac", .lossless)
+        case .lossless?, .hires?, .jyeffect?, .sky?, .jymaster?:
+            return ("flac", "2000kflac", .lossless)
+        case nil:
+            // A missing preference means the common default, rather than an
+            // implicit lossless request that may require paid rights.
+            return ("mp3", "320kmp3", .exhigh)
         }
     }
 

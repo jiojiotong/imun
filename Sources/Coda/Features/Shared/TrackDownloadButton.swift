@@ -26,7 +26,11 @@ struct TrackDownloadButton: View {
     private var isDownloaded: Bool { state.isDownloaded }
     private var canResume: Bool { status.map { $0.canResume && $0 != .waitingNetwork } ?? false }
     private var isActive: Bool { status?.isInProgress == true }
-    private var showsControl: Bool { account.provider.supportsDownloads && track.platformSong?.kugouCloud == nil && (isVisible || isFocused || status != nil || isSubmitting || isDownloaded) }
+    private var showsControl: Bool {
+        account.provider.supportsDownloads && track.platformSong?.kugouCloud == nil
+            && track.platformSong?.lxPlatform == nil
+            && (isVisible || isFocused || status != nil || isSubmitting || isDownloaded)
+    }
     private var title: String {
         if isActive || isSubmitting { return String(localized: "停止下载") }
         if canResume { return String(localized: "继续下载") }

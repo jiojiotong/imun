@@ -126,7 +126,10 @@ public final class CarPlayConnector: NSObject {
             .store(in: &cancellables)
 
         // Liked-IDs changes (user toggled like somewhere else in the UI) → keep the Now Playing "like" button in sync.
-        AccountStore.shared.$likedTrackIDs
+        Publishers.Merge(
+            AccountStore.shared.$likedTrackIDs.map { _ in () },
+            AccountStore.shared.$localLikeRevision.map { _ in () }
+        )
             .sink { [weak self] _ in
                 guard let self,
                       let track = PlayerService.shared.currentTrack else { return }

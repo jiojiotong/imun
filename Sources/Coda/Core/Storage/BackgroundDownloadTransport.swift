@@ -167,8 +167,11 @@ final class BackgroundDownloadTransport: DownloadTransport {
     }
 
     func start(resource: OfflineAudioResource, token: String, allowsMetered: Bool, resumeData: Data?) {
-        let preferred = NeteaseCDNHost.preferred(for: resource.url)
-        var request = URLRequest(url: preferred)
+        // DownloadManager resolves the CDN host once and persists that exact
+        // URL alongside resume data. Do not re-select a host here: a host
+        // state change between preparation and start must not make the saved
+        // transfer URL differ from the request URL.
+        var request = URLRequest(url: resource.url)
         request.allowsCellularAccess = allowsMetered
         request.allowsExpensiveNetworkAccess = allowsMetered
         request.allowsConstrainedNetworkAccess = allowsMetered

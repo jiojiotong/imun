@@ -53,9 +53,16 @@ final class AccountStore: ObservableObject {
     private let sublistsRefresh = PanelRefreshGate()
     @Published private(set) var sublistsError: String?
     @Published private(set) var libraryRevision = 0
+    /// Changes for source-only likes do not alter the server liked set.
+    /// Expose a separate revision so CarPlay and remote controls can refresh.
+    @Published private(set) var localLikeRevision = 0
     private var mutationRevision = 0
     private var pendingLikes = 0
     private var pendingPlatformLikes: [Int: UUID] = [:]
+    /// Calls from the player, control center and keyboard can arrive together.
+    /// Keep a FIFO task per track so each toggle observes the previous result.
+    private var likeTasks: [Int: Task<Void, Never>] = [:]
+    private var likeTaskTokens: [Int: UUID] = [:]
     private var profileBinding: String?
     private var bootstrapGeneration = 0
     private var playlistSyncTask: Task<Void, Never>?
@@ -69,13 +76,17 @@ final class AccountStore: ObservableObject {
     }
 
     var createdPlaylists: [PlaylistSummary] {
-        if provider == .qishui { return userPlaylists.filter { !$0.isLikedSongsList && !$0.subscribed } }
+        if provider == .qishui || provider == .qq || provider == .kugou || provider == .bodian {
+            return userPlaylists.filter { !$0.isLikedSongsList && $0.subscribed == false }
+        }
         guard let uid = profile?.userId else { return [] }
         return userPlaylists.filter { $0.creator?.userId == uid && !$0.isLikedSongsList }
     }
 
     var subscribedPlaylists: [PlaylistSummary] {
-        if provider == .qishui { return userPlaylists.filter(\.subscribed) }
+        if provider == .qishui || provider == .qq || provider == .kugou || provider == .bodian {
+            return userPlaylists.filter(\.subscribed)
+        }
         guard let uid = profile?.userId else { return [] }
         return userPlaylists.filter { $0.creator?.userId != uid }
     }
@@ -87,6 +98,14 @@ final class AccountStore: ObservableObject {
             userPlaylists = snapshot.playlists
             profileBinding = snapshot.authenticationFingerprint
         }
+        // A cached authenticated snapshot already identifies the scope. For a
+        // signed-out launch, select the guest scope; if credentials exist but
+        // the profile is not known yet, bootstrap will activate the real scope.
+        if let scope = offlineScope {
+            ImunLikedTracks.shared.activate(scope: scope)
+        } else if !hasAuthCookie {
+            ImunLikedTracks.shared.activate(scope: provider == .netease ? "guest" : "\(provider.rawValue):guest")
+        }
     }
 
     func changeProvider(_ value: MusicProvider) async {
@@ -96,10 +115,16 @@ final class AccountStore: ObservableObject {
         qqRenewalTask = nil
         provider = value
         sessionRevision = UUID()
+        likeTasks.values.forEach { $0.cancel() }
+        likeTasks.removeAll()
+        likeTaskTokens.removeAll()
         pendingPlatformLikes = [:]
+        pendingLikes = 0
+        mutationRevision += 1
         profileBinding = nil
         profile = nil
         likedTrackIDs = []; userPlaylists = []; likedAlbums = []; likedArtists = []
+        ImunLikedTracks.shared.activate(scope: offlineScope ?? "\(provider.rawValue):pending")
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
         PlayerService.shared.activateAccount(scope: offlineScope)
@@ -145,8 +170,8 @@ final class AccountStore: ObservableObject {
         guard libraryRefresh.accepts(ticket), mutation == mutationRevision, authenticatedAccountID == uid,
               authentication == NeteaseClient.shared.authenticationFingerprint else { return }
         userPlaylists = fetchedPlaylists ?? userPlaylists
-        if let ids = fetchedLiked, pendingLikes == 0 { likedTrackIDs = Set(ids) }
-        success = fetchedPlaylists != nil && fetchedLiked != nil && pendingLikes == 0
+        if let ids = fetchedLiked, pendingLikes == 0, likeTasks.isEmpty { likedTrackIDs = Set(ids) }
+        success = fetchedPlaylists != nil && fetchedLiked != nil && pendingLikes == 0 && likeTasks.isEmpty
         saveSnapshot()
         syncPlaylistContents()
     }
@@ -237,20 +262,49 @@ final class AccountStore: ObservableObject {
         userPlaylists.removeAll { $0.id == id }
     }
 
-    func isLiked(_ trackID: Int) -> Bool {
-        likedTrackIDs.contains(trackID) || ImunLikedTracks.shared.isLiked(trackID)
+    private var localLikeScope: String {
+        offlineScope ?? "\(provider.rawValue):pending"
     }
 
+    func isLiked(_ trackID: Int) -> Bool {
+        if PlatformMusicAPI.shared.isSourceOnlyTrack(trackID) {
+            return ImunLikedTracks.shared.isLiked(trackID, scope: localLikeScope)
+        }
+        return likedTrackIDs.contains(trackID)
+    }
+
+    /// Enqueue the toggle instead of dropping a second tap. The queue is per
+    /// track, so independent songs can still mutate concurrently, while every
+    /// request for one song observes the previous optimistic result.
     func toggleLike(trackID: Int) async {
-        // Songs from custom sources have no platform account to like on:
-        // the like lives on this device only (see ImunLikedTracks). This
-        // runs before the login and provider guards below, which do not
-        // apply to local likes. A source-only track that is already in
-        // the account liked set (liked on an earlier build through the
-        // Qishui account) keeps the platform path, so unliking it still
-        // tells the server; other tracks take the unchanged path.
-        if PlatformMusicAPI.shared.isSourceOnlyTrack(trackID), !likedTrackIDs.contains(trackID) {
+        let session = sessionRevision
+        let previous = likeTasks[trackID]
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self, self.sessionRevision == session else { return }
+            defer {
+                if self.likeTaskTokens[trackID] == token {
+                    self.likeTasks[trackID] = nil
+                    self.likeTaskTokens[trackID] = nil
+                }
+            }
+            await self.performLikeToggle(trackID: trackID, session: session)
+        }
+        likeTasks[trackID] = task
+        likeTaskTokens[trackID] = token
+        await task.value
+    }
+
+    private func performLikeToggle(trackID: Int, session: UUID) async {
+        // Source-only songs have no account endpoint. Their state is local and
+        // scoped to the active provider/account so switching accounts cannot
+        // make one account inherit another account's device-local like.
+        if PlatformMusicAPI.shared.isSourceOnlyTrack(trackID) {
+            let scope = localLikeScope
+            ImunLikedTracks.shared.activate(scope: scope)
             _ = ImunLikedTracks.shared.toggle(trackID)
+            localLikeRevision += 1
             libraryRevision += 1
             NowPlayingManager.shared.refreshLikeState()
             return
@@ -260,24 +314,24 @@ final class AccountStore: ObservableObject {
             ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
             return
         }
-        let serialize = provider == .qishui || provider == .qq || provider == .bodian
-        let session = sessionRevision
-        if serialize {
-            guard pendingPlatformLikes[trackID] == nil else { return }
-            pendingPlatformLikes[trackID] = session
-        }
+        guard pendingPlatformLikes[trackID] == nil else { return }
+        pendingPlatformLikes[trackID] = session
         mutationRevision += 1
         pendingLikes += 1
         defer {
-            if serialize, pendingPlatformLikes[trackID] == session { pendingPlatformLikes[trackID] = nil }
-            pendingLikes -= 1
-            mutationRevision += 1
-            libraryRefresh.invalidate()
+            // An account switch clears the map while the old network request
+            // may still unwind. Only the operation that still owns this slot
+            // may change the new account's counters or refresh gate.
+            if pendingPlatformLikes[trackID] == session {
+                pendingPlatformLikes[trackID] = nil
+                pendingLikes = max(0, pendingLikes - 1)
+                mutationRevision += 1
+                libraryRefresh.invalidate()
+            }
         }
         libraryRefresh.invalidate()
         let like = !likedTrackIDs.contains(trackID)
         let scope = offlineScope
-        // Optimistic update
         if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
         do {
             try await NeteaseAPI.likeTrack(id: trackID, like: like)
@@ -409,16 +463,18 @@ final class AccountStore: ObservableObject {
             if provider == .qq {
                 let favorites = try await PlatformMusicAPI.shared.favorites()
                 try MusicProviderContext.shared.check(ticket)
-                guard libraryRefresh.accepts(refresh), mutation == mutationRevision, pendingPlatformLikes.isEmpty else { return }
+                guard libraryRefresh.accepts(refresh), mutation == mutationRevision,
+                      pendingPlatformLikes.isEmpty, likeTasks.isEmpty else { return }
                 likedTrackIDs = Set(favorites.map(\.id))
             } else if let liked = playlists.first(where: \.isLikedSongsList) {
                 let favorites = try await PlatformMusicAPI.shared.playlistDetail(id: liked.id).playlist.tracks
                 try MusicProviderContext.shared.check(ticket)
                 guard libraryRefresh.accepts(refresh), mutation == mutationRevision,
+                      likeTasks.isEmpty,
                       (provider != .qishui && provider != .bodian) || pendingPlatformLikes.isEmpty else { return }
                 likedTrackIDs = Set(favorites.map(\.id))
             } else if provider == .qishui {
-                guard mutation == mutationRevision, pendingPlatformLikes.isEmpty else { return }
+                guard mutation == mutationRevision, pendingPlatformLikes.isEmpty, likeTasks.isEmpty else { return }
                 likedTrackIDs = []
             }
             if provider == .qishui || provider == .qq || provider == .bodian { NowPlayingManager.shared.refreshLikeState() }
@@ -434,6 +490,16 @@ final class AccountStore: ObservableObject {
         profile = value
         profileBinding = binding
         if oldID != value?.userId {
+            // Invalidate queued likes when logout/account replacement changes
+            // the server scope. The old network call may still finish, but its
+            // session token can no longer commit state into the new account.
+            sessionRevision = UUID()
+            likeTasks.values.forEach { $0.cancel() }
+            likeTasks.removeAll()
+            likeTaskTokens.removeAll()
+            pendingPlatformLikes = [:]
+            pendingLikes = 0
+            mutationRevision += 1
             libraryRefresh.invalidate(); sublistsRefresh.invalidate()
             SidebarResources.resetAccount()
             sublistsError = nil
@@ -444,6 +510,11 @@ final class AccountStore: ObservableObject {
             likedAlbums = []
             likedArtists = []
             PlayerService.shared.activateAccount(scope: offlineScope)
+        }
+        if let scope = offlineScope {
+            ImunLikedTracks.shared.activate(scope: scope)
+        } else if !hasAuthCookie {
+            ImunLikedTracks.shared.activate(scope: provider == .netease ? "guest" : "\(provider.rawValue):guest")
         }
         DownloadManager.shared.activate(accountScope: offlineScope)
     }

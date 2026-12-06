@@ -1212,7 +1212,7 @@ final class QQMusicAPI {
             let avatar = item["avatarurl"] as? String ?? ""
             let time = item["time"] as? TimeInterval ?? 0
             result.append(ProviderSongComment(
-                id: key.hashValue,
+                id: StableMusicID.positive("qq:comment:\(key)"),
                 content: content,
                 nickname: nick,
                 avatarURL: avatar.isEmpty ? nil : URL(string: avatar),

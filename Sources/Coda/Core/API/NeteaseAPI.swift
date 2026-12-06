@@ -771,7 +771,11 @@ enum NeteaseAPI {
                                  using client: NeteaseClient = .shared) async throws -> SongURLData? {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
-        if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: [id], level: quality.rawValue).first }
+        if context.current != .netease {
+            return try await PlatformMusicAPI.shared.songURLs(
+                ids: [id], level: quality.providerAudioQuality.rawValue
+            ).first
+        }
         guard id > 0 else { throw MusicProviderError.missingTrack }
         let authentication = client.authenticationFingerprint
         let ranks = AudioQuality.allCases
@@ -823,7 +827,11 @@ enum NeteaseAPI {
     static func songURL(ids: [Int], level: String, using client: NeteaseClient = .shared) async throws -> [SongURLData] {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
-        if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: ids, level: level) }
+        if context.current != .netease {
+            return try await PlatformMusicAPI.shared.songURLs(
+                ids: ids, level: ProviderAudioQuality.fromAudioLevel(level).rawValue
+            )
+        }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
         var payload: [String: Any] = ["ids": idString, "level": level, "encodeType": "flac"]
         if level == "sky" { payload["immerseType"] = "c51" }
@@ -879,6 +887,7 @@ enum NeteaseAPI {
     /// jar without reading or changing the listener's current login.
     static func songDownloadResource(track: Track, level: String, accountScope: String,
                                      client: NeteaseClient = .shared) async throws -> OfflineAudioResource {
+        guard track.platformSong?.lxPlatform == nil else { throw MusicProviderError.unsupported }
         if MusicProviderContext.shared.current == .kugou { return try await PlatformMusicAPI.shared.downloadResource(track: track, level: level, accountScope: accountScope) }
         try MusicProviderContext.shared.requireNetease()
         let data = try await songDownloadURL(id: track.id, level: level, client: client)

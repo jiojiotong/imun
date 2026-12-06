@@ -235,13 +235,10 @@ enum AggregatedSearchService {
     /// when registration throws. MainActor because the catalog is.
     @MainActor
     static func tracks(for sourced: [SourcedTrack]) -> [Track] {
-        let songs = sourced.map { $0.providerSong() }
-        if let registered = try? PlatformMusicAPI.shared.tracks(songs) { return registered }
-        return songs.map { song in
-            Track(id: song.id, song: song,
-                  artists: [ArtistRef(id: 0, name: song.artists)],
-                  album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString))
-        }
+        // Register independently. One malformed hit must not force every other
+        // source-only result into the raw fallback, which is missing from the
+        // catalog and therefore loses local-like/source-only behaviour.
+        PlatformMusicAPI.shared.bestEffortTracks(sourced.map { $0.providerSong() })
     }
 
     /// Internal (not private) so the source health check can bound its

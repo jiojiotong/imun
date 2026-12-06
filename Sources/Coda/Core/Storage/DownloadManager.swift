@@ -325,6 +325,10 @@ final class DownloadManager: ObservableObject {
             return false
         }
         guard !tracks.isEmpty else { return false }
+        guard tracks.allSatisfy({ $0.platformSong?.lxPlatform == nil }) else {
+            errorMessage = String(localized: "自定义音源歌曲不支持离线下载")
+            return false
+        }
         if let name {
             catalog.collections.removeAll { $0.id == owner && $0.accountScope == scope }
             catalog.collections.append(.init(id: owner, accountScope: scope, name: name, tracks: tracks,
@@ -687,11 +691,16 @@ final class DownloadManager: ObservableObject {
             var resumeData = await persistence.resumeData(jobID: job.id)
             guard current(job), let i = index(job.id) else { return }
             let received = catalog.jobs[i].receivedBytes
-            // Resume data embeds the old URL. A CDN switch starts over, so
-            // discard it before reserving disk space for the full transfer.
+            // Resume data is tied to the request URL that created it. Compare
+            // the saved transfer URL with the URL we are about to use. A
+            // temporary change in the global CDN preference alone must not
+            // throw away otherwise valid bytes.
+            let preferredURL = NeteaseCDNHost.preferred(for: resource.url)
+            let savedURL = catalog.jobs[i].transferURL.flatMap { URL(string: $0) }
+            let resumeHostMatches = savedURL?.host?.lowercased() == preferredURL.host?.lowercased()
             if resumeData != nil, catalog.jobs[i].descriptor != resource.descriptor
                 || received < 0 || received > resource.descriptor.byteCount
-                || NeteaseCDNHost.preferred(for: resource.url) != resource.url {
+                || savedURL == nil || !resumeHostMatches {
                 resumeData = nil
                 try await persistence.saveResumeData(nil, jobID: job.id)
             }
@@ -709,10 +718,13 @@ final class DownloadManager: ObservableObject {
             catalog.jobs[i].expectedBytes = resource.descriptor.byteCount
             catalog.jobs[i].status = .downloading
             catalog.jobs[i].transferAllowsMetered = catalog.jobs[i].allowsMetered
+            catalog.jobs[i].transferURL = preferredURL.absoluteString
             publish()
             try await persist()
             guard current(job), let i = index(job.id) else { await store.releaseDownloadReservation(token: token); return }
-            transport.start(resource: resource, token: token, allowsMetered: catalog.jobs[i].liveTransferAllowsMetered, resumeData: resumeData)
+            let transferResource = OfflineAudioResource(descriptor: resource.descriptor, url: preferredURL)
+            transport.start(resource: transferResource, token: token,
+                           allowsMetered: catalog.jobs[i].liveTransferAllowsMetered, resumeData: resumeData)
             fetchMetadata(job)
         } catch {
             await fail(job: job, error: error)

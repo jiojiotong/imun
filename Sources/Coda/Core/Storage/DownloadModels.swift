@@ -36,6 +36,9 @@ struct DownloadJob: Codable, Identifiable {
     /// The network policy the live transfer's request was built with. Approval
     /// can widen mid-transfer without restarting it; nil in older catalogs.
     var transferAllowsMetered: Bool?
+    /// Host used by the URLSession request that produced resume data. This is
+    /// optional for old catalogs; those resume blobs are discarded safely.
+    var transferURL: String?
     var attempt: UUID?
     var descriptor: OfflineAudioDescriptor?
     var assetID: String?
@@ -62,6 +65,7 @@ struct DownloadJob: Codable, Identifiable {
 
     mutating func resetTransferState() {
         attempt = nil
+        transferURL = nil
         descriptor = nil
         assetID = nil
         receivedBytes = 0

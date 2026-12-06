@@ -1,6 +1,20 @@
 // Adapted from XIaodou0416/Beans-Music (MIT); see ThirdPartyNotices/Beans-Music.md.
 import Foundation
 
+/// Persistent provider IDs must not use Swift's seeded `Hashable` hash.
+/// FNV-1a keeps the catalog and per-page de-duplication stable across launches.
+enum StableMusicID {
+    static func positive(_ value: String) -> Int {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let result = Int(hash & 0x7fff_ffff_ffff_ffff)
+        return result == 0 ? 1 : result
+    }
+}
+
 /// 音质等级。
 enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     case standard
@@ -24,10 +38,40 @@ enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     /// 网易云 songURL 的 level 参数
     var level: String { rawValue }
 
-    /// 当前官方播放音质（默认 Hi-Res；不可用时由各平台接口自行降级）。
-    static var current: ProviderAudioQuality {
-        let raw = Self.exhigh.rawValue
-        return ProviderAudioQuality(rawValue: raw) ?? .hires
+    /// 当前官方播放音质；不可用时由各平台接口自行降级。
+    static var current: ProviderAudioQuality { .exhigh }
+
+    /// Convert either the common provider value or a NetEase-specific value
+    /// into a value understood by every provider adapter.
+    static func fromAudioLevel(_ raw: String) -> ProviderAudioQuality {
+        if let value = Self(rawValue: raw) { return value }
+        if let netease = AudioQuality(rawValue: raw) { return netease.providerAudioQuality }
+        return .exhigh
+    }
+}
+
+extension AudioQuality {
+    /// Maps NetEase-specific tiers onto the common provider contract. The
+    /// provider APIs must never receive `jyeffect`, `sky` or `jymaster` as
+    /// literal quality values.
+    var providerAudioQuality: ProviderAudioQuality {
+        switch self {
+        case .standard: return .standard
+        case .higher: return .higher
+        case .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires, .jyeffect, .sky, .jymaster: return .hires
+        }
+    }
+
+    /// Common playback adapters have no separate effect/master tiers. Keep
+    /// those NetEase-only values from becoming an invalid request while still
+    /// asking for the highest tier the adapter understands.
+    var providerPlaybackQuality: AudioQuality {
+        switch self {
+        case .jyeffect, .sky, .jymaster: return .hires
+        default: return self
+        }
     }
 }
 
@@ -90,13 +134,21 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     /// 付费/VIP 标记（网易云：0 免费、1 VIP、4 付费单曲；QQ：0 免费、非 0 付费）
     let fee: Int
 
-    /// 跨平台唯一标识（避免网易云与 QQ 音乐歌曲 id 撞车）
+    /// 跨平台唯一标识（避免网易云与 QQ 音乐歌曲 id 撞车）。
+    /// KuGou's numeric `id` is only a convenience value; use its provider
+    /// handle so identity remains stable even when a legacy object was built
+    /// by an older process.
     var identityKey: String {
         switch source {
-        case .qq: return "qq-\(qqMid ?? String(id))"
-        case .qishui: return "qishui-\(qishui?.trackID ?? String(id))"
-        case .bodian: return "bodian-\(bodian?.musicID ?? String(id))"
-        case .kugou: return "kugou-\(id)"
+        case .qq:
+            return "qq-\(qqMid.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+        case .qishui:
+            return "qishui-\(qishui?.trackID.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+        case .bodian:
+            return "bodian-\(bodian?.musicID.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+        case .kugou:
+            let key = [kugouHash, kugouAlbumAudioId].compactMap { $0 }.first { !$0.isEmpty } ?? String(id)
+            return "kugou-\(key.lowercased())"
         case .netease: return "netease-\(id)"
         }
     }

@@ -234,6 +234,26 @@ final class PlatformMusicAPI {
         catalog.songs[id]?.lxPlatform != nil
     }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
+
+    /// Register independently when a heterogeneous search response contains a
+    /// malformed hit. A single bad item must not make every valid source-only
+    /// result bypass the catalog.
+    func bestEffortTracks(_ songs: [ProviderSong]) -> [Track] {
+        songs.compactMap { song in
+            if let registered = try? register(song) { return registered }
+            // Keep a usable result even when reference metadata is malformed;
+            // the source-only marker remains in the raw ProviderSong so the
+            // download and favorite guards still apply.
+            let provider = source(song.source)
+            let id = Self.identifier(provider: provider, kind: "song", value: song.lxPlatformID ?? String(song.id))
+            catalog.songs[id] = song
+            persist()
+            return Track(id: id, song: song,
+                         artists: [ArtistRef(id: 0, name: song.artists)],
+                         album: AlbumRef(id: 0, name: song.album, picUrl: song.coverURL?.absoluteString ?? ""))
+        }
+    }
+
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
         let kind = item.qishui?.radio != nil || item.isQQRadio == true ? "radio" : (chart ? "chart" : "playlist")
         let id = Self.identifier(provider: source(item.source), kind: kind, value: item.bodian?.playlistID ?? item.qishui?.playlistID ?? String(item.id))
@@ -875,14 +895,16 @@ final class PlatformMusicAPI {
     func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
         let ticket = MusicProviderContext.shared.ticket
         var result: [SongURLData] = []
-        let quality = ProviderAudioQuality(rawValue: level) ?? .hires
+        let quality = ProviderAudioQuality.fromAudioLevel(level)
+        let commonQuality = (AudioQuality(rawValue: level)?.providerPlaybackQuality
+            ?? AudioQuality(rawValue: quality.rawValue) ?? .hires)
         for id in ids {
             let item = try song(id)
             let url: String?
             var actualLevel: String?
             if provider == .qishui {
                 guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
-                let resource = try await QishuiMusicAPI.shared.playback(trackID: trackID, quality: AudioQuality(rawValue: level))
+                let resource = try await QishuiMusicAPI.shared.playback(trackID: trackID, quality: commonQuality)
                 try MusicProviderContext.shared.check(ticket)
                 result.append(try Self.decode(SongURLData.self, [
                     "id": id, "url": resource.url, "time": resource.durationMS, "code": 200,
@@ -894,7 +916,7 @@ final class PlatformMusicAPI {
                 // A preview, a regional block or missing rights all leave the
                 // URL empty, which lets playback look for the song elsewhere.
                 let resource: BodianMusicAPI.PlaybackResource?
-                do { resource = try await BodianMusicAPI.shared.playback(reference, quality: AudioQuality(rawValue: level)) }
+                do { resource = try await BodianMusicAPI.shared.playback(reference, quality: commonQuality) }
                 catch let error as BodianError where error != .authRequired { resource = nil }
                 try MusicProviderContext.shared.check(ticket)
                 var object: [String: Any] = ["id": id, "time": resource?.durationMS ?? Int(item.duration * 1000),
@@ -1000,7 +1022,9 @@ final class PlatformMusicAPI {
     }
 
     func downloadResource(track: Track, level: String, accountScope: String) async throws -> OfflineAudioResource {
-        guard provider == .kugou, accountScope == AccountStore.shared.offlineScope else { throw MusicProviderError.unsupported }
+        guard track.platformSong?.lxPlatform == nil,
+              provider == .kugou,
+              accountScope == AccountStore.shared.offlineScope else { throw MusicProviderError.unsupported }
         let ticket = MusicProviderContext.shared.ticket
         restore(track)
         let item = try song(track.id)

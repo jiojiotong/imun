@@ -2018,7 +2018,7 @@ final class KugouMusicAPI {
                 raw["addtime"] ?? raw["add_time"] ?? raw["time"] ?? raw["timestamp"] ?? raw["created_at"]
             )
             let seconds = timestamp > 10_000_000_000 ? timestamp / 1000 : timestamp
-            let id = rawID.isEmpty ? abs(content.hashValue) : abs(rawID.hashValue)
+            let id = StableMusicID.positive("kugou:comment:\(rawID.isEmpty ? content : rawID)")
             guard seen.insert(id).inserted else { return nil }
             return ProviderSongComment(
                 id: id,
@@ -2845,7 +2845,8 @@ final class KugouMusicAPI {
         let explicitMixID = string(raw["MixSongID"] ?? raw["mixsongid"] ?? raw["mix_song_id"])
         let inferredMixID = raw["AlbumAudioID"] == nil ? string(raw["album_audio_id"] ?? raw["albumAudioId"]) : ""
         let mixSongID = explicitMixID.isEmpty ? inferredMixID : explicitMixID
-        let stable = (hash.isEmpty ? albumAudioId : hash).hashValue & Int.max
+        let identity = hash.isEmpty ? albumAudioId : hash.lowercased()
+        let stable = StableMusicID.positive("kugou:song:\(identity)")
         var title = clean(string(raw["songname"] ?? raw["song_name"] ?? raw["name"] ?? raw["title"]))
         var artist = clean(string(raw["singername"] ?? raw["singer_name"] ?? raw["author_name"] ?? raw["singer"] ?? raw["artist"]))
         let filename = clean(string(raw["filename"] ?? raw["FileName"]))

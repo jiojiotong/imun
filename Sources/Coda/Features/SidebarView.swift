@@ -185,7 +185,7 @@ struct SidebarView: View {
         .accessibilityValue(Text(currentIdentity.accessibilityText))
         .accessibilityIdentifier("sidebarPlatformMenu")
         .popover(isPresented: $showAccountSwitcher, arrowEdge: .bottom) { accountSwitcher }
-        .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
+        .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentialRevision ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }
         }
