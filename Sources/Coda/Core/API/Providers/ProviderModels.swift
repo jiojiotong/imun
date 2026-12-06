@@ -141,11 +141,14 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     var identityKey: String {
         switch source {
         case .qq:
-            return "qq-\(qqMid.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+            let key = [qqMid].compactMap { $0 }.first { !$0.isEmpty } ?? String(id)
+            return "qq-\(key)"
         case .qishui:
-            return "qishui-\(qishui?.trackID.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+            let key = [qishui?.trackID].compactMap { $0 }.first { !$0.isEmpty } ?? String(id)
+            return "qishui-\(key)"
         case .bodian:
-            return "bodian-\(bodian?.musicID.flatMap { $0.isEmpty ? nil : $0 } ?? String(id))"
+            let key = [bodian?.musicID].compactMap { $0 }.first { !$0.isEmpty } ?? String(id)
+            return "bodian-\(key)"
         case .kugou:
             let key = [kugouHash, kugouAlbumAudioId].compactMap { $0 }.first { !$0.isEmpty } ?? String(id)
             return "kugou-\(key.lowercased())"
