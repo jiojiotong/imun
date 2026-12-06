@@ -63,6 +63,36 @@ enum UnblockResolver {
                           attemptedSources: attempted)
     }
 
+    /// Resolves network audio through the imported music-source scripts only.
+    /// Platform APIs provide catalog data and playlist metadata; they never
+    /// become a playback fallback through this entry point.
+    static func resolveMusicSource(
+        _ track: Track,
+        quality: AudioQuality,
+        excluding excluded: Set<AudioSourceID> = [],
+        purpose: Purpose = .playback
+    ) async -> Resolution {
+        let source = CustomUnblockSource()
+        guard !excluded.contains(source.id), !Task.isCancelled,
+              await source.isAvailable() else {
+            return Resolution(source: nil, attemptedSources: [])
+        }
+        let attempted: Set<AudioSourceID> = [source.id]
+        let stream = await attempt(source, query: UnblockQuery(track: track),
+                                   quality: quality, purpose: purpose,
+                                   timeout: sourceTimeout)
+        guard let stream else {
+            return Resolution(source: nil, attemptedSources: attempted)
+        }
+        return Resolution(
+            source: ResolvedAudioSource(id: source.id, url: stream.url,
+                                        quality: stream.quality,
+                                        bitrate: stream.bitrate,
+                                        title: stream.title),
+            attemptedSources: attempted
+        )
+    }
+
     /// The tiers the source serving a gray track offers, for the quality menu.
     static func qualityOptions(for track: Track, source id: AudioSourceID) async -> [AudioQualityOption] {
         guard let source = (parallelSources + [lastSource]).first(where: { $0.id == id }) else { return [] }

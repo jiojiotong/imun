@@ -226,23 +226,19 @@ final class QueuePrefetcher {
         return CachingAudioResourceLoader.resourceContentType(for: value) == nil ? nil : value
     }
 
-    /// NetEase's own file at the chosen quality. Trials and songs it refuses
-    /// are left to the custom-source fallback below, not to playback alone:
-    /// a trial-only official track or a source-only track would otherwise
-    /// never be prefetched, and the next song would start cold.
+    /// Resolve every network prefetch through the independent music source.
+    /// Platform APIs only provide the catalog track and playlist metadata.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
-        await PlatformMusicAPI.shared.restore(track)
-        if let data = try await NeteaseAPI.songURL(ids: [track.id], level: quality).first,
-           data.freeTrialInfo == nil, let string = data.url,
-           let url = track.remotePlaybackURL(string) {
-            return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
-        }
-        // NetEase will not serve this one, so resolve it through the
-        // imported sources. This is the same preference-driven resolve
-        // playback uses (lossless races flac in parallel, standard walks
-        // 128k first), so the prefetched file matches what playback would
-        // have fetched for the same track.
-        return await resolveCustomSongURL(track: track, quality: quality)
+        let wanted = AudioQuality(rawValue: quality) ?? .exhigh
+        let resolution = await UnblockResolver.resolveMusicSource(
+            track, quality: wanted, purpose: .prefetch)
+        guard let stream = resolution.source else { return nil }
+        return .init(
+            url: stream.url,
+            servedQuality: stream.quality?.rawValue,
+            byteCount: 0,
+            fileExtension: nil,
+            source: .unblock(stream.id.displayName))
     }
 
     /// A gray or source-only track, resolved through the imported custom

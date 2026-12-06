@@ -882,44 +882,24 @@ final class PlayerService: ObservableObject {
             let level: String?
             var qishuiOption: AudioQualityOption?
             var external: ResolvedAudioSource?
-            if let sourceID = currentUnblockSourceID {
-                // A gray track switches tiers on the source that is serving it.
-                let resolution = await UnblockResolver.resolve(
-                    track, quality: settings.preferredPlaybackQuality,
-                    excluding: Set(AudioSourceID.allCases).subtracting([sourceID]))
-                guard !Task.isCancelled, generation == resolveGeneration,
-                      currentTrack?.id == track.id, scope == offlineAccountScope else { return }
-                guard let resolved = resolution.source else {
-                    ToastCenter.shared.show("当前音源暂不支持此音质，继续原音质播放")
-                    return
-                }
-                url = resolved.url
-                level = resolved.quality?.rawValue
-                external = resolved
-            } else {
-                let data: SongURLData?
-                if alwaysHighest {
-                    data = try await NeteaseAPI.preferredSongURL(id: track.id,
-                        quality: settings.preferredPlaybackQuality, alwaysHighest: true)
-                } else {
-                    data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.audioQuality.rawValue).first
-                }
-                guard !Task.isCancelled, generation == resolveGeneration,
-                      currentTrack?.id == track.id, scope == offlineAccountScope else { return }
-                guard let data, let address = data.url,
-                      let platformURL = track.playbackURL(address),
-                      data.freeTrialInfo == nil else {
-                    ToastCenter.shared.show("当前歌曲或账号暂不支持此完整音质，继续原音质播放")
-                    return
-                }
-                url = platformURL
-                level = data.resolvedAudioQuality?.rawValue ?? data.level
-                qishuiOption = data.qishuiQualityOption
+            let requestedQuality = alwaysHighest ? .hires : (quality ?? settings.preferredPlaybackQuality)
+            let resolution = await UnblockResolver.resolveMusicSource(
+                track,
+                quality: requestedQuality,
+                purpose: .qualitySwitch)
+            guard !Task.isCancelled, generation == resolveGeneration,
+                  currentTrack?.id == track.id, scope == offlineAccountScope else { return }
+            guard let resolved = resolution.source else {
+                ToastCenter.shared.show("当前音乐源暂不支持此音质，继续原音质播放")
+                return
             }
+            url = resolved.url
+            level = resolved.quality?.rawValue
+            external = resolved
             let actual = level.flatMap(AudioQuality.init(rawValue:))
             if let level, level == servedQuality, external?.id == currentUnblockSourceID, !isTrial {
                 if let actual,
-                   !alwaysHighest, actual != quality {
+                   !alwaysHighest, actual != requestedQuality {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
                 }
                 return
@@ -975,7 +955,7 @@ final class PlayerService: ObservableObject {
                 Task { await loadLyrics(for: track, generation: qualityGeneration) }
             }
             persistState()
-            if external != nil, let actual, !alwaysHighest, actual != quality {
+            if external != nil, let actual, !alwaysHighest, actual != requestedQuality {
                 ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
             }
         } catch {
@@ -1479,87 +1459,48 @@ final class PlayerService: ObservableObject {
         let durationMS: Int?
     }
 
-    /// The full URL-resolution chain (quality fallback → https upgrade →
-    /// unblock rescue) plus cache-key derivation — shared by playback and
-    /// prefetch so both always derive identical keys. Pure: no toasts, no
-    /// state changes.
+    /// Resolves network playback through the imported music sources only.
+    /// Platform APIs supply catalog metadata and playlist contents; their
+    /// playback URLs must never enter the player.
     private func resolveSource(for track: Track,
                                excluding excludedSources: Set<AudioSourceID> = [],
                                purpose: UnblockResolver.Purpose = .playback,
                                onFailure: ((Error) -> Void)? = nil) async -> ResolvedSource? {
-        let settings = SettingsManager.shared
-        let quality = settings.audioQuality.rawValue
-        let isNetease = MusicProviderContext.shared.current == .netease
-        var data: SongURLData?
-        if track.platformSong?.lxPlatform != nil {
-            // Source-only track: skip the official attempts entirely; the
-            // unblock chain below resolves it through the custom sources.
-        } else if track.platformSong?.source == .qishui {
-            do { data = try await NeteaseAPI.songURL(ids: [track.id], level: settings.preferredPlaybackQuality.rawValue).first }
-            catch {
-                onFailure?(error)
-                // Any Qishui refusal falls through to the unblock chain
-                // below, where the custom sources resolve the full track;
-                // only when that also fails does resolveSource return nil.
-                guard error is QishuiError else { return nil }
-            }
-        } else if isNetease || settings.alwaysHighestAudioQuality {
-            data = try? await NeteaseAPI.preferredSongURL(id: track.id,
-                quality: settings.preferredPlaybackQuality, alwaysHighest: settings.alwaysHighestAudioQuality)
-        } else {
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: quality).first
-        }
-        if track.platformSong?.lxPlatform == nil, !isNetease, data?.url == nil, quality != AudioQuality.standard.rawValue {
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.rawValue).first
-        }
-        var url: URL?
-        var unblock: ResolvedAudioSource?
-        var attempted = Set<AudioSourceID>()
-        if let urlString = data?.url {
-            url = track.playbackURL(urlString)
-        }
-        // The platform refused the song or offers only a preview: look for
-        // the same recording elsewhere.
-        if url == nil || data?.freeTrialInfo != nil {
-            let resolution = await UnblockResolver.resolve(
-                track,
-                quality: settings.preferredPlaybackQuality,
-                excluding: excludedSources,
-                purpose: purpose
-            )
-            attempted = resolution.attemptedSources
-            if let unblocked = resolution.source {
-                url = unblocked.url
-                unblock = unblocked
-                data = nil
-            }
-        }
-        guard let url else { return nil }
-        let level = data?.resolvedAudioQuality?.rawValue ?? data?.level ?? unblock?.quality?.rawValue
+        let quality = SettingsManager.shared.preferredPlaybackQuality
+        let resolution = await UnblockResolver.resolveMusicSource(
+            track,
+            quality: quality,
+            excluding: excludedSources,
+            purpose: purpose
+        )
+        guard let unblocked = resolution.source else { return nil }
+        let url = unblocked.url
+        let level = unblocked.quality?.rawValue
         let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased()
         return ResolvedSource(
             url: url,
-            key: EngineAudioCache.Key(trackID: track.id, level: level ?? (isNetease && unblock == nil ? "unknown" : quality),
-                                source: unblock.map { "unblock:\($0.id.rawValue)" } ?? track.platformSong?.source.rawValue ?? "netease",
-                                fileExtension: ext),
+            key: EngineAudioCache.Key(
+                trackID: track.id,
+                level: level ?? quality.rawValue,
+                source: "unblock:\(unblocked.id.rawValue)",
+                fileExtension: ext
+            ),
             level: level,
-            qishuiQualityOption: track.platformSong?.source == .qishui ? data?.qishuiQualityOption : nil,
-            unblockSource: unblock,
-            attemptedUnblockSources: attempted,
-            isTrial: data?.freeTrialInfo != nil,
-            durationMS: data?.time)
+            qishuiQualityOption: nil,
+            unblockSource: unblocked,
+            attemptedUnblockSources: resolution.attemptedSources,
+            isTrial: false,
+            durationMS: nil
+        )
     }
 
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) async {
-        let resolveHighestFirst = SettingsManager.shared.alwaysHighestAudioQuality
-            && MusicProviderContext.shared.current == .netease && !usesOfflineQueue
+        let resolveHighestFirst = SettingsManager.shared.alwaysHighestAudioQuality && !usesOfflineQueue
         var sourceError: Error?
         let highestSource = resolveHighestFirst
             ? await resolveSource(for: track, excluding: attemptedUnblockSources, onFailure: { sourceError = $0 }) : nil
-        let fullOnlineQuality = highestSource.flatMap { source in
-            source.isTrial || source.unblockSource != nil ? nil : source.level
-        }
+        let fullOnlineQuality = highestSource?.level
         // Compare downloads with the highest resolved stream. A complete
         // download can also cover a refused request or a trial.
         if let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease,

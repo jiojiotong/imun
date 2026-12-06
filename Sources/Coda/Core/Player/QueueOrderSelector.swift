@@ -619,17 +619,14 @@ final class QueueOrderSelector {
         if let cached = await AnalysisStore.shared.loadAnalysis(forTrackID: track.id) {
             return .analyzed(cached)
         }
-        guard let data = try? await NeteaseAPI.songURL(
-                ids: [track.id], level: scoringLevel).first
-        else { return .refused("songURL failed") }
-        guard data.freeTrialInfo == nil else { return .refused("trial fragment") }
-        guard let urlString = data.url,
-              let remote = URL(string: urlString.replacingOccurrences(
-                  of: "http://", with: "https://"))
-        else { return .refused("no url served") }
+        let resolution = await UnblockResolver.resolveMusicSource(
+            track, quality: AudioQuality(rawValue: scoringLevel) ?? .standard,
+            purpose: .prefetch)
+        guard let stream = resolution.source else { return .refused("music source failed") }
+        let remote = stream.url
         let ext = remote.pathExtension.isEmpty ? "mp3" : remote.pathExtension.lowercased()
-        let key = EngineAudioCache.Key(trackID: track.id, level: data.level ?? scoringLevel,
-                                 source: "netease", fileExtension: ext)
+        let key = EngineAudioCache.Key(trackID: track.id, level: stream.quality?.rawValue ?? scoringLevel,
+                                 source: "unblock:\(stream.id.rawValue)", fileExtension: ext)
         guard let local = try? await EngineAudioCache.shared.download(from: remote, key: key)
         else { return .refused("download failed") }
         guard let analyzed = await Task.detached(priority: .utility, operation: {
