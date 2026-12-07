@@ -311,10 +311,10 @@ actor AudioCache {
     func purgeOversizedEntries(maximumBytes: Int64 = automaticPlaybackEntryMaximumBytes) throws -> Int {
         guard maximumBytes >= 0 else { return 0 }
         var removed = 0
-        for entry in try completedEntries()
-        where entry.metadata.byteCount > maximumBytes,
-              !protectedTrackIDs.contains(entry.metadata.trackID),
-              !leases.values.contains(entry.fileURL) {
+        for entry in try completedEntries() {
+            guard entry.metadata.byteCount > maximumBytes,
+                  !protectedTrackIDs.contains(entry.metadata.trackID),
+                  !leases.values.contains(entry.fileURL) else { continue }
             try removeEntry(entry)
             removed += 1
         }
