@@ -15,32 +15,53 @@ enum QishuiAudio {
         return path
     }
 
-    /// Removes decrypted songs older than `maxAge` from the temporary
-    /// directory and returns how many were removed. Batch 14: the
-    /// decrypted directory had no size cap and no automatic expiry — every
-    /// tier `prepare()` ever wrote stayed until the user cleared the song
-    /// cache by hand. Same 24-hour age as `AudioCache.purgeExpired`, and
-    /// safe to run at launch: nothing is playing yet, and a file prepared
-    /// in this session is always younger than the cutoff, so playback that
-    /// already resolved re-opens its file instead of re-downloading it.
-    /// Files that do not look like decrypted songs (anything `localURL`
-    /// would reject) are left alone.
+    /// Decrypted Qishui files are a playback staging area, never an offline
+    /// library. They are expired by age and also kept under a small byte cap.
+    /// The currently prepared file may be protected for the duration of a
+    /// playback resolve, so a large song is allowed to finish once and is
+    /// removed by the next purge.
+    static let maximumStagedBytes: Int64 = 32_000_000
+
     @discardableResult
-    static func purgeStale(maxAge: TimeInterval = 24 * 60 * 60) -> Int {
+    static func purgeStale(
+        maxAge: TimeInterval = 24 * 60 * 60,
+        maximumBytes: Int64 = maximumStagedBytes,
+        protectedURL: URL? = nil
+    ) -> Int {
         let manager = FileManager.default
         guard let children = try? manager.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else { return 0 }
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+        ) else { return 0 }
         let cutoff = Date().addingTimeInterval(-maxAge)
+        let protectedPath = protectedURL.map { $0.standardizedFileURL.path }
         var removed = 0
+        var files: [(url: URL, modified: Date, bytes: Int64)] = []
         for child in children {
-            guard localURL(child) != nil else { continue }
-            let modified = (try? child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            guard modified < cutoff else { continue }
+            guard let local = localURL(child), local.path != protectedPath else { continue }
+            let values = try? child.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate ?? .distantPast
+            let bytes = Int64(values?.fileSize ?? 0)
+            if modified < cutoff {
+                do {
+                    try manager.removeItem(at: child)
+                    removed += 1
+                } catch {
+                    print("Qishui audio could not remove stale file \(child.lastPathComponent): \(error)")
+                }
+            } else {
+                files.append((child, modified, max(0, bytes)))
+            }
+        }
+        guard maximumBytes >= 0 else { return removed }
+        var total = files.reduce(into: Int64(0)) { $0 += $1.bytes }
+        for file in files.sorted(by: { $0.modified < $1.modified }) where total > maximumBytes {
             do {
-                try manager.removeItem(at: child)
+                try manager.removeItem(at: file.url)
+                total -= file.bytes
                 removed += 1
             } catch {
-                print("Qishui audio could not remove stale file \(child.lastPathComponent): \(error)")
+                print("Qishui audio could not trim file \(file.url.lastPathComponent): \(error)")
             }
         }
         return removed

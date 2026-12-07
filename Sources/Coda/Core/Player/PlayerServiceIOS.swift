@@ -401,8 +401,12 @@ final class PlayerService: ObservableObject {
             // liked tracks are exempt (see AudioCache.protectedTrackIDs).
             // Same trigger as the size enforce below, no background timer.
             let protectedTrackIDs = ImunLikedTracks.shared.likedTrackIDs
+            let automaticCache = SettingsManager.shared.audioCacheAutomatic
             Task {
                 await AudioCache.shared.setProtectedTrackIDs(protectedTrackIDs)
+                if automaticCache {
+                    _ = try? await AudioCache.shared.purgeOversizedEntries()
+                }
                 _ = try? await AudioCache.shared.purgeExpired()
                 try? await AudioCache.shared.enforce(maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB())
             }
@@ -1864,7 +1868,7 @@ final class PlayerService: ObservableObject {
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
-        let upcoming = PrefetchLimits().window(nextCandidates().map(\.track))
+        let upcoming = PrefetchLimits.playback.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let scope = offlineAccountScope
         let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))

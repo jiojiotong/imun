@@ -283,14 +283,23 @@ final class SettingsManager: ObservableObject {
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
         alwaysHighestAudioQuality = defaults.bool(forKey: Keys.highestQuality)
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
-        // A size somebody chose stays chosen; the untouched default becomes automatic.
-        audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
-            ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true
+        // A size somebody chose stays chosen. An absent setting, the current
+        // default, and the old released default (500 MB) all mean the user has
+        // not opted out of the bounded automatic playback cache. The explicit
+        // mode key wins so a deliberate legacy 500 MB choice is preserved.
         let storedAudioCacheSizeMB = defaults.object(forKey: Keys.audioCacheSizeMB) as? Int
-            ?? AudioCache.defaultMaximumSizeMB
-        let normalizedAudioCacheSizeMB = Self.normalizedAudioCacheSizeMB(storedAudioCacheSizeMB)
+        let storedAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
+        let inferredAutomatic = storedAutomatic ?? {
+            guard let storedAudioCacheSizeMB else { return true }
+            return storedAudioCacheSizeMB == AudioCache.defaultMaximumSizeMB
+                || storedAudioCacheSizeMB == AudioCache.legacyDefaultMaximumSizeMB
+        }()
+        audioCacheAutomatic = inferredAutomatic
+        let sizeToStore = storedAudioCacheSizeMB ?? AudioCache.defaultMaximumSizeMB
+        let normalizedAudioCacheSizeMB = Self.normalizedAudioCacheSizeMB(sizeToStore)
         audioCacheSizeMB = normalizedAudioCacheSizeMB
         defaults.set(normalizedAudioCacheSizeMB, forKey: Keys.audioCacheSizeMB)
+        defaults.set(inferredAutomatic, forKey: Keys.audioCacheAutomatic)
         defaults.set(AppAppearance.auto.rawValue, forKey: Keys.appearance)
         defaults.removeObject(forKey: "settings.nowPlayingMode")
         showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true

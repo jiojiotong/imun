@@ -18,10 +18,12 @@ final class StreamingAudioCacheWriter {
             let ext = CachingAudioResourceLoader.fileExtension(for: url, contentType: nil) ?? "audio"
             let session = try await cache.beginWrite(trackID: track.id, requestedQuality: requestedQuality,
                 servedQuality: servedQuality, source: source, servedBitrate: servedBitrate,
-                fileExtension: ext, maximumSizeMB: limit)
+                fileExtension: ext, maximumSizeMB: limit,
+                maximumEntryBytes: AudioCache.automaticPlaybackEntryMaximumBytes)
             do {
                 let file = try StreamingAudioCacheFile(fileURL: session.partialFileURL,
-                    maximumBytes: Int64(limit) * 1_000_000) { result in
+                    maximumBytes: min(Int64(limit) * 1_000_000,
+                                     AudioCache.automaticPlaybackEntryMaximumBytes)) { result in
                     Task { @MainActor in
                         do {
                             let completed = try result.get()

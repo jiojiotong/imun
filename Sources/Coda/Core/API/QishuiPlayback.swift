@@ -517,6 +517,7 @@ extension QishuiMusicAPI {
         }
         try Task.checkCancellation()
         guard isCurrentSession(account) else { throw CancellationError() }
+        _ = QishuiAudio.purgeStale(protectedURL: destination)
         let verified = AudioQualityCheck.localTier(url: destination, bitrate: stream.bitrate.map(Double.init), fallback: stream.level)
         return .init(url: destination.absoluteString, durationMS: stream.durationMS, bitrate: stream.bitrate,
                      size: stream.size, format: stream.format, quality: stream.quality, playAuth: "",

@@ -32,6 +32,7 @@ struct AudioCacheWriteSession: Sendable {
     let requestedQuality: String
     let servedQuality: String?
     let source: AudioCacheSource
+    let maximumBytes: Int64
     var servedBitrate: Int? = nil
 }
 
@@ -70,7 +71,14 @@ enum AudioCacheError: LocalizedError {
 /// the file came from.
 actor AudioCache {
     static let shared = AudioCache()
-    static let defaultMaximumSizeMB = 500
+    /// Automatic playback buffering is deliberately small. Manual downloads use
+    /// their own storage and are not governed by this limit.
+    static let defaultMaximumSizeMB = 100
+    /// The pre-automatic-cache default used by released builds. It is retained
+    /// only so SettingsManager can migrate that untouched default safely.
+    static let legacyDefaultMaximumSizeMB = 500
+    static let automaticMaximumSizeMB = 256
+    static let automaticPlaybackEntryMaximumBytes: Int64 = 16_000_000
 
     /// A completed entry older than this is a temporary buffer, not
     /// something to keep: the player purges it on launch. The age is
@@ -149,13 +157,17 @@ actor AudioCache {
         source: AudioCacheSource,
         servedBitrate: Int? = nil,
         fileExtension: String,
-        maximumSizeMB: Int
+        maximumSizeMB: Int,
+        maximumEntryBytes: Int64? = nil
     ) throws -> AudioCacheWriteSession {
         self.maximumSizeMB = max(maximumSizeMB, 0)
         try ensureDirectories()
         try removeInactivePartialFiles()
         let id = UUID()
         let normalizedFileExtension = try sanitizedFileExtension(fileExtension)
+        let totalMaximumBytes = Int64(self.maximumSizeMB) * 1_000_000
+        let entryMaximumBytes = maximumEntryBytes.map { max($0, 0) }
+        let sessionMaximumBytes = min(totalMaximumBytes, entryMaximumBytes ?? totalMaximumBytes)
         let partialFileURL = partialDirectory.appendingPathComponent("\(id.uuidString).part")
         guard fileManager.createFile(atPath: partialFileURL.path, contents: nil) else {
             throw AudioCacheError.writeFileCreationFailed(partialFileURL)
@@ -170,6 +182,7 @@ actor AudioCache {
             requestedQuality: requestedQuality,
             servedQuality: servedQuality,
             source: source,
+            maximumBytes: sessionMaximumBytes,
             servedBitrate: servedBitrate
         )
         activeWrites[id] = session
@@ -194,7 +207,8 @@ actor AudioCache {
         guard !clearAfterWrite.contains(session.id) else {
             return .deferredDiscard
         }
-        guard byteCount <= Int64(maximumSizeMB) * 1_000_000 else {
+        guard byteCount <= session.maximumBytes,
+              byteCount <= Int64(maximumSizeMB) * 1_000_000 else {
             return .rejectedForCurrentLimit
         }
         activeWrites.removeValue(forKey: session.id)
@@ -283,6 +297,24 @@ actor AudioCache {
             guard entry.metadata.completedAt < cutoff,
                   !protectedTrackIDs.contains(entry.metadata.trackID),
                   !leases.values.contains(entry.fileURL) else { continue }
+            try removeEntry(entry)
+            removed += 1
+        }
+        return removed
+    }
+
+    /// Removes oversized automatic playback entries left by older releases.
+    /// Downloads live in a separate store, so this migration only affects the
+    /// bounded song cache. A file currently being decoded remains until its
+    /// lease is released.
+    @discardableResult
+    func purgeOversizedEntries(maximumBytes: Int64 = automaticPlaybackEntryMaximumBytes) throws -> Int {
+        guard maximumBytes >= 0 else { return 0 }
+        var removed = 0
+        for entry in try completedEntries()
+        where entry.metadata.byteCount > maximumBytes,
+              !protectedTrackIDs.contains(entry.metadata.trackID),
+              !leases.values.contains(entry.fileURL) {
             try removeEntry(entry)
             removed += 1
         }
