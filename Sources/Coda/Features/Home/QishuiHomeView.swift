@@ -1,10 +1,68 @@
 import SwiftUI
 
+@MainActor
+final class QishuiScenePlayer: ObservableObject {
+    @Published private(set) var scenes: [QishuiListeningScene] = QishuiListeningScene.preferences
+    @Published private(set) var pendingMode: String?
+    @Published private(set) var playingMode: String?
+    @Published private(set) var loadingScenes = false
+    @Published var showsNoSourceAlert = false
+
+    private var task: Task<Void, Never>?
+
+    deinit { task?.cancel() }
+
+    func load(loggedIn: Bool, force: Bool = false) async {
+        guard loggedIn, (force || scenes.count == QishuiListeningScene.preferences.count) else { return }
+        loadingScenes = true
+        defer { loadingScenes = false }
+        do {
+            let result = try await QishuiMusicAPI.shared.listeningScenes()
+            guard !Task.isCancelled else { return }
+            scenes = result
+        } catch {
+            // Keep the three local fallback scenes when the feed-mode endpoint
+            // is temporarily unavailable; a retry refreshes the dynamic list.
+        }
+    }
+
+    func play(_ scene: QishuiListeningScene) {
+        task?.cancel()
+        guard CustomSourceStore.shared.hasEnabledSources else {
+            showsNoSourceAlert = true
+            return
+        }
+        pendingMode = scene.mode
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer { if pendingMode == scene.mode { pendingMode = nil } }
+            do {
+                let api = QishuiMusicAPI.shared
+                let state = api.feedState(.scene(scene))
+                let page = try await api.feedPage(state)
+                try Task.checkCancellation()
+                let tracks = try PlatformMusicAPI.shared.tracks(page.songs)
+                guard !tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "此场景暂无推荐歌曲"))
+                    return
+                }
+                PlayerService.shared.play(tracks: tracks,
+                                          source: .qishuiFeed(page.state, playlistID: nil))
+                playingMode = scene.mode
+            } catch is CancellationError {
+                return
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+}
+
 struct QishuiHomeView: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openDestination) private var openDestination
-    @StateObject private var modePlayer = ImunModePlayer()
+    @StateObject private var scenePlayer = QishuiScenePlayer()
     @StateObject private var charts = HomeViewModel.qishui
     @ObservedObject private var discovery = HomeDiscoveryModel.shared
     private let layout = PhonePageLayout()
@@ -29,10 +87,14 @@ struct QishuiHomeView: View {
             guard account.offlineScope != nil else { return }
             #endif
             async let rankings: Void = charts.load(loggedIn: account.isLoggedIn, force: force)
+            async let scenes: Void = scenePlayer.load(loggedIn: account.isLoggedIn, force: true)
             await discovery.load(loggedIn: account.isLoggedIn, force: force)
-            _ = await rankings
+            _ = await (rankings, scenes)
         }
-        .alert("还没导入音源", isPresented: $modePlayer.showsNoSourceAlert) {
+        .task(id: account.offlineScope) {
+            await scenePlayer.load(loggedIn: account.isLoggedIn, force: true)
+        }
+        .alert("还没导入音源", isPresented: $scenePlayer.showsNoSourceAlert) {
             Button("去导入音源") {
                 openDestination(.sidebar(.settings))
             }
@@ -42,32 +104,26 @@ struct QishuiHomeView: View {
         }
     }
 
-    /// The mode list is local and static (see `ImunMode`): no account, no
-    /// server call. Tapping a tile searches the custom sources and plays
-    /// the results; the grid below owns the pending/selected state.
+    /// These are the server-provided listening scenes from the same feed
+    /// endpoint used by the Douyin/Qishui client. Their songs are catalog
+    /// data; playback still resolves through the independent music sources.
     private var listeningModes: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            ImunModeGrid(player: modePlayer)
-        }
-        .padding(.horizontal, layout.contentInset)
-    }
-}
-
-/// The listening-mode tiles. Kept apart from the page so playback state
-/// changes re-render only this grid. The mode player owns the pending and
-/// selected mode; the tiles only render it.
-private struct ImunModeGrid: View {
-    @ObservedObject var player: ImunModePlayer
-
-    var body: some View {
-        ListeningModeGrid {
-            ForEach(ImunMode.all) { mode in
-                ListeningModeTile(title: mode.title, icon: Image(systemName: mode.icon),
-                                  isSelected: mode.id == player.playingModeID,
-                                  isPending: mode.id == player.pendingModeID) {
-                    player.play(mode)
+            if scenePlayer.loadingScenes && scenePlayer.scenes.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                ListeningModeGrid {
+                    ForEach(scenePlayer.scenes) { scene in
+                        ListeningModeTile(title: scene.title,
+                                          icon: ListeningModeIcons.image(for: scene.mode),
+                                          isSelected: scene.mode == scenePlayer.playingMode,
+                                          isPending: scene.mode == scenePlayer.pendingMode) {
+                            scenePlayer.play(scene)
+                        }
+                    }
                 }
             }
         }
+        .padding(.horizontal, layout.contentInset)
     }
 }
