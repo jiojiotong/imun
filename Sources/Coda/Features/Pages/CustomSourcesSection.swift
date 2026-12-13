@@ -16,11 +16,23 @@ final class CustomSourcesPresentation: ObservableObject {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try Self.readSecurityScopedData(from: url)
             run { try await CustomSourceStore.shared.importScript(data, fileName: url.lastPathComponent) }
         } catch {
             importError = error.localizedDescription
         }
+    }
+
+    private static func readSecurityScopedData(from url: URL) throws -> Data {
+        var coordinatorError: NSError?
+        var result: Data?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            result = try? Data(contentsOf: coordinatedURL, options: [.mappedIfSafe])
+        }
+        if let result { return result }
+        if let coordinatorError { throw coordinatorError }
+        throw CocoaError(.fileReadUnknown)
     }
 
     func importLink(_ address: String) {
@@ -516,7 +528,8 @@ struct CustomSourcesPresenter: ViewModifier {
     func body(content: Content) -> some View {
         content
             .fileImporter(isPresented: $presentation.showsFileImporter,
-                          allowedContentTypes: [.javaScript, .plainText, .text, .data]) { result in
+                          allowedContentTypes: [.item, .content, .javaScript, .plainText, .text, .data],
+                          allowsMultipleSelection: false) { result in
                 switch result {
                 case .success(let url):
                     presentation.importFile(url)

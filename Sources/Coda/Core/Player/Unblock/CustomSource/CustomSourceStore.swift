@@ -111,7 +111,26 @@ final class CustomSourceStore: ObservableObject {
     func importScript(_ data: Data, fileName: String, sourceURL: String? = nil) async throws -> CustomSource {
         guard !data.isEmpty else { throw ImportError.empty }
         guard data.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+        let text: String
+        if data.starts(with: [0xFF, 0xFE]) {
+            let bytes = Array(data.dropFirst(2))
+            let units = stride(from: 0, to: bytes.count - 1, by: 2).map { index in
+                UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
+            }
+            text = String(decoding: units, as: UTF16.self)
+        } else if data.starts(with: [0xFE, 0xFF]) {
+            let bytes = Array(data.dropFirst(2))
+            let units = stride(from: 0, to: bytes.count - 1, by: 2).map { index in
+                (UInt16(bytes[index]) << 8) | UInt16(bytes[index + 1])
+            }
+            text = String(decoding: units, as: UTF16.self)
+        } else if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            text = String(decoding: data.dropFirst(3), as: UTF8.self)
+        } else if let utf8 = String(data: data, encoding: .utf8) {
+            text = utf8
+        } else if let utf16 = String(data: data, encoding: .utf16) {
+            text = utf16
+        } else {
             throw ImportError.notScript
         }
         let source = try upsert(script: text, fallbackName: (fileName as NSString).deletingPathExtension, sourceURL: sourceURL)
