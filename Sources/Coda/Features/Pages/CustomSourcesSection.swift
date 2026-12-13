@@ -31,8 +31,13 @@ final class CustomSourcesPresentation: ObservableObject {
             result = try? Data(contentsOf: coordinatedURL, options: [.mappedIfSafe])
         }
         if let result { return result }
-        if let coordinatorError { throw coordinatorError }
-        throw CocoaError(.fileReadUnknown)
+        // Some Files providers do not support coordinated reads even though
+        // the security-scoped URL is readable. Fall back to the direct read.
+        do {
+            return try Data(contentsOf: url, options: [.mappedIfSafe])
+        } catch {
+            throw coordinatorError ?? error
+        }
     }
 
     func importLink(_ address: String) {
@@ -528,7 +533,7 @@ struct CustomSourcesPresenter: ViewModifier {
     func body(content: Content) -> some View {
         content
             .fileImporter(isPresented: $presentation.showsFileImporter,
-                          allowedContentTypes: [.item, .content, .javaScript, .plainText, .text, .data]) { result in
+                          allowedContentTypes: [UTType(filenameExtension: "js") ?? .data, .data]) { result in
                 switch result {
                 case .success(let url):
                     presentation.importFile(url)

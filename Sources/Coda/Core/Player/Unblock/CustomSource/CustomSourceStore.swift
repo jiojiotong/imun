@@ -143,7 +143,10 @@ final class CustomSourceStore: ObservableObject {
     private func upsert(script text: String, fallbackName: String, sourceURL: String?, isEnabled: Bool? = nil) throws -> CustomSource {
         guard !text.isEmpty else { throw ImportError.empty }
         guard text.utf8.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
-        guard text.contains("lx") else { throw ImportError.notScript }
+        let normalized = text.lowercased()
+        guard normalized.contains("lx") || normalized.contains("inited") || normalized.contains("musicurl") || normalized.contains("musicsearch") else {
+            throw ImportError.notScript
+        }
         let header = Self.header(of: text)
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
         let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
