@@ -528,8 +528,7 @@ struct CustomSourcesPresenter: ViewModifier {
     func body(content: Content) -> some View {
         content
             .fileImporter(isPresented: $presentation.showsFileImporter,
-                          allowedContentTypes: [.item, .content, .javaScript, .plainText, .text, .data],
-                          allowsMultipleSelection: false) { result in
+                          allowedContentTypes: [.item, .content, .javaScript, .plainText, .text, .data]) { result in
                 switch result {
                 case .success(let url):
                     presentation.importFile(url)
