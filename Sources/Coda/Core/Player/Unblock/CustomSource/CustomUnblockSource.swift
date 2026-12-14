@@ -44,156 +44,163 @@ struct CustomUnblockSource: UnblockSource {
 
     func isSignedIn() async -> Bool { false }
 
-    /// The `UnblockSource` entry point: initial playback and prefetch
-    /// always walk the serial loop with 128k first (speed-first), via
-    /// `tokensForStandardPreference`. `quality` is intentionally ignored
-    /// here: the tier order is fixed. The player's quality menu goes
-    /// through the purpose-aware entry point below instead, so picking
-    /// a tier there still honors what was asked for.
+    /// Initial playback and prefetch prefer lossless audio. The fallback
+    /// order is FLAC, Hi-Res FLAC, 320k and 128k; unsupported tiers are
+    /// skipped for each source.
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
-        return try await resolve(query, tokensForDeclared: { Self.tokensForStandardPreference(declared: $0) })
+        return try await resolve(query, tokensForDeclared: { Self.tokensForStandardPreference(declared: $0) }, automatic: true)
     }
 
-    /// The purpose-aware entry point, used by `UnblockResolver.attempt`:
-    /// the player's quality menu picks a tier explicitly, so a
-    /// `.qualitySwitch` resolve honors the tier it was asked for (the
-    /// batch-5 behaviour: the serial loop with `tokens(for: quality)`);
-    /// every other purpose uses the fixed speed-first order above on
-    /// iOS. macOS always honors the tier it was asked for, exactly as
-    /// batch 5 did.
+    /// The purpose-aware entry point: a manual quality switch honors the
+    /// requested tier, while ordinary playback and prefetch use the
+    /// lossless-first automatic order on both platforms.
     func resolve(_ query: UnblockQuery, quality: AudioQuality, purpose: UnblockResolver.Purpose) async throws -> UnblockStream? {
-        #if os(iOS)
         if purpose == .qualitySwitch {
-            return try await resolve(query, tokensForDeclared: { Self.tokens(for: quality, declared: $0) })
+            return try await resolve(query, tokensForDeclared: { Self.tokens(for: quality, declared: $0) }, automatic: false)
         }
-        return try await resolve(query, quality: quality)
-        #else
-        return try await resolve(query, tokensForDeclared: { Self.tokens(for: quality, declared: $0) })
-        #endif
+        return try await resolve(query, tokensForDeclared: { Self.tokensForStandardPreference(declared: $0) }, automatic: true)
     }
 
     /// The preference-free implementation, used by the entry point above
     /// and by `qualityOptions` (which must enumerate every tier the
     /// source serves, not just the speed-first ones).
-    private func resolve(_ query: UnblockQuery, tokensForDeclared: ([String]) -> [String]) async throws -> UnblockStream? {
-        // The race in UnblockResolver caps one source at 8 seconds, so the
-        // loops below must not run past ~6 seconds: past that point the race
-        // would cancel us anyway, and the fallback already found would be
-        // thrown away with the cancellation.
-        let resolveStart = Date()
-        // Official tracks carry no LX platform ID, so there is nothing to
-        // ask the scripts for yet. Look the recording up once in the custom
-        // sources (cached per song) and resolve with the ID that comes back;
-        // the loops below then run exactly as they do for search results.
-        var query = query
-        // Bitrate probes estimate against the track length; the source's own
-        // duration (when the identity lookup found one) is closer to the
-        // file actually served than the official length.
-        var probeDurationMS = query.durationMS
-        if !Self.hasCarriedID(query) {
-            if let found = try await Self.resolveIdentity(for: query) {
-                query.lxPlatform = found.platform
-                query.lxPlatformID = found.id
-                if found.durationMS > 0 { probeDurationMS = found.durationMS }
+    private struct LoadedSource: @unchecked Sendable {
+        let id: String
+        let runtime: LXScriptRuntime
+        let capabilities: LXScriptRuntime.Capabilities
+        let order: Int
+    }
+
+    private struct Candidate: @unchecked Sendable {
+        let sourceID: String
+        let platform: String
+        let token: String
+        let runtime: LXScriptRuntime
+        let info: [String: Any]
+        let failedKey: String
+    }
+
+    private enum CandidateResult: Sendable {
+        case live(UnblockStream)
+        case unreachable(UnblockStream)
+        case dead
+    }
+
+    private struct TierOutcome: Sendable {
+        let stream: UnblockStream
+        let confirmed: Bool
+    }
+
+    private static func loadSources(_ ids: [String]) async -> [LoadedSource] {
+        await withTaskGroup(of: LoadedSource?.self) { group in
+            for (order, id) in ids.enumerated() {
+                group.addTask {
+                    guard let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: id) else { return nil }
+                    return LoadedSource(id: id, runtime: runtime, capabilities: capabilities, order: order)
+                }
             }
+            var loaded: [LoadedSource] = []
+            for await item in group { if let item { loaded.append(item) } }
+            return loaded.sorted { $0.order < $1.order }
         }
-        let ids = await CustomSourceStore.shared.enabledSources.map(\.id)
-        // Failed-attempt key base: the same normalized "title||artist" the
-        // identity cache uses, so a recording is recognised across launches
-        // and across the official-track / search-result shapes.
-        let songKey = Self.identityCacheKey(for: query)
-        var lastError: Error?
-        // A stream whose probe never answered: keep it as a fallback and
-        // keep looking for a probe-confirmed one. Only when nothing live
-        // turns up is the fallback handed to the player — it may still play,
-        // so the old "no response returns as-is" guarantee is kept.
-        var fallback: UnblockStream?
-        for sourceID in ids {
-            try Task.checkCancellation()
-            // Past the time budget with a fallback in hand: hand it over
-            // instead of opening another source the race would cancel.
-            if fallback != nil, Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget {
-                return fallback
-            }
-            let runtime: LXScriptRuntime
-            let capabilities: LXScriptRuntime.Capabilities
-            do {
-                (runtime, capabilities) = try await CustomSourceStore.shared.runtime(for: sourceID)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                continue
-            }
-            for platform in Self.platforms(for: query, declared: capabilities) {
-                try Task.checkCancellation()
-                // Batch 12: this song x source x platform failed within the
-                // last minute (see the catch below) — skip it on this
-                // resolve instead of hammering the same blinking backend.
-                // The check runs once per platform, before the tier loop,
-                // so recording a failure mid-loop never cuts short the
-                // tiers still to try in this same resolve.
-                let failedKey = "\(songKey)||\(sourceID)||\(platform)"
-                if Self.failedCache.isFailed(failedKey) { continue }
-                guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
-                // A tier is a per-track lottery: a dead 320k link must not
-                // hide a live 128k link for the same song on the same
-                // platform, so step down one tier at a time before moving
-                // on to the next platform.
-                for token in tokensForDeclared(capabilities[platform] ?? []) {
-                    try Task.checkCancellation()
-                    // Past the time budget with a fallback in hand: hand it
-                    // over instead of opening another candidate the race
-                    // would cancel before it answers.
-                    if fallback != nil, Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget {
-                        return fallback
-                    }
+    }
+
+    private static func resolveIdentityIfNeeded(for query: UnblockQuery) async throws -> (platform: String, id: String, durationMS: Int)? {
+        guard !hasCarriedID(query) else { return nil }
+        return try await resolveIdentity(for: query)
+    }
+
+    private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date) async -> TierOutcome? {
+        guard !candidates.isEmpty else { return nil }
+        return await withTaskGroup(of: CandidateResult.self, returning: TierOutcome?.self) { group in
+            for candidate in candidates {
+                group.addTask {
                     do {
-                        // No retry once a fallback stream is in hand: a
-                        // second attempt that hangs would burn the remaining
-                        // budget and the race would throw the fallback away
-                        // with the cancellation.
-                        let rawAddress = try await Self.musicURLWithRetry(
-                            runtime: runtime, platform: platform, quality: token,
-                            musicInfo: info, resolveStart: resolveStart,
-                            allowRetry: fallback == nil)
-                        // Batch 12: some scripts answer with an API endpoint
-                        // (302 / JSON) instead of a playable URL — resolve it
-                        // to the real address before the probe sees it.
-                        let address = try await Self.resolveAudioUrl(rawAddress)
-                        switch try await Self.checkedStream(address, durationMS: probeDurationMS) {
-                        case .live(let stream):
-                            return stream
-                        case .unreachable(let stream):
-                            if fallback == nil { fallback = stream }
-                        case .dead:
-                            break
+                        let raw = try await Self.musicURLWithRetry(runtime: candidate.runtime, platform: candidate.platform, quality: candidate.token, musicInfo: candidate.info, resolveStart: start, allowRetry: candidates.count == 1)
+                        let address = try await Self.resolveAudioUrl(raw)
+                        switch try await Self.checkedStream(address, durationMS: durationMS) {
+                        case .live(let stream): return .live(stream)
+                        case .unreachable(let stream): return .unreachable(stream)
+                        case .dead: return .dead
                         }
                     } catch is CancellationError {
-                        throw CancellationError()
+                        return .dead
+                    } catch let error as URLError where error.code == .cancelled {
+                        // A losing race branch was cancelled after another
+                        // candidate resolved. Do not poison the source cache.
+                        return .dead
                     } catch {
-                        // Batch 12: remember this song x source x platform
-                        // for a minute — the next resolve skips it (see the
-                        // check at the top of the platform loop). A dead
-                        // address from `checkedStream` does not land here:
-                        // that is a dead link, not a failing backend, and
-                        // the next tier is still worth trying.
-                        Self.failedCache.record(failedKey)
-                        lastError = error
+                        Self.failedCache.record(candidate.failedKey)
+                        return .dead
                     }
                 }
             }
+            var fallback: UnblockStream?
+            for await result in group {
+                switch result {
+                case .live(let stream):
+                    group.cancelAll()
+                    return TierOutcome(stream: stream, confirmed: true)
+                case .unreachable(let stream):
+                    if fallback == nil { fallback = stream }
+                case .dead: break
+                }
+            }
+            return fallback.map { TierOutcome(stream: $0, confirmed: false) }
         }
-        if let fallback { return fallback }
-        // An error means "try again later"; only a clean miss is remembered.
-        if let lastError { throw lastError }
-        return nil
+    }
+
+    private func resolve(_ query: UnblockQuery, tokensForDeclared: ([String]) -> [String], automatic: Bool = true) async throws -> UnblockStream? {
+        let resolveStart = Date()
+        let ids = await CustomSourceStore.shared.enabledSources.map(\.id)
+        async let loadedTask = Self.loadSources(ids)
+        async let identityTask = Self.resolveIdentityIfNeeded(for: query)
+        var resolvedQuery = query
+        var probeDurationMS = query.durationMS
+        if let found = try await identityTask {
+            resolvedQuery.lxPlatform = found.platform
+            resolvedQuery.lxPlatformID = found.id
+            if found.durationMS > 0 { probeDurationMS = found.durationMS }
+        }
+        let loaded = await loadedTask
+        let songKey = Self.identityCacheKey(for: resolvedQuery)
+        // Prefer ordinary lossless first. Hi-Res is also lossless, but it
+        // is usually larger and slower to start; it remains the next tier.
+        let automaticOrder = ["flac", "flac24bit", "320k", "128k"]
+        var buckets: [[Candidate]] = []
+        for source in loaded {
+            for platform in Self.platforms(for: resolvedQuery, declared: source.capabilities) {
+                let declared = source.capabilities[platform] ?? []
+                guard let info = Self.musicInfo(platform: platform, query: resolvedQuery) else { continue }
+                let failedKey = "\(songKey)||\(source.id)||\(platform)"
+                if Self.failedCache.isFailed(failedKey) { continue }
+                let tokens = tokensForDeclared(declared)
+                for token in tokens {
+                    let rank: Int
+                    if automatic { rank = automaticOrder.firstIndex(of: token) ?? automaticOrder.count }
+                    else { rank = tokens.firstIndex(of: token) ?? 0 }
+                    while buckets.count <= rank { buckets.append([]) }
+                    buckets[rank].append(Candidate(sourceID: source.id, platform: platform, token: token, runtime: source.runtime, info: info, failedKey: failedKey))
+                }
+            }
+        }
+        var fallback: UnblockStream?
+        for candidates in buckets {
+            guard !candidates.isEmpty else { continue }
+            try Task.checkCancellation()
+            if let outcome = await Self.resolveTier(candidates, durationMS: probeDurationMS, start: resolveStart) {
+                if outcome.confirmed { return outcome.stream }
+                if fallback == nil { fallback = outcome.stream }
+            }
+            if Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget, let fallback { return fallback }
+        }
+        return fallback
     }
 
     func qualityOptions(_ query: UnblockQuery) async throws -> [AudioQualityOption] {
         var options: [AudioQualityOption] = []
         for tier: AudioQuality in [.standard, .exhigh, .lossless, .hires] {
-            guard let stream = try? await resolve(query, tokensForDeclared: { Self.tokens(for: tier, declared: $0) }), let served = stream.quality,
+            guard let stream = try? await resolve(query, tokensForDeclared: { Self.tokens(for: tier, declared: $0) }, automatic: false), let served = stream.quality,
                   !options.contains(where: { $0.quality == served }) else { continue }
             options.append(.init(quality: served, title: stream.title ?? AudioQualityOption.unifiedTitle(quality: served)))
         }
@@ -247,15 +254,12 @@ struct CustomUnblockSource: UnblockSource {
         return below.isEmpty ? [first] : below
     }
 
-    /// Quality tokens for initial playback and prefetch (speed-first):
-    /// 128k first, then 320k, filtered to what the script declares. When the
-    /// script declares neither — or nothing at all — fall back to
-    /// `tokens(for: .standard, declared:)`, which returns the wanted tier
-    /// ([128k] for an undeclared script, the lowest declared tier
-    /// otherwise), so a platform is never skipped for having no listed tier.
+    /// Automatic playback and prefetch prefer lossless audio. They try
+    /// FLAC first, then Hi-Res FLAC, 320k and 128k. A source only gets the
+    /// tokens it declares, so unsupported tiers fall through immediately.
     static func tokensForStandardPreference(declared: [String]) -> [String] {
-        let preferred = ["128k", "320k"].filter(declared.contains)
-        return preferred.isEmpty ? tokens(for: .standard, declared: declared) : preferred
+        let preferred = ["flac", "flac24bit", "320k", "128k"].filter(declared.contains)
+        return preferred.isEmpty ? tokens(for: .lossless, declared: declared) : preferred
     }
 
     // MARK: - Song IDs
@@ -405,16 +409,16 @@ struct CustomUnblockSource: UnblockSource {
         do {
             hits = try await Self.withTimeout(Self.identityTimeout) {
                 let started = Date()
-                let first = await AggregatedSearchService.search(keyword: query.title, limit: 10)
+                let artist = query.artists.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let keywords = artist.isEmpty ? [query.title] : [query.title, "\(query.title) \(artist)"]
+                let results = await AggregatedSearchService.search(keywords: keywords, limit: 10)
+                if !results.isEmpty { return results }
                 // An empty answer that arrived fast is likely the shared
-                // search backend blinking, not a genuine miss: one retry,
-                // inside the same 5-second budget. The retry's answer
-                // stands even if it is empty again.
-                guard first.isEmpty, Date().timeIntervalSince(started) < Self.identityFastEmptyThreshold else {
-                    return first
-                }
+                // search backend blinking, not a genuine miss: one retry
+                // stays inside the same identity timeout.
+                guard Date().timeIntervalSince(started) < Self.identityFastEmptyThreshold else { return results }
                 try Task.checkCancellation()
-                return await AggregatedSearchService.search(keyword: query.title, limit: 10)
+                return await AggregatedSearchService.search(keywords: keywords, limit: 10)
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -586,6 +590,8 @@ struct CustomUnblockSource: UnblockSource {
         do {
             return try await runtime.musicURL(platform: platform, quality: quality, musicInfo: musicInfo)
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch {
             guard allowRetry,

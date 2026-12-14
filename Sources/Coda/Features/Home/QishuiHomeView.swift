@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @MainActor
@@ -51,8 +52,10 @@ final class QishuiScenePlayer: ObservableObject {
                 playingMode = scene.mode
             } catch is CancellationError {
                 return
+            } catch let error as URLError where error.code == .cancelled {
+                return
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                ToastCenter.shared.show(String(localized: "推荐加载失败：\(error.localizedDescription)"))
             }
         }
     }

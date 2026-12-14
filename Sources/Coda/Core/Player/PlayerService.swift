@@ -460,6 +460,10 @@ final class PlayerService: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         progressTimer = timer
 
+        // Warm imported JS source runtimes while the player is idle, so the
+        // first custom-source resolve can start platform requests immediately.
+        Task { await CustomSourceStore.shared.loadEnabled() }
+
         // Match the iPad sampler without increasing AutoMix planning work.
         lyricsClockSampling = Task { @MainActor [weak self] in
             while !Task.isCancelled {

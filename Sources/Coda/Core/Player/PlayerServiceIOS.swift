@@ -275,6 +275,15 @@ final class PlayerService: ObservableObject {
     /// The resolve generation that already spent its one reload after a
     /// failed item, so a reload that fails too gives up instead of looping.
     private var itemRetryGeneration: Int?
+    /// Guards the EOF delegate and the background clock fallback from advancing
+    /// the same item twice.
+    private var endedItemID: UUID?
+    /// Watchdog for an EOF delegate that never reached the main actor: the
+    /// clock must stay parked near the end of the track for a short moment.
+    private var endOfTrackClock: (seconds: TimeInterval, since: Date)?
+    /// Keeps background playback alive long enough to resolve and start the
+    /// next queue item after natural EOF on the lock screen.
+    private var autoAdvanceBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// Set when a failure skips to the next song, so that skip keeps counting
     /// toward the stop after five in a row instead of resetting it.
     private var advancingAfterFailure = false
@@ -393,6 +402,10 @@ final class PlayerService: ObservableObject {
             self?.networkState = network
         }
         observePrefetchInputs()
+        // Warm imported JS source runtimes while the player is idle. The store
+        // deduplicates loads, so the first tap no longer pays the JavaScript
+        // context initialization cost.
+        Task { await CustomSourceStore.shared.loadEnabled() }
         // The cache keeps its default limit until something writes to it, and
         // trims to that on every release; a cache-only session must not lose
         // songs on the way.
@@ -692,6 +705,7 @@ final class PlayerService: ObservableObject {
         seekCompletion?()
         pendingSeek = (target, itemID)
         seekCompletion = completion
+        endOfTrackClock = nil
         engine.seek(to: target)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
@@ -871,7 +885,8 @@ final class PlayerService: ObservableObject {
     private func samplePlaybackClock() {
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
-        samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
+        let engineState = engine.state
+        samplePlaybackReporting(position: seconds, advancing: isPlaying && engineState == .playing && !isBuffering)
         updateLyricsCursor(at: seconds)
         if let actualDuration = engine.playbackDuration(referenceDuration: currentTrack?.duration ?? duration), abs(actualDuration - duration) > 0.1 {
             duration = actualDuration
@@ -880,6 +895,35 @@ final class PlayerService: ObservableObject {
         if abs(seconds - progress) > 0.45 {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+        }
+        if isPlaying,
+           duration.isFinite, duration > 1,
+           engine.itemID != endedItemID {
+            if engine.endedNaturally {
+                endOfTrackClock = nil
+                handleItemEnded()
+                return
+            }
+            if seconds >= duration - 0.35, !isBuffering {
+                // The deck EOF delegate is delivered on the main actor and can
+                // arrive late or be skipped while the app is on the lock
+                // screen. When the clock stays parked at the terminal
+                // position (normal playback moves it every frame), advancing
+                // here is idempotent with the delegate via `endedItemID`.
+                if let stalled = endOfTrackClock, abs(stalled.seconds - seconds) < 0.01 {
+                    if stalled.since.duration(to: .now) >= .milliseconds(800) {
+                        endOfTrackClock = nil
+                        handleItemEnded()
+                        return
+                    }
+                } else {
+                    endOfTrackClock = (seconds, .now)
+                }
+            } else {
+                endOfTrackClock = nil
+            }
+        } else {
+            endOfTrackClock = nil
         }
         if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
     }
@@ -1125,6 +1169,7 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
                 isPlaying = false
+                endAutoAdvanceBackgroundTask()
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             }
         case .waitForQishui, .idle:
@@ -1163,6 +1208,8 @@ final class PlayerService: ObservableObject {
     }
 
     private func handleItemEnded() {
+        guard endedItemID != engine.itemID else { return }
+        endedItemID = engine.itemID
         scrobbleIfNeeded(completed: true)
 
         if sleepTimer.consumeEndOfCurrentTrack() {
@@ -1177,6 +1224,9 @@ final class PlayerService: ObservableObject {
         guard isPlaying else { return }
 
         if repeatMode == .one, !isFMMode {
+            // Replaying the same engine item starts a new completion cycle.
+            endedItemID = nil
+            endOfTrackClock = nil
             scrobbled = false
             historySession = nil
             seek(to: 0)
@@ -1185,7 +1235,25 @@ final class PlayerService: ObservableObject {
             scrobbleStartIfNeeded()
             return
         }
+        // On the lock screen the audio session ends at EOF and iOS is free to
+        // suspend the app before the next track finishes resolving. Hold a
+        // short background task until the next item actually starts playing.
+        beginAutoAdvanceBackgroundTask()
         advanceToNext(userInitiated: false)
+    }
+
+    private func beginAutoAdvanceBackgroundTask() {
+        guard autoAdvanceBackgroundTask == .invalid else { return }
+        autoAdvanceBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Next track") { [weak self] in
+            MainActor.assumeIsolated { self?.endAutoAdvanceBackgroundTask() }
+        }
+    }
+
+    private func endAutoAdvanceBackgroundTask() {
+        guard autoAdvanceBackgroundTask != .invalid else { return }
+        let task = autoAdvanceBackgroundTask
+        autoAdvanceBackgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
     }
 
     // MARK: - Source resolution
@@ -1214,6 +1282,8 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         currentTrack = track
+        endedItemID = nil
+        endOfTrackClock = nil
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
@@ -1551,6 +1621,7 @@ final class PlayerService: ObservableObject {
         engine.onStateChanged = { [weak self] in
             guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
             self.isBuffering = self.engine.state == .loading
+            if self.engine.state == .playing { self.endAutoAdvanceBackgroundTask() }
             self.updateLyricsCursor(at: self.livePlaybackTime)
             NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: Double(self.engine.rate))
         }

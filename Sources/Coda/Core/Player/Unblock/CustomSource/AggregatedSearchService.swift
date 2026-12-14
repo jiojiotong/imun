@@ -331,9 +331,15 @@ final class ImunModePlayer: ObservableObject {
                 modeTrackIDs = Set(tracks.map(\.id))
                 playingModeID = mode.id
             } catch is CancellationError {
+                // Replacing a mode or starting another track cancels the old
+                // search task intentionally; it is not a user-facing error.
+                return
+            } catch let error as URLError where error.code == .cancelled {
+                // URLSession reports Task cancellation as URLError(-999), not
+                // Swift CancellationError. Treat that the same way.
                 return
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                ToastCenter.shared.show(String(localized: "推荐加载失败：\(error.localizedDescription)"))
             }
         }
     }

@@ -12,6 +12,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
 
+    /// True only after the underlying playback engine reports natural EOF.
+    /// Manual pause, interruptions and route changes leave this false.
+    private(set) var endedNaturally = false
+
     private(set) var state: AudioPlaybackState = .idle
     private(set) var itemIdentifier: Int?
     private(set) var itemID: UUID?
@@ -74,6 +78,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8) async -> Bool {
         clear()
+        endedNaturally = false
         let id = UUID()
         itemID = id
         itemIdentifier = identifier
@@ -129,6 +134,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         guard let player else { initialSeek = max(seconds, 0); return }
         isSeeking = true
         finishedPosition = nil
+        endedNaturally = false
         player.volume = 0
         transition(to: .loading)
         if player.state == .stopped, let source {
@@ -147,6 +153,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         source = nil
         finishedPosition = nil
         currentEntryID = nil
+        endedNaturally = false
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -203,6 +210,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
         #endif
         guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
+        endedNaturally = true
         finishedPosition = progress
         isSeeking = false
         wantsPlayback = false

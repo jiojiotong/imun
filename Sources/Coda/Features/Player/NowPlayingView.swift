@@ -107,10 +107,6 @@ struct NowPlayingView: View {
         GeometryReader { geo in
             ZStack {
                 #if os(iOS)
-                NowPlayingTouchShield()
-                    .ignoresSafeArea()
-                #endif
-                #if os(iOS)
                 if !backgroundIsExternal { backdrop }
                 #else
                 backdrop
@@ -712,6 +708,16 @@ struct NowPlayingView: View {
                 }
             }
             .frame(width: width, height: available.size.height)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onEnded { value in
+                        guard UIDevice.current.userInterfaceIdiom == .phone,
+                              value.translation.height < -90,
+                              abs(value.translation.height) > abs(value.translation.width) * 1.3 else { return }
+                        player.next()
+                    }
+            )
         }
     }
 

@@ -73,6 +73,12 @@ struct CustomSourceTests {
         #expect(CustomUnblockSource.token(for: .lossless, declared: []) == "flac")
     }
 
+    @Test func automaticPlaybackPrefersLosslessBeforeFallbacks() {
+        #expect(CustomUnblockSource.tokensForStandardPreference(declared: ["128k", "320k", "flac", "flac24bit"]) == ["flac", "flac24bit", "320k", "128k"])
+        #expect(CustomUnblockSource.tokensForStandardPreference(declared: ["128k", "320k"]) == ["320k", "128k"])
+        #expect(CustomUnblockSource.tokensForStandardPreference(declared: ["flac"]) == ["flac"])
+    }
+
     @Test func triesTheTracksOwnPlatformFirst() {
         let declared: LXScriptRuntime.Capabilities = ["wy": [], "tx": [], "kg": [], "kw": []]
         #expect(CustomUnblockSource.platforms(for: .qq, declared: declared) == ["tx", "wy", "kg"])
