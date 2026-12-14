@@ -911,7 +911,7 @@ final class PlayerService: ObservableObject {
                 // position (normal playback moves it every frame), advancing
                 // here is idempotent with the delegate via `endedItemID`.
                 if let stalled = endOfTrackClock, abs(stalled.seconds - seconds) < 0.01 {
-                    if stalled.since.duration(to: .now) >= .milliseconds(800) {
+                    if Date().timeIntervalSince(stalled.since) >= 0.8 {
                         endOfTrackClock = nil
                         handleItemEnded()
                         return
