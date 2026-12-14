@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+#endif
 
 /// Pickers and alerts for the custom-source section, hosted on the settings
 /// Form (iOS dismisses presentations hosted on a Section when the List re-renders).
@@ -24,6 +27,9 @@ final class CustomSourcesPresentation: ObservableObject {
     }
 
     private static func readSecurityScopedData(from url: URL) throws -> Data {
+        if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) {
+            return data
+        }
         var coordinatorError: NSError?
         var result: Data?
         let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -31,13 +37,7 @@ final class CustomSourcesPresentation: ObservableObject {
             result = try? Data(contentsOf: coordinatedURL, options: [.mappedIfSafe])
         }
         if let result { return result }
-        // Some Files providers do not support coordinated reads even though
-        // the security-scoped URL is readable. Fall back to the direct read.
-        do {
-            return try Data(contentsOf: url, options: [.mappedIfSafe])
-        } catch {
-            throw coordinatorError ?? error
-        }
+        throw coordinatorError ?? CocoaError(.fileReadUnknown)
     }
 
     func importLink(_ address: String) {
@@ -527,20 +527,60 @@ private struct SourceRowFrames: PreferenceKey {
     }
 }
 
+#if os(iOS)
+private struct JavaScriptDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [
+            UTType(filenameExtension: "js") ?? .data,
+            .data
+        ], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: JavaScriptDocumentPicker
+        init(_ parent: JavaScriptDocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { parent.onPick(url) } else { parent.onCancel() }
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { parent.onCancel() }
+    }
+}
+#endif
+
 struct CustomSourcesPresenter: ViewModifier {
     @ObservedObject var presentation: CustomSourcesPresentation
 
     func body(content: Content) -> some View {
         content
+            #if os(iOS)
+            .sheet(isPresented: $presentation.showsFileImporter) {
+                JavaScriptDocumentPicker(
+                    onPick: { url in
+                        presentation.showsFileImporter = false
+                        presentation.importFile(url)
+                    },
+                    onCancel: { presentation.showsFileImporter = false }
+                )
+                .ignoresSafeArea()
+            }
+            #else
             .fileImporter(isPresented: $presentation.showsFileImporter,
                           allowedContentTypes: [UTType(filenameExtension: "js") ?? .data, .data]) { result in
                 switch result {
-                case .success(let url):
-                    presentation.importFile(url)
+                case .success(let url): presentation.importFile(url)
                 case .failure(let error):
                     if (error as NSError).code != NSUserCancelledError { presentation.importError = error.localizedDescription }
                 }
             }
+            #endif
             .alert("从链接导入", isPresented: $presentation.showsLinkPrompt) {
                 TextField("https://", text: $presentation.link)
                     #if os(iOS)
