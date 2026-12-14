@@ -100,15 +100,26 @@ struct SoundEffectPanel: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
                 headerCard
-                LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(SoundEffectPreset.all) { preset in
-                        effectCard(preset)
+                ForEach(SoundEffectCategory.allCases) { category in
+                    let presets = SoundEffectPreset.presets(in: category)
+                    if !presets.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(category.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 4)
+                            LazyVGrid(columns: columns, spacing: 12) {
+                                ForEach(presets) { preset in
+                                    effectCard(preset)
+                                }
+                            }
+                        }
                     }
                 }
                 intensityCard
-                Text("音效通过混响、延时与独立音色曲线实时处理播放，不会修改原始音频文件。可与均衡器同时使用。")
+                Text("音效通过混响、延时与独立音色曲线实时处理播放，不会修改原始音频文件。可与均衡器同时使用。品牌调音为风格化预设，不代表官方合作或授权。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 4)

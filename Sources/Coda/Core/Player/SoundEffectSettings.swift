@@ -17,8 +17,7 @@ enum SoundEffectReverb: String, CaseIterable, Sendable {
 
 /// DSP values for one sound effect: an optional tone curve (applied through a
 /// second ten-band EQ after the user's equalizer), a delay/echo tail and a
-/// reverb tail. Reference curves follow FineTune's presets (10.4k stars) and
-/// eqMac's default presets (6.8k stars).
+/// reverb tail.
 struct SoundEffectProfile: Equatable, Sendable {
     var reverb: SoundEffectReverb
     var reverbWetDryMix: Float
@@ -29,6 +28,26 @@ struct SoundEffectProfile: Equatable, Sendable {
     var tonePreamp: Float
 }
 
+enum SoundEffectCategory: String, CaseIterable, Identifiable, Sendable {
+    case original
+    case brand
+    case spatial
+    case everyday
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "基础"
+        case .brand: return "品牌调音"
+        case .spatial: return "空间音频"
+        case .everyday: return "实用音效"
+        }
+    }
+}
+
+/// Sound effect preset. Brand names describe an inspired-by tonal signature,
+/// not an official partnership or licensed DSP.
 struct SoundEffectPreset: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
@@ -38,14 +57,29 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
 
     static let offID = "off"
 
+    var category: SoundEffectCategory {
+        switch id {
+        case Self.offID:
+            return .original
+        case "burmester", "bowersWilkins", "markLevinson", "bangOlufsen",
+             "harmanKardon", "bose", "meridian", "dynaudio":
+            return .brand
+        case "surround", "spatialAudio", "dolbyAtmos", "qqPanorama", "whaleCloud":
+            return .spatial
+        default:
+            return .everyday
+        }
+    }
+
     static let off = SoundEffectPreset(
         id: "off", name: "原声", subtitle: "关闭音效，保持原汁原味",
         icon: "speaker.slash", profile: profile())
 
-    /// A warm, full-bodied, silky-highs presentation with a wide but tidy
-    /// hall tail: the "Burmester-style" signature many listeners expect from
-    /// premium car audio. Gentle overlapping bands keep it smooth rather than
-    /// V-shaped or harsh.
+    // MARK: - Brand signatures
+
+    /// Warm, full-bodied, silky-highs presentation with a wide but tidy hall
+    /// tail: the "Burmester-style" signature many listeners expect from
+    /// premium car audio.
     static let burmester = SoundEffectPreset(
         id: "burmester", name: "柏林之声",
         subtitle: "温暖饱满、通透细腻的豪华空间感",
@@ -54,10 +88,64 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          delayTime: 0.02, feedback: 0, delayWet: 6,
                          tone: [3, 3, 2, 1, 0, 0, 1, 1, 2, 2], preamp: -2))
 
-    // Curves are deliberately gentler than the first pass: adjacent one-octave
-    // bands overlap, so large neighbouring boosts used to stack up to well over
-    // +10 dB and clip. Wet mixes stay in a musical range; feedback is kept at
-    // zero for the short widening delay so it reads as space, not echo.
+    static let bowersWilkins = SoundEffectPreset(
+        id: "bowersWilkins", name: "宝华韦健",
+        subtitle: "通透自然，空气感与细节兼备",
+        icon: "hifispeaker.fill",
+        profile: profile(reverb: .plate, reverbWet: 12,
+                         delayTime: 0.018, feedback: 0, delayWet: 5,
+                         tone: [2, 2, 1, 0, 0, 0, 1, 2, 3, 3], preamp: -2))
+
+    static let markLevinson = SoundEffectPreset(
+        id: "markLevinson", name: "马克莱文森",
+        subtitle: "中性精准，动态从容、声场开阔",
+        icon: "waveform.path",
+        profile: profile(reverb: .largeHall, reverbWet: 12,
+                         delayTime: 0.032, feedback: 4, delayWet: 4,
+                         tone: [2, 2, 2, 1, 0, 0, 1, 2, 2, 2], preamp: -2))
+
+    static let bangOlufsen = SoundEffectPreset(
+        id: "bangOlufsen", name: "B&O",
+        subtitle: "清透空灵，北欧式明亮开阔",
+        icon: "circle.hexagongrid",
+        profile: profile(reverb: .largeHall, reverbWet: 15,
+                         delayTime: 0.024, feedback: 0, delayWet: 6,
+                         tone: [2, 2, 1, 0, 1, 2, 2, 3, 3, 3], preamp: -3))
+
+    static let harmanKardon = SoundEffectPreset(
+        id: "harmanKardon", name: "哈曼卡顿",
+        subtitle: "低频有力，节奏鲜明、明亮有活力",
+        icon: "speaker.wave.2.fill",
+        profile: profile(reverb: .mediumHall, reverbWet: 11,
+                         delayTime: 0.022, feedback: 0, delayWet: 5,
+                         tone: [4, 4, 3, 1, 0, 0, 1, 2, 3, 2], preamp: -3))
+
+    static let bose = SoundEffectPreset(
+        id: "bose", name: "Bose",
+        subtitle: "温暖耐听，饱满中低频与包围感",
+        icon: "waveform",
+        profile: profile(reverb: .mediumHall, reverbWet: 13,
+                         delayTime: 0.03, feedback: 3, delayWet: 5,
+                         tone: [4, 3, 2, 1, 1, 0, 0, 0, 1, 1], preamp: -2))
+
+    static let meridian = SoundEffectPreset(
+        id: "meridian", name: "英国之宝",
+        subtitle: "顺滑流畅，中频自然、柔和细腻",
+        icon: "globe",
+        profile: profile(reverb: .largeHall, reverbWet: 13,
+                         delayTime: 0.026, feedback: 0, delayWet: 5,
+                         tone: [2, 2, 1, 1, 0, 1, 1, 2, 2, 2], preamp: -2))
+
+    static let dynaudio = SoundEffectPreset(
+        id: "dynaudio", name: "丹拿",
+        subtitle: "干净克制，均衡准确的原音风格",
+        icon: "music.note",
+        profile: profile(reverb: .mediumHall, reverbWet: 9,
+                         delayTime: 0.018, feedback: 0, delayWet: 4,
+                         tone: [1, 1, 1, 0, 0, 0, 1, 1, 2, 2], preamp: -1))
+
+    // MARK: - Spatial audio
+
     static let surround = SoundEffectPreset(
         id: "surround", name: "3D环绕",
         subtitle: "宽阔空间感与轻微环绕延时",
@@ -65,6 +153,40 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         profile: profile(reverb: .largeHall, reverbWet: 18,
                          delayTime: 0.02, feedback: 0, delayWet: 8,
                          tone: [0, 0, 0, 0, 0, 0, 1, 1, 1, 1], preamp: -1))
+
+    static let spatialAudio = SoundEffectPreset(
+        id: "spatialAudio", name: "空间音频风格",
+        subtitle: "双声道空间感模拟，不含头部追踪",
+        icon: "headphones",
+        profile: profile(reverb: .largeHall2, reverbWet: 22,
+                         delayTime: 0.026, feedback: 0, delayWet: 8,
+                         tone: [0, 0, 0, 0, 0, 0, 0, 1, 1, 1], preamp: -2))
+
+    static let dolbyAtmos = SoundEffectPreset(
+        id: "dolbyAtmos", name: "杜比全景声",
+        subtitle: "全景环绕，宽广而沉浸的听感",
+        icon: "rectangle.stack.fill",
+        profile: profile(reverb: .largeHall, reverbWet: 24,
+                         delayTime: 0.024, feedback: 0, delayWet: 10,
+                         tone: [0, 0, -1, 0, 0, 0, 1, 1, 2, 1], preamp: -2))
+
+    static let qqPanorama = SoundEffectPreset(
+        id: "qqPanorama", name: "QQ音乐全景声",
+        subtitle: "人声清晰、低频饱满的全景声场",
+        icon: "viewfinder",
+        profile: profile(reverb: .largeHall, reverbWet: 20,
+                         delayTime: 0.028, feedback: 0, delayWet: 9,
+                         tone: [2, 2, 1, 0, 0, 0, 1, 1, 2, 2], preamp: -2))
+
+    static let whaleCloud = SoundEffectPreset(
+        id: "whaleCloud", name: "网易云鲸云音效",
+        subtitle: "沉浸环绕与柔和氛围，耐听不轰头",
+        icon: "cloud.fill",
+        profile: profile(reverb: .cathedral, reverbWet: 18,
+                         delayTime: 0.03, feedback: 2, delayWet: 7,
+                         tone: [2, 2, 1, 0, 0, 0, 0, 1, 2, 2], preamp: -2))
+
+    // MARK: - Everyday effects
 
     static let live = SoundEffectPreset(
         id: "live", name: "现场",
@@ -117,11 +239,19 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          tone: [-7, -5, -2, 0, 1, 1, 1, 0, -2, -5], preamp: 1))
 
     static let all: [SoundEffectPreset] = [
-        .off, .burmester, .surround, .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
+        .off,
+        .burmester, .bowersWilkins, .markLevinson, .bangOlufsen,
+        .harmanKardon, .bose, .meridian, .dynaudio,
+        .surround, .spatialAudio, .dolbyAtmos, .qqPanorama, .whaleCloud,
+        .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
     ]
 
     static func preset(withID id: String) -> SoundEffectPreset? {
         all.first { $0.id == id }
+    }
+
+    static func presets(in category: SoundEffectCategory) -> [SoundEffectPreset] {
+        all.filter { $0.category == category }
     }
 
     private static func profile(
