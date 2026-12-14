@@ -1686,6 +1686,9 @@ struct NowPlayingTrackMoreMenu: View {
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
+    #if os(iOS)
+    @State private var showsEqualizer = false
+    #endif
 
     #if os(macOS)
     @EnvironmentObject private var settings: SettingsManager
@@ -1742,6 +1745,9 @@ struct NowPlayingTrackMoreMenu: View {
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
+        #if os(iOS)
+        .sheet(isPresented: $showsEqualizer) { EqualizerView() }
+        #endif
         #endif
     }
 
@@ -1789,7 +1795,21 @@ struct NowPlayingTrackMoreMenu: View {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
         }
         TrackDownloadActions(track: track, showsIcons: true)
+        #if os(iOS)
+        Divider()
+        equalizerMenuButton
+        #endif
     }
+
+    #if os(iOS)
+    private var equalizerMenuButton: some View {
+        Button {
+            showsEqualizer = true
+        } label: {
+            Label("均衡器", systemImage: "slider.vertical.3")
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var standardMenuContents: some View {
@@ -1816,6 +1836,10 @@ struct NowPlayingTrackMoreMenu: View {
 
         Divider()
         TrackDownloadActions(track: track, showsIcons: true)
+        #if os(iOS)
+        Divider()
+        equalizerMenuButton
+        #endif
     }
 
     @ViewBuilder

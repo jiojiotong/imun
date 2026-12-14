@@ -146,6 +146,8 @@ open class AudioPlayer {
     private(set) var player = AVAudioUnit()
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
     private let rateNode = AVAudioUnitTimePitch()
+    /// Ten-band user equalizer in the fixed output chain.
+    private let equalizer = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.bandCount)
 
     /// An object representing the context of the audio render.
     /// Holds the audio buffer and in/out lists as required by the audio rendering
@@ -203,7 +205,34 @@ open class AudioPlayer {
         )
         configPlayerContext()
         configPlayerNode()
+        configureEqualizer()
         setupEngine()
+    }
+
+    /// Configures the ten fixed bands once. Gains are applied live through
+    /// `applyEqualizer(_:)` without touching the engine graph.
+    private func configureEqualizer() {
+        for (index, band) in equalizer.bands.enumerated() {
+            guard index < EqualizerConfiguration.frequencies.count else { break }
+            band.frequency = EqualizerConfiguration.frequencies[index]
+            band.filterType = .parametric
+            band.bandwidth = 1.0
+            band.gain = 0
+            band.bypass = false
+        }
+        equalizer.globalGain = 0
+        equalizer.bypass = true
+    }
+
+    /// Applies user equalizer values to the live audio chain.
+    func applyEqualizer(_ configuration: EqualizerConfiguration) {
+        let gains = configuration.gains
+        for (index, band) in equalizer.bands.enumerated() {
+            guard index < gains.count else { break }
+            band.gain = gains[index]
+        }
+        equalizer.globalGain = configuration.preamp
+        equalizer.bypass = !configuration.enabled
     }
 
     deinit {
@@ -608,17 +637,20 @@ open class AudioPlayer {
     /// Attaches and connect nodes to the `AudioEngine`.
     private func attachAndConnectDefaultNodes() {
         audioEngine.attach(rateNode)
+        audioEngine.attach(equalizer)
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
-        audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
+        audioEngine.connect(rateNode, to: equalizer, format: nil)
+        audioEngine.connect(equalizer, to: audioEngine.mainMixerNode, format: nil)
     }
 
     private func reattachCustomNodes() {
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
+        audioEngine.connect(rateNode, to: equalizer, format: nil)
 
         if !customAttachedNodes.isEmpty {
             if let first = customAttachedNodes.first {
-                audioEngine.connect(rateNode, to: first, format: nil)
+                audioEngine.connect(equalizer, to: first, format: nil)
             }
             for index in 0 ..< customAttachedNodes.count - 1 {
                 let current = customAttachedNodes[index]
@@ -630,7 +662,7 @@ open class AudioPlayer {
                 audioEngine.connect(last, to: audioEngine.mainMixerNode, format: nil)
             }
         } else {
-            audioEngine.connect(rateNode, to: audioEngine.mainMixerNode, format: nil)
+            audioEngine.connect(equalizer, to: audioEngine.mainMixerNode, format: nil)
         }
     }
 

@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var automaticCacheLimitMB: Int?
     @State private var showsDisclaimer = false
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
+    @ObservedObject private var equalizer = EqualizerSettings.shared
+    @State private var showsEqualizer = false
     #if os(iOS)
     /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
     @State private var editMode: EditMode = .inactive
@@ -50,6 +52,24 @@ struct SettingsView: View {
                 #endif
 
                 CustomSourcesSection(presentation: customSourcesPresentation)
+
+                #if os(iOS)
+                Section("音频") {
+                    Button {
+                        showsEqualizer = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Label("均衡器", systemImage: "slider.vertical.3")
+                            Spacer()
+                            Text(equalizer.activePresetName)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("settingsEqualizer")
+                }
+                #endif
 
                 #if os(macOS)
                 Section("外观") {
@@ -100,6 +120,9 @@ struct SettingsView: View {
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)
         .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
+        #if os(iOS)
+        .sheet(isPresented: $showsEqualizer) { EqualizerView() }
+        #endif
         #if DEBUG
         .sheet(isPresented: $showsOnboardingPreview) {
             // Preview: never changes the accepted disclaimer version or completion state.

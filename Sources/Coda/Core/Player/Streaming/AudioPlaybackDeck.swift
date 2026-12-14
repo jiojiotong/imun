@@ -2,6 +2,7 @@
 // Adapted from MeloX a41ea0e1 (GPL-3.0-only). See ThirdPartyNotices/MeloX.md.
 #if os(iOS) || CODA_STREAMING_TESTS
 @preconcurrency import AVFoundation
+import Combine
 
 enum AudioPlaybackState: Equatable { case idle, loading, paused, playing }
 
@@ -33,6 +34,17 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var outputVolume: Float = 1
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
+    private var equalizerObservation: AnyCancellable?
+
+    override init() {
+        super.init()
+        equalizerObservation = EqualizerSettings.shared.$configuration
+            .sink { [weak self] configuration in
+                MainActor.assumeIsolated {
+                    _ = self?.player?.applyEqualizer(configuration)
+                }
+            }
+    }
 
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
@@ -95,6 +107,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
+        player.applyEqualizer(EqualizerSettings.shared.configuration)
         channelCount = format?.channelCount ?? 2
         player.volume = 0
         player.delegate = self
