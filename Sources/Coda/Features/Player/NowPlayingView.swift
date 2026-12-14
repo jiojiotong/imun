@@ -74,6 +74,8 @@ struct NowPlayingView: View {
     #if os(iOS)
     // Restore the last explicit lyric/artwork choice across presentations and launches.
     @AppStorage("player.singleColumnLyricsVisible") private var showsSingleColumnLyrics = true
+    @ObservedObject private var equalizer = EqualizerSettings.shared
+    @State private var showsEqualizer = false
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @State private var portraitLyricsEntrancePresented = true
@@ -190,6 +192,9 @@ struct NowPlayingView: View {
         .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openTrackDestination(.downloaded) },
             enabled: player.showNowPlaying))
         .modifier(MeteredDownloadAlert(enabled: player.showNowPlaying))
+        .sheet(isPresented: $showsEqualizer) {
+            EqualizerView()
+        }
         #endif
         #if os(iOS)
         .task(id: currentArtworkURL) {
@@ -996,6 +1001,13 @@ struct NowPlayingView: View {
                     && (!allowsArtwork || showsSingleColumnLyrics) ? "已显示" : "已收起")
                 .accessibilityHint(allowsArtwork ? "切换歌词与大封面" : "显示歌词")
                 .accessibilityIdentifier("portraitLyricsToggle")
+                iPadPanelButton("slider.vertical.3", label: "均衡器",
+                                selected: equalizer.configuration.enabled) {
+                    showsEqualizer = true
+                }
+                .accessibilityValue(equalizer.activePresetName)
+                .accessibilityHint("打开十段均衡器")
+                .accessibilityIdentifier("portraitEqualizerButton")
             }
             .fixedSize(horizontal: true, vertical: false)
         }
