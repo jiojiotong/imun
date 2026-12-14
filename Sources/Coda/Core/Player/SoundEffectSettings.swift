@@ -42,6 +42,18 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         id: "off", name: "原声", subtitle: "关闭音效，保持原汁原味",
         icon: "speaker.slash", profile: profile())
 
+    /// A warm, full-bodied, silky-highs presentation with a wide but tidy
+    /// hall tail: the "Burmester-style" signature many listeners expect from
+    /// premium car audio. Gentle overlapping bands keep it smooth rather than
+    /// V-shaped or harsh.
+    static let burmester = SoundEffectPreset(
+        id: "burmester", name: "柏林之声",
+        subtitle: "温暖饱满、通透细腻的豪华空间感",
+        icon: "crown.fill",
+        profile: profile(reverb: .largeHall2, reverbWet: 16,
+                         delayTime: 0.02, feedback: 0, delayWet: 6,
+                         tone: [3, 3, 2, 1, 0, 0, 1, 1, 2, 2], preamp: -2))
+
     // Curves are deliberately gentler than the first pass: adjacent one-octave
     // bands overlap, so large neighbouring boosts used to stack up to well over
     // +10 dB and clip. Wet mixes stay in a musical range; feedback is kept at
@@ -105,7 +117,7 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          tone: [-7, -5, -2, 0, 1, 1, 1, 0, -2, -5], preamp: 1))
 
     static let all: [SoundEffectPreset] = [
-        .off, .surround, .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
+        .off, .burmester, .surround, .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
     ]
 
     static func preset(withID id: String) -> SoundEffectPreset? {

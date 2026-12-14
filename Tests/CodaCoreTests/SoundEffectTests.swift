@@ -20,6 +20,7 @@ struct SoundEffectTests {
         #expect(off.delayWetDryMix == 0)
         #expect(off.toneGains.allSatisfy { $0 == 0 })
         #expect(Set(SoundEffectPreset.all.map(\.id)).count == SoundEffectPreset.all.count)
+        #expect(SoundEffectPreset.preset(withID: "burmester")?.name == "柏林之声")
     }
 
     @Test func intensityIsClampedAndOffIsNotActive() {
