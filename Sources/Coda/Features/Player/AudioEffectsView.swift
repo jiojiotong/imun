@@ -1,0 +1,224 @@
+import SwiftUI
+
+enum AudioEffectsTab: String, CaseIterable, Identifiable {
+    case effects
+    case equalizer
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .effects: return "音效"
+        case .equalizer: return "均衡器"
+        }
+    }
+}
+
+#if os(iOS)
+import UIKit
+
+/// Combined sound-effects and ten-band equalizer sheet, opened from the
+/// player controls and from Settings.
+struct AudioEffectsView: View {
+    @ObservedObject private var equalizer = EqualizerSettings.shared
+    @ObservedObject private var soundEffects = SoundEffectSettings.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab: AudioEffectsTab
+
+    init(initialTab: AudioEffectsTab = .effects) {
+        _tab = State(initialValue: initialTab)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("音效与均衡器", selection: $tab) {
+                    ForEach(AudioEffectsTab.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+
+                Group {
+                    switch tab {
+                    case .effects:
+                        SoundEffectPanel()
+                    case .equalizer:
+                        EqualizerPanel()
+                    }
+                }
+            }
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle(tab.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("重置") { resetCurrentTab() }
+                        .disabled(!canResetCurrentTab)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(nil)
+    }
+
+    private var canResetCurrentTab: Bool {
+        switch tab {
+        case .effects:
+            return soundEffects.configuration.presetID != SoundEffectPreset.offID
+                || abs(soundEffects.configuration.intensity - 1) > 0.001
+        case .equalizer:
+            return equalizer.selectedPresetID != EqualizerPreset.flat.id
+                || equalizer.configuration.gains.contains { $0 != 0 }
+                || equalizer.configuration.preamp != 0
+        }
+    }
+
+    private func resetCurrentTab() {
+        switch tab {
+        case .effects:
+            soundEffects.reset()
+        case .equalizer:
+            equalizer.reset()
+        }
+    }
+}
+
+/// Sound effect preset grid with an intensity control.
+struct SoundEffectPanel: View {
+    @ObservedObject private var soundEffects = SoundEffectSettings.shared
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerCard
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(SoundEffectPreset.all) { preset in
+                        effectCard(preset)
+                    }
+                }
+                intensityCard
+                Text("音效通过混响、延时与独立音色曲线实时处理播放，不会修改原始音频文件。可与均衡器同时使用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 6)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+    }
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+    }
+
+    private var headerCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: soundEffects.configuration.isEnabled
+                ? soundEffects.configuration.preset.icon : "waveform")
+                .font(.headline)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14)))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(soundEffects.configuration.isEnabled
+                    ? "当前音效：\(soundEffects.configuration.preset.name)" : "未启用音效")
+                    .font(.headline)
+                Text(soundEffects.configuration.isEnabled
+                    ? "实时作用于正在播放的歌曲" : "选择下方任意音效即可开启")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(cardBackground)
+    }
+
+    private func effectCard(_ preset: SoundEffectPreset) -> some View {
+        let selected = soundEffects.configuration.presetID == preset.id
+        return Button {
+            soundEffects.select(preset)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: preset.icon)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(selected ? Color.white : Color.accentColor)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(selected ? Color.accentColor : Color.accentColor.opacity(0.14)))
+                    Spacer()
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(preset.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(preset.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(selected ? Color.accentColor.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground)))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel("\(preset.name)，\(preset.subtitle)")
+    }
+
+    private var intensityCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("效果强度")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(intensityText)
+                    .font(.subheadline.monospacedDigit())
+            }
+            Slider(
+                value: Binding(get: { Double(soundEffects.configuration.intensity) },
+                               set: { soundEffects.setIntensity(Float($0)) }),
+                in: 0...1,
+                step: 0.05)
+                .disabled(soundEffects.configuration.presetID == SoundEffectPreset.offID)
+                .accessibilityLabel("音效强度")
+                .accessibilityValue(intensityText)
+            Text("调节混响、延时与音色处理的整体强度，0% 等同于关闭。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+        .opacity(soundEffects.configuration.presetID == SoundEffectPreset.offID ? 0.55 : 1)
+    }
+
+    private var intensityText: String {
+        "\(Int((soundEffects.configuration.intensity * 100).rounded()))%"
+    }
+}
+#endif

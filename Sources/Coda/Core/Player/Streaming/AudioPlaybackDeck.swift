@@ -35,6 +35,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     private var equalizerObservation: AnyCancellable?
+    private var soundEffectObservation: AnyCancellable?
 
     override init() {
         super.init()
@@ -42,6 +43,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             .sink { [weak self] configuration in
                 MainActor.assumeIsolated {
                     _ = self?.player?.applyEqualizer(configuration)
+                }
+            }
+        soundEffectObservation = SoundEffectSettings.shared.$configuration
+            .sink { [weak self] configuration in
+                MainActor.assumeIsolated {
+                    _ = self?.player?.applySoundEffect(configuration)
                 }
             }
     }
@@ -108,6 +115,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
         player.applyEqualizer(EqualizerSettings.shared.configuration)
+        player.applySoundEffect(SoundEffectSettings.shared.configuration)
         channelCount = format?.channelCount ?? 2
         player.volume = 0
         player.delegate = self

@@ -148,6 +148,12 @@ open class AudioPlayer {
     private let rateNode = AVAudioUnitTimePitch()
     /// Ten-band user equalizer in the fixed output chain.
     private let equalizer = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.bandCount)
+    /// Ten-band tone EQ for the selected sound effect, independent of the
+    /// user's graphic equalizer so both can be active at once.
+    private let effectEqualizer = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.bandCount)
+    private let reverb = AVAudioUnitReverb()
+    private let delay = AVAudioUnitDelay()
+    private var loadedReverbPreset: SoundEffectReverb?
 
     /// An object representing the context of the audio render.
     /// Holds the audio buffer and in/out lists as required by the audio rendering
@@ -206,13 +212,37 @@ open class AudioPlayer {
         configPlayerContext()
         configPlayerNode()
         configureEqualizer()
+        configureSoundEffects()
         setupEngine()
     }
 
     /// Configures the ten fixed bands once. Gains are applied live through
     /// `applyEqualizer(_:)` without touching the engine graph.
     private func configureEqualizer() {
-        for (index, band) in equalizer.bands.enumerated() {
+        configureBands(equalizer)
+        equalizer.globalGain = 0
+        equalizer.bypass = true
+    }
+
+    /// Configures the effect units once, all transparent until a sound
+    /// effect is selected.
+    private func configureSoundEffects() {
+        configureBands(effectEqualizer)
+        effectEqualizer.globalGain = 0
+        effectEqualizer.bypass = true
+        reverb.loadFactoryPreset(.mediumHall)
+        loadedReverbPreset = .mediumHall
+        reverb.wetDryMix = 0
+        reverb.bypass = true
+        delay.delayTime = 0.025
+        delay.feedback = 0
+        delay.lowPassCutoff = 9_000
+        delay.wetDryMix = 0
+        delay.bypass = true
+    }
+
+    private func configureBands(_ node: AVAudioUnitEQ) {
+        for (index, band) in node.bands.enumerated() {
             guard index < EqualizerConfiguration.frequencies.count else { break }
             band.frequency = EqualizerConfiguration.frequencies[index]
             band.filterType = .parametric
@@ -220,8 +250,6 @@ open class AudioPlayer {
             band.gain = 0
             band.bypass = false
         }
-        equalizer.globalGain = 0
-        equalizer.bypass = true
     }
 
     /// Applies user equalizer values to the live audio chain.
@@ -233,6 +261,30 @@ open class AudioPlayer {
         }
         equalizer.globalGain = configuration.preamp
         equalizer.bypass = !configuration.enabled
+    }
+
+    /// Applies the selected sound effect to the live audio chain. `intensity`
+    /// scales wet mixes and tone gains together, so 0 is fully transparent.
+    func applySoundEffect(_ configuration: SoundEffectConfiguration) {
+        let profile = configuration.preset.profile
+        let level = max(0, min(1, configuration.intensity))
+        for (index, band) in effectEqualizer.bands.enumerated() {
+            guard index < profile.toneGains.count else { break }
+            band.gain = profile.toneGains[index] * level
+        }
+        effectEqualizer.globalGain = profile.tonePreamp * level
+        let hasTone = profile.toneGains.contains { abs($0) > 0.001 } || abs(profile.tonePreamp) > 0.001
+        effectEqualizer.bypass = !hasTone || level <= 0.001
+        if profile.reverb != .none, loadedReverbPreset != profile.reverb {
+            reverb.loadFactoryPreset(profile.reverb.avPreset)
+            loadedReverbPreset = profile.reverb
+        }
+        reverb.wetDryMix = profile.reverbWetDryMix * level
+        reverb.bypass = profile.reverb == .none || level <= 0.001
+        delay.delayTime = max(0, min(2, profile.delayTime))
+        delay.feedback = profile.delayFeedback * level
+        delay.wetDryMix = profile.delayWetDryMix * level
+        delay.bypass = profile.delayWetDryMix <= 0.001 || level <= 0.001
     }
 
     deinit {
@@ -638,19 +690,28 @@ open class AudioPlayer {
     private func attachAndConnectDefaultNodes() {
         audioEngine.attach(rateNode)
         audioEngine.attach(equalizer)
+        audioEngine.attach(effectEqualizer)
+        audioEngine.attach(delay)
+        audioEngine.attach(reverb)
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
         audioEngine.connect(rateNode, to: equalizer, format: nil)
-        audioEngine.connect(equalizer, to: audioEngine.mainMixerNode, format: nil)
+        audioEngine.connect(equalizer, to: effectEqualizer, format: nil)
+        audioEngine.connect(effectEqualizer, to: delay, format: nil)
+        audioEngine.connect(delay, to: reverb, format: nil)
+        audioEngine.connect(reverb, to: audioEngine.mainMixerNode, format: nil)
     }
 
     private func reattachCustomNodes() {
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
         audioEngine.connect(rateNode, to: equalizer, format: nil)
+        audioEngine.connect(equalizer, to: effectEqualizer, format: nil)
+        audioEngine.connect(effectEqualizer, to: delay, format: nil)
+        audioEngine.connect(delay, to: reverb, format: nil)
 
         if !customAttachedNodes.isEmpty {
             if let first = customAttachedNodes.first {
-                audioEngine.connect(equalizer, to: first, format: nil)
+                audioEngine.connect(reverb, to: first, format: nil)
             }
             for index in 0 ..< customAttachedNodes.count - 1 {
                 let current = customAttachedNodes[index]
@@ -662,7 +723,7 @@ open class AudioPlayer {
                 audioEngine.connect(last, to: audioEngine.mainMixerNode, format: nil)
             }
         } else {
-            audioEngine.connect(equalizer, to: audioEngine.mainMixerNode, format: nil)
+            audioEngine.connect(reverb, to: audioEngine.mainMixerNode, format: nil)
         }
     }
 
@@ -1019,6 +1080,20 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         asyncOnMain { [weak self] in
             guard let self = self else { return }
             self.delegate?.audioPlayerDidReadMetadata(player: self, metadata: data)
+        }
+    }
+}
+
+private extension SoundEffectReverb {
+    var avPreset: AVAudioUnitReverbPreset {
+        switch self {
+        case .none, .mediumHall: return .mediumHall
+        case .smallRoom: return .smallRoom
+        case .mediumRoom: return .mediumRoom
+        case .largeRoom: return .largeRoom
+        case .largeHall: return .largeHall
+        case .cathedral: return .cathedral
+        case .plate: return .plate
         }
     }
 }

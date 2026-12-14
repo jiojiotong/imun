@@ -75,8 +75,38 @@ struct EqualizerPreset: Identifiable, Equatable, Sendable {
         id: "electronic", name: "电子",
         gains: [5, 4, 2, 0, -2, 1, 2, 4, 5, 5], preamp: -3)
 
+    // Additional curves from FineTune (10.4k stars) and eqMac's default
+    // presets: speech clarity, late-night listening and common music/media
+    // profiles. Kept inside ±12 dB with a small preamp trim for boosted curves.
+    static let vocalClarity = EqualizerPreset(
+        id: "vocalClarity", name: "人声清晰",
+        gains: [-4, -2, -1, -3, 0, 2, 4, 4, 1, 0], preamp: -1)
+    static let podcast = EqualizerPreset(
+        id: "podcast", name: "播客",
+        gains: [-6, -4, -2, -1, 0, 2, 4, 3, 1, 0], preamp: -1)
+    static let loudness = EqualizerPreset(
+        id: "loudness", name: "响度",
+        gains: [5, 4, 2, 0, -2, -2, 0, 2, 4, 5], preamp: -2)
+    static let lateNight = EqualizerPreset(
+        id: "lateNight", name: "深夜",
+        gains: [-6, -4, -2, 0, 0, 1, 2, 2, 1, 0], preamp: 0)
+    static let dance = EqualizerPreset(
+        id: "dance", name: "舞曲",
+        gains: [5, 7, 5, 0, 2, 4, 6, 5, 4, 0], preamp: -3)
+    static let hipHop = EqualizerPreset(
+        id: "hipHop", name: "嘻哈",
+        gains: [6, 5, 4, 0, -1, 0, 2, 3, 4, 3], preamp: -2)
+    static let acoustic = EqualizerPreset(
+        id: "acoustic", name: "原声吉他",
+        gains: [0, 1, 2, 2, 1, 0, 1, 2, 2, 1], preamp: -1)
+    static let movie = EqualizerPreset(
+        id: "movie", name: "电影",
+        gains: [4, 4, 3, -1, -1, 1, 3, 3, 2, 1], preamp: -2)
+
     static let all: [EqualizerPreset] = [
-        .flat, .pop, .rock, .jazz, .classical, .vocal, .bass, .treble, .electronic
+        .flat, .pop, .rock, .jazz, .classical, .vocal, .vocalClarity, .podcast,
+        .bass, .treble, .loudness, .lateNight, .dance, .electronic,
+        .hipHop, .acoustic, .movie
     ]
 
     static func preset(withID id: String) -> EqualizerPreset? {

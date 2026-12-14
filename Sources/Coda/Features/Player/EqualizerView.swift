@@ -2,39 +2,22 @@
 import SwiftUI
 import UIKit
 
-/// Ten-band graphic equalizer, opened as a sheet from Settings.
-struct EqualizerView: View {
+/// Ten-band graphic equalizer panel, shared by the combined audio-effects
+/// sheet. The sheet supplies the navigation bar, tabs and reset button.
+struct EqualizerPanel: View {
     @ObservedObject private var equalizer = EqualizerSettings.shared
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    enableCard
-                    presetCard
-                    bandCard
-                    preampCard
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                enableCard
+                presetCard
+                bandCard
+                preampCard
             }
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("均衡器")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("重置") { equalizer.reset() }
-                        .disabled(equalizer.selectedPresetID == EqualizerPreset.flat.id
-                            && equalizer.configuration.gains.allSatisfy { $0 == 0 }
-                            && equalizer.configuration.preamp == 0)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
-        .preferredColorScheme(nil)
     }
 
     private var cardBackground: some View {

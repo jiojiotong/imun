@@ -75,7 +75,9 @@ struct NowPlayingView: View {
     // Restore the last explicit lyric/artwork choice across presentations and launches.
     @AppStorage("player.singleColumnLyricsVisible") private var showsSingleColumnLyrics = true
     @ObservedObject private var equalizer = EqualizerSettings.shared
-    @State private var showsEqualizer = false
+    @ObservedObject private var soundEffects = SoundEffectSettings.shared
+    @State private var showsAudioEffects = false
+    @State private var audioEffectsInitialTab: AudioEffectsTab = .effects
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @State private var portraitLyricsEntrancePresented = true
@@ -192,8 +194,8 @@ struct NowPlayingView: View {
         .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openTrackDestination(.downloaded) },
             enabled: player.showNowPlaying))
         .modifier(MeteredDownloadAlert(enabled: player.showNowPlaying))
-        .sheet(isPresented: $showsEqualizer) {
-            EqualizerView()
+        .sheet(isPresented: $showsAudioEffects) {
+            AudioEffectsView(initialTab: audioEffectsInitialTab)
         }
         #endif
         #if os(iOS)
@@ -1001,13 +1003,14 @@ struct NowPlayingView: View {
                     && (!allowsArtwork || showsSingleColumnLyrics) ? "已显示" : "已收起")
                 .accessibilityHint(allowsArtwork ? "切换歌词与大封面" : "显示歌词")
                 .accessibilityIdentifier("portraitLyricsToggle")
-                iPadPanelButton("slider.vertical.3", label: "均衡器",
-                                selected: equalizer.configuration.enabled) {
-                    showsEqualizer = true
+                iPadPanelButton("waveform", label: "音效",
+                                selected: equalizer.configuration.enabled || soundEffects.isActive) {
+                    audioEffectsInitialTab = .effects
+                    showsAudioEffects = true
                 }
-                .accessibilityValue(equalizer.activePresetName)
-                .accessibilityHint("打开十段均衡器")
-                .accessibilityIdentifier("portraitEqualizerButton")
+                .accessibilityValue(soundEffects.isActive ? soundEffects.activePresetName : equalizer.activePresetName)
+                .accessibilityHint("打开音效与十段均衡器")
+                .accessibilityIdentifier("portraitAudioEffectsButton")
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -1791,6 +1794,7 @@ struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var account: AccountStore
     #if os(iOS)
     @State private var showsEqualizer = false
+    @State private var audioEffectsInitialTab: AudioEffectsTab = .effects
     #endif
 
     #if os(macOS)
@@ -1849,7 +1853,9 @@ struct NowPlayingTrackMoreMenu: View {
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
         #if os(iOS)
-        .sheet(isPresented: $showsEqualizer) { EqualizerView() }
+        .sheet(isPresented: $showsEqualizer) {
+            AudioEffectsView(initialTab: audioEffectsInitialTab)
+        }
         #endif
         #endif
     }
@@ -1900,13 +1906,24 @@ struct NowPlayingTrackMoreMenu: View {
         TrackDownloadActions(track: track, showsIcons: true)
         #if os(iOS)
         Divider()
+        soundEffectMenuButton
         equalizerMenuButton
         #endif
     }
 
     #if os(iOS)
+    private var soundEffectMenuButton: some View {
+        Button {
+            audioEffectsInitialTab = .effects
+            showsEqualizer = true
+        } label: {
+            Label("音效", systemImage: "waveform")
+        }
+    }
+
     private var equalizerMenuButton: some View {
         Button {
+            audioEffectsInitialTab = .equalizer
             showsEqualizer = true
         } label: {
             Label("均衡器", systemImage: "slider.vertical.3")
@@ -1941,6 +1958,7 @@ struct NowPlayingTrackMoreMenu: View {
         TrackDownloadActions(track: track, showsIcons: true)
         #if os(iOS)
         Divider()
+        soundEffectMenuButton
         equalizerMenuButton
         #endif
     }

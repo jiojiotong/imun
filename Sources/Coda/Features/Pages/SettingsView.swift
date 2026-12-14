@@ -11,7 +11,9 @@ struct SettingsView: View {
     @State private var showsDisclaimer = false
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
     @ObservedObject private var equalizer = EqualizerSettings.shared
-    @State private var showsEqualizer = false
+    @ObservedObject private var soundEffects = SoundEffectSettings.shared
+    @State private var showsAudioEffects = false
+    @State private var audioEffectsInitialTab: AudioEffectsTab = .effects
     #if os(iOS)
     /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
     @State private var editMode: EditMode = .inactive
@@ -56,7 +58,22 @@ struct SettingsView: View {
                 #if os(iOS)
                 Section("音频") {
                     Button {
-                        showsEqualizer = true
+                        audioEffectsInitialTab = .effects
+                        showsAudioEffects = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Label("音效", systemImage: "waveform")
+                            Spacer()
+                            Text(soundEffects.activePresetName)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("settingsSoundEffects")
+                    Button {
+                        audioEffectsInitialTab = .equalizer
+                        showsAudioEffects = true
                     } label: {
                         HStack(spacing: 12) {
                             Label("均衡器", systemImage: "slider.vertical.3")
@@ -121,7 +138,9 @@ struct SettingsView: View {
                           automaticLimitMB: $automaticCacheLimitMB)
         .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
         #if os(iOS)
-        .sheet(isPresented: $showsEqualizer) { EqualizerView() }
+        .sheet(isPresented: $showsAudioEffects) {
+            AudioEffectsView(initialTab: audioEffectsInitialTab)
+        }
         #endif
         #if DEBUG
         .sheet(isPresented: $showsOnboardingPreview) {
