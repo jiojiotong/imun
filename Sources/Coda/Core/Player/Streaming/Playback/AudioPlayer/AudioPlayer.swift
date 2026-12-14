@@ -281,7 +281,7 @@ open class AudioPlayer {
         }
         reverb.wetDryMix = profile.reverbWetDryMix * level
         reverb.bypass = profile.reverb == .none || level <= 0.001
-        delay.delayTime = max(0, min(2, profile.delayTime))
+        delay.delayTime = Double(max(0, min(2, profile.delayTime)))
         delay.feedback = profile.delayFeedback * level
         delay.wetDryMix = profile.delayWetDryMix * level
         delay.bypass = profile.delayWetDryMix <= 0.001 || level <= 0.001
