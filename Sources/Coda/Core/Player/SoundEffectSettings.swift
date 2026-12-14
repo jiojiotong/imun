@@ -237,9 +237,11 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
 
     static let night = SoundEffectPreset(
         id: "night", name: "夜深人静",
-        subtitle: "压低低频、保留细节，适合夜间",
+        subtitle: "低频收敛、人声靠前、空灵混响",
         icon: "moon.stars.fill",
-        profile: profile(tone: [-4, -3, -1, 0, 0, 1, 1, 1, 0, 0]))
+        profile: profile(reverb: .largeHall2, reverbWet: 22,
+                         delayTime: 0.10, feedback: 8, delayWet: 8,
+                         tone: [-5, -4, -2, -1, 1, 3, 4, 3, 2, 2], preamp: -2))
 
     static let retro = SoundEffectPreset(
         id: "retro", name: "复古留声机",
