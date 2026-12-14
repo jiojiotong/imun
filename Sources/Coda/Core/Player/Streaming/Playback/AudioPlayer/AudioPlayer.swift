@@ -5,6 +5,7 @@
 //
 
 import AVFoundation
+import AudioToolbox
 import CoreAudio
 
 open class AudioPlayer {
@@ -154,6 +155,23 @@ open class AudioPlayer {
     private let reverb = AVAudioUnitReverb()
     private let delay = AVAudioUnitDelay()
     private var loadedReverbPreset: SoundEffectReverb?
+    /// Transparent safety limiter at the end of the chain so boosted tone
+    /// curves, the user equalizer and reverb tails cannot clip the output.
+    private let limiter: AVAudioUnitEffect = {
+        let description = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_PeakLimiter,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0, componentFlagsMask: 0)
+        let limiter = AVAudioUnitEffect(audioComponentDescription: description)
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_AttackTime,
+                              kAudioUnitScope_Global, 0, 0.001, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_DecayTime,
+                              kAudioUnitScope_Global, 0, 0.05, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_PreGain,
+                              kAudioUnitScope_Global, 0, 0, 0)
+        return limiter
+    }()
 
     /// An object representing the context of the audio render.
     /// Holds the audio buffer and in/out lists as required by the audio rendering
@@ -693,13 +711,15 @@ open class AudioPlayer {
         audioEngine.attach(effectEqualizer)
         audioEngine.attach(delay)
         audioEngine.attach(reverb)
+        audioEngine.attach(limiter)
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
         audioEngine.connect(rateNode, to: equalizer, format: nil)
         audioEngine.connect(equalizer, to: effectEqualizer, format: nil)
         audioEngine.connect(effectEqualizer, to: delay, format: nil)
         audioEngine.connect(delay, to: reverb, format: nil)
-        audioEngine.connect(reverb, to: audioEngine.mainMixerNode, format: nil)
+        audioEngine.connect(reverb, to: limiter, format: nil)
+        audioEngine.connect(limiter, to: audioEngine.mainMixerNode, format: nil)
     }
 
     private func reattachCustomNodes() {
@@ -720,11 +740,12 @@ open class AudioPlayer {
                 audioEngine.connect(current, to: next, format: format)
             }
             if let last = customAttachedNodes.last {
-                audioEngine.connect(last, to: audioEngine.mainMixerNode, format: nil)
+                audioEngine.connect(last, to: limiter, format: nil)
             }
         } else {
-            audioEngine.connect(reverb, to: audioEngine.mainMixerNode, format: nil)
+            audioEngine.connect(reverb, to: limiter, format: nil)
         }
+        audioEngine.connect(limiter, to: audioEngine.mainMixerNode, format: nil)
     }
 
     /// Starts the engine, if not already running.
@@ -1092,6 +1113,7 @@ private extension SoundEffectReverb {
         case .mediumRoom: return .mediumRoom
         case .largeRoom: return .largeRoom
         case .largeHall: return .largeHall
+        case .largeHall2: return .largeHall2
         case .cathedral: return .cathedral
         case .plate: return .plate
         }

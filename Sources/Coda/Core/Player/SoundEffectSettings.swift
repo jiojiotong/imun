@@ -10,6 +10,7 @@ enum SoundEffectReverb: String, CaseIterable, Sendable {
     case largeRoom
     case mediumHall
     case largeHall
+    case largeHall2
     case cathedral
     case plate
 }
@@ -41,64 +42,67 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         id: "off", name: "原声", subtitle: "关闭音效，保持原汁原味",
         icon: "speaker.slash", profile: profile())
 
+    // Curves are deliberately gentler than the first pass: adjacent one-octave
+    // bands overlap, so large neighbouring boosts used to stack up to well over
+    // +10 dB and clip. Wet mixes stay in a musical range; feedback is kept at
+    // zero for the short widening delay so it reads as space, not echo.
     static let surround = SoundEffectPreset(
         id: "surround", name: "3D环绕",
-        subtitle: "环绕混响与短延时，拓宽声场",
+        subtitle: "宽阔空间感与轻微环绕延时",
         icon: "dot.radiowaves.left.and.right",
-        profile: profile(reverb: .largeHall, reverbWet: 26,
-                         delayTime: 0.026, feedback: 12, delayWet: 14,
-                         tone: [0, 0, 0, 0, 0, 1, 1, 2, 2, 1]))
+        profile: profile(reverb: .largeHall, reverbWet: 18,
+                         delayTime: 0.02, feedback: 0, delayWet: 8,
+                         tone: [0, 0, 0, 0, 0, 0, 1, 1, 1, 1], preamp: -1))
 
     static let live = SoundEffectPreset(
         id: "live", name: "现场",
-        subtitle: "临场混响，像站在舞台前听",
+        subtitle: "适度临场混响，保留清晰度",
         icon: "music.mic",
-        profile: profile(reverb: .mediumHall, reverbWet: 22,
-                         delayTime: 0.055, feedback: 10, delayWet: 8,
-                         tone: [-1, 0, 0, 1, 2, 2, 1, 0, 1, 1]))
+        profile: profile(reverb: .mediumHall, reverbWet: 15,
+                         delayTime: 0.075, feedback: 6, delayWet: 5,
+                         tone: [-1, 0, 0, 1, 1, 1, 1, 0, 0, 0]))
 
     static let concertHall = SoundEffectPreset(
         id: "hall", name: "音乐厅",
         subtitle: "宽阔大厅混响，沉浸式空间感",
         icon: "building.columns",
-        profile: profile(reverb: .cathedral, reverbWet: 32,
-                         delayTime: 0.085, feedback: 14, delayWet: 10,
-                         tone: [-1, 0, 0, 0, 0, 0, 1, 1, 2, 1]))
+        profile: profile(reverb: .largeHall2, reverbWet: 22,
+                         delayTime: 0.09, feedback: 8, delayWet: 5,
+                         tone: [0, 0, 0, 0, 0, 0, 0, 1, 1, 1], preamp: -1))
 
     static let vocal = SoundEffectPreset(
         id: "vocal", name: "清澈人声",
         subtitle: "突出人声频段，削弱浑浊低频",
         icon: "person.wave.2",
-        profile: profile(reverb: .plate, reverbWet: 8,
-                         tone: [-4, -2, -1, -3, 0, 2, 4, 4, 1, 0], preamp: -1))
+        profile: profile(reverb: .plate, reverbWet: 5,
+                         tone: [-3, -2, -1, -1, 0, 2, 3, 3, 1, 0], preamp: -1))
 
     static let bass = SoundEffectPreset(
         id: "bass", name: "超重低音",
         subtitle: "强化下潜与低频冲击力",
         icon: "speaker.wave.3.fill",
-        profile: profile(tone: [9, 8, 6, 4, 2, 0, 0, 0, 0, 0], preamp: -3))
+        profile: profile(tone: [5, 5, 4, 2, 1, 0, 0, 0, 0, 0], preamp: -4))
 
     static let dreamy = SoundEffectPreset(
         id: "dreamy", name: "空灵",
         subtitle: "长混响与延时，营造空灵感",
         icon: "sparkles",
-        profile: profile(reverb: .cathedral, reverbWet: 42,
-                         delayTime: 0.14, feedback: 20, delayWet: 16,
-                         tone: [0, 0, 0, 0, 0, 0, 1, 1, 2, 2], preamp: -1))
+        profile: profile(reverb: .cathedral, reverbWet: 26,
+                         delayTime: 0.12, feedback: 12, delayWet: 8,
+                         tone: [0, 0, 0, 0, 0, 0, 1, 1, 1, 2], preamp: -2))
 
     static let night = SoundEffectPreset(
         id: "night", name: "夜深人静",
         subtitle: "压低低频、保留细节，适合夜间",
         icon: "moon.stars.fill",
-        profile: profile(tone: [-6, -4, -2, 0, 0, 1, 2, 2, 1, 0]))
+        profile: profile(tone: [-4, -3, -1, 0, 0, 1, 1, 1, 0, 0]))
 
     static let retro = SoundEffectPreset(
         id: "retro", name: "复古留声机",
         subtitle: "窄频带与轻微混响，复古质感",
         icon: "radio",
-        profile: profile(reverb: .plate, reverbWet: 10,
-                         delayTime: 0.02, feedback: 5, delayWet: 6,
-                         tone: [-10, -7, -3, 0, 2, 3, 2, 0, -4, -8], preamp: 1))
+        profile: profile(reverb: .mediumRoom, reverbWet: 4,
+                         tone: [-7, -5, -2, 0, 1, 1, 1, 0, -2, -5], preamp: 1))
 
     static let all: [SoundEffectPreset] = [
         .off, .surround, .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
