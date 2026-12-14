@@ -30,6 +30,7 @@ struct SoundEffectProfile: Equatable, Sendable {
 
 enum SoundEffectCategory: String, CaseIterable, Identifiable, Sendable {
     case original
+    case device
     case brand
     case spatial
     case everyday
@@ -39,6 +40,7 @@ enum SoundEffectCategory: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .original: return "基础"
+        case .device: return "耳机适配"
         case .brand: return "品牌调音"
         case .spatial: return "空间音频"
         case .everyday: return "实用音效"
@@ -61,6 +63,8 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         switch id {
         case Self.offID:
             return .original
+        case "airpods4":
+            return .device
         case "burmester", "bowersWilkins", "markLevinson", "bangOlufsen",
              "harmanKardon", "bose", "meridian", "dynaudio":
             return .brand
@@ -75,6 +79,12 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         id: "off", name: "原声", subtitle: "关闭音效，保持原汁原味",
         icon: "speaker.slash", profile: profile())
 
+    static let airpods4 = SoundEffectPreset(
+        id: "airpods4", name: "AirPods 4 降噪",
+        subtitle: "开放式佩戴的低频补偿与柔和高频",
+        icon: "airpods",
+        profile: profile(tone: [1, 1, 1, 0, 0, 0, 0, -1, -1, 0]))
+
     // MARK: - Brand signatures
 
     /// Warm, full-bodied, silky-highs presentation with a wide but tidy hall
@@ -84,9 +94,9 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         id: "burmester", name: "柏林之声",
         subtitle: "温暖饱满、通透细腻的豪华空间感",
         icon: "crown.fill",
-        profile: profile(reverb: .largeHall2, reverbWet: 16,
-                         delayTime: 0.02, feedback: 0, delayWet: 6,
-                         tone: [3, 3, 2, 1, 0, 0, 1, 1, 2, 2], preamp: -2))
+        profile: profile(reverb: .largeHall2, reverbWet: 24,
+                         delayTime: 0.02, feedback: 0, delayWet: 9,
+                         tone: [4, 4, 3, 1, 0, 0, 1, 2, 3, 3], preamp: -3))
 
     static let bowersWilkins = SoundEffectPreset(
         id: "bowersWilkins", name: "宝华韦健",
@@ -239,7 +249,7 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          tone: [-7, -5, -2, 0, 1, 1, 1, 0, -2, -5], preamp: 1))
 
     static let all: [SoundEffectPreset] = [
-        .off,
+        .off, .airpods4,
         .burmester, .bowersWilkins, .markLevinson, .bangOlufsen,
         .harmanKardon, .bose, .meridian, .dynaudio,
         .surround, .spatialAudio, .dolbyAtmos, .qqPanorama, .whaleCloud,

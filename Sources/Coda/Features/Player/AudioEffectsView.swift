@@ -15,12 +15,19 @@ enum AudioEffectsTab: String, CaseIterable, Identifiable {
 }
 
 #if os(iOS)
+import AVFoundation
 import UIKit
 
 /// Combined sound-effects and ten-band equalizer sheet, opened from the
 /// player controls and from Settings.
 struct AudioEffectsView: View {
     @ObservedObject private var equalizer = EqualizerSettings.shared
+    @State private var routeName = ""
+
+    private var isAirPods4ANC: Bool {
+        routeName.localizedCaseInsensitiveContains("airpods 4")
+            || routeName.localizedCaseInsensitiveContains("airpods4")
+    }
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
     @Environment(\.dismiss) private var dismiss
     @State private var tab: AudioEffectsTab
@@ -41,6 +48,12 @@ struct AudioEffectsView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 2)
+
+                if isAirPods4ANC {
+                    airPods4Recommendation
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                }
 
                 Group {
                     switch tab {
@@ -65,6 +78,46 @@ struct AudioEffectsView: View {
             }
         }
         .preferredColorScheme(nil)
+        .onAppear(perform: updateRouteName)
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: RunLoop.main)) { _ in
+            updateRouteName()
+        }
+    }
+
+    private func updateRouteName() {
+        routeName = AVAudioSession.sharedInstance().currentRoute.outputs
+            .map(\.portName)
+            .joined(separator: " ")
+    }
+
+    private var airPods4Recommendation: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "airpods")
+                .font(.headline)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.accentColor.opacity(0.14)))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("检测到 AirPods 4")
+                    .font(.subheadline.weight(.semibold))
+                Text("开放式降噪调音建议：低频补偿，柔和高频")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("应用") {
+                if tab == .equalizer {
+                    EqualizerSettings.shared.select(.airpods4)
+                } else {
+                    SoundEffectSettings.shared.select(.airpods4)
+                }
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(Color.accentColor.opacity(0.10)))
     }
 
     private var canResetCurrentTab: Bool {

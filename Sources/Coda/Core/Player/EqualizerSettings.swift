@@ -50,6 +50,12 @@ struct EqualizerPreset: Identifiable, Equatable, Sendable {
     static let flat = EqualizerPreset(
         id: "flat", name: "原声",
         gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], preamp: 0)
+    /// AirPods 4 ANC is an open-fit design: a little low-end compensation
+    /// restores body, while a small high-end trim keeps the already crisp
+    /// treble relaxed at ANC listening volume.
+    static let airpods4 = EqualizerPreset(
+        id: "airpods4", name: "AirPods 4 降噪",
+        gains: [3, 3, 2, 0, 0, 0, 0, -1, -2, -1], preamp: -2)
     static let pop = EqualizerPreset(
         id: "pop", name: "流行",
         gains: [-2, -1, 0, 2, 4, 4, 2, 0, -1, -2], preamp: -2)
@@ -104,7 +110,7 @@ struct EqualizerPreset: Identifiable, Equatable, Sendable {
         gains: [4, 4, 3, -1, -1, 1, 3, 3, 2, 1], preamp: -2)
 
     static let all: [EqualizerPreset] = [
-        .flat, .pop, .rock, .jazz, .classical, .vocal, .vocalClarity, .podcast,
+        .flat, .airpods4, .pop, .rock, .jazz, .classical, .vocal, .vocalClarity, .podcast,
         .bass, .treble, .loudness, .lateNight, .dance, .electronic,
         .hipHop, .acoustic, .movie
     ]
