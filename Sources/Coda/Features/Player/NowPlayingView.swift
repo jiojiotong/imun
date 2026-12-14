@@ -113,7 +113,7 @@ struct NowPlayingView: View {
         UIDevice.current.userInterfaceIdiom == .phone
             && usesPortraitLayout(size: size)
             && portraitShowsArtwork
-            && player.upNextTrackPreview != nil
+            && player.hasUpNextPage
         #else
         false
         #endif
@@ -125,12 +125,18 @@ struct NowPlayingView: View {
             let pageSwipeAllowed = allowsUpNextPageSwipe(size: geo.size)
             ZStack(alignment: .top) {
                 #if os(iOS)
-                if pageSwipeAllowed, pageDragOffset > 0, let nextTrack = player.upNextTrackPreview {
-                    NowPlayingUpNextPage(track: nextTrack, width: geo.size.width, height: pageHeight)
-                        .frame(width: geo.size.width, height: pageHeight)
-                        .offset(y: pageHeight - pageDragOffset)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                if pageDragOffset > 0 {
+                    Group {
+                        if let nextTrack = player.upNextTrackPreview {
+                            NowPlayingUpNextPage(track: nextTrack, width: geo.size.width, height: pageHeight)
+                        } else {
+                            NowPlayingUpNextLoadingPage(width: geo.size.width, height: pageHeight)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: pageHeight)
+                    .offset(y: pageHeight - pageDragOffset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
                 #endif
                 ZStack {
@@ -437,7 +443,7 @@ struct NowPlayingView: View {
                 guard !isCompletingPageSwipe, pageDragOffset > 0 else { return }
                 let predictedUp = -value.predictedEndTranslation.height
                 let distance = pageDragOffset
-                let shouldAdvance = player.upNextTrackPreview != nil
+                let shouldAdvance = player.hasUpNextPage
                     && (distance > pageHeight * 0.16
                         || (distance > 48 && predictedUp > pageHeight * 0.3))
                 if shouldAdvance {
@@ -454,12 +460,24 @@ struct NowPlayingView: View {
         guard !isCompletingPageSwipe else { return }
         isCompletingPageSwipe = true
         let duration: TimeInterval = reducePlayerMotion ? 0.12 : 0.24
+        let previousTrackID = player.currentTrack?.id
         withAnimation(.easeOut(duration: duration)) {
             pageDragOffset = pageHeight
         }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(duration))
             player.next()
+            // Ordinary queue/playNext switches synchronously. FM refills and
+            // Qishui's next recommendation page are fetched asynchronously;
+            // keep the loading page up until the new track is actually here.
+            if player.currentTrack?.id == previousTrackID {
+                let deadline = Date().addingTimeInterval(6)
+                while Date() < deadline,
+                      player.currentTrack?.id == previousTrackID,
+                      !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
+            }
             pageDragOffset = 0
             isCompletingPageSwipe = false
         }

@@ -246,7 +246,7 @@ final class PlayerService: ObservableObject {
     /// locally. Drives the interactive swipe-up page preview.
     var upNextTrackPreview: Track? {
         if usesOfflineQueue, let first = nextCandidates().first { return first.track }
-        guard !isFMMode else { return nil }
+        if isFMMode { return fmUpcoming.first }
         if let first = playNextList.first { return first }
         let list = activeQueue
         guard !list.isEmpty, currentIndex >= 0 else { return nil }
@@ -254,6 +254,16 @@ final class PlayerService: ObservableObject {
         if next < list.count { return list[next] }
         if repeatMode == .all, source.qishuiFeed == nil { return list.first }
         return nil
+    }
+
+    /// Whether a user-initiated "next" has somewhere to go even when the
+    /// exact track needs a network fetch first: a Qishui recommendation
+    /// continuation page or a Personal FM refill.
+    var hasUpNextPage: Bool {
+        if upNextTrackPreview != nil { return true }
+        if isFMMode { return true }
+        if let feed = source.qishuiFeed, feed.hasMore { return true }
+        return false
     }
 
     var hasCurrentTrack: Bool { currentTrack != nil }

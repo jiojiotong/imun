@@ -191,4 +191,31 @@ struct NowPlayingUpNextPage: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
+
+/// Shown while the next page has to be fetched first: the next Qishui
+/// recommendation batch or a Personal FM refill.
+struct NowPlayingUpNextLoadingPage: View {
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.14, green: 0.14, blue: 0.18),
+                         Color(red: 0.06, green: 0.06, blue: 0.08)],
+                startPoint: .top, endPoint: .bottom)
+            VStack(spacing: 16) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.15)
+                Text("正在加载下一首…")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        }
+        .frame(width: width, height: height)
+        .clipped()
+    }
+}
 #endif
