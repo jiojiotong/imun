@@ -102,41 +102,75 @@ struct NowPlayingView: View {
     @State private var iPadPanel: IPadPanel = .lyrics
     @State private var iPadComments: SongCommentsStore?
     @State private var playlistTrack: Track?
+    /// Upward displacement of the whole player page while a swipe-up gesture
+    /// follows the finger (0 = resting at the current track).
+    @State private var pageDragOffset: CGFloat = 0
+    @State private var isCompletingPageSwipe = false
+    /// The full-page swipe-up pager is only active on the phone artwork page:
+    /// lyrics and queue panels scroll, and other layouts have no next page.
+    private func allowsUpNextPageSwipe(size: CGSize) -> Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+            && usesPortraitLayout(size: size)
+            && portraitShowsArtwork
+            && player.upNextTrackPreview != nil
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
+            let pageHeight = max(geo.size.height, 1)
+            let pageSwipeAllowed = allowsUpNextPageSwipe(size: geo.size)
+            ZStack(alignment: .top) {
                 #if os(iOS)
-                if !backgroundIsExternal { backdrop }
-                #else
-                backdrop
+                if pageSwipeAllowed, pageDragOffset > 0, let nextTrack = player.upNextTrackPreview {
+                    NowPlayingUpNextPage(track: nextTrack, width: geo.size.width, height: pageHeight)
+                        .frame(width: geo.size.width, height: pageHeight)
+                        .offset(y: pageHeight - pageDragOffset)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
                 #endif
+                ZStack {
+                    #if os(iOS)
+                    if !backgroundIsExternal { backdrop }
+                    #else
+                    backdrop
+                    #endif
 
-                #if os(iOS)
-                if usesPortraitLayout(size: geo.size) {
-                    portraitLayout(size: geo.size)
-                } else {
-                    regularLayout(size: geo.size)
+                    #if os(iOS)
+                    if usesPortraitLayout(size: geo.size) {
+                        portraitLayout(size: geo.size)
+                    } else {
+                        regularLayout(size: geo.size)
+                    }
+                    #else
+                    if geo.size.width < WindowLayout.singleColumnPlayerWidth {
+                        compactLayout(size: geo.size)
+                    } else {
+                        regularLayout(size: geo.size)
+                    }
+                    #endif
                 }
-                #else
-                if geo.size.width < WindowLayout.singleColumnPlayerWidth {
-                    compactLayout(size: geo.size)
-                } else {
-                    regularLayout(size: geo.size)
+                // Pin to the screen width so an intrinsically-wide child can never
+                // stretch the ZStack and push the corner overlays off-screen.
+                .frame(width: geo.size.width)
+                .environment(\.playlistPanelSelected, playlistTrack != nil)
+                #if os(macOS)
+                .overlay(alignment: .top) {
+                    DesktopPlayerHandle(close: close)
+                        .padding(.top, NowPlayingSplitGeometry.verticalInset(height: geo.size.height))
                 }
                 #endif
+                .offset(y: -pageDragOffset)
             }
-            // Pin to the screen width so an intrinsically-wide child can never
-            // stretch the ZStack and push the corner overlays off-screen.
-            .frame(width: geo.size.width)
-            .environment(\.playlistPanelSelected, playlistTrack != nil)
-            #if os(macOS)
-            .overlay(alignment: .top) {
-                DesktopPlayerHandle(close: close)
-                    .padding(.top, NowPlayingSplitGeometry.verticalInset(height: geo.size.height))
-            }
+            .frame(width: geo.size.width, height: pageHeight)
+            #if os(iOS)
+            .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
+                                 including: pageSwipeAllowed && !isCompletingPageSwipe ? .all : .none)
             #endif
-
         }
         #if os(iOS)
         // The iPad player is an overlay. A preferredColorScheme would escape
@@ -163,6 +197,9 @@ struct NowPlayingView: View {
             if playlistTrack != nil { playlistTrack = player.currentTrack }
             iPadComments = iPadPanel == .comments
                 ? player.currentTrack.map { SongCommentsStore(trackID: $0.id) } : nil
+            #if os(iOS)
+            if !isCompletingPageSwipe { pageDragOffset = 0 }
+            #endif
         }
         #if os(macOS)
         .onExitCommand {
@@ -382,6 +419,52 @@ struct NowPlayingView: View {
     #if os(iOS)
     /// Shared vertical composition for iPad portrait and iPhone. The viewport
     /// reuses the landscape panels while the controls keep their own space.
+    private func upNextPageGesture(pageHeight: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                guard !isCompletingPageSwipe else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                // Follow only an unmistakably vertical upward drag. Horizontal
+                // slider and scrubber gestures keep their own movement.
+                guard dy < 0, abs(dy) > abs(dx) * 1.25 else {
+                    if pageDragOffset != 0 { pageDragOffset = 0 }
+                    return
+                }
+                pageDragOffset = min(pageHeight, -dy)
+            }
+            .onEnded { value in
+                guard !isCompletingPageSwipe, pageDragOffset > 0 else { return }
+                let predictedUp = -value.predictedEndTranslation.height
+                let distance = pageDragOffset
+                let shouldAdvance = player.upNextTrackPreview != nil
+                    && (distance > pageHeight * 0.16
+                        || (distance > 48 && predictedUp > pageHeight * 0.3))
+                if shouldAdvance {
+                    completeUpNextPageSwipe(pageHeight: pageHeight)
+                } else {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        pageDragOffset = 0
+                    }
+                }
+            }
+    }
+
+    private func completeUpNextPageSwipe(pageHeight: CGFloat) {
+        guard !isCompletingPageSwipe else { return }
+        isCompletingPageSwipe = true
+        let duration: TimeInterval = reducePlayerMotion ? 0.12 : 0.24
+        withAnimation(.easeOut(duration: duration)) {
+            pageDragOffset = pageHeight
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(duration))
+            player.next()
+            pageDragOffset = 0
+            isCompletingPageSwipe = false
+        }
+    }
+
     private func portraitLayout(size: CGSize) -> some View {
         portraitControlsAutoHide(portraitLayoutContent(size: size), showsArtwork: portraitShowsArtwork)
     }
@@ -708,16 +791,6 @@ struct NowPlayingView: View {
                 }
             }
             .frame(width: width, height: available.size.height)
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 28)
-                    .onEnded { value in
-                        guard UIDevice.current.userInterfaceIdiom == .phone,
-                              value.translation.height < -90,
-                              abs(value.translation.height) > abs(value.translation.width) * 1.3 else { return }
-                        player.next()
-                    }
-            )
         }
     }
 

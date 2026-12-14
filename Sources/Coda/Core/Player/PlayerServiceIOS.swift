@@ -242,6 +242,20 @@ final class PlayerService: ObservableObject {
         return playNextList + Array(rest.prefix(200))
     }
 
+    /// The song a user-initiated "next" would start, when it can be known
+    /// locally. Drives the interactive swipe-up page preview.
+    var upNextTrackPreview: Track? {
+        if usesOfflineQueue, let first = nextCandidates().first { return first.track }
+        guard !isFMMode else { return nil }
+        if let first = playNextList.first { return first }
+        let list = activeQueue
+        guard !list.isEmpty, currentIndex >= 0 else { return nil }
+        let next = currentIndex + 1
+        if next < list.count { return list[next] }
+        if repeatMode == .all, source.qishuiFeed == nil { return list.first }
+        return nil
+    }
+
     var hasCurrentTrack: Bool { currentTrack != nil }
 
     // MARK: - Engine
