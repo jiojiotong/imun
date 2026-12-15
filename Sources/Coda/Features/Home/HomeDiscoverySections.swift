@@ -80,9 +80,17 @@ struct HomeDiscoverySections: View {
                             horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: Theme.Layout.homeSongColumnWidth,
                             showsHorizontalPanel: false, showsRowSeparators: false)
         case .playlists(let playlists):
-            HomeCoverShelf(items: playlists, cardWidth: cardWidth) { playlist in
-                playlistCard(playlist, subtitle: slot == .radios ? playlist.copywriter ?? playlist.creator?.nickname : nil,
-                             size: cardWidth)
+            if slot == .radios {
+                CompactPlaylistShelf(playlists: playlists,
+                                     subtitle: { playlist in
+                                         playlist.copywriter ?? playlist.creator?.nickname
+                                     }) { playlist in
+                    Task { await play(playlist) }
+                }
+            } else {
+                HomeCoverShelf(items: playlists, cardWidth: cardWidth) { playlist in
+                    playlistCard(playlist, size: cardWidth)
+                }
             }
         }
     }

@@ -42,13 +42,9 @@ struct NeteaseRecommendationShelf: View {
                     .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                     .padding(.bottom, HomeLayout.headerSpacing)
                     .padding(.horizontal, Theme.Layout.contentInset)
-                HomeCoverShelf(items: model.playlists, cardWidth: cardWidth) { playlist in
-                    NavigationLink(value: Destination.playlist(playlist.id)) {
-                        PlaylistCoverCard(playlist: playlist, subtitle: "网易云", size: cardWidth) {
-                            Task { await play(playlist) }
-                        }
-                    }
-                    .buttonStyle(.interactiveCard)
+                CompactPlaylistShelf(playlists: model.playlists,
+                                     subtitle: { _ in "网易云" }) { playlist in
+                    Task { await play(playlist) }
                 }
             }
         }
