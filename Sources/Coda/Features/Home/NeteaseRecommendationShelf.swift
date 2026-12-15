@@ -6,8 +6,8 @@ final class NeteaseRecommendationShelfModel: ObservableObject {
     @Published private(set) var isLoading = false
     private var loadedScope: String?
 
-    func load() async {
-        guard account.isLoggedIn else {
+    func load(loggedIn: Bool) async {
+        guard loggedIn else {
             playlists = []
             return
         }
@@ -55,7 +55,7 @@ struct NeteaseRecommendationShelf: View {
         Color.clear
             .frame(height: 0)
             .task(id: NeteaseClient.shared.authenticationFingerprint ?? "guest") {
-                await model.load()
+                await model.load(loggedIn: account.isLoggedIn)
             }
     }
 

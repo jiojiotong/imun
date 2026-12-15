@@ -522,8 +522,8 @@ struct SearchView: View {
 
     @ViewBuilder
     private func songResults(_ tracks: [Track]) -> some View {
-        MusicTrackPanel(tracks: tracks, trailingText: searchSourceLabel,
-                        onLastTrackAppear: requestMoreSongs)
+        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs,
+                        trailingText: searchSourceLabel)
     }
 
     private func requestMoreSongs() {
@@ -556,8 +556,8 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                     MusicTrackPanel(tracks: model.songs,
-                                    trailingText: searchSourceLabel,
                                     scrollsHorizontally: true,
+                                    trailingText: searchSourceLabel,
                                     showsHorizontalPanel: searchSongsShowPanel,
                                     horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                         isLoading: model.isLoadingMoreSongs, error: model.songPageError,
