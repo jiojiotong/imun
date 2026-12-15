@@ -35,7 +35,7 @@ struct EqualizerPanel: View {
             get: { deleteTarget != nil },
             set: { if !$0 { deleteTarget = nil } })) {
             Button("删除", role: .destructive) {
-                if let target = deleteTarget { equalizer.deleteCustomPreset(id: target.id) }
+                if let target = deleteTarget { equalizer.deletePreset(id: target.id) }
                 deleteTarget = nil
             }
             Button("取消", role: .cancel) { deleteTarget = nil }
@@ -85,6 +85,10 @@ struct EqualizerPanel: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if !equalizer.hiddenBuiltInPresetIDs.isEmpty {
+                    Button("恢复内置预设") { equalizer.restoreAllBuiltInPresets() }
+                        .font(.caption.weight(.semibold))
+                }
                 Button("保存为预设") { showsSavePreset = true }
                     .font(.caption.weight(.semibold))
             }
@@ -101,10 +105,10 @@ struct EqualizerPanel: View {
                                     equalizer.overwriteCustomPreset(id: preset.id)
                                 }
                                 Button("重命名") { renameTarget = preset }
-                                Button("删除", role: .destructive) { deleteTarget = preset }
                             } else {
                                 Button("以此为基础保存") { showsSavePreset = true }
                             }
+                            Button("删除", role: .destructive) { deleteTarget = preset }
                         }
                     }
                     if equalizer.selectedPresetID == EqualizerSettings.customPresetID {

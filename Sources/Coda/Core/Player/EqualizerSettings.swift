@@ -133,6 +133,7 @@ final class EqualizerSettings: ObservableObject {
         static let preamp = "equalizer.preamp"
         static let preset = "equalizer.preset"
         static let customPresets = "equalizer.customPresets"
+        static let hiddenBuiltInPresets = "equalizer.hiddenBuiltInPresets"
     }
 
     @Published var configuration: EqualizerConfiguration {
@@ -142,6 +143,7 @@ final class EqualizerSettings: ObservableObject {
         didSet { defaults.set(selectedPresetID, forKey: Keys.preset) }
     }
     @Published private(set) var customPresets: [EqualizerPreset]
+    @Published private(set) var hiddenBuiltInPresetIDs: Set<String>
 
     private let defaults: UserDefaults
 
@@ -162,8 +164,10 @@ final class EqualizerSettings: ObservableObject {
             decodedCustomPresets = []
         }
         self.customPresets = decodedCustomPresets
+        self.hiddenBuiltInPresetIDs = Set(defaults.stringArray(forKey: Keys.hiddenBuiltInPresets) ?? [])
         let storedPreset = defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id
-        if EqualizerPreset.preset(withID: storedPreset) != nil
+        if (EqualizerPreset.preset(withID: storedPreset) != nil
+                && !hiddenBuiltInPresetIDs.contains(storedPreset))
             || decodedCustomPresets.contains(where: { $0.id == storedPreset })
             || storedPreset == Self.customPresetID {
             self.selectedPresetID = storedPreset
@@ -182,7 +186,7 @@ final class EqualizerSettings: ObservableObject {
     }
 
     var allPresets: [EqualizerPreset] {
-        EqualizerPreset.all + customPresets
+        EqualizerPreset.all.filter { !hiddenBuiltInPresetIDs.contains($0.id) } + customPresets
     }
 
     func isCustomPreset(_ preset: EqualizerPreset) -> Bool {
@@ -229,6 +233,42 @@ final class EqualizerSettings: ObservableObject {
         customPresets.remove(at: index)
         persistCustomPresets()
         if selectedPresetID == id { reset() }
+    }
+
+    func deletePreset(id: String) {
+        if isCustomPresetID(id) {
+            deleteCustomPreset(id: id)
+            return
+        }
+        guard EqualizerPreset.preset(withID: id) != nil else { return }
+        hiddenBuiltInPresetIDs.insert(id)
+        persistHiddenBuiltIns()
+        guard selectedPresetID == id else { return }
+        if let fallback = EqualizerPreset.all.first(where: { !hiddenBuiltInPresetIDs.contains($0.id) }) {
+            select(fallback)
+        } else {
+            configuration = EqualizerConfiguration(enabled: false)
+            selectedPresetID = Self.customPresetID
+        }
+    }
+
+    func restoreBuiltInPreset(id: String) {
+        guard EqualizerPreset.preset(withID: id) != nil else { return }
+        hiddenBuiltInPresetIDs.remove(id)
+        persistHiddenBuiltIns()
+    }
+
+    func restoreAllBuiltInPresets() {
+        hiddenBuiltInPresetIDs.removeAll()
+        persistHiddenBuiltIns()
+    }
+
+    private func isCustomPresetID(_ id: String) -> Bool {
+        id.hasPrefix(Self.customPresetID + ".")
+    }
+
+    private func persistHiddenBuiltIns() {
+        defaults.set(Array(hiddenBuiltInPresetIDs).sorted(), forKey: Keys.hiddenBuiltInPresets)
     }
 
     private func normalizedPresetName(_ name: String) -> String {

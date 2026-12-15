@@ -82,6 +82,30 @@ struct EqualizerTests {
         #expect(reloaded.customPresets.isEmpty)
     }
 
+    @Test func builtInPresetsCanBeDeletedAndRestored() {
+        let suite = "equalizer.builtins.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = EqualizerSettings(defaults: defaults)
+        settings.selectPreset(id: "rock")
+        settings.deletePreset(id: "rock")
+        #expect(!settings.allPresets.contains { $0.id == "rock" })
+        #expect(settings.selectedPresetID == EqualizerPreset.flat.id)
+
+        let reloaded = EqualizerSettings(defaults: defaults)
+        #expect(!reloaded.allPresets.contains { $0.id == "rock" })
+        reloaded.restoreBuiltInPreset(id: "rock")
+        #expect(reloaded.allPresets.contains { $0.id == "rock" })
+
+        reloaded.deletePreset(id: EqualizerPreset.flat.id)
+        reloaded.deletePreset(id: EqualizerPreset.airpods4.id)
+        #expect(!reloaded.allPresets.contains { $0.id == EqualizerPreset.flat.id })
+        reloaded.restoreAllBuiltInPresets()
+        #expect(reloaded.allPresets.contains { $0.id == EqualizerPreset.flat.id })
+    }
+
     @Test func editingABandMakesTheCurveCustomAndResetReturnsToFlat() {
         let suite = "equalizer.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
