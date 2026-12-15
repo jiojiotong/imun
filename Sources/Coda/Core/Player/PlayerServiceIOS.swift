@@ -426,6 +426,12 @@ final class PlayerService: ObservableObject {
             self?.networkState = network
         }
         observePrefetchInputs()
+        // Remove abandoned temporary transfers and trim legacy image variants
+        // asynchronously; neither operation is gated by the song-cache toggle.
+        Task.detached(priority: .utility) {
+            _ = TemporaryFileCleaner.purgeStale()
+            try? await ImageCache.shared.enforceDiskLimit()
+        }
         // Warm imported JS source runtimes while the player is idle. The store
         // deduplicates loads, so the first tap no longer pays the JavaScript
         // context initialization cost.

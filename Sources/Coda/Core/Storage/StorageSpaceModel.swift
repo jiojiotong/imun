@@ -127,6 +127,10 @@ final class StorageSpaceModel: ObservableObject {
         if clearMessage { message = nil }
         isLoading = true
         defer { isLoading = false }
+        #if os(iOS)
+        _ = TemporaryFileCleaner.purgeStale()
+        try? await images.enforceDiskLimit()
+        #endif
         do {
             let files = try await audio.storageFiles()
             snapshot = await reader.read(audioFiles: files, accountScope: accountScope())

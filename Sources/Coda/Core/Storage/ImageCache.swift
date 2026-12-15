@@ -6,6 +6,11 @@ import SwiftUI
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
+    #if os(iOS)
+    static let defaultMaximumDiskBytes: Int64 = 128_000_000
+    #else
+    static let defaultMaximumDiskBytes: Int64 = 256 * 1_024 * 1_024
+    #endif
     typealias CachedImageHandler = @MainActor @Sendable (PlatformImage) -> Void
 
     private final class Entry {
@@ -30,7 +35,7 @@ actor ImageCache {
     private var inflight: [String: Request] = [:]
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
-         lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
+         lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = ImageCache.defaultMaximumDiskBytes,
          now: @escaping @Sendable () -> Date = { Date() },
          offlineArtwork: @escaping @Sendable (URL) async -> Data? = { await ImageCache.loadOfflineArtwork(for: $0) }) {
         self.directory = directory
@@ -151,6 +156,12 @@ actor ImageCache {
             // A failed disk write must not prevent displaying the fetched image.
             diskBytes = nil
         }
+    }
+
+    /// Trims old disk entries even when no new image is being written. This
+    /// matters after an upgrade lowers the limit or after a long browsing run.
+    func enforceDiskLimit() throws {
+        try trimDisk()
     }
 
     private func trimDisk() throws {

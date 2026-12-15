@@ -11,7 +11,7 @@ struct NowPlayingUpNextPage: View {
     let height: CGFloat
 
     private var artworkURL: URL? {
-        track.album.picUrl?.resizedImageURL(1536)
+        track.album.picUrl?.resizedImageURL(1024)
     }
 
     private var controlsWidth: CGFloat {

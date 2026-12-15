@@ -298,7 +298,7 @@ struct NowPlayingView: View {
 
     #if os(iOS)
     private var currentArtworkURL: URL? {
-        player.currentTrack?.album.picUrl?.resizedImageURL(1536)
+        player.currentTrack?.album.picUrl?.resizedImageURL(1024)
     }
 
     private func loadArtwork() async {
