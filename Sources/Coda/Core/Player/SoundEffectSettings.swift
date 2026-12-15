@@ -270,12 +270,20 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          delayTime: 0.09, feedback: 6, delayWet: 7,
                          tone: [-4, -3, -1, 0, 1, 3, 4, 3, 2, 2], preamp: -2))
 
+    static let immersiveLive = SoundEffectPreset(
+        id: "immersiveLive", name: "沉浸现场",
+        subtitle: "厚暖人声、宽声场与长混响尾音",
+        icon: "music.note.house.fill",
+        profile: profile(reverb: .largeHall2, reverbWet: 24,
+                         delayTime: 0.09, feedback: 7, delayWet: 7,
+                         tone: [3, 3, 2, 1, 1, 3, 3, 2, 2, 1], preamp: -3))
+
     static let all: [SoundEffectPreset] = [
         .off, .airpods4,
         .burmester, .bowersWilkins, .markLevinson, .bangOlufsen,
         .harmanKardon, .bose, .meridian, .dynaudio,
         .surround, .eightD, .spatialAudio, .dolbyAtmos, .qqPanorama, .whaleCloud,
-        .live, .concertHall, .vocal, .bass, .dreamy, .night, .referenceVocal, .retro
+        .live, .concertHall, .vocal, .bass, .dreamy, .night, .referenceVocal, .immersiveLive, .retro
     ]
 
     static func preset(withID id: String) -> SoundEffectPreset? {
