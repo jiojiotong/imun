@@ -54,6 +54,34 @@ struct EqualizerTests {
         #expect(reloaded.selectedPresetID == "rock")
     }
 
+    @Test func customPresetsCanBeSavedRenamedAndDeleted() {
+        let suite = "equalizer.custom.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = EqualizerSettings(defaults: defaults)
+        settings.setEnabled(true)
+        settings.setGain(4, band: 6)
+        settings.saveCustomPreset(named: "AirPods 夜间人声")
+        #expect(settings.customPresets.count == 1)
+        let saved = settings.customPresets[0]
+        #expect(saved.name == "AirPods 夜间人声")
+        #expect(settings.selectedPresetID == saved.id)
+        #expect(settings.activePresetName == "AirPods 夜间人声")
+
+        settings.renameCustomPreset(id: saved.id, to: "AirPods 人声夜听")
+        #expect(settings.customPresets.first?.name == "AirPods 人声夜听")
+        settings.setGain(6, band: 6)
+        #expect(settings.customPresets.first?.gains[6] == 6)
+
+        let reloaded = EqualizerSettings(defaults: defaults)
+        #expect(reloaded.customPresets.first?.name == "AirPods 人声夜听")
+        #expect(reloaded.customPresets.first?.gains[6] == 6)
+        reloaded.deleteCustomPreset(id: saved.id)
+        #expect(reloaded.customPresets.isEmpty)
+    }
+
     @Test func editingABandMakesTheCurveCustomAndResetReturnsToFlat() {
         let suite = "equalizer.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

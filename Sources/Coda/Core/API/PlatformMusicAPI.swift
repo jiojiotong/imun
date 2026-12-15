@@ -235,6 +235,86 @@ final class PlatformMusicAPI {
     }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
 
+    /// Registers catalog metadata for cross-platform discovery results while
+    /// marking the displayed carrier as a source-only match. Playback then
+    /// enters the independent music-source resolver instead of an official URL.
+    func sourceOnlyTracks(_ songs: [ProviderSong], lookupPlatform: String = "wy") -> [Track] {
+        let result = songs.compactMap { song in
+            let id = Self.identifier(provider: source(song.source), kind: "source-only", value: song.identityKey)
+            let sourceOnly = ProviderSong(
+                id: song.id, name: song.name, artists: song.artists, album: song.album,
+                coverURL: song.coverURL, duration: song.duration, source: song.source,
+                qqMid: song.qqMid, qqMediaMid: song.qqMediaMid, qqAlbumMID: song.qqAlbumMID,
+                qqArtistReferences: song.qqArtistReferences, kugouHash: song.kugouHash,
+                kugouAlbumAudioId: song.kugouAlbumAudioId, kugouMixSongID: song.kugouMixSongID,
+                kugouAlbumId: song.kugouAlbumId, kugouQualityHashes: song.kugouQualityHashes,
+                kugouCloud: song.kugouCloud, qishui: song.qishui, bodian: song.bodian,
+                lxPlatform: lookupPlatform,
+                lxPlatformID: lookupPlatform == "qs" ? (song.qishui?.trackID ?? String(song.id)) : String(song.id),
+                fee: song.fee)
+            catalog.songs[id] = sourceOnly
+            return Track(id: id, song: sourceOnly,
+                         artists: [ArtistRef(id: 0, name: song.artists)],
+                         album: AlbumRef(id: 0, name: song.album,
+                                        picUrl: song.coverURL?.absoluteString))
+        }
+        persist()
+        return result
+    }
+
+    /// Searches both catalog providers without changing the active playback
+    /// provider. Returned tracks are marked source-only for independent audio
+    /// resolution.
+    func searchSourceOnly(keyword: String, limit: Int = 50, offset: Int = 0) async throws -> [Track] {
+        let ticket = MusicProviderContext.shared.ticket
+        // `limit` and `offset` are the merged-result contract. Split both
+        // across the two providers so the second page does not skip half of
+        // either provider's catalog.
+        let providerLimit = max(1, (limit + 1) / 2)
+        let providerOffset = max(0, offset / 2)
+        async let qishuiTask = try? QishuiMusicAPI.shared.search(keyword: keyword, type: .songs, limit: providerLimit, offset: providerOffset)
+        async let neteaseTask = try? NeteaseAPI.searchDirect(keyword, type: .songs, limit: providerLimit, offset: providerOffset)
+        let (qishuiResult, neteaseResult) = await (qishuiTask, neteaseTask)
+        try MusicProviderContext.shared.check(ticket)
+        guard qishuiResult != nil || neteaseResult != nil else {
+            throw URLError(.cannotLoadFromNetwork)
+        }
+        let qishuiTracks = sourceOnlyTracks(qishuiResult?.songs ?? [], lookupPlatform: "qs")
+        let neteaseSongs = neteaseResult?.songs?.map {
+            ProviderSong(id: $0.id, name: $0.name, artists: $0.artistNames,
+                         album: $0.album.name, coverURL: $0.album.picUrl.flatMap(URL.init),
+                         duration: $0.duration, source: .netease, fee: $0.fee)
+        } ?? []
+        let neteaseTracks = sourceOnlyTracks(neteaseSongs, lookupPlatform: "wy")
+        // Keep both providers when their catalog IDs differ; only remove
+        // duplicates produced inside the same provider response.
+        var seen = Set<String>()
+        return (qishuiTracks + neteaseTracks).filter {
+            let provider = $0.platformSong?.lxPlatform ?? "unknown"
+            let key = provider + "|" + normalizeSearchKey($0.name) + "|" + normalizeSearchKey($0.artistNames)
+            return seen.insert(key).inserted
+        }
+    }
+
+    private func normalizeSearchKey(_ value: String) -> String {
+        value.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    func sourceOnlyTracks(_ tracks: [Track], lookupPlatform: String = "wy") -> [Track] {
+        let songs = tracks.map { track in
+            ProviderSong(id: track.id, name: track.name, artists: track.artistNames,
+                         album: track.album.name, coverURL: track.album.picUrl.flatMap(URL.init),
+                         duration: track.duration, source: .netease, fee: track.fee)
+        }
+        return sourceOnlyTracks(songs, lookupPlatform: lookupPlatform)
+    }
+
+    /// Registers a cross-provider playlist ID in the shared catalog.
+    func neteasePlaylistID(_ id: Int) -> Int? {
+        guard let item = catalog.playlists[id], item.source == .netease else { return nil }
+        return item.id
+    }
+
     /// Register independently when a heterogeneous search response contains a
     /// malformed hit. A single bad item must not make every valid source-only
     /// result bypass the catalog.
@@ -270,7 +350,9 @@ final class PlatformMusicAPI {
         if (item.isOwned ?? owned), let profile = AccountStore.shared.profile {
             object["creator"] = ["userId": profile.userId, "nickname": profile.nickname]
         }
-        return try Self.decode(PlaylistSummary.self, object)
+        var result = try Self.decode(PlaylistSummary.self, object)
+        result.source = item.source
+        return result
     }
     func recommendedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
         let ticket = MusicProviderContext.shared.ticket
@@ -376,6 +458,18 @@ final class PlatformMusicAPI {
         let ticket = MusicProviderContext.shared.ticket
         await prepareCatalog()
         try MusicProviderContext.shared.check(ticket)
+        if let item = catalog.playlists.first(where: { $0.key == id && source($0.value.source) == .netease })?.value {
+            let response = try await NeteaseAPI.playlistDetailDirect(id: item.id)
+            let tracks = sourceOnlyTracks(response.playlist.tracks, lookupPlatform: "wy")
+            var detail = PlaylistDetail(summary: try playlist(
+                ProviderPlaylist(id: item.id, name: response.playlist.name,
+                                 coverURL: response.playlist.coverURL.flatMap(URL.init),
+                                 trackCount: response.playlist.trackCount, source: .netease)))
+            detail.tracks = tracks
+            detail.trackIds = tracks.map { TrackIDRef(id: $0.id) }
+            detail.trackCount = tracks.count
+            return .init(playlist: detail, privileges: nil)
+        }
         guard var item = catalog.playlists[id], source(item.source) == provider else { throw MusicProviderError.missingTrack }
         // Recover collections completed by the server even if an older client
         // reported a failure afterwards. Public and account list IDs differ.
@@ -1196,6 +1290,33 @@ extension PlatformMusicAPI {
 }
 
 extension PlatformMusicAPI {
+    /// Fetches catalog-only NetEase recommendation playlists even when the
+    /// active playback provider is Qishui or another platform.
+    func neteaseRecommendedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
+        async let personalized = try? NeteaseAPI.personalizedPlaylistsDirect(limit: limit)
+        async let daily = try? NeteaseAPI.recommendResourceDirect()
+        let items = (await personalized ?? []) + (await daily ?? [])
+        guard !items.isEmpty else { throw URLError(.cannotLoadFromNetwork) }
+        var seen = Set<Int>()
+        await prepareCatalog()
+        return try items.filter { seen.insert($0.id).inserted }.map { item in
+            let mappedID = Self.identifier(provider: .netease, kind: "playlist", value: String(item.id))
+            let object: [String: Any] = [
+                "id": mappedID, "name": item.name,
+                "coverImgUrl": item.coverURL ?? "",
+                "playCount": item.playCount, "trackCount": item.trackCount,
+                "copywriter": item.copywriter ?? "", "specialType": item.specialType,
+                "privacy": item.privacy, "subscribed": item.subscribed,
+                "source": ProviderSongSource.netease.rawValue
+            ]
+            catalog.playlists[mappedID] = ProviderPlaylist(
+                id: item.id, name: item.name,
+                coverURL: item.coverURL.flatMap(URL.init(string:)),
+                trackCount: item.trackCount, source: .netease)
+            return try Self.decode(PlaylistSummary.self, object)
+        }
+    }
+
     /// Supplies the existing home shelves without inventing another page or
     /// passing external accounts into NetEase's homepage transport.
     func homeDiscovery() async throws -> [HomeDiscoverySlot: HomeDiscoveryContent] {

@@ -154,7 +154,10 @@ open class AudioPlayer {
     private let effectEqualizer = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.bandCount)
     private let reverb = AVAudioUnitReverb()
     private let delay = AVAudioUnitDelay()
+    /// Mixer pan is used by the headphone-oriented 8D preset.
+    private let effectMixer = AVAudioMixerNode()
     private var loadedReverbPreset: SoundEffectReverb?
+    private var panTask: Task<Void, Never>?
     /// Transparent safety limiter at the end of the chain so boosted tone
     /// curves, the user equalizer and reverb tails cannot clip the output.
     private let limiter: AVAudioUnitEffect = {
@@ -303,9 +306,29 @@ open class AudioPlayer {
         delay.feedback = profile.delayFeedback * level
         delay.wetDryMix = profile.delayWetDryMix * level
         delay.bypass = profile.delayWetDryMix <= 0.001 || level <= 0.001
+        configurePan(depth: profile.panDepth * level, rateHz: profile.panRateHz)
+    }
+
+    private func configurePan(depth: Float, rateHz: Float) {
+        panTask?.cancel()
+        effectMixer.pan = 0
+        guard depth > 0.001, rateHz > 0 else { return }
+        let interval = UInt64(max(0.02, min(0.08, 1.0 / Double(rateHz * 24))) * 1_000_000_000)
+        panTask = Task { @MainActor [weak self] in
+            let started = ContinuousClock.now
+            while !Task.isCancelled {
+                let components = started.duration(to: .now).components
+                let elapsed = Double(components.seconds)
+                    + Double(components.attoseconds) / 1_000_000_000_000_000_000
+                let pan = Double(sin(elapsed * Double(rateHz) * 2 * .pi)) * Double(depth)
+                self?.effectMixer.pan = Float(max(-1, min(1, pan)))
+                try? await Task.sleep(nanoseconds: interval)
+            }
+        }
     }
 
     deinit {
+        panTask?.cancel()
         // A quick track change can release this player right after a pass on
         // `sourceQueue` restarted its output. Stop every render path before
         // freeing the buffers the render callback reads.
@@ -711,6 +734,7 @@ open class AudioPlayer {
         audioEngine.attach(effectEqualizer)
         audioEngine.attach(delay)
         audioEngine.attach(reverb)
+        audioEngine.attach(effectMixer)
         audioEngine.attach(limiter)
 
         audioEngine.connect(audioEngine.inputNode, to: rateNode, format: nil)
@@ -718,7 +742,8 @@ open class AudioPlayer {
         audioEngine.connect(equalizer, to: effectEqualizer, format: nil)
         audioEngine.connect(effectEqualizer, to: delay, format: nil)
         audioEngine.connect(delay, to: reverb, format: nil)
-        audioEngine.connect(reverb, to: limiter, format: nil)
+        audioEngine.connect(reverb, to: effectMixer, format: nil)
+        audioEngine.connect(effectMixer, to: limiter, format: nil)
         audioEngine.connect(limiter, to: audioEngine.mainMixerNode, format: nil)
     }
 
@@ -728,10 +753,11 @@ open class AudioPlayer {
         audioEngine.connect(equalizer, to: effectEqualizer, format: nil)
         audioEngine.connect(effectEqualizer, to: delay, format: nil)
         audioEngine.connect(delay, to: reverb, format: nil)
+        audioEngine.connect(reverb, to: effectMixer, format: nil)
 
         if !customAttachedNodes.isEmpty {
             if let first = customAttachedNodes.first {
-                audioEngine.connect(reverb, to: first, format: nil)
+                audioEngine.connect(effectMixer, to: first, format: nil)
             }
             for index in 0 ..< customAttachedNodes.count - 1 {
                 let current = customAttachedNodes[index]
@@ -743,7 +769,7 @@ open class AudioPlayer {
                 audioEngine.connect(last, to: limiter, format: nil)
             }
         } else {
-            audioEngine.connect(reverb, to: limiter, format: nil)
+            audioEngine.connect(effectMixer, to: limiter, format: nil)
         }
         audioEngine.connect(limiter, to: audioEngine.mainMixerNode, format: nil)
     }

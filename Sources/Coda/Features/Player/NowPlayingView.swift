@@ -110,6 +110,7 @@ struct NowPlayingView: View {
     /// follows the finger (0 = resting at the current track).
     @State private var pageDragOffset: CGFloat = 0
     @State private var isCompletingPageSwipe = false
+    @State private var suppressAlbumTapUntil = Date.distantPast
     /// The full-page swipe-up pager is only active on the phone artwork page:
     /// lyrics and queue panels scroll, and other layouts have no next page.
     private func allowsUpNextPageSwipe(size: CGSize) -> Bool {
@@ -180,6 +181,7 @@ struct NowPlayingView: View {
             #if os(iOS)
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
                                  including: pageSwipeAllowed && !isCompletingPageSwipe ? .all : .none)
+            .simultaneousGesture(albumTapGuardGesture(), including: .all)
             #endif
         }
         #if os(iOS)
@@ -242,6 +244,7 @@ struct NowPlayingView: View {
 
     private func openTrackDestination(_ destination: Destination) {
         #if os(iOS)
+        if case .album = destination, Date() < suppressAlbumTapUntil { return }
         if UIDevice.current.userInterfaceIdiom == .pad,
            player.showNowPlaying,
            let dismissThen = dismissNowPlayingThenAction {
@@ -432,6 +435,23 @@ struct NowPlayingView: View {
     #if os(iOS)
     /// Shared vertical composition for iPad portrait and iPhone. The viewport
     /// reuses the landscape panels while the controls keep their own space.
+    private func albumTapGuardGesture() -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard dy > 8, abs(dy) > abs(dx) * 0.8 else { return }
+                suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
+            }
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if dy > 8, abs(dy) > abs(dx) * 0.8 {
+                    suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
+                }
+            }
+    }
+
     private func upNextPageGesture(pageHeight: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in

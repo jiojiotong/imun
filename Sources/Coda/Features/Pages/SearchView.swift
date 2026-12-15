@@ -15,7 +15,7 @@ final class SearchViewModel: ObservableObject {
     static func supports(_ tab: Tab, provider: MusicProvider) -> Bool {
         switch tab {
         case .all: return true
-        case .songs: return provider.supports(.searchSongs)
+        case .songs: return true
         case .artists: return provider.supports(.searchArtists)
         case .albums: return provider.supports(.searchAlbums)
         case .playlists: return provider.supports(.searchPlaylists)
@@ -58,6 +58,7 @@ final class SearchViewModel: ObservableObject {
     @Published var loadedTabs: Set<Tab> = []
 
     typealias Loader = (String, NeteaseAPI.SearchType, Int, Int) async throws -> NeteaseAPI.SearchResult
+    typealias SourceSongLoader = @MainActor (String, Int, Int) async throws -> [Track]
     @Published private(set) var isLoadingMoreSongs = false
     @Published private(set) var hasMoreSongs = false
     @Published private(set) var songPageError: String?
@@ -66,10 +67,14 @@ final class SearchViewModel: ObservableObject {
     @Published private var loadingCards: Set<Tab> = []
     @Published private var cardErrors: [Tab: String] = [:]
     private let search: Loader
+    private let sourceSongSearch: SourceSongLoader?
 
-    init(query: String, search: @escaping Loader = { try await NeteaseAPI.search($0, type: $1, limit: $2, offset: $3) }) {
+    init(query: String,
+         search: @escaping Loader = { try await NeteaseAPI.search($0, type: $1, limit: $2, offset: $3) },
+         sourceSongSearch: SourceSongLoader? = nil) {
         self.query = query
         self.search = search
+        self.sourceSongSearch = sourceSongSearch
     }
 
     func setQuery(_ newQuery: String) {
@@ -91,6 +96,13 @@ final class SearchViewModel: ObservableObject {
         artists = []
         albums = []
         playlists = []
+    }
+
+    private func loadSongs(keyword: String, limit: Int, offset: Int) async throws -> [Track] {
+        if let sourceSongSearch {
+            return try await sourceSongSearch(keyword, limit, offset)
+        }
+        return try await search(keyword, .songs, limit, offset).songs ?? []
     }
 
     func load(tab: Tab) async {
@@ -116,17 +128,19 @@ final class SearchViewModel: ObservableObject {
         do {
             switch tab {
             case .all:
-                async let songsTask = searchSupported(trimmed, .songs, 28, 0)
+                async let songsTask = loadSongs(keyword: trimmed, limit: 28, offset: 0)
                 async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
                 async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
                 async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
                 let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
                 guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                updateSongPage(result.0, limit: 28)
+                songs = result.0
+                songOffset = sourceSongSearch == nil ? result.0.count : 28
+                hasMoreSongs = sourceSongSearch == nil ? result.0.count == 28 : result.0.count >= 28
                 updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
                 updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
                 updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
-                songs = result.0.songs ?? []; artists = result.1.artists ?? []
+                artists = result.1.artists ?? []
                 albums = result.2.albums ?? []; playlists = result.3.playlists ?? []
             default:
                 let type: NeteaseAPI.SearchType
@@ -136,21 +150,30 @@ final class SearchViewModel: ObservableObject {
                 case .albums: type = .albums
                 default: type = .playlists
                 }
-                let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
-                guard !Task.isCancelled, generation == request else { return }
-                switch tab {
-                case .songs:
-                    songs = result.songs ?? []
-                    updateSongPage(result, limit: 100)
-                case .artists:
-                    artists = result.artists ?? []
-                    updateCardPage(tab, count: artists.count, total: result.artistCount, limit: 50)
-                case .albums:
-                    albums = result.albums ?? []
-                    updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
-                default:
-                    playlists = result.playlists ?? []
-                    updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                if tab == .songs, sourceSongSearch != nil {
+                    let sourceTracks = try await loadSongs(keyword: trimmed, limit: 100, offset: 0)
+                    guard !Task.isCancelled, generation == request else { return }
+                    songs = sourceTracks
+                    updateSongPage(.init(songs: sourceTracks, albums: nil, artists: nil,
+                                         playlists: nil, songCount: sourceTracks.count,
+                                         albumCount: nil, artistCount: nil, playlistCount: nil), limit: 100)
+                } else {
+                    let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
+                    guard !Task.isCancelled, generation == request else { return }
+                    switch tab {
+                    case .songs:
+                        songs = result.songs ?? []
+                        updateSongPage(result, limit: 100)
+                    case .artists:
+                        artists = result.artists ?? []
+                        updateCardPage(tab, count: artists.count, total: result.artistCount, limit: 50)
+                    case .albums:
+                        albums = result.albums ?? []
+                        updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
+                    default:
+                        playlists = result.playlists ?? []
+                        updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                    }
                 }
             }
             snapshots[tab] = Snapshot(songs: songs, artists: artists, albums: albums, playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
@@ -179,15 +202,19 @@ final class SearchViewModel: ObservableObject {
         songPageError = nil
         defer { if generation == request { isLoadingMoreSongs = false } }
         do {
-            let result = try await search(keyword, .songs, limit, offset)
+            let page: [Track]
+            if let sourceSongSearch {
+                page = try await sourceSongSearch(keyword, limit, offset)
+            } else {
+                page = try await search(keyword, .songs, limit, offset)
+                    .songs ?? []
+            }
             guard !Task.isCancelled, generation == request, tab == activeTab else { return }
-            let page = result.songs ?? []
             var seen = Set(songs.map(\.id))
             let additions = page.filter { seen.insert($0.id).inserted }
             songs.append(contentsOf: additions)
             songOffset += page.count
             hasMoreSongs = !additions.isEmpty && page.count == limit
-                && (result.songCount.map { songOffset < $0 } ?? true)
             snapshots[activeTab] = Snapshot(songs: songs, artists: artists, albums: albums,
                 playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
         } catch {
@@ -269,7 +296,11 @@ struct SearchView: View {
 
     init(query: String, focusRequested: Binding<Bool> = .constant(false)) {
         _focusRequested = focusRequested
-        _model = StateObject(wrappedValue: SearchViewModel(query: query))
+        _model = StateObject(wrappedValue: SearchViewModel(
+            query: query,
+            sourceSongSearch: { keyword, limit, offset in
+                try await PlatformMusicAPI.shared.searchSourceOnly(keyword: keyword, limit: limit, offset: offset)
+            }))
         _searchText = State(initialValue: query)
     }
 
@@ -481,9 +512,18 @@ struct SearchView: View {
         }
     }
 
+    private func searchSourceLabel(_ track: Track) -> String? {
+        switch track.platformSong?.lxPlatform {
+        case "wy": return "网易云"
+        case "qs": return "汽水音乐"
+        default: return nil
+        }
+    }
+
     @ViewBuilder
     private func songResults(_ tracks: [Track]) -> some View {
-        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs)
+        MusicTrackPanel(tracks: tracks, trailingText: searchSourceLabel,
+                        onLastTrackAppear: requestMoreSongs)
     }
 
     private func requestMoreSongs() {
@@ -515,7 +555,9 @@ struct SearchView: View {
                         model.tab = .songs
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
-                    MusicTrackPanel(tracks: model.songs, scrollsHorizontally: true,
+                    MusicTrackPanel(tracks: model.songs,
+                                    trailingText: searchSourceLabel,
+                                    scrollsHorizontally: true,
                                     showsHorizontalPanel: searchSongsShowPanel,
                                     horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                         isLoading: model.isLoadingMoreSongs, error: model.songPageError,

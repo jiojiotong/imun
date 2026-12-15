@@ -41,7 +41,7 @@ struct EqualizerConfiguration: Equatable, Sendable {
 }
 
 /// A named graphic-EQ curve. `preamp` keeps boosted curves from clipping.
-struct EqualizerPreset: Identifiable, Equatable, Sendable {
+struct EqualizerPreset: Identifiable, Equatable, Sendable, Codable {
     let id: String
     let name: String
     let gains: [Float]
@@ -132,6 +132,7 @@ final class EqualizerSettings: ObservableObject {
         static let gains = "equalizer.gains"
         static let preamp = "equalizer.preamp"
         static let preset = "equalizer.preset"
+        static let customPresets = "equalizer.customPresets"
     }
 
     @Published var configuration: EqualizerConfiguration {
@@ -140,6 +141,7 @@ final class EqualizerSettings: ObservableObject {
     @Published private(set) var selectedPresetID: String {
         didSet { defaults.set(selectedPresetID, forKey: Keys.preset) }
     }
+    @Published private(set) var customPresets: [EqualizerPreset]
 
     private let defaults: UserDefaults
 
@@ -152,8 +154,16 @@ final class EqualizerSettings: ObservableObject {
             enabled: defaults.bool(forKey: Keys.enabled),
             gains: storedGains,
             preamp: storedPreamp)
+        if let data = defaults.data(forKey: Keys.customPresets),
+           let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {
+            self.customPresets = decoded.filter { $0.id.hasPrefix(Self.customPresetID + ".") }
+        } else {
+            self.customPresets = []
+        }
         let storedPreset = defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id
-        if EqualizerPreset.preset(withID: storedPreset) != nil || storedPreset == Self.customPresetID {
+        if EqualizerPreset.preset(withID: storedPreset) != nil
+            || customPresets.contains(where: { $0.id == storedPreset })
+            || storedPreset == Self.customPresetID {
             self.selectedPresetID = storedPreset
         } else {
             self.selectedPresetID = EqualizerPreset.flat.id
@@ -163,7 +173,70 @@ final class EqualizerSettings: ObservableObject {
     var activePresetName: String {
         if !configuration.enabled { return "关闭" }
         if selectedPresetID == Self.customPresetID { return "自定义" }
+        if let custom = customPresets.first(where: { $0.id == selectedPresetID }) {
+            return custom.name
+        }
         return EqualizerPreset.preset(withID: selectedPresetID)?.name ?? "自定义"
+    }
+
+    var allPresets: [EqualizerPreset] {
+        EqualizerPreset.all + customPresets
+    }
+
+    func isCustomPreset(_ preset: EqualizerPreset) -> Bool {
+        preset.id.hasPrefix(Self.customPresetID + ".")
+    }
+
+    func saveCustomPreset(named name: String) {
+        let clean = normalizedPresetName(name)
+        guard !clean.isEmpty else { return }
+        let preset = EqualizerPreset(
+            id: "\(Self.customPresetID).\(UUID().uuidString)",
+            name: clean,
+            gains: configuration.gains,
+            preamp: configuration.preamp)
+        customPresets.append(preset)
+        persistCustomPresets()
+        selectedPresetID = preset.id
+        configuration.enabled = true
+    }
+
+    func renameCustomPreset(id: String, to name: String) {
+        let clean = normalizedPresetName(name)
+        guard !clean.isEmpty, let index = customPresets.firstIndex(where: { $0.id == id }) else { return }
+        customPresets[index] = EqualizerPreset(
+            id: id, name: clean,
+            gains: customPresets[index].gains,
+            preamp: customPresets[index].preamp)
+        persistCustomPresets()
+    }
+
+    func overwriteCustomPreset(id: String) {
+        guard let index = customPresets.firstIndex(where: { $0.id == id }) else { return }
+        customPresets[index] = EqualizerPreset(
+            id: id, name: customPresets[index].name,
+            gains: configuration.gains,
+            preamp: configuration.preamp)
+        persistCustomPresets()
+        selectedPresetID = id
+        configuration.enabled = true
+    }
+
+    func deleteCustomPreset(id: String) {
+        guard let index = customPresets.firstIndex(where: { $0.id == id }) else { return }
+        customPresets.remove(at: index)
+        persistCustomPresets()
+        if selectedPresetID == id { reset() }
+    }
+
+    private func normalizedPresetName(_ name: String) -> String {
+        String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+    }
+
+    private func persistCustomPresets() {
+        if let data = try? JSONEncoder().encode(customPresets) {
+            defaults.set(data, forKey: Keys.customPresets)
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -182,19 +255,41 @@ final class EqualizerSettings: ObservableObject {
         selectedPresetID = preset.id
     }
 
+    func selectPreset(id: String) {
+        if let preset = EqualizerPreset.preset(withID: id) {
+            select(preset)
+        } else if let preset = customPresets.first(where: { $0.id == id }) {
+            select(preset)
+        }
+    }
+
     func setGain(_ gain: Float, band: Int) {
         guard configuration.gains.indices.contains(band) else { return }
         var next = configuration
         next.gains[band] = EqualizerConfiguration.clampedGain(gain)
-        configuration = next
-        if selectedPresetID != Self.customPresetID { selectedPresetID = Self.customPresetID }
+        applyEditedConfiguration(next)
     }
 
     func setPreamp(_ preamp: Float) {
         var next = configuration
         next.preamp = EqualizerConfiguration.clampedPreamp(preamp)
+        applyEditedConfiguration(next)
+    }
+
+    private func applyEditedConfiguration(_ next: EqualizerConfiguration) {
+        let previousID = selectedPresetID
         configuration = next
-        if selectedPresetID != Self.customPresetID { selectedPresetID = Self.customPresetID }
+        if let index = customPresets.firstIndex(where: { $0.id == previousID }) {
+            let current = customPresets[index]
+            customPresets[index] = EqualizerPreset(
+                id: current.id, name: current.name,
+                gains: next.gains, preamp: next.preamp)
+            persistCustomPresets()
+        } else if previousID != Self.customPresetID {
+            // Built-in curves are never modified in place. Slider edits form
+            // an unsaved draft until the user gives the curve a name.
+            selectedPresetID = Self.customPresetID
+        }
     }
 
     func reset() {

@@ -26,6 +26,9 @@ struct SoundEffectProfile: Equatable, Sendable {
     var delayWetDryMix: Float
     var toneGains: [Float]
     var tonePreamp: Float
+    /// Slow left-right autopan depth for headphone-oriented 8D effects.
+    var panDepth: Float
+    var panRateHz: Float
 }
 
 enum SoundEffectCategory: String, CaseIterable, Identifiable, Sendable {
@@ -68,7 +71,7 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         case "burmester", "bowersWilkins", "markLevinson", "bangOlufsen",
              "harmanKardon", "bose", "meridian", "dynaudio":
             return .brand
-        case "surround", "spatialAudio", "dolbyAtmos", "qqPanorama", "whaleCloud":
+        case "surround", "8d", "spatialAudio", "dolbyAtmos", "qqPanorama", "whaleCloud":
             return .spatial
         default:
             return .everyday
@@ -164,6 +167,15 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
                          delayTime: 0.02, feedback: 0, delayWet: 8,
                          tone: [0, 0, 0, 0, 0, 0, 1, 1, 1, 1], preamp: -1))
 
+    static let eightD = SoundEffectPreset(
+        id: "8d", name: "8D环绕",
+        subtitle: "耳机双声道自动左右移动",
+        icon: "headphones",
+        profile: profile(reverb: .largeHall2, reverbWet: 14,
+                         delayTime: 0.018, feedback: 0, delayWet: 5,
+                         tone: [0, 0, 0, 0, 0, 0, 1, 1, 1, 1], preamp: -1,
+                         panDepth: 0.82, panRateHz: 0.055))
+
     static let spatialAudio = SoundEffectPreset(
         id: "spatialAudio", name: "空间音频风格",
         subtitle: "双声道空间感模拟，不含头部追踪",
@@ -200,11 +212,11 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
 
     static let live = SoundEffectPreset(
         id: "live", name: "现场",
-        subtitle: "适度临场混响，保留清晰度",
+        subtitle: "现场录音风格：人声居中、乐队宽展、厅堂尾韵",
         icon: "music.mic",
-        profile: profile(reverb: .mediumHall, reverbWet: 15,
-                         delayTime: 0.075, feedback: 6, delayWet: 5,
-                         tone: [-1, 0, 0, 1, 1, 1, 1, 0, 0, 0]))
+        profile: profile(reverb: .largeHall2, reverbWet: 20,
+                         delayTime: 0.11, feedback: 8, delayWet: 5,
+                         tone: [-2, -1, 0, 0, 1, 3, 4, 3, 2, 1], preamp: -2))
 
     static let concertHall = SoundEffectPreset(
         id: "hall", name: "音乐厅",
@@ -237,10 +249,10 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
 
     static let night = SoundEffectPreset(
         id: "night", name: "夜深人静",
-        subtitle: "低频收敛、人声靠前、空灵混响",
+        subtitle: "低频收敛、人声靠前、轻柔空灵",
         icon: "moon.stars.fill",
-        profile: profile(reverb: .largeHall2, reverbWet: 22,
-                         delayTime: 0.10, feedback: 8, delayWet: 8,
+        profile: profile(reverb: .largeHall2, reverbWet: 14,
+                         delayTime: 0.07, feedback: 4, delayWet: 4,
                          tone: [-5, -4, -2, -1, 1, 3, 4, 3, 2, 2], preamp: -2))
 
     static let retro = SoundEffectPreset(
@@ -250,12 +262,20 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         profile: profile(reverb: .mediumRoom, reverbWet: 4,
                          tone: [-7, -5, -2, 0, 1, 1, 1, 0, -2, -5], preamp: 1))
 
+    static let referenceVocal = SoundEffectPreset(
+        id: "referenceVocal", name: "参考人声空灵",
+        subtitle: "人声前置、空气感与柔和长尾",
+        icon: "mic.fill",
+        profile: profile(reverb: .largeHall2, reverbWet: 20,
+                         delayTime: 0.09, feedback: 6, delayWet: 7,
+                         tone: [-4, -3, -1, 0, 1, 3, 4, 3, 2, 2], preamp: -2))
+
     static let all: [SoundEffectPreset] = [
         .off, .airpods4,
         .burmester, .bowersWilkins, .markLevinson, .bangOlufsen,
         .harmanKardon, .bose, .meridian, .dynaudio,
-        .surround, .spatialAudio, .dolbyAtmos, .qqPanorama, .whaleCloud,
-        .live, .concertHall, .vocal, .bass, .dreamy, .night, .retro
+        .surround, .eightD, .spatialAudio, .dolbyAtmos, .qqPanorama, .whaleCloud,
+        .live, .concertHall, .vocal, .bass, .dreamy, .night, .referenceVocal, .retro
     ]
 
     static func preset(withID id: String) -> SoundEffectPreset? {
@@ -270,7 +290,7 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         reverb: SoundEffectReverb = .none, reverbWet: Float = 0,
         delayTime: Float = 0, feedback: Float = 0, delayWet: Float = 0,
         tone: [Float] = Array(repeating: 0, count: EqualizerConfiguration.bandCount),
-        preamp: Float = 0
+        preamp: Float = 0, panDepth: Float = 0, panRateHz: Float = 0
     ) -> SoundEffectProfile {
         SoundEffectProfile(
             reverb: reverb,
@@ -279,7 +299,9 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
             delayFeedback: max(-100, min(100, feedback)),
             delayWetDryMix: max(0, min(100, delayWet)),
             toneGains: EqualizerConfiguration.normalizedGains(tone),
-            tonePreamp: EqualizerConfiguration.clampedPreamp(preamp))
+            tonePreamp: EqualizerConfiguration.clampedPreamp(preamp),
+            panDepth: max(0, min(1, panDepth)),
+            panRateHz: max(0, min(0.2, panRateHz)))
     }
 }
 

@@ -265,6 +265,33 @@ enum NeteaseAPI {
         let result: [PlaylistSummary]
     }
 
+    static func personalizedPlaylistsDirect(limit: Int = 30) async throws -> [PlaylistSummary] {
+        return try await eapiDirect(PersonalizedResponse.self, "/personalized/playlist",
+                                    ["limit": limit, "total": true, "n": 1000]).result
+    }
+
+    /// Direct catalog-only request. It never changes MusicProviderContext, so
+    /// a Qishui session can display NetEase recommendations alongside it.
+    private static func eapiDirect<T: Decodable>(_ type: T.Type, _ path: String,
+                                                   _ payload: [String: Any] = [:]) async throws -> T {
+        let data = try await client.eapi(path, payload)
+        return try client.decoded(T.self, from: data)
+    }
+
+    static func searchDirect(_ keywords: String, type: SearchType,
+                             limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
+        return try await eapiDirect(SearchResponse.self, "/cloudsearch/pc",
+                                    ["s": keywords, "type": type.rawValue,
+                                     "limit": limit, "offset": offset, "total": true]).result
+            ?? SearchResult(songs: [], albums: [], artists: [], playlists: [],
+                           songCount: 0, albumCount: 0, artistCount: 0, playlistCount: 0)
+    }
+
+    static func recommendResourceDirect() async throws -> [PlaylistSummary] {
+        try await eapiDirect(RecommendResourceResponse.self,
+                             "/v1/discovery/recommend/resource").recommend
+    }
+
     static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
         if MusicProviderContext.shared.current != .netease { return try await PlatformMusicAPI.shared.recommendedPlaylists(limit: limit) }
         try MusicProviderContext.shared.requireNetease()
@@ -338,7 +365,14 @@ enum NeteaseAPI {
         let privileges: [TrackPrivilege]?
     }
 
+    static func playlistDetailDirect(id: Int) async throws -> PlaylistDetailResponse {
+        guard id > 0 else { throw MusicProviderError.missingTrack }
+        return try await eapiDirect(PlaylistDetailResponse.self, "/v6/playlist/detail",
+                                    ["id": id, "n": 100_000, "s": 8])
+    }
+
     static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
+        if id < 0 { return try await PlatformMusicAPI.shared.playlistDetail(id: id) }
         if MusicProviderContext.shared.current != .netease { return try await PlatformMusicAPI.shared.playlistDetail(id: id) }
         try MusicProviderContext.shared.requireNetease()
         guard id > 0 else { throw MusicProviderError.missingTrack }

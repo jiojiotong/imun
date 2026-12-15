@@ -6,6 +6,9 @@ import UIKit
 /// sheet. The sheet supplies the navigation bar, tabs and reset button.
 struct EqualizerPanel: View {
     @ObservedObject private var equalizer = EqualizerSettings.shared
+    @State private var showsSavePreset = false
+    @State private var renameTarget: EqualizerPreset?
+    @State private var deleteTarget: EqualizerPreset?
 
     var body: some View {
         ScrollView {
@@ -17,6 +20,27 @@ struct EqualizerPanel: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+        }
+        .sheet(isPresented: $showsSavePreset) {
+            EqualizerPresetNameSheet(title: "保存均衡器预设", initialName: "") { name in
+                equalizer.saveCustomPreset(named: name)
+            }
+        }
+        .sheet(item: $renameTarget) { preset in
+            EqualizerPresetNameSheet(title: "重命名预设", initialName: preset.name) { name in
+                equalizer.renameCustomPreset(id: preset.id, to: name)
+            }
+        }
+        .alert("删除均衡器预设？", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } })) {
+            Button("删除", role: .destructive) {
+                if let target = deleteTarget { equalizer.deleteCustomPreset(id: target.id) }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text(deleteTarget?.name ?? "")
         }
     }
 
@@ -56,23 +80,42 @@ struct EqualizerPanel: View {
 
     private var presetCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("预设")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("预设")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("保存为预设") { showsSavePreset = true }
+                    .font(.caption.weight(.semibold))
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(EqualizerPreset.all) { preset in
+                    ForEach(equalizer.allPresets) { preset in
                         presetChip(title: preset.name,
                                    selected: equalizer.selectedPresetID == preset.id) {
                             equalizer.select(preset)
                         }
+                        .contextMenu {
+                            if equalizer.isCustomPreset(preset) {
+                                Button("用当前曲线覆盖") {
+                                    equalizer.overwriteCustomPreset(id: preset.id)
+                                }
+                                Button("重命名") { renameTarget = preset }
+                                Button("删除", role: .destructive) { deleteTarget = preset }
+                            } else {
+                                Button("以此为基础保存") { showsSavePreset = true }
+                            }
+                        }
                     }
                     if equalizer.selectedPresetID == EqualizerSettings.customPresetID {
-                        presetChip(title: "自定义", selected: true) {}
+                        presetChip(title: "未保存自定义", selected: true) {}
                     }
                 }
                 .padding(.vertical, 2)
             }
+            Text("修改自定义预设后会自动保存；内置预设不会被改写。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,6 +290,47 @@ private struct EqualizerBandSlider: View {
             return String(format: "%.1fk", Double(thousands))
         }
         return "\(Int(frequency))"
+    }
+}
+
+private struct EqualizerPresetNameSheet: View {
+    let title: String
+    let initialName: String
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(title: String, initialName: String, onSave: @escaping (String) -> Void) {
+        self.title = title
+        self.initialName = initialName
+        self.onSave = onSave
+        _name = State(initialValue: initialName)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("预设名称") {
+                    TextField("例如：AirPods 夜间人声", text: $name)
+                        .textInputAutocapitalization(.never)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(name)
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 #endif

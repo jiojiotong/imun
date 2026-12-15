@@ -76,6 +76,7 @@ struct QishuiHomeView: View {
                 listeningModes
                 HomeToplistsSection(model: charts, contentInset: layout.contentInset)
                 HomeDiscoverySections(model: discovery, songRows: false)
+                NeteaseRecommendationShelf(cardWidth: HomeLayout.coverSize)
                 PlayerClearanceSpacer()
             }
             .pageHeaderTopPadding(layout.contentInset)

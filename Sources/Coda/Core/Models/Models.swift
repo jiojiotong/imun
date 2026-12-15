@@ -48,6 +48,8 @@ struct PlaylistCreator: Codable, Hashable {
 /// field names and numeric types NetEase uses across endpoints.
 struct PlaylistSummary: Codable, Hashable, Identifiable {
     let id: Int
+    /// Catalog-only source marker for cross-provider recommendation shelves.
+    var source: ProviderSongSource = .netease
     var name: String
     let coverURL: String?
     let playCount: Int
@@ -61,12 +63,13 @@ struct PlaylistSummary: Codable, Hashable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, coverImgUrl, playCount, playcount, trackCount
-        case copywriter, creator, specialType, privacy, subscribed, updateTime, tracks
+        case copywriter, creator, specialType, privacy, subscribed, updateTime, tracks, source
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
+        source = (try? c.decode(ProviderSongSource.self, forKey: .source)) ?? .netease
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         coverURL = PlaylistCoverSource.firstValid([
             try? c.decode(String.self, forKey: .coverImgUrl),
@@ -93,6 +96,7 @@ struct PlaylistSummary: Codable, Hashable, Identifiable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(coverURL, forKey: .coverImgUrl)
+        try c.encode(source, forKey: .source)
         try c.encode(playCount, forKey: .playCount)
         try c.encode(trackCount, forKey: .trackCount)
         try c.encodeIfPresent(updateTime, forKey: .updateTime)
