@@ -164,10 +164,11 @@ final class EqualizerSettings: ObservableObject {
             decodedCustomPresets = []
         }
         self.customPresets = decodedCustomPresets
-        self.hiddenBuiltInPresetIDs = Set(defaults.stringArray(forKey: Keys.hiddenBuiltInPresets) ?? [])
+        let hiddenBuiltIns = Set(defaults.stringArray(forKey: Keys.hiddenBuiltInPresets) ?? [])
+        self.hiddenBuiltInPresetIDs = hiddenBuiltIns
         let storedPreset = defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id
         if (EqualizerPreset.preset(withID: storedPreset) != nil
-                && !hiddenBuiltInPresetIDs.contains(storedPreset))
+                && !hiddenBuiltIns.contains(storedPreset))
             || decodedCustomPresets.contains(where: { $0.id == storedPreset })
             || storedPreset == Self.customPresetID {
             self.selectedPresetID = storedPreset
