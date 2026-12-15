@@ -154,15 +154,17 @@ final class EqualizerSettings: ObservableObject {
             enabled: defaults.bool(forKey: Keys.enabled),
             gains: storedGains,
             preamp: storedPreamp)
+        let decodedCustomPresets: [EqualizerPreset]
         if let data = defaults.data(forKey: Keys.customPresets),
            let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {
-            self.customPresets = decoded.filter { $0.id.hasPrefix(Self.customPresetID + ".") }
+            decodedCustomPresets = decoded.filter { $0.id.hasPrefix(Self.customPresetID + ".") }
         } else {
-            self.customPresets = []
+            decodedCustomPresets = []
         }
+        self.customPresets = decodedCustomPresets
         let storedPreset = defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id
         if EqualizerPreset.preset(withID: storedPreset) != nil
-            || customPresets.contains(where: { $0.id == storedPreset })
+            || decodedCustomPresets.contains(where: { $0.id == storedPreset })
             || storedPreset == Self.customPresetID {
             self.selectedPresetID = storedPreset
         } else {
