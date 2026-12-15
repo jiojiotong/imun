@@ -341,6 +341,10 @@ final class PlayerService: ObservableObject {
     private let queuePrefetcher = QueuePrefetcher()
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
+    private var sourceWarmTask: Task<Void, Never>?
+    /// The half-way trigger is one-shot per current track; the 30 Hz clock
+    /// otherwise schedules the same prefetch over and over after 50%.
+    private var midpointPrefetchTrackID: Int?
 
     private enum ResolvedURLLoadResult {
         case loaded
@@ -926,6 +930,13 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
+        if isPlaying, duration.isFinite, duration > 30,
+           seconds >= duration * 0.5,
+           currentTrack?.id != midpointPrefetchTrackID {
+            midpointPrefetchTrackID = currentTrack?.id
+            warmNextSourceIfNeeded()
+            scheduleUpdatePrefetch()
+        }
         if isPlaying,
            duration.isFinite, duration > 1,
            engine.itemID != endedItemID {
@@ -1314,6 +1325,7 @@ final class PlayerService: ObservableObject {
         currentTrack = track
         endedItemID = nil
         endOfTrackClock = nil
+        midpointPrefetchTrackID = nil
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
@@ -1438,6 +1450,19 @@ final class PlayerService: ObservableObject {
 
         // Platform APIs provide catalog metadata only. Every network stream,
         // including NetEase/VIP and Qishui tracks, comes from the music source.
+        let warmQuality = settings.preferredPlaybackQuality.rawValue
+        if let warm = await PlaybackSourceWarmCache.shared.take(trackID: track.id, quality: warmQuality) {
+            currentUnblockSourceID = warm.id
+            unblockSource = warm.displayName
+            externalQualityTitle = warm.title
+            externalBitrate = warm.bitrate
+            reportingBitrate = warm.bitrate.map { $0 / 1000 }
+            servedQuality = warm.quality?.rawValue
+            isTrial = false
+            let loaded = await loadResolvedURL(track, url: warm.url, durationMS: nil,
+                                               generation: generation, resumeAt: resumeAt)
+            if case .loaded = loaded { return }
+        }
         if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
         guard generation == resolveGeneration else { return }
         if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
@@ -1831,6 +1856,8 @@ final class PlayerService: ObservableObject {
     }
 
     private func releaseCurrentPlaybackResources() {
+        sourceWarmTask?.cancel()
+        sourceWarmTask = nil
         let cacheLease = audioCacheLease
         audioCacheLease = nil
         streamCache?.cancel()
@@ -1963,12 +1990,33 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    private func warmNextSourceIfNeeded() {
+        sourceWarmTask?.cancel()
+        guard let next = upNextTrackPreview,
+              let current = currentTrack,
+              isPlaying,
+              !isBuffering,
+              networkState.connected,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        let quality = SettingsManager.shared.preferredPlaybackQuality
+        sourceWarmTask = Task { [weak self] in
+            guard let self else { return }
+            let resolution = await UnblockResolver.resolveMusicSource(
+                next, quality: quality, purpose: .prefetch)
+            guard !Task.isCancelled, resolution.source != nil,
+                  self.currentTrack?.id == current.id else { return }
+            if let source = resolution.source {
+                await PlaybackSourceWarmCache.shared.put(
+                    trackID: next.id, quality: quality.rawValue, source: source)
+            }
+        }
+    }
+
     private func updatePrefetch() {
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
-        guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
         let upcoming = PrefetchLimits.playback.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let scope = offlineAccountScope

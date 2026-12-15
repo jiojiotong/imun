@@ -280,11 +280,20 @@ enum NeteaseAPI {
 
     static func searchDirect(_ keywords: String, type: SearchType,
                              limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
-        return try await eapiDirect(SearchResponse.self, "/cloudsearch/pc",
-                                    ["s": keywords, "type": type.rawValue,
-                                     "limit": limit, "offset": offset, "total": true]).result
-            ?? SearchResult(songs: [], albums: [], artists: [], playlists: [],
-                           songCount: 0, albumCount: 0, artistCount: 0, playlistCount: 0)
+        let form: [String: String] = [
+            "s": keywords,
+            "type": String(type.rawValue),
+            "limit": String(limit),
+            "offset": String(offset),
+            "total": "true"
+        ]
+        // Cloudsearch's legacy web endpoint works for public catalog search
+        // even when the active platform is Qishui and avoids EAPI's account
+        // profile requirements. It still returns catalog metadata only.
+        let data = try await client.api("/cloudsearch/pc", form)
+        let response = try client.decoded(SearchResponse.self, from: data)
+        return response.result ?? SearchResult(songs: [], albums: [], artists: [], playlists: [],
+                                                songCount: 0, albumCount: 0, artistCount: 0, playlistCount: 0)
     }
 
     static func recommendResourceDirect() async throws -> [PlaylistSummary] {
