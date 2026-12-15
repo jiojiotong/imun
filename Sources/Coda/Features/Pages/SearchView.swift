@@ -558,10 +558,10 @@ struct SearchView: View {
                     MusicTrackPanel(tracks: model.songs,
                                     scrollsHorizontally: true,
                                     showsHorizontalPanel: searchSongsShowPanel,
-                                    trailingText: searchSourceLabel,
                                     horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                         isLoading: model.isLoadingMoreSongs, error: model.songPageError,
-                                        loadMore: { await model.loadMoreSongs() }))
+                                        loadMore: { await model.loadMoreSongs() }),
+                                    trailingText: searchSourceLabel)
                 }
             }
             if !model.artists.isEmpty {
