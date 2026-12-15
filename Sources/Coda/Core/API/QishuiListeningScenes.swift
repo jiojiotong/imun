@@ -102,7 +102,9 @@ extension QishuiMusicAPI {
         guard let blocks = body["feed_mode_block"] as? [[String: Any]] else {
             throw QishuiError.invalidResponse
         }
-        var seen = Set(QishuiListeningScene.preferences.map(\.id))
+        // The fallback entries for familiar/fresh have no scene ID. Prefer
+        // the server's entries so each mode carries its real scene_mode_id.
+        var seen = Set<String>()
         let scenes = blocks.flatMap { $0["feed_mode"] as? [[String: Any]] ?? [] }.compactMap { entry -> QishuiListeningScene? in
             let entity = entry["entity"] as? [String: Any]
             let scene = entity?["feed_scene_mode"] as? [String: Any]
@@ -112,7 +114,18 @@ extension QishuiMusicAPI {
                   !mode.isEmpty, !title.isEmpty, seen.insert(mode).inserted else { return nil }
             return .init(title: title, mode: mode, sceneID: id)
         }
-        return QishuiListeningScene.preferences + scenes
+        var merged: [QishuiListeningScene] = []
+        var modes = Set<String>()
+        for fallback in QishuiListeningScene.preferences {
+            if let live = scenes.first(where: { $0.mode == fallback.mode }) {
+                merged.append(live)
+            } else {
+                merged.append(fallback)
+            }
+            modes.insert(fallback.mode)
+        }
+        merged.append(contentsOf: scenes.filter { modes.insert($0.mode).inserted })
+        return merged
     }
 
     func feedState(_ kind: QishuiFeedState.Kind) -> QishuiFeedState {

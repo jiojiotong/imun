@@ -10,6 +10,7 @@ final class QishuiScenePlayer: ObservableObject {
     @Published var showsNoSourceAlert = false
 
     private var task: Task<Void, Never>?
+    private var requestID = UUID()
 
     deinit { task?.cancel() }
 
@@ -29,19 +30,25 @@ final class QishuiScenePlayer: ObservableObject {
 
     func play(_ scene: QishuiListeningScene) {
         task?.cancel()
+        requestID = UUID()
+        let request = requestID
         guard CustomSourceStore.shared.hasEnabledSources else {
             showsNoSourceAlert = true
             return
         }
         pendingMode = scene.mode
+        playingMode = nil
+        let current = PlayerService.shared.currentTrack
+        let played = QishuiPlayedMedia(track: current, position: PlayerService.shared.progress)
         task = Task { [weak self] in
             guard let self else { return }
-            defer { if pendingMode == scene.mode { pendingMode = nil } }
+            defer { if requestID == request, pendingMode == scene.mode { pendingMode = nil } }
             do {
                 let api = QishuiMusicAPI.shared
                 let state = api.feedState(.scene(scene))
-                let page = try await api.feedPage(state)
+                let page = try await api.feedPage(state, played: played.map { [$0] } ?? [])
                 try Task.checkCancellation()
+                guard requestID == request else { return }
                 let tracks = try PlatformMusicAPI.shared.tracks(page.songs)
                 guard !tracks.isEmpty else {
                     ToastCenter.shared.show(String(localized: "此场景暂无推荐歌曲"))
@@ -55,6 +62,7 @@ final class QishuiScenePlayer: ObservableObject {
             } catch let error as URLError where error.code == .cancelled {
                 return
             } catch {
+                guard requestID == request else { return }
                 ToastCenter.shared.show(String(localized: "推荐加载失败：\(error.localizedDescription)"))
             }
         }
