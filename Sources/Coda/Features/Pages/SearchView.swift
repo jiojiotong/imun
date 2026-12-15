@@ -557,8 +557,8 @@ struct SearchView: View {
                     .padding(.horizontal, Theme.Layout.contentInset)
                     MusicTrackPanel(tracks: model.songs,
                                     scrollsHorizontally: true,
-                                    trailingText: searchSourceLabel,
                                     showsHorizontalPanel: searchSongsShowPanel,
+                                    trailingText: searchSourceLabel,
                                     horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                         isLoading: model.isLoadingMoreSongs, error: model.songPageError,
                                         loadMore: { await model.loadMoreSongs() }))
