@@ -313,7 +313,7 @@ struct PlaylistDetailView: View {
 
     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
         let supportsSave = canSubscribe(detail)
-        PlaylistPrimaryActions(
+        return PlaylistPrimaryActions(
             isSaved: detail.subscribed || isOwnPlaylist,
             canSave: supportsSave,
             canPlay: !playable.isEmpty,
