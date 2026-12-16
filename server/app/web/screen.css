@@ -6,4 +6,4 @@
 .identity .brand{font-size:38px;gap:14px}
 .identity .brand svg{width:80px;height:80px;flex:none}
 .identity .eyebrow{margin-top:52px}
-@media(max-width:760px){.identity .brand{font-size:30px;gap:10px}.identity .brand svg{width:68px;height:68px}.identity h1{margin-top:18px}.identity .wave{width:min(34vw,146px)}}
+@media(max-width:760px){.identity .brand{font-size:30px;gap:5px}.identity .brand svg{width:68px;height:68px}.identity h1{margin-top:5px}.identity .wave{width:min(34vw,146px)}}
