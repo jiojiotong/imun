@@ -22,6 +22,7 @@ final class AccountStore: ObservableObject {
         return "\(provider.rawValue):\(MusicProviderContext.shared.ticket)"
     }
     var hasAuthCookie: Bool {
+        if ImunServerAPI.isConfigured { return false }
         switch provider {
         case .netease: return NeteaseClient.shared.isLoggedIn
         case .qq: return QQMusicAuth.shared.isLoggedIn
@@ -45,6 +46,9 @@ final class AccountStore: ObservableObject {
         }
     }
     var offlineScope: String? {
+        if ImunServerAPI.isConfigured {
+            return ImunServerAPI.shared.userID.map { "imun:\($0)" } ?? "guest"
+        }
         guard hasAuthCookie else { return provider == .netease ? "guest" : "\(provider.rawValue):guest" }
         guard profileBinding == currentAuthenticationFingerprint else { return nil }
         return profile.map { "\(provider.rawValue):\($0.userId)" }
@@ -92,7 +96,7 @@ final class AccountStore: ObservableObject {
     }
 
     private init() {
-        if provider == .netease, let snapshot = AccountSnapshotStorage.shared.load(fingerprint: NeteaseClient.shared.authenticationFingerprint) {
+        if !ImunServerAPI.isConfigured, provider == .netease, let snapshot = AccountSnapshotStorage.shared.load(fingerprint: NeteaseClient.shared.authenticationFingerprint) {
             profile = snapshot.profile
             likedTrackIDs = snapshot.likedTrackIDs
             userPlaylists = snapshot.playlists
@@ -134,6 +138,11 @@ final class AccountStore: ObservableObject {
 
     /// Called at launch and after login succeeds.
     func bootstrap() async {
+        if ImunServerAPI.isConfigured {
+            isBootstrapped = true
+            await ImunFavoritesStore.shared.refresh()
+            return
+        }
         observeLibraryNetwork()
         if provider != .netease { await bootstrapPlatform(); return }
         bootstrapGeneration += 1
@@ -157,6 +166,7 @@ final class AccountStore: ObservableObject {
     }
 
     func refreshLibrary(force: Bool = true) async {
+        if ImunServerAPI.isConfigured { await ImunFavoritesStore.shared.refresh(); return }
         if provider != .netease { await refreshPlatformLibrary(force: force); return }
         guard let uid = authenticatedAccountID else { return }
         let authentication = NeteaseClient.shared.authenticationFingerprint
@@ -279,7 +289,28 @@ final class AccountStore: ObservableObject {
         offlineScope ?? "\(provider.rawValue):pending"
     }
 
+    func imunSessionChanged() {
+        guard ImunServerAPI.isConfigured else { return }
+        likeTasks.values.forEach { $0.cancel() }
+        likeTasks.removeAll()
+        likeTaskTokens.removeAll()
+        sessionRevision = UUID()
+        PlayerService.shared.resetForMusicAccountChange()
+        PlayerService.shared.activateAccount(scope: offlineScope)
+        DownloadManager.shared.activate(accountScope: offlineScope)
+        imunFavoritesChanged()
+    }
+
+    func imunFavoritesChanged() {
+        localLikeRevision += 1
+        NowPlayingManager.shared.refreshLikeState()
+    }
+
     func isLiked(_ trackID: Int) -> Bool {
+        if ImunServerAPI.isConfigured {
+            guard let item = PlatformMusicAPI.shared.imunItem(for: trackID) else { return false }
+            return ImunFavoritesStore.shared.contains(item)
+        }
         if PlatformMusicAPI.shared.isSourceOnlyTrack(trackID) {
             return ImunLikedTracks.shared.isLiked(trackID, scope: localLikeScope)
         }
@@ -310,6 +341,16 @@ final class AccountStore: ObservableObject {
     }
 
     private func performLikeToggle(trackID: Int, session: UUID) async {
+        if ImunServerAPI.isConfigured {
+            guard let item = PlatformMusicAPI.shared.imunItem(for: trackID) else {
+                ToastCenter.shared.show("请从公开歌单或搜索页重新打开歌曲")
+                return
+            }
+            do { try await ImunFavoritesStore.shared.toggle(item) }
+            catch is CancellationError { return }
+            catch { ToastCenter.shared.show(error.localizedDescription) }
+            return
+        }
         // Source-only songs have no account endpoint. Their state is local and
         // scoped to the active provider/account so switching accounts cannot
         // make one account inherit another account's device-local like.

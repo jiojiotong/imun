@@ -1,0 +1,153 @@
+import hashlib
+import hmac
+import secrets
+import time
+from pathlib import Path
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy import delete, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from .db import db_session
+from .ops import AdminSession, Operator, event
+from .security import hash_password, verify_password
+
+router = APIRouter(prefix='/admin')
+ASSETS = Path(__file__).parent / 'web'
+COOKIE = 'imun_admin_session'
+TTL = 8*3600
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def write_request(request: Request):
+    if request.method == 'GET':
+        return
+    if request.headers.get('x-imun-console') != '1' or request.headers.get('content-type','').split(';')[0] != 'application/json':
+        raise HTTPException(403, '请在管理页面提交')
+    if request.headers.get('sec-fetch-site') == 'cross-site':
+        raise HTTPException(403, '请在管理页面提交')
+    origin = request.headers.get('origin')
+    if origin and origin != 'https://' + request.headers.get('host',''):
+        raise HTTPException(403, '请求来源不匹配')
+
+
+def admin_only(request: Request, db: Session = Depends(db_session)):
+    write_request(request)
+    token = request.cookies.get(COOKIE,'')
+    record = db.get(AdminSession, digest(token)) if token else None
+    if not record or record.expires <= time.time():
+        raise HTTPException(401, '请登录管理员账号')
+    return record
+
+
+def cookie_path(request):
+    return request.scope.get('root_path','').rstrip('/') + '/admin/'
+
+
+def sign_in(request, response, db, action):
+    now = int(time.time())
+    token = secrets.token_urlsafe(36)
+    db.execute(delete(AdminSession).where(AdminSession.expires <= now))
+    previous = request.cookies.get(COOKIE)
+    if previous:
+        db.execute(delete(AdminSession).where(AdminSession.digest == digest(previous)))
+    db.add(AdminSession(digest=digest(token),expires=now+TTL))
+    event(db,action)
+    db.commit()
+    response.set_cookie(COOKIE, token, max_age=TTL, path=cookie_path(request),
+                        httponly=True, secure=True, samesite='strict')
+    return {'ok':True}
+
+
+class AdminCredentials(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    password: SecretStr = Field(min_length=6, max_length=12)
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    # Existing installations may have longer passwords.
+    password: SecretStr = Field(min_length=6, max_length=128)
+
+
+class Activation(AdminCredentials):
+    code: SecretStr = Field(min_length=12,max_length=128)
+
+
+class Change(AdminCredentials):
+    current: SecretStr = Field(min_length=6,max_length=128)
+
+
+@router.get('/')
+def page():
+    return FileResponse(ASSETS/'index.html',media_type='text/html')
+
+
+@router.get('/app.js')
+def script():
+    return FileResponse(ASSETS/'app.js',media_type='text/javascript')
+
+
+@router.get('/screen.css')
+def style():
+    return FileResponse(ASSETS/'screen.css',media_type='text/css')
+
+
+@router.get('/api/session')
+def status(request: Request,db: Session = Depends(db_session)):
+    operator = db.get(Operator,1)
+    token = request.cookies.get(COOKIE,'')
+    record = db.get(AdminSession,digest(token)) if token else None
+    return {'initialized': bool(operator and operator.password_hash),
+            'authenticated': bool(record and record.expires>time.time())}
+
+
+@router.post('/api/activate', dependencies=[Depends(write_request)])
+def activate(values: Activation,request: Request,response: Response,db: Session=Depends(db_session)):
+    code = digest(values.code.get_secret_value().strip())
+    op = db.get(Operator,1)
+    if not op or op.password_hash or not hmac.compare_digest(code,op.activation_digest) or op.valid_until < time.time():
+        raise HTTPException(403,'激活码无效或已过期')
+    password = values.password.get_secret_value()
+    if not 6 <= len(password.strip()) <= 12 or password == values.code.get_secret_value().strip():
+        raise HTTPException(422,'管理员密码须为 6 到 12 位，且不能与激活码相同')
+    saved = hash_password(password)
+    count = db.execute(update(Operator).where(Operator.id==1,Operator.password_hash=='',
+                       Operator.activation_digest==code, Operator.valid_until>=int(time.time()))
+                       .values(password_hash=saved,activation_digest='',valid_until=0)).rowcount
+    if not count:
+        raise HTTPException(409,'初始化状态已变化，请刷新')
+    return sign_in(request,response,db,'管理员已激活')
+
+
+@router.post('/api/login', dependencies=[Depends(write_request)])
+def login(values: Login,request: Request,response: Response,db: Session=Depends(db_session)):
+    op = db.get(Operator,1)
+    if not op or not op.password_hash or not verify_password(values.password.get_secret_value(),op.password_hash):
+        raise HTTPException(401,'管理员密码不正确')
+    return sign_in(request,response,db,'管理员登录')
+
+
+@router.post('/api/password',dependencies=[Depends(admin_only)])
+def change(values: Change,request: Request,response: Response,db: Session=Depends(db_session)):
+    op = db.get(Operator,1)
+    if not op or not verify_password(values.current.get_secret_value(),op.password_hash):
+        raise HTTPException(403,'原密码不正确')
+    if not 6 <= len(values.password.get_secret_value().strip()) <= 12 or values.password == values.current:
+        raise HTTPException(422,'新密码须为 6 到 12 位且须与原密码不同')
+    op.password_hash = hash_password(values.password.get_secret_value())
+    db.execute(delete(AdminSession))
+    return sign_in(request,response,db,'更改管理员密码，已注销其他设备')
+
+
+@router.post('/api/logout')
+def logout(request: Request,response: Response,record:AdminSession=Depends(admin_only),db:Session=Depends(db_session)):
+    db.delete(record)
+    event(db,'管理员退出')
+    db.commit()
+    response.delete_cookie(COOKIE,path=cookie_path(request),secure=True,httponly=True,samesite='strict')
+    return {'ok':True}

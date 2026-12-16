@@ -267,6 +267,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         try c.encodeIfPresent(qishui, forKey: .qishui)
         try c.encodeIfPresent(bodian, forKey: .bodian)
         try c.encodeIfPresent(kugouCloud, forKey: .kugouCloud)
+        try c.encodeIfPresent(lxPlatform, forKey: .lxPlatform)
+        try c.encodeIfPresent(lxPlatformID, forKey: .lxPlatformID)
         try c.encode(fee, forKey: .fee)
     }
 }

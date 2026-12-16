@@ -1,0 +1,158 @@
+'use strict';
+const $ = id=>document.getElementById(id);
+const names={home:'服务概览',music:'平台管理',users:'用户管理',settings:'系统设置'};
+const providers={netease:'网易云音乐',qishui:'汽水音乐'};
+const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
+const state={tab:'home',initialized:false,data:null,people:null,page:1,query:'',task:0};
+const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=n=>Number(n||0).toLocaleString('zh-CN');
+const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const icon=key=>`<svg aria-hidden="true"><use href="#${key}"/></svg>`;
+const chip=(s,cls='')=>`<span class="chip ${cls}">${esc(s)}</span>`;
+const button=(action,label,cls='',id='')=>`<button type="button" data-action="${action}" data-id="${esc(id)}" class="${cls}">${esc(label)}</button>`;
+const row=(title,text,value='')=>`<div class="row"><div><b>${esc(title)}</b><small>${esc(text)}</small></div>${value}</div>`;
+const wave=document.querySelector('.wave');
+for(let i=0;i<88;i++){
+ const x=i*7,y=103+25*Math.sin(i*.108+1),height=8+Math.pow(Math.sin(i*.087+.5),2)*113+31*Math.pow(Math.sin(i*.47),2);
+ const bar=document.createElementNS('http://www.w3.org/2000/svg','rect');
+ for(const [attr,value] of Object.entries({x,y:y-height/2,width:3.8,height,rx:2,opacity:.52+.44*Math.sin(i*.049)**2}))bar.setAttribute(attr,value);
+ wave.appendChild(bar);
+}
+let timer;
+function notify(text){$('notice').textContent=text;$('notice').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('notice').hidden=true,3300)}
+async function api(path,body){
+ const options={credentials:'same-origin',cache:'no-store',redirect:'error'};
+ if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json','X-Imun-Console':'1'},body:JSON.stringify(body)});
+ const r=await fetch('./api/'+path,options);
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok){
+  if(r.status===401 && !$('shell').hidden){showLogin(true);$('authError').textContent='登录已过期，请重新登录。'}
+  throw Error(data.detail || `请求失败（${r.status}）`);
+ }
+ return data;
+}
+function showLogin(initialized){
+ state.initialized=initialized;state.task++;state.people=state.data=null;state.query='';state.page=1;state.tab='home';
+ if($('modal').open)$('modal').close();
+ $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
+ $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
+ $('password').maxLength=initialized?128:12; $('password').placeholder=initialized?'请输入管理员密码':'6 到 12 位';
+ $('password').autocomplete=initialized?'current-password':'new-password';
+ $('authTitle').textContent=initialized?'管理员登录':'设置管理员密码';
+ $('pwLabel').textContent=initialized?'管理员密码':'新密码';
+ $('authHelp').textContent=initialized?'此入口仅供服务管理员使用。':'首次使用需要一次性激活码。激活后，使用你设置的密码登录。';
+ $('enter').textContent=initialized?'登录管理中心':'激活并进入管理中心';$('authError').textContent='';
+}
+$('login').onsubmit=async e=>{
+ e.preventDefault();const password=$('password').value;
+ if(!state.initialized && password!==$('confirm').value){$('authError').textContent='两次输入的密码不一致';return}
+ $('enter').disabled=true;$('authError').textContent='';
+ try{await api(state.initialized?'login':'activate',state.initialized?{password}:{code:$('code').value.trim(),password});$('login').reset();await enter()}
+ catch(err){$('authError').textContent=err.message}finally{$('enter').disabled=false}
+};
+$('logout').onclick=async()=>{try{await api('logout',{});showLogin(true)}catch(err){notify(err.message)}};
+async function enter(){$('auth').hidden=$('starting').hidden=true;$('shell').hidden=false;await refresh()}
+let confirmAction;
+function modal(title,description,action,fields='',label='确认'){
+ $('opTitle').textContent=title;$('opDescription').textContent=description;$('fields').innerHTML=fields;
+ $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;$('modal').showModal();
+}
+$('modal').onclose=()=>{$('fields').replaceChildren();confirmAction=null};
+$('cancel').onclick=()=>$('modal').close();
+$('operation').onsubmit=async e=>{
+ e.preventDefault();if(!confirmAction)return;
+ $('confirmOp').disabled=$('cancel').disabled=true;
+ try{await confirmAction();$('modal').close();notify('操作已完成');await refresh()}
+ catch(err){$('opError').textContent=err.message}finally{$('confirmOp').disabled=$('cancel').disabled=false}
+};
+const passwordField=(id,text,min=6,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="${current||min===10?128:12}" placeholder="${current?'请输入原密码':min===10?'至少 10 位':'6 到 12 位'}"></label>`;
+const pair=min=>passwordField('newPass','新密码',min)+passwordField('repeat','确认新密码',min);
+function checkedPassword(){if($('newPass').value!==$('repeat').value)throw Error('两次密码不一致');return $('newPass').value}
+function providerCard(key,p,detail=false){
+ const links={netease:['https://developer.music.163.com/','网易云音乐开放平台'],qishui:['https://music.douyin.com/','汽水音乐合作平台']};
+ const last=p.probe, mode=p.licensed?'合作目录':'游客访问';
+ const health=!p.enabled?chip('已暂停','gray'):p.licensed&&!p.available?chip('授权不可用','warn'):!last||last.licensed!==p.licensed?chip('待检测','gray'):last.ok?chip('可用'):chip('异常','warn');
+ const expiry=p.expires?new Date(p.expires*1000).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'}):'';
+ const label={absent:'未配置合作授权',valid:'已载入合作目录',expired:'合作目录已过期',invalid:'合作目录格式错误'}[p.status];
+ return `<article class="panel"><div class="between"><div class="service"><span class="mark ${key}">${icon('music')}</span><div><h2>${providers[key]}</h2><small>${mode}</small></div></div>${health}</div>
+ ${row('测试记录',last?`${stamp(last.at)} · ${last.ms} ms · ${last.detail}`:'还没有测试记录',button('probe','测试歌单','',key))}
+ ${detail?`${row('合作授权',label+(p.reference?' · '+p.reference:'')+(expiry?' · 到期 '+expiry:''))}
+ <div class="controls"><select id="mode-${key}" aria-label="${providers[key]}的目录模式"><option value="public">游客访问</option><option value="licensed" ${p.available?'':'disabled'} ${p.licensed?'selected':''}>合作目录</option><option value="paused" ${p.enabled?'':'selected'}>暂停服务</option></select>${button('mode','应用','',key)}</div>
+ <div class="note">${key==='qishui'?'游客可读取公开歌单、电台和场景。搜索范围仅限已读取的公开歌单。切换合作目录仅影响歌单和搜索。':'通过游客接口读取公开歌单与歌曲搜索结果。'}<br>本服务未登录个人平台账号。合作目录须取得平台许可后由服务器载入。<br><a href="${links[key][0]}" target="_blank" rel="noopener noreferrer">前往${links[key][1]} ↗</a></div>`:''}</article>`;
+}
+function providersGrid(d,more){return `<div class="grid">${Object.keys(providers).map(k=>providerCard(k,d.providers[k],more)).join('')}</div>`}
+function metric(title,value,sub){return `<article class="metric"><p>${title}</p><strong>${fmt(value)}</strong><small>${esc(sub)}</small></article>`}
+function home(d){
+ const last=d.traffic.at(-1),peak=Math.max(1,...d.traffic.map(x=>x.requests));
+ const total=Object.values(d.favorites).reduce((a,b)=>a+b,0);
+ const bars=d.traffic.map(x=>{const h=128*x.requests/peak;return `<div><b>${fmt(x.requests)}</b><svg viewBox="0 0 25 128" aria-hidden="true"><rect fill="#f4f3f1" width="25" height="128" rx="6"/><rect fill="${x===last?'#ec4c3d':'#f59885'}" y="${128-h}" width="25" height="${h}" rx="5"/></svg><small>${x===last?'今天':x.day.slice(5).replace('-','/')}</small></div>`}).join('');
+ return `<div class="metrics">${metric('注册用户',d.users,'已禁用 '+fmt(d.disabled)+' 人')}${metric('今日新增',d.new,'北京时间 0 点起')}${metric('收藏总量',total,'歌曲、歌单等 5 类')}${metric('今日请求',last.requests,'失败 '+fmt(last.errors)+' 次')}</div>
+ <div class="grid"><article class="panel"><div class="between"><h2>近 7 天请求量</h2>${chip('运行中')}</div><p>统计 App 接口，含失败请求</p><div class="chart">${bars}</div><small>服务启动于 ${stamp(d.started)}</small></article>
+ <article class="panel"><h2>收藏分布</h2>${Object.entries(types).map(([k,v])=>row(v,'',`<strong>${fmt(d.favorites[k])}</strong>`)).join('')}</article></div>
+ <div class="between"><h2>平台连接</h2>${button('platform','平台管理')}</div>${providersGrid(d,false)}`;
+}
+function users(){const {items,page,total}=state.people;return `<article class="panel">
+ <form id="filter"><input type="search" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
+ <small>共 ${fmt(total)} 个用户</small>
+ ${items.map(u=>`<div class="row user"><div><b>${esc(u.email)}</b> ${u.active?chip('正常'):chip('已禁用','warn')}<small>#${u.id} · 注册于 ${stamp(u.since)} · ${fmt(u.favorites)} 项收藏</small></div><div class="actions">${button('reset','重置密码','',u.id)}${button('toggle',u.active?'禁用':'启用',u.active?'danger':'',u.id)}</div></div>`).join('') || `<div class="empty">${icon('users')}${state.query?'没有匹配的用户':'还没有注册用户'}</div>`}
+ <div class="between pager"><button data-action="prev" ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(total/20))}</small><button data-action="next" ${page*20>=total?'disabled':''}>下一页</button></div></article>`}
+function settings(d){
+ const s=d.settings;
+ const number=(key,name,min,max)=>`<label class="row"><div>${name}<small>${min} 到 ${max}</small></div><input type="number" required min="${min}" max="${max}" name="${key}" value="${s[key]}"></label>`;
+ return `<div class="grid"><form class="panel" id="config"><h2>服务设置</h2>
+ <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
+ ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>
+ <article class="panel"><h2>维护</h2>${row('管理员密码','修改后其他设备将退出登录',button('password','修改'))}
+ ${row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))}
+ ${row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')}
+ ${d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join('')}</article></div>
+ <article class="panel"><h2>近 7 天接口异常</h2><p>按日和接口汇总 HTTP 4xx、5xx 响应，不记录搜索词或密码。</p>${d.errors.map(e=>row(e.route,stamp(e.at),`<b>${fmt(e.count)} 次</b>`)).join('')||'<div class="empty">暂无异常记录</div>'}</article>
+ <article class="panel"><h2>管理操作记录</h2>${d.events.map(e=>row(e.action,e.target,`<small>${stamp(e.at)}</small>`)).join('')||'<div class="empty">暂无记录</div>'}</article>`;
+}
+async function refresh(){
+ const n=++state.task, tab=state.tab;
+ $('title').textContent=names[tab];$('updated').textContent='正在更新…';$('refreshButton').disabled=true;
+ for(const el of document.querySelectorAll('nav button'))el.setAttribute('aria-current',el.dataset.tab===tab?'page':'false');
+ try{
+   const d=await api(tab==='users'?`users?page=${state.page}&q=${encodeURIComponent(state.query)}`:'overview');
+   if(n!==state.task)return;
+   if(tab==='users')state.people=d;else state.data=d;
+   $('content').innerHTML=tab==='users'?users():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   $('updated').textContent='更新于 '+stamp(Date.now()/1000);
+ }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';$('content').innerHTML=`<div class="panel">${esc(err.message)}</div>`}}
+ finally{if(n===state.task)$('refreshButton').disabled=false}
+}
+function jump(tab){state.tab=tab;$('content').replaceChildren();window.scrollTo(0,0);refresh()}
+document.querySelector('nav').onclick=e=>{const t=e.target.closest('[data-tab]');if(t)jump(t.dataset.tab)};
+$('refreshButton').onclick=refresh;
+$('content').onsubmit=e=>{
+ e.preventDefault();const form=e.target;
+ if(form.id==='filter'){state.query=form.querySelector('input').value.trim();state.page=1;refresh()}
+ if(form.id==='config'){
+  const s={...state.data.settings};for(const el of form.querySelectorAll('input'))s[el.name]=el.type==='checkbox'?el.checked:el.valueAsNumber;
+  modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',()=>api('settings',s));
+ }
+};
+$('content').onclick=async e=>{
+ const el=e.target.closest('[data-action]');if(!el)return;
+ const {action,id}=el.dataset;const user=state.people?.items.find(u=>u.id===Number(id));
+ if(action==='platform')jump('music');
+ if(action==='prev'||action==='next'){state.page+=action==='next'?1:-1;await refresh()}
+ if(action==='probe'){
+   el.disabled=true;el.textContent='检测中…';
+   try{const info=await api(`providers/${id}/check`,{});notify(info.detail);await refresh()}
+   catch(err){notify(err.message)}finally{el.disabled=false;el.textContent='测试歌单'}
+ }
+ if(action==='mode'){
+   const mode=$('mode-'+id).value;
+   const flags={...state.data.settings,[id]:mode!=='paused',[id+'_licensed']:mode==='licensed'};
+   modal('更改'+providers[id]+'连接',mode==='paused'?'该平台的目录将暂停访问，已收藏的记录仍会保留。':'新的歌单与搜索来源将立即生效。',()=>api('settings',flags));
+ }
+ if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),()=>api(`users/${id}/state`,{active:!user.active}));
+ if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',()=>api(`users/${id}/password`,{password:checkedPassword()}),pair(10),'重置密码');
+ if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',()=>api('password',{current:$('original').value,password:checkedPassword()}),passwordField('original','原密码',6,true)+pair(6),'保存');
+ if(action==='cache')modal('清空目录缓存','下次打开歌单会重新请求数据，个人收藏不会变化。',()=>api('cache',{}));
+ if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',()=>api('backup',{}));
+};
+async function start(){try{const s=await api('session');if(s.authenticated)await enter();else showLogin(s.initialized)}catch(e){$('starting').textContent='无法连接管理服务，请刷新页面重试。'}}
+start();

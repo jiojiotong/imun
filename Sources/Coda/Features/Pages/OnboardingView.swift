@@ -13,6 +13,7 @@ struct OnboardingView: View {
     var onFinish: () -> Void
 
     @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var imun = ImunServerAPI.shared
     @ObservedObject private var manager = MusicAccountManager.shared
     @State private var loginProvider: MusicProvider?
     @State private var index = 0
@@ -43,7 +44,18 @@ struct OnboardingView: View {
                     }, onDecline: onDeclineDisclaimer)
                     .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading)).combined(with: .opacity))
                 case .signIn:
-                    signInPage
+                    Group {
+                        if ImunServerAPI.isConfigured {
+                            Form {
+                                Section {
+                                    Text("欢迎使用 imun").font(.title2.bold())
+                                    Text("浏览公开歌单无需登录。注册一个 imun 账号即可同步收藏。")
+                                }
+                                ImunAccountSection()
+                                Button("稍后再说", action: onFinish)
+                            }
+                        } else { signInPage }
+                    }
                         .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading)).combined(with: .opacity))
                 }
             }
@@ -59,7 +71,7 @@ struct OnboardingView: View {
                 .environmentObject(account)
         }
         // Signing in activates the new account; the guide is done.
-        .onChange(of: account.isLoggedIn) { loggedIn in
+        .onChange(of: ImunServerAPI.isConfigured ? imun.isLoggedIn : account.isLoggedIn) { loggedIn in
             guard loggedIn, current == .signIn else { return }
             loginProvider = nil
             onFinish()
@@ -157,7 +169,9 @@ struct FirstLaunchOnboarding: ViewModifier {
             .task {
                 guard !CodaPaths.isOfflineUITest else { return }
                 // Existing users (saved accounts or an active session) skip the sign-in step.
-                if !completed, account.hasAuthCookie || !MusicAccountManager.shared.accounts.isEmpty {
+                let signedIn = ImunServerAPI.isConfigured ? ImunServerAPI.shared.isLoggedIn
+                    : (account.hasAuthCookie || !MusicAccountManager.shared.accounts.isEmpty)
+                if !completed, signedIn {
                     completed = true
                 }
                 var pending: [OnboardingView.Step] = []

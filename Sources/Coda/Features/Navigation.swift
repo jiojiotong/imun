@@ -242,7 +242,8 @@ struct DestinationsModifier: ViewModifier {
         case .collections:
             CollectionsView()
         case .librarySection(let section):
-            LibrarySectionView(section: section)
+            if ImunServerAPI.isConfigured { ImunLibraryView() }
+            else { LibrarySectionView(section: section) }
         case .cloud:
             CloudView()
         case .search(let query):

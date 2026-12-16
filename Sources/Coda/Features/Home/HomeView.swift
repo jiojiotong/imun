@@ -219,7 +219,9 @@ struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
 
     var body: some View {
-        if account.provider == .qishui {
+        if ImunServerAPI.isConfigured {
+            ImunHomePage()
+        } else if account.provider == .qishui {
             QishuiHomeView()
                 .id(account.offlineScope)
         } else {

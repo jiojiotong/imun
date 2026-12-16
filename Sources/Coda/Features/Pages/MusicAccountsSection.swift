@@ -326,7 +326,8 @@ struct LoginSheet: View {
     @EnvironmentObject private var account: AccountStore
     var body: some View {
         let provider = addingProvider ?? account.provider
-        if provider == .netease { NeteaseLoginSheet(addsAccount: addingProvider != nil) }
+        if ImunServerAPI.isConfigured { ImunLoginSheet() }
+        else if provider == .netease { NeteaseLoginSheet(addsAccount: addingProvider != nil) }
         else { PlatformLoginSheet(provider: provider, addsAccount: addingProvider != nil) }
     }
 }

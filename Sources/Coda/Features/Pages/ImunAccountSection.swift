@@ -1,0 +1,76 @@
+import SwiftUI
+
+struct ImunAccountSection: View {
+    @ObservedObject private var api = ImunServerAPI.shared
+    @State private var email = ""
+    @State private var password = ""
+    @State private var registering = false
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Section {
+            if api.isLoggedIn {
+                Label(api.email ?? "imun", systemImage: "person.crop.circle.fill")
+                Button("退出登录", role: .destructive) { api.logout() }
+            } else {
+                TextField("邮箱", text: $email)
+                    .textContentType(.username)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    #endif
+                SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
+                    .textContentType(registering ? .newPassword : .password)
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                Button {
+                    busy = true
+                    error = nil
+                    Task { await submit() }
+                } label: {
+                    HStack {
+                        if busy { ProgressView() }
+                        Text(registering ? "注册并登录" : "登录")
+                    }.frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
+                    registering.toggle()
+                    error = nil
+                }
+                .buttonStyle(.borderless)
+                .disabled(busy)
+            }
+        } header: {
+            Text("imun 账号")
+        } footer: {
+            Text("收藏保存在你的 imun 账号中，可在其他设备上登录查看。")
+        }
+    }
+
+    @MainActor private func submit() async {
+        defer { busy = false }
+        do {
+            try await api.authenticate(email: email, password: password, register: registering)
+            password = ""
+        } catch is CancellationError { return }
+        catch { self.error = error.localizedDescription }
+    }
+}
+
+struct ImunLoginSheet: View {
+    @ObservedObject private var api = ImunServerAPI.shared
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form { ImunAccountSection() }
+                .navigationTitle("登录 imun")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                }
+        }
+        .onChange(of: api.isLoggedIn) { value in if value { dismiss() } }
+    }
+}

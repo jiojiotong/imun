@@ -223,6 +223,11 @@ final class PlatformMusicAPI {
         return song
     }
 
+    func imunItem(for trackID: Int) -> ImunCatalogItem? {
+        guard let song = catalog.songs[trackID] else { return nil }
+        return ImunCatalogItem.from(song)
+    }
+
     /// Whether the catalog song came from a custom source search: it
     /// carries an LX platform id (`lxPlatform`) and has no platform
     /// account to like, download, or report on. Unlike `song(_:)`, this

@@ -1,0 +1,56 @@
+from abc import ABC, abstractmethod
+from typing import Any
+
+from .schemas import CatalogDetail, CatalogItem
+
+
+class ProviderNotConfigured(RuntimeError):
+    pass
+
+
+class CatalogProvider(ABC):
+    name: str
+
+    @abstractmethod
+    async def playlists(self, limit: int = 30) -> list[CatalogItem]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def search_songs(self, query: str, limit: int = 50, offset: int = 0) -> list[CatalogItem]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def playlist(self, remote_id: str) -> CatalogDetail:
+        raise NotImplementedError
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def string(value: Any) -> str:
+    return str(value).strip() if value is not None and not isinstance(value, (dict, list)) else ""
+
+
+def first_text(*values: Any) -> str:
+    return next((text for value in values if (text := string(value))), "")
+
+
+def image_url(value: Any) -> str:
+    if isinstance(value, dict):
+        value = value.get("url") or value.get("picUrl") or value.get("uri")
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    url = string(value)
+    return url if url.startswith(("https://", "http://")) else ""
+
+
+def bounded_int(value: Any, default: int = 0) -> int:
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default

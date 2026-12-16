@@ -1287,6 +1287,10 @@ struct NowPlayingView: View {
     }
 
     private func togglePlaylistPanel() {
+        guard !ImunServerAPI.isConfigured else {
+            ToastCenter.shared.show("imun 模式暂不支持添加到平台歌单")
+            return
+        }
         playlistTrack = playlistTrack == nil ? player.currentTrack : nil
     }
 
@@ -1685,6 +1689,7 @@ private struct NowPlayingTrackInfoRow: View {
             } else if actionsOnly {
                 if let track = player.currentTrack {
                     HStack {
+                        if ImunServerAPI.isConfigured { addToPlaylistButton }
                         favoriteButton(for: track)
                         Spacer()
                         NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -1698,7 +1703,7 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        if movesMoreToDeviceRow {
+                        if movesMoreToDeviceRow || ImunServerAPI.isConfigured {
                             addToPlaylistButton
                         }
                         favoriteButton(for: track)
@@ -1711,7 +1716,8 @@ private struct NowPlayingTrackInfoRow: View {
         }
         .sheet(isPresented: $showAddToPlaylist) {
             if let track = player.currentTrack {
-                AddToPlaylistSheet(track: track)
+                if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
+                else { AddToPlaylistSheet(track: track) }
             }
         }
     }
@@ -1771,7 +1777,10 @@ private struct NowPlayingTrackInfoRow: View {
 
     private var addToPlaylistButton: some View {
         Button {
-            if let onAddToPlaylist { onAddToPlaylist() }
+            if ImunServerAPI.isConfigured {
+                if ImunServerAPI.shared.isLoggedIn { showAddToPlaylist = true }
+                else { ToastCenter.shared.show("请先登录 imun") }
+            } else if let onAddToPlaylist { onAddToPlaylist() }
             else { showAddToPlaylist = true }
         } label: {
             Image("PlaylistAdd")

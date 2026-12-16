@@ -1326,7 +1326,9 @@ final class PlayerService: ObservableObject {
         endedItemID = nil
         endOfTrackClock = nil
         midpointPrefetchTrackID = nil
-        playbackAccountID = AccountStore.shared.profile?.userId
+        playbackAccountID = ImunServerAPI.isConfigured
+            ? ImunServerAPI.shared.userID
+            : AccountStore.shared.profile?.userId
         progress = resumeAt
         duration = track.duration
         reportingBitrate = nil
@@ -2362,6 +2364,12 @@ final class PlayerService: ObservableObject {
         recentContexts = []; source = .none; fmUpcoming = []
         progress = 0; duration = 0
         isPlaying = false; isBuffering = false; isFMMode = false
+        wasPlayingBeforeInterruption = false
+        offlineScan?.cancel(); offlineScan = nil; offlineScanID = UUID(); offlineIssue = nil
+        playbackAccountID = nil
+        sourceWarmTask?.cancel(); sourceWarmTask = nil
+        midpointPrefetchTrackID = nil
+        queuePrefetcher.update(nil)
         showNowPlaying = false
         audioQualityBadgeState = nil
         lyricsLoad?.task.cancel(); lyricsLoad = nil
@@ -2381,6 +2389,10 @@ final class PlayerService: ObservableObject {
         guard let data = try? Data(contentsOf: Self.stateFileURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data)
         else { return }
+        if ImunServerAPI.isConfigured {
+            guard let saved = state.session, saved.accountID == ImunServerAPI.shared.userID,
+                  (saved.queue + saved.orderedQueue + saved.playNext + [saved.currentTrack]).allSatisfy({ $0.platformSong?.lxPlatform != nil }) else { return }
+        }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
@@ -2388,8 +2400,10 @@ final class PlayerService: ObservableObject {
         if let session = state.session {
             do {
                 try session.validate()
-                guard (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { recentContexts = []; return }
-                session.queue.forEach { PlatformMusicAPI.shared.restore($0) }
+                let currentTrack = session.currentTrack
+                let isSourceOnly = currentTrack.platformSong?.lxPlatform != nil
+                guard isSourceOnly || (currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { recentContexts = []; return }
+                (session.queue + session.playNext + [currentTrack]).forEach { PlatformMusicAPI.shared.restore($0) }
                 applyPlaybackSession(session)
                 audioQualityBadgeState = state.audioQualityBadge
                 NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
@@ -2415,6 +2429,7 @@ final class PlayerService: ObservableObject {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("imun", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        if ImunServerAPI.isConfigured { return support.appendingPathComponent("imun-player-v2.json") }
         return support.appendingPathComponent("player-state.json")
     }
 }

@@ -1,0 +1,120 @@
+import os
+import secrets
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+
+class ServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        from app.config import settings
+        from pydantic import SecretStr
+        settings.database_url = 'sqlite:///' + cls.tmp.name + '/test.db'
+        settings.jwt_secret = SecretStr(secrets.token_urlsafe(42))
+        from app.main import app
+        from app.db import engine
+        if engine.url.database != cls.tmp.name + '/test.db':
+            raise RuntimeError('Tests must use a fresh process and an isolated database')
+        cls.addClassCleanup(engine.dispose)
+        cls.app = app
+
+    def test_accounts_and_persistence(self):
+        accounts = [dict(email=f'listener{i}@example.com', password=secrets.token_urlsafe(20)) for i in range(2)]
+        path = '/v1/me/favorites'
+        with TestClient(self.app) as c:
+            self.assertEqual(c.get(path).status_code, 401)
+            self.assertEqual(c.get('/healthz').json()['ok'], True)
+            invalid = c.post('/v1/auth/register', json={'email':'invalid','password':'bad-input'})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertNotIn('bad-input', invalid.text)
+            def auth(account, route='register'):
+                r = c.post('/v1/auth/' + route, json=account)
+                self.assertEqual(r.status_code, 200)
+                return {'Authorization':'Bearer ' + r.json()['access_token']}
+            a, b = map(auth, accounts)
+            self.assertEqual(c.post('/v1/auth/register', json=accounts[0]).status_code, 409)
+            self.assertEqual(c.post('/v1/auth/login', json={**accounts[0],'password':secrets.token_urlsafe(20)}).status_code, 401)
+            for provider in ['qishui','netease']:
+                for kind in ['song','radio','playlist','album','artist']:
+                    record = {'kind':kind, 'provider':provider,'remote_id':'18446744073709551613',
+                              'title':'测试歌曲','metadata':{'duration_ms':'228300'}}
+                    first = c.post(path, headers=a, json=record)
+                    self.assertEqual(first.status_code, 200)
+                    self.assertEqual(first.json()['payload'],record['metadata'])
+                    second = c.post(path, headers=a, json=record)
+                    self.assertEqual(first.json(), second.json())
+            self.assertEqual(c.post(path, headers=a, json={**record, 'metadata':{'url':'rejected'}}).status_code,422)
+            self.assertEqual(c.get(path,headers=b).json(),[])
+            self.assertEqual(c.delete(path+'/'+str(first.json()['id']),headers=b).status_code,404)
+        with TestClient(self.app) as c:
+            again = auth(accounts[0],'login')
+            rows = c.get(path,headers=again).json()
+            self.assertEqual(len(rows),10)
+            for row in rows:
+                self.assertEqual(c.delete(path+'/'+str(row['id']), headers=again).status_code,204)
+            self.assertEqual(c.get(path, headers=again).json(),[])
+
+    def test_catalog(self):
+        from app.catalog import PROVIDERS, _cache
+        from app.schemas import CatalogItem
+        from app.transport import UpstreamProviderError
+        _cache.clear()
+        with TestClient(self.app) as c:
+            a = AsyncMock(return_value=[CatalogItem(id=str(i),provider='netease',kind='song',title='专辑') for i in (1,2)])
+            b = AsyncMock(return_value=[CatalogItem(id='1',provider='qishui',kind='song',title='专辑')])
+            with patch.object(PROVIDERS['netease'],'search_songs',a),patch.object(PROVIDERS['qishui'],'search_songs',b):
+                url='/v1/catalog/search/songs?q=测试%2B歌曲&limit=2'
+                r=c.get(url)
+                self.assertEqual([x['provider'] for x in r.json()],['netease','qishui','netease'])
+                self.assertEqual(r.headers['X-Imun-More'],'1')
+                c.get(url)
+                a.assert_awaited_once_with('测试+歌曲',2,0)
+                b.side_effect=UpstreamProviderError('qishui','unavailable')
+                r=c.get(url+'&offset=2')
+                self.assertEqual(r.headers['X-Imun-Unavailable'],'qishui')
+                self.assertEqual(len(r.json()),2)
+                a.side_effect=UpstreamProviderError('netease','unavailable')
+                self.assertEqual(c.get(url+'&offset=4').status_code,502)
+            self.assertEqual(c.get('/v1/catalog/playlists/netease/xyz').status_code,422)
+            self.assertEqual(c.get('/v1/catalog/playlists?provider=bad').status_code,404)
+
+    def test_qishui_stale(self):
+        from app.catalog import _cache, runtime, PROVIDERS
+        from app.schemas import CatalogDetail
+        from app.transport import UpstreamProviderError
+        import time
+        url = '/v1/catalog/playlists/qishui/123456'
+        with TestClient(self.app) as c, patch.object(PROVIDERS['qishui'], 'playlist', AsyncMock()) as fetch:
+            fetch.side_effect = UpstreamProviderError('qishui','temporary',502)
+            self.assertEqual(c.get(url).status_code,502)
+            key = (runtime.version, 'qishui', 'detail', '123456')
+            row = CatalogDetail(id='123456',provider='qishui')
+            _cache[key] = time.monotonic()-1, row
+            self.assertEqual(c.get(url).json()['id'],'123456')
+            _cache[key] = time.monotonic()-3601, row
+            self.assertEqual(c.get(url).status_code,502)
+            _cache.pop(key,None)
+
+    def test_qishui_public_playlist(self):
+        from app.catalog import PROVIDERS, _cache
+        _cache.clear()
+        playlist = {'id': '7397123456789100001','public_title':'电音','count_tracks':2}
+        def row(i):
+            return {'entity':{'track_wrapper':{'track':{'name':'春日','id':str(i),'duration':218133,'artists':[{'name':'某某'}], 'extra':'private'}}}}
+        pages = [{'playlist':playlist,'media_resources':[row(1)],'next_cursor':'1','has_more':True},
+                 {'playlist':playlist,'media_resources':[row(1),row(2)]}]
+        with TestClient(self.app) as c, patch.object(PROVIDERS['qishui'],'_read',AsyncMock(side_effect=pages)):
+            response = c.get('/v1/catalog/playlists/qishui/'+playlist['id'])
+            self.assertEqual(response.status_code,200)
+            self.assertEqual([x['id'] for x in response.json()['items']],['1','2'])
+            self.assertEqual(response.json()['items'][0]['duration_ms'],218133)
+            self.assertNotIn('private', response.text)
+
+
+if __name__ == '__main__':
+    unittest.main()

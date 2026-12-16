@@ -258,6 +258,7 @@ private struct PlayerFavoriteButtonBody: View {
     let side: CGFloat
     let tint: Color
     @EnvironmentObject private var account: AccountStore
+    @Environment(\.openLogin) private var openLogin
     @State private var feedbackTrigger = 0
     @State private var isUpdating = false
 
@@ -265,6 +266,7 @@ private struct PlayerFavoriteButtonBody: View {
         let liked = trackID.map { account.isLiked($0) } ?? false
         Button {
             guard let trackID, !isUpdating else { return }
+            if ImunServerAPI.isConfigured && !ImunServerAPI.shared.isLoggedIn { openLogin(); return }
             let session = account.sessionRevision
             isUpdating = true
             Task { @MainActor in
@@ -280,7 +282,7 @@ private struct PlayerFavoriteButtonBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .disabled(trackID == nil || !account.provider.supportsFavoriteChanges)
+        .disabled(trackID == nil || (!ImunServerAPI.isConfigured && !account.provider.supportsFavoriteChanges))
         .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
         .accessibilityValue(liked ? "已喜欢" : "未喜欢")
         .help(liked ? String(localized: "取消喜欢") : String(localized: "喜欢"))

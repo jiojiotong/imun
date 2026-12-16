@@ -1,0 +1,94 @@
+# imun 公开音乐目录与个人收藏
+
+服务仅返回公开目录元数据。无需填写汽水或网易云的账号、Cookie 或签名配置。音频仍由 App 中配置的独立音乐源解析。全站搜索和个性化推荐受各平台权限约束。
+
+## 启动
+
+使用 Python 3.12 和 Docker。在仓库根目录运行以下命令。`server.env` 和 `data` 都放在仓库外，备份时需要同时保护数据库和密钥。已部署的实例应沿用原来的文件和密钥。
+
+```sh
+install -d -m 700 /opt/imun
+install -d -m 700 -o 10001 -g 10001 /opt/imun/data
+umask 077
+test -s /opt/imun/server.env || python3 -c 'import secrets; print("JWT_SECRET="+secrets.token_hex(48))' >/opt/imun/server.env
+install -d -m 750 -o 0 -g 10001 /opt/imun/partners
+docker build -t imun-catalog:admin server
+gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+docker run -d --name imun-catalog --restart unless-stopped \
+  --read-only --group-add 10001 --cap-drop ALL --security-opt no-new-privileges \
+  --memory 512m --pids-limit 128 --log-opt max-size=10m --log-opt max-file=3 \
+  --env-file /opt/imun/server.env -v /opt/imun/data:/data -v /opt/imun/partners:/partners:ro \
+  -p 127.0.0.1:18123:8080 imun-catalog:admin uvicorn app.main:app --host 0.0.0.0 \
+  --port 8080 --no-access-log --proxy-headers --forwarded-allow-ips "$gateway,127.0.0.1"
+curl -fsS http://127.0.0.1:18123/healthz
+```
+
+使用 HTTPS 反向代理。路径 `/imun/` 对应 `proxy_pass http://127.0.0.1:18123/`，保留结尾斜杠。关闭此路径的访问日志，禁用共享 HTTP 缓存，限制请求体为 32 KiB，给登录注册和通用请求分别限流。禁止转发平台 Cookie。先检查 Nginx 配置再平滑加载。iOS 的 `IMUN_SERVER_URL` 在 `Sources/iOS&iPadOS/Config/Info.plist` 配置，包含 `/imun` 前缀。
+
+SQLite 默认使用 `/data/imun.db`。也可配置 `DATABASE_URL` 使用 `postgresql+psycopg`。`JWT_SECRET` 至少为 32 个随机字符。`ACCESS_TOKEN_MINUTES` 默认 20160，`REGISTER_ENABLED` 默认为 true。注册使用邮箱及 10 到 256 位密码。尚未提供邮件验证和找回密码。退出时 App 清除本机登录状态。服务端签发的令牌在过期前有效。使用 SQLite 在线备份接口保存数据库副本，避免复制正在写入的数据库文件。
+
+## 接口
+
+以下路径相对于上面的服务地址。`/v1/me/` 需要 imun 的 Bearer 令牌，其余均可匿名访问。
+
+| 请求 | 功能 |
+| --- | --- |
+| `GET /healthz` | 进程健康检查 |
+| `POST /v1/auth/register`、`POST /v1/auth/login` | 提交 `email` 和 `password`，成功返回令牌和用户编号 |
+| `GET /v1/catalog/playlists?provider=netease` | 公开歌单，来源可换为 `qishui` |
+| `GET /v1/catalog/playlists/{provider}/{remote_id}` | 公开详情和当前可读的歌曲，可因服务地区而不同 |
+| `GET /v1/catalog/radios`、`GET /v1/catalog/radios/{remote_id}` | 公开电台及当批曲目 |
+| `GET /v1/catalog/modes`、`GET /v1/catalog/modes/{id}` | 汽水公共场景及当批曲目，无账号个性化 |
+| `GET /v1/catalog/search/songs?q=...&offset=0&limit=24` | 网易云公开搜索与汽水公开歌单内搜索，按来源分别分页 |
+| `GET /v1/me/favorites` | 当前用户的全部收藏 |
+| `POST /v1/me/favorites` | 提交 `provider`、`kind`、`remote_id`、`title`，可选 `subtitle`、`cover_url` 和字符串字典 `metadata` |
+| `DELETE /v1/me/favorites/{id}` | 使用收藏记录编号取消收藏，成功返回 204 |
+
+汽水搜索覆盖服务最近读取的公开歌单曲目，首次查询会载入部分推荐歌单。索引仅在进程内缓存，最多 12000 首，最长 6 小时。`X-Imun-More` 表示还有下一页，`X-Imun-Unavailable` 标识本次不可用的来源。收藏按用户、平台、类型、原始字符串编号去重。登录用户可收藏歌曲、歌单、电台、专辑、歌手。歌单和电台收藏保存引用，重开时重新加载曲目。
+
+## 验证
+
+```sh
+cd server
+python3 -m unittest discover -s tests -v
+```
+
+测试在独立进程使用临时数据库。平台测试使用模拟公开数据。发布前另行从目标服务器检查两个目录及账户同步，避免把上游地区差异误判为曲目丢失。
+
+## 管理中心
+
+使用 `https://api.anyther.top/imun/admin/`。普通 App 用户不能登录后台。首次使用需要服务器管理员生成一次性激活码并在页面设置独立密码，6 到 12 位。服务器只保留激活码的摘要，7 天内可用一次。管理员会话最长 8 小时，退出登录会撤销当前会话。更改管理员密码会使其他设备退出。
+
+新部署或激活码过期且尚未激活时，在受控的服务器终端一次性执行以下命令。激活成功后删除临时文件。若已经设置了管理员密码，工具拒绝覆盖。
+
+```sh
+umask 077
+codefile=$(mktemp /opt/imun/first-use.XXXXXX)
+python3 -c 'import secrets,hashlib,sys; code=secrets.token_urlsafe(24); open(sys.argv[1],"w").write(code); print(hashlib.sha256(code.encode()).hexdigest())' "$codefile" | docker exec -i imun-catalog python -m app.activate
+```
+
+Nginx 需要为管理页面单独保留管理员会话，App API 仍需清除 Cookie。示例配置片段应放在目标域名的 HTTPS server 块内。
+
+```nginx
+location = /imun/admin { return 302 /imun/admin/; }
+location ^~ /imun/admin/ {
+    client_max_body_size 16k;
+    access_log off;
+    proxy_pass http://127.0.0.1:18123/admin/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Cookie "imun_admin_session=$cookie_imun_admin_session";
+    proxy_cookie_path /admin/ /imun/admin/;
+    proxy_set_header Authorization "";
+    proxy_read_timeout 26s;
+}
+```
+
+概览统计故障仅记录状态码和接口模板。流量从本次部署时间起计算，每 30 秒或打开概览时持久化，时间按 UTC+8 显示。设置按单个服务进程运行。若站点前置 CDN，需要正确配置受信任的真实来源 IP，避免多个设备共用同一节点限制。注册开关同时受 `REGISTER_ENABLED` 约束。禁用用户会使其旧登录失效，重新启用后需要重新登录。
+
+在“设置”中创建的 SQLite 备份位于 `/opt/imun/data/backups/`，轮换保留 10 份，仅服务器本地可读。每次备份都执行数据库完整性校验，服务器故障可能同时影响原件和本机备份，重要备份应另行保存到受控位置。
+
+### 平台模式
+
+默认使用两家平台的公开目录。平台管理里的官方站点链接供管理员前往咨询或申请合作。后台没有第三方个人账号扫码登录。仅在取得平台允许分发的目录后，可将已归一化的歌单 JSON 放在 `/opt/imun/partners/netease.json` 或 `/opt/imun/partners/qishui.json`，使容器进程有只读权限，重启服务后再选择“合作目录”。格式包含 `provider`、许可参考编号 `reference`、带时区的 ISO 到期时间 `expires` 和符合歌单详情接口的 `playlists` 数组。文件只允许曲目目录元数据，不应包含口令、登录会话或音频地址。页面显示的有效期取自文件声明，服务不代替运营者核实平台授权。文件格式不正确或到期后不会继续提供合作目录。电台、场景维持公开读取。可以分别暂停两个来源。

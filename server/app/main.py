@@ -1,0 +1,199 @@
+import json
+import asyncio
+from contextlib import suppress
+from .admin_auth import router as auth_routes
+from .admin import router as admin_routes
+from .ops import runtime
+from .licensed import reload_exports
+from contextlib import asynccontextmanager
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from .catalog import router
+from sqlalchemy import and_, select, func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from .config import settings
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
+from .db import Favorite, Playlist, PlaylistSong, User, db_session, init_db
+from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
+from .security import current_user, hash_password, issue_token, verify_password
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.validate_runtime()
+    init_db()
+    runtime.boot()
+    reload_exports()
+    worker = asyncio.create_task(runtime.persist_metrics())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+        runtime.flush()
+
+app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(router)
+app.include_router(auth_routes)
+app.include_router(admin_routes)
+
+@app.middleware('http')
+async def controls(request, call_next):
+    path = request.scope['path']
+    client = request.client.host if request.client else 'unknown'
+    key = None
+    if path.startswith('/admin/api/') and request.method == 'POST':
+        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console'
+    elif path.startswith('/v1/'):
+        key = 'auth' if path.startswith('/v1/auth/') else 'api'
+    try:
+        if key and not runtime.allowed((key,client), {'console-auth':10,'console':90,'auth':12}.get(key,runtime.controls.per_minute)):
+            reply = JSONResponse({'detail':'操作频繁，请稍后再试'},status_code=429,headers={'Retry-After':'60'})
+        else:
+            reply = await call_next(request)
+    except Exception:
+        if path.startswith('/v1/'): runtime.count(request,500)
+        raise
+    if path.startswith('/v1/'):
+        runtime.count(request,reply.status_code)
+    if path.startswith('/admin'):
+        reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; style-src 'self'; img-src 'self' data:"
+        reply.headers['X-Frame-Options']='DENY'
+        reply.headers['Referrer-Policy']='no-referrer'
+    reply.headers['Cache-Control']='private, no-store'
+    reply.headers['X-Content-Type-Options']='nosniff'
+    return reply
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_input(request, exc):
+    # Omit the raw input, especially passwords.
+    detail = "请检查邮箱，密码须为 10 到 256 位" if request.url.path.startswith("/v1/auth/") else "参数格式不正确"
+    return JSONResponse({"detail": detail}, status_code=422)
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "service": "imun-server"}
+
+def auth_result(user: User) -> TokenResponse:
+    return TokenResponse(access_token=issue_token(user), expires_in=settings.access_token_minutes * 60, user_id=user.id)
+
+def create_user(credentials: Credentials, db: Session) -> User:
+    if not settings.register_enabled or not runtime.controls.registration: raise HTTPException(403, "注册暂未开放")
+    email = credentials.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "这个邮箱已经注册")
+    user = User(email=email, password_hash=hash_password(credentials.password))
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "这个邮箱已经注册") from exc
+    db.refresh(user)
+    return user
+
+@app.post("/v1/auth/register", response_model=TokenResponse)
+def register(credentials: Credentials, db: Session = Depends(db_session)):
+    return auth_result(create_user(credentials, db))
+
+@app.post("/v1/auth/login", response_model=TokenResponse)
+def login(credentials: Credentials, db: Session = Depends(db_session)):
+    user = db.scalar(select(User).where(User.email == credentials.email.lower()))
+    if user is None or not user.is_active or not verify_password(credentials.password, user.password_hash):
+        raise HTTPException(401, "邮箱或密码错误")
+    return auth_result(user)
+
+@app.get("/v1/me/favorites", response_model=list[FavoriteResponse])
+def favorites(user: User = Depends(current_user), db: Session = Depends(db_session)):
+    return list(db.scalars(select(Favorite).where(Favorite.user_id == user.id).order_by(Favorite.created_at.desc(), Favorite.id.desc())))
+
+@app.post("/v1/me/favorites", response_model=FavoriteResponse)
+def add_favorite(value: FavoriteCreate, user: User = Depends(current_user), db: Session = Depends(db_session)):
+    existing = db.scalar(select(Favorite).where(and_(Favorite.user_id == user.id, Favorite.provider == value.provider,
+                                                     Favorite.kind == value.kind, Favorite.remote_id == value.remote_id)))
+    if existing: return existing
+    count = db.scalar(select(func.count(Favorite.id)).where(Favorite.user_id == user.id))
+    if count >= settings.max_favorites_per_user: raise HTTPException(413, "收藏数量已达到上限")
+    favorite = Favorite(user_id=user.id, provider=value.provider, kind=value.kind, remote_id=value.remote_id,
+                        title=value.title, subtitle=value.subtitle, cover_url=value.cover_url,
+                        payload=json.dumps(value.metadata, ensure_ascii=False))
+    db.add(favorite)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(Favorite).where(and_(Favorite.user_id == user.id, Favorite.provider == value.provider,
+                                                        Favorite.kind == value.kind, Favorite.remote_id == value.remote_id)))
+        if existing is not None:
+            return existing
+        raise HTTPException(409, "收藏冲突，请重试")
+    db.refresh(favorite)
+    return favorite
+
+@app.delete("/v1/me/favorites/{favorite_id}", status_code=204)
+def delete_favorite(favorite_id: int, user: User = Depends(current_user), db: Session = Depends(db_session)):
+    favorite = db.scalar(select(Favorite).where(and_(Favorite.id == favorite_id, Favorite.user_id == user.id)))
+    if favorite is None: raise HTTPException(404, "收藏不存在")
+    db.delete(favorite); db.commit()
+
+
+class PlaylistCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=512)
+
+
+class PlaylistResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    title: str
+
+
+class SongCreate(CatalogItem):
+    kind: Literal["song"]
+    id: str = Field(min_length=1, max_length=256)
+
+
+@app.get("/v1/me/playlists", response_model=list[PlaylistResponse])
+def playlists(user: User = Depends(current_user), db: Session = Depends(db_session)):
+    return list(db.scalars(select(Playlist).where(Playlist.user_id == user.id).order_by(Playlist.id.desc())))
+
+
+@app.post("/v1/me/playlists", response_model=PlaylistResponse)
+def create_playlist(value: PlaylistCreate, user: User = Depends(current_user), db: Session = Depends(db_session)):
+    playlist = Playlist(user_id=user.id, title=value.title)
+    db.add(playlist)
+    db.commit()
+    return playlist
+
+
+def owned_playlist(playlist_id: int, user: User = Depends(current_user), db: Session = Depends(db_session)) -> Playlist:
+    playlist = db.scalar(select(Playlist).where(Playlist.id == playlist_id, Playlist.user_id == user.id))
+    if playlist is None:
+        raise HTTPException(404, "歌单不存在")
+    return playlist
+
+
+@app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[CatalogItem])
+def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
+    query = select(PlaylistSong.payload).where(PlaylistSong.playlist_id == playlist.id).order_by(PlaylistSong.id)
+    return [CatalogItem.model_validate_json(payload) for payload in db.scalars(query)]
+
+
+@app.post("/v1/me/playlists/{playlist_id}/songs", response_model=CatalogItem)
+def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
+    key = dict(playlist_id=playlist.id, provider=value.provider, remote_id=value.id)
+    db.add(PlaylistSong(**key, payload=value.model_dump_json()))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(PlaylistSong).filter_by(**key))
+        if existing is None:
+            raise
+        return CatalogItem.model_validate_json(existing.payload)
+    return value

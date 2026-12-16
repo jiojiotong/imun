@@ -20,6 +20,11 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        if ImunServerAPI.isConfigured { ImunLibraryView() }
+        else { platformLibrary }
+    }
+
+    private var platformLibrary: some View {
         Group {
             if isPhone {
                 phonePage

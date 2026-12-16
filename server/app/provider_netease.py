@@ -1,0 +1,108 @@
+"""Anonymous NetEase catalogue. Only public playlist and song metadata."""
+import json
+
+import httpx
+
+from .config import settings
+from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, image_url, string
+from .schemas import CatalogDetail, CatalogItem
+from .transport import UpstreamProviderError, request_json
+
+_API = "https://music.163.com/api"
+_BATCH = 50
+
+
+def _id(value: object) -> str:
+    text = string(value)
+    return text if text.isascii() and text.isdigit() and len(text) <= 20 and text[0] != "0" else ""
+
+
+def _rows(value: object) -> list:
+    if not isinstance(value, list):
+        raise UpstreamProviderError("netease", "Missing public catalogue results")
+    return value
+
+
+def _song(row: dict) -> CatalogItem | None:
+    sid, title = _id(row.get("id")), string(row.get("name"))
+    if not sid or not title:
+        return None
+    artists = [a for a in as_list(row.get("ar") or row.get("artists"))
+               if isinstance(a, dict) and string(a.get("name"))]
+    first = artists[0] if artists else {}
+    names = " / ".join(string(a["name"]) for a in artists)
+    album = as_dict(row.get("al") or row.get("album"))
+    metadata = {"artist": string(first.get("name")), "artist_id": _id(first.get("id")),
+                "artists": names, "album": string(album.get("name")), "album_id": _id(album.get("id"))}
+    return CatalogItem(
+        id=sid, provider="netease", kind="song", title=title, subtitle=names or metadata["album"],
+        cover_url=image_url(album.get("picUrl")), play_count=bounded_int(row.get("playCount")),
+        duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
+        metadata={k: v for k, v in metadata.items() if v},
+    )
+
+
+def _summary(row: dict) -> CatalogItem | None:
+    pid, title = _id(row.get("id")), string(row.get("name"))
+    if not pid or not title or row.get("privacy", 0) not in (0, "0"):
+        return None
+    return CatalogItem(
+        id=pid, provider="netease", kind="playlist", title=title,
+        subtitle=string(as_dict(row.get("creator")).get("nickname")),
+        cover_url=image_url(row.get("coverImgUrl")), play_count=bounded_int(row.get("playCount")),
+        track_count=bounded_int(row.get("trackCount")),
+    )
+
+
+class NeteaseCatalog(CatalogProvider):
+    name = "netease"
+
+    async def _get(self, path: str, **params: str | int) -> dict:
+        # No shared session, environment proxy or redirect to another host.
+        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, trust_env=False,
+                                     follow_redirects=False) as client:
+            data = await request_json(client, self.name, "GET", _API + path, params=params)
+        if data.get("code") != 200:
+            raise UpstreamProviderError(self.name, "NetEase public catalogue request rejected")
+        return data
+
+    async def playlists(self, limit: int = 30) -> list[CatalogItem]:
+        data = await self._get("/playlist/list", cat="全部", order="hot", limit=limit, offset=0)
+        return [item for row in _rows(data.get("playlists")) if (item := _summary(as_dict(row)))][:limit]
+
+    async def search_songs(self, query: str, limit: int = 50, offset: int = 0) -> list[CatalogItem]:
+        data = await self._get("/search/get", s=query, type=1, limit=limit, offset=offset)
+        result = as_dict(data.get("result"))
+        if result.get("songCount") == 0:
+            return []
+        return [item for row in _rows(result.get("songs")) if (item := _song(as_dict(row)))][:limit]
+
+    async def playlist(self, remote_id: str) -> CatalogDetail:
+        if not remote_id or _id(remote_id) != remote_id:
+            raise ValueError("Invalid NetEase playlist ID")
+        data = await self._get("/v6/playlist/detail", id=remote_id, n=10, s=0)
+        row = as_dict(data.get("playlist"))
+        summary = _summary(row)
+        if not summary or summary.id != remote_id:
+            raise UpstreamProviderError(self.name, "Public playlist unavailable or ID mismatch")
+
+        # Public detail embeds a preview. Its public trackIds define membership and order.
+        preview = as_list(row.get("tracks"))
+        ids = [_id(as_dict(t).get("id")) for t in _rows(row.get("trackIds", preview))]
+        if not all(ids) or ("trackCount" in row and summary.track_count != len(ids)):
+            raise UpstreamProviderError(self.name, "Incomplete public playlist index")
+        songs = {item.id: item for t in preview if (item := _song(as_dict(t)))}
+        missing = list(dict.fromkeys(i for i in ids if i not in songs))
+        for start in range(0, len(missing), _BATCH):
+            batch = missing[start:start + _BATCH]
+            query = json.dumps([{"id": int(i)} for i in batch], separators=(",", ":"))
+            details = await self._get("/v3/song/detail", c=query)
+            for raw in _rows(details.get("songs")):
+                song = _song(as_dict(raw))
+                if song and song.id in batch:
+                    songs[song.id] = song
+            if any(i not in songs for i in batch):
+                raise UpstreamProviderError(self.name, "Incomplete public song metadata")
+        return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
+                             subtitle=summary.subtitle, cover_url=summary.cover_url,
+                             track_count=len(ids), items=[songs[i] for i in ids])

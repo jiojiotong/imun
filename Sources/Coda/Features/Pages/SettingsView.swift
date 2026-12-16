@@ -29,7 +29,11 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Group {
-                MusicAccountsSection(presentation: accountsPresentation)
+                if ImunServerAPI.isConfigured {
+                    ImunAccountSection()
+                } else {
+                    MusicAccountsSection(presentation: accountsPresentation)
+                }
                 #if DEBUG
                 TemporarySettingsSection(showOnboarding: { showsOnboardingPreview = true })
                 #endif
@@ -100,7 +104,7 @@ struct SettingsView: View {
                 }
                 #endif
 
-                if account.provider == .netease { SyncSettingsSection() }
+                if !ImunServerAPI.isConfigured && account.provider == .netease { SyncSettingsSection() }
 
                 AboutSections()
             }

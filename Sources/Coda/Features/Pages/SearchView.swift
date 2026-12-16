@@ -305,6 +305,12 @@ struct SearchView: View {
     }
 
     var body: some View {
+        if ImunServerAPI.isConfigured {
+            ImunSearchPage(query: searchText, focusRequested: $focusRequested)
+        } else { platformPage }
+    }
+
+    private var platformPage: some View {
         searchPage
         .onSubmit(of: .search) {
             model.setQuery(searchText)

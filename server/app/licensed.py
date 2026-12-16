@@ -1,0 +1,93 @@
+"""Optional signed-off partner catalog exports mounted read-only by the operator.
+Only normalized public metadata is consumed. Platform login sessions are never accepted.
+"""
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from .schemas import CatalogDetail, CatalogItem
+from .ops import runtime, PROVIDERS
+from .providers import PROVIDERS as PUBLIC
+
+ROOT = Path('/partners')
+_PARTNERS = {}
+
+
+class Export(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    provider:str
+    expires:datetime
+    reference:str=Field(min_length=1,max_length=96)
+    playlists:list[CatalogDetail]=Field(min_length=1,max_length=2000)
+
+
+class LicensedCatalog:
+    def __init__(self, name, data):
+        self.name=name
+        self.expiry=data.expires.timestamp()
+        self.reference=data.reference
+        self.playlist_map={}
+        self.songs={}
+        allowed={'album','album_id','artist','artists','artist_id'}
+        for row in data.playlists:
+            if (row.provider!=name or row.kind!='playlist' or not row.id.isascii() or not row.id.isdecimal()
+                or len(row.id)>20 or row.id.startswith('0') or not row.title or row.id in self.playlist_map):
+                raise ValueError('invalid playlist')
+            row.metadata={}
+            row.track_count=len(row.items)
+            if row.cover_url and not row.cover_url.startswith('https://'):
+                row.cover_url=''
+            self.playlist_map[row.id]=row
+            for song in row.items:
+                if song.kind!='song' or song.provider!=name or not song.id or not song.title:
+                    raise ValueError('incorrect provider')
+                song.metadata={k:v for k,v in song.metadata.items() if k in allowed}
+                self.songs[song.id]=song
+
+    async def playlists(self,limit):
+        return [CatalogItem(id=r.id,provider=self.name,kind='playlist',title=r.title,subtitle=r.subtitle,
+                            track_count=len(r.items),cover_url=r.cover_url) for r in list(self.playlist_map.values())[:limit]]
+
+    async def playlist(self,remote_id):
+        if remote_id not in self.playlist_map:
+            raise HTTPException(404,'授权目录中无此歌单')
+        return self.playlist_map[remote_id]
+
+    async def search_songs(self,query,limit,offset):
+        term=query.casefold()
+        return [song for song in self.songs.values() if term in
+                ' '.join([song.title,song.subtitle,song.metadata.get('album','')]).casefold()][offset:offset+limit]
+
+
+def reload_exports():
+    _PARTNERS.clear()
+    for name in PROVIDERS:
+        file=ROOT/(name+'.json')
+        try:
+            if not file.is_file():
+                continue
+            if file.stat().st_size>16*1024*1024: raise ValueError('oversize')
+            data=Export.model_validate_json(file.read_bytes())
+            if data.provider!=name or not data.expires.tzinfo: raise ValueError('invalid manifest')
+            _PARTNERS[name]=LicensedCatalog(name,data)
+        except (OSError,ValueError,ValidationError):
+            _PARTNERS[name]=None
+
+
+def mode_info(name):
+    partner=_PARTNERS.get(name)
+    allowed=bool(partner and partner.expiry > datetime.now(timezone.utc).timestamp())
+    return {'available':allowed, 'licensed':getattr(runtime.controls,name+'_licensed'),
+            'expires':int(partner.expiry) if partner else None,
+            'reference':partner.reference if partner else None,
+            'status':'valid' if allowed else 'expired' if partner else 'invalid' if name in _PARTNERS else 'absent'}
+
+
+def backend(name):
+    if name not in PUBLIC: raise HTTPException(404,'未知目录来源')
+    if not getattr(runtime.controls,name+'_licensed'):
+        return PUBLIC[name]
+    if not mode_info(name)['available']:
+        raise HTTPException(503,'授权目录不可用，请管理员检查')
+    return _PARTNERS[name]

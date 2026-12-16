@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light"><meta name="theme-color" content="#f6f6f4"><title>imun · 管理中心</title><link rel="icon" href="data:,"><link rel="stylesheet" href="./screen.css"><script defer src="./app.js"></script></head>
+<body>
+<svg width="0" height="0" aria-hidden="true" class="sprite"><defs>
+<symbol id="logo" viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#f34d3d"/><path d="M9 19v4m5-10v14m6-19v24m6-20v16m5-12v7" fill="none" stroke="white" stroke-width="3.3" stroke-linecap="round"/></symbol>
+<symbol id="home" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+<symbol id="music" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 6a6 6 0 0 1 6 6"/></symbol>
+<symbol id="users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20v-1c0-6.5 13-6.5 13 0v1M15 5a3.5 3.5 0 0 1 0 6.5M18 15q4 1 3.5 5"/></symbol>
+<symbol id="settings" viewBox="0 0 24 24"><path d="M4 6h6m4 0h6M4 12h11m4 0h1M4 18h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/></symbol>
+<symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6M10 12h11m-4-4 4 4-4 4"/></symbol>
+</defs></svg>
+<div id="starting" role="status">正在连接 imun…</div>
+<main id="auth" hidden>
+<section class="identity"><div class="brand"><svg><use href="#logo"/></svg>imun</div><p class="eyebrow">MUSIC SERVICE &nbsp; / &nbsp; ADMIN</p><h1>音乐服务管理中心</h1><p>管理音乐目录、用户和服务设置</p>
+<svg class="wave" viewBox="0 0 600 224" aria-hidden="true" preserveAspectRatio="none"></svg></section>
+<section class="login"><form id="login"><h2 id="authTitle">管理员登录</h2><p id="authHelp"></p>
+<label id="codeLabel" hidden>一次性激活码<input id="code" autocomplete="one-time-code" spellcheck="false" autocapitalize="none" placeholder="粘贴激活码"></label>
+<label><span id="pwLabel">管理员密码</span><input id="password" type="password" autocomplete="current-password" required minlength="6" maxlength="12" placeholder="6 到 12 位"></label>
+<label id="confirmLabel" hidden>确认密码<input id="confirm" type="password" autocomplete="new-password" placeholder="再次输入新密码"></label>
+<p id="authError" class="error" role="alert"></p><button class="primary" id="enter" type="submit">登录管理中心</button>
+</form></section></main>
+<div id="shell" hidden>
+<aside><div class="brand"><svg><use href="#logo"/></svg>imun</div><span class="eyebrow">管理中心</span>
+<nav aria-label="管理导航">
+<button data-tab="home"><svg><use href="#home"/></svg>概览</button>
+<button data-tab="music"><svg><use href="#music"/></svg>平台</button>
+<button data-tab="users"><svg><use href="#users"/></svg>用户</button>
+<button data-tab="settings"><svg><use href="#settings"/></svg>设置</button>
+</nav><div class="account"><span>管理员</span><button id="logout" aria-label="退出登录"><svg><use href="#exit"/></svg>退出</button></div></aside>
+<main id="dashboard"><header><div><h1 id="title">服务概览</h1><p id="updated"></p></div><button id="refreshButton"><svg><use href="#refresh"/></svg>刷新</button></header>
+<section id="content" aria-live="polite"></section>
+<footer>imun &nbsp; / &nbsp; 统计时间为北京时间</footer></main>
+</div>
+<dialog id="modal"><form id="operation"><h2 id="opTitle"></h2><p id="opDescription"></p><div id="fields"></div><p id="opError" class="error" role="alert"></p><div class="actions"><button type="button" id="cancel">取消</button><button type="submit" id="confirmOp" class="primary">确定</button></div></form></dialog>
+<div id="notice" hidden role="status"></div>
+</body></html>

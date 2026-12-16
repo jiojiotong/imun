@@ -16,6 +16,11 @@ struct CollectionsView: View {
     @EnvironmentObject private var account: AccountStore
 
     var body: some View {
+        if ImunServerAPI.isConfigured { ImunLibraryView() }
+        else { platformCollections }
+    }
+
+    private var platformCollections: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if isLoading && account.likedAlbums.isEmpty && account.likedArtists.isEmpty {

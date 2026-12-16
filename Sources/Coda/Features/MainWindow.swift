@@ -942,7 +942,8 @@ struct SidebarDestinationView: View {
         case .fm:
             FMView()
         case .account:
-            AccountDetailsView()
+            if ImunServerAPI.isConfigured { ImunLibraryView() }
+            else { AccountDetailsView() }
         case .settings:
             SettingsView()
                 .navigationTitle("设置")
@@ -950,7 +951,8 @@ struct SidebarDestinationView: View {
             // 探索 (search plus the 精选 shelves) lives in the detail column on both Mac and iPad.
             SearchView(query: "", focusRequested: searchFocusRequested).id(account.sessionRevision)
         case .likedSongs:
-            if let playlist = account.likedSongsPlaylist {
+            if ImunServerAPI.isConfigured { ImunLibraryView() }
+            else if let playlist = account.likedSongsPlaylist {
                 PlaylistDetailView(playlistID: playlist.id, isLikedList: true)
                     .id(playlist.id)
             } else {

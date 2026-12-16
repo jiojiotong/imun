@@ -114,7 +114,9 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                platformMenu
+                if ImunServerAPI.isConfigured {
+                    Label("imun", systemImage: "music.note").font(.headline)
+                } else { platformMenu }
                 Spacer(minLength: 0)
                 settingsButton
             }
@@ -125,7 +127,14 @@ struct SidebarView: View {
 
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 24) {
-                    sections
+                    if ImunServerAPI.isConfigured {
+                        SidebarSection {
+                            row(.home, title: "推荐", icon: "house.fill")
+                            row(.search, title: "探索", icon: "magnifyingglass")
+                            row(.account, title: "我的", icon: "person.crop.circle")
+                            row(.downloaded, title: "已下载", icon: "arrow.down.circle.fill")
+                        } header: { sectionTitle("音乐") }
+                    } else { sections }
                 }
                 // The selection highlight slides between rows (matchedGeometryEffect in SidebarRowStyle).
                 .animation(reduceMotion ? nil : AppAnimation.snappy, value: selection)
@@ -141,7 +150,7 @@ struct SidebarView: View {
         // Unlike .hidden, .never also applies when a mouse is connected.
         .scrollIndicators(.never)
 #endif
-        .panelRefresh(key: "sidebar-library") { await account.refreshLibrary(force: $0) }
+        .panelRefresh(key: "sidebar-library") { if !ImunServerAPI.isConfigured { await account.refreshLibrary(force: $0) } }
         .alert("新建歌单", isPresented: $showNewPlaylist) {
             TextField("歌单名称", text: $newPlaylistName)
             Button("创建") {
