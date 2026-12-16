@@ -273,6 +273,7 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
     var description: String? = nil
     var circularCover = false
     var isLoading = false
+    var artworkSizeOverride: CGFloat? = nil
     var actionColumns: Int? = nil
     var usesPlaylistActions = false
     var searchText: Binding<String>? = nil
@@ -300,7 +301,7 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
         return availableWidth < 700
     }
     private var inset: CGFloat { Theme.Layout.contentInset }
-    private var artworkSize: CGFloat { isNarrow ? min(200, max(112, availableWidth * 0.28)) : coverSize }
+    private var artworkSize: CGFloat { artworkSizeOverride ?? (isNarrow ? min(200, max(112, availableWidth * 0.28)) : coverSize) }
 
     private var hasPlaylistActions: Bool { usesPlaylistActions }
 

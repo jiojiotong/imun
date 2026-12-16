@@ -80,8 +80,9 @@ struct PlaylistDetailHero<Actions: View>: View {
     var circularArtwork = false
     var showsAvatar = true
     var isLoading = false
+    /// Optional compact avatar-like hero size for profile pages.
+    var artworkSizeOverride: CGFloat? = nil
     @ViewBuilder var actions: () -> Actions
-
     @State private var availableWidth: CGFloat = 320
     @ScaledMetric(relativeTo: .title2) private var titleLineHeight: CGFloat = 26
     @ScaledMetric(relativeTo: .title3) private var subtitleLineHeight: CGFloat = 24
@@ -177,7 +178,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     }
 
     private var artwork: some View {
-        let size = min(availableWidth * 0.68, 300)
+        let size = artworkSizeOverride ?? min(availableWidth * 0.68, 300)
         return Group {
             if isLoading {
                 // Size the skeleton itself, independently of an empty image's proposal.

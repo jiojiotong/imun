@@ -248,9 +248,10 @@ struct AlbumDetailView: View {
             do {
                 try await NeteaseAPI.subscribeAlbum(id: albumID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isSubscribed = target
+                await account.refreshSublists(force: true)
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                isSubscribed = account.likedAlbums.contains { $0.id == albumID }
                 ToastCenter.shared.show(isSubscribed ? String(localized: "已收藏专辑") : String(localized: "已取消收藏"))
-                if account.provider == .qishui || account.provider == .qq { await account.refreshSublists() }
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 ToastCenter.shared.show(error.localizedDescription)

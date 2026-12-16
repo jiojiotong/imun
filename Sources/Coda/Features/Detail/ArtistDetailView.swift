@@ -240,9 +240,12 @@ struct ArtistDetailView: View {
             do {
                 try await NeteaseAPI.subscribeArtist(id: artistID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                isFollowed = target
+                await account.refreshSublists(force: true)
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                let refreshedFollow = account.likedArtists.contains { $0.id == artistID }
+                    || (account.provider == .kugou && account.likedArtists.contains { $0.name == artist?.name })
+                isFollowed = account.sublistsError == nil ? refreshedFollow : target
                 ToastCenter.shared.show(isFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
-                await account.refreshSublists()
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 ToastCenter.shared.show(error.localizedDescription)

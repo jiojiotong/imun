@@ -561,6 +561,11 @@ final class PlatformMusicAPI {
 
     func isQQRadio(_ id: Int) -> Bool { catalog.playlists[id]?.isQQRadio == true }
 
+    func isQishuiRadio(_ id: Int) -> Bool {
+        guard let item = catalog.playlists[id], item.source == .qishui else { return false }
+        return item.qishui?.radio != nil
+    }
+
     /// Charts, AI playlists and 「我喜欢」 cannot be saved to the library.
     func isBodianCollectible(_ id: Int) -> Bool {
         guard let item = catalog.playlists[id], let reference = item.bodian else { return false }
@@ -1750,6 +1755,12 @@ extension PlatformMusicAPI {
         let ticket = MusicProviderContext.shared.ticket
         try await QishuiMusicAPI.shared.setCollection(kind, id: remoteID, saved: saved)
         try MusicProviderContext.shared.check(ticket)
+        if kind == .playlist, var item = catalog.playlists[id] {
+            item.isSubscribed = saved
+            catalog.playlists[id] = item
+            persist()
+        }
+        AccountStore.shared.invalidateLibrary()
         SidebarResources.libraryChanged()
     }
 

@@ -1,63 +1,23 @@
 import SwiftUI
 
-/// Product information, updates, project links and notices, shown inline in
-/// Settings. `licensesRoute` is pushed on the hosting stack, which differs per
-/// platform; the disclaimer sheet is hosted on the Form by the caller.
-struct AboutSections<LicensesRoute: Hashable>: View {
-    let licensesRoute: LicensesRoute
-    @Binding var showsDisclaimer: Bool
+struct AboutSections: View {
     private let info = AppAboutInfo()
 
     var body: some View {
         Section {
             AboutHeader(info: info)
-
-            Group {
-                LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
-                LabeledContent { Text(info.build) } label: { Label("构建号", systemImage: "hammer") }
-                if let commit = info.commit {
-                    LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
-                }
-                LabeledContent { Text(info.developer) } label: { Label("开发者", systemImage: "person") }
+            LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
+            if let commit = info.commit {
+                LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
+                    .textSelection(.enabled)
             }
-            .textSelection(.enabled)
-
             AboutUpdateRows()
-
             if let url = info.websiteURL {
                 AboutLinkRow(title: "官网", systemImage: "globe", detail: AppAboutInfo.displayAddress(url), url: url)
             }
-            if let url = info.repositoryURL {
-                AboutLinkRow(title: "GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right",
-                             detail: info.repository, url: url)
-            }
-            if let url = info.issuesURL {
-                AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: nil, url: url)
-            }
-            if let url = info.releasesURL {
-                AboutLinkRow(title: "版本发布", systemImage: "shippingbox", detail: nil, url: url)
-            }
 
-            NavigationLink(value: licensesRoute) {
-                Label("开源许可与致谢", systemImage: "doc.text")
-            }
-            .pageFormNavigationRow()
-
-            Button {
-                showsDisclaimer = true
-            } label: {
-                Label("查看完整免责声明", systemImage: "exclamationmark.shield")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
         } header: {
             Text("关于")
-        } footer: {
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                Text("imun 以 GNU AGPL v3.0 开源，使用并参考了多个开源项目。")
-                Text("imun 是非官方的第三方客户端，与各音乐平台无关。音乐内容与数据均来自当前选择的音乐平台，版权归原权利人所有。")
-            }
         }
     }
 }

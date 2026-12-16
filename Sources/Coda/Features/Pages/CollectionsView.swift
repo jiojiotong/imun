@@ -30,7 +30,10 @@ struct CollectionsView: View {
                             .font(Theme.Typography.body).foregroundStyle(.secondary)
                     } actions: {
                         Picker("收藏类型", selection: $tab) {
-                            ForEach(Tab.allCases.filter { account.provider.supports(.collectionAlbums) || $0 == .artists }) { tab in
+                            ForEach(Tab.allCases.filter {
+                                $0 == .albums ? account.provider.supports(.collectionAlbums)
+                                    : account.provider.supports(.collectionArtists)
+                            }) { tab in
                                 Text(LocalizedStringKey(tab.rawValue)).tag(tab)
                             }
                         }
@@ -52,36 +55,37 @@ struct CollectionsView: View {
                             EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                                 .frame(minHeight: 300)
                         } else {
-                            CardGrid {
-                                ForEach(account.likedAlbums) { album in
-                                    NavigationLink(value: Destination.album(album.id)) {
-                                        CoverCardBody(
-                                            coverURL: album.picUrl?.resizedImageURL(384),
-                                            title: album.name,
-                                            subtitle: album.artistName
-                                        )
-                                    }
-                                    .buttonStyle(.interactiveCard)
-                                    .accessibilityIdentifier("collectionAlbum-\(album.id)")
+                            CompactProfileCardShelf(items: account.likedAlbums) { album, width in
+                                NavigationLink(value: Destination.album(album.id)) {
+                                    CoverCardBody(coverURL: album.picUrl?.resizedImageURL(160),
+                                                  title: album.name, subtitle: album.artistName,
+                                                  size: width, cornerRadius: 10)
                                 }
+                                .buttonStyle(.interactiveCard)
+                                .accessibilityIdentifier("collectionAlbum-\(album.id)")
                             }
-                            .padding(.horizontal, Theme.Layout.contentInset)
                         }
                     case .artists:
                         if account.likedArtists.isEmpty {
                             EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
                                 .frame(minHeight: 300)
                         } else {
-                            CardGrid(minWidth: 140, fixedColumnWidth: false) {
-                                ForEach(account.likedArtists) { artist in
-                                    NavigationLink(value: Destination.artist(artist.id)) {
-                                        ProfileDetailArtistCardBody(artist: artist)
+                            CompactProfileCardShelf(items: account.likedArtists) { artist, width in
+                                NavigationLink(value: Destination.artist(artist.id)) {
+                                    VStack(spacing: 6) {
+                                        CachedAsyncImage(url: artist.picUrl?.resizedImageURL(128))
+                                            .frame(width: width, height: width)
+                                            .clipShape(Circle())
+                                        Text(artist.name)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .frame(width: width, alignment: .leading)
                                     }
-                                    .buttonStyle(.interactiveCard)
-                                    .accessibilityIdentifier("collectionArtist-\(artist.id)")
                                 }
+                                .buttonStyle(.interactiveCard)
+                                .accessibilityIdentifier("collectionArtist-\(artist.id)")
                             }
-                            .padding(.horizontal, Theme.Layout.contentInset)
                         }
                     }
                 }
@@ -148,30 +152,38 @@ struct LibrarySectionView: View {
                     EmptyStateView(icon: "square.stack", title: "暂无内容")
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
-                    CardGrid {
-                        switch section {
-                        case .createdPlaylists, .subscribedPlaylists:
-                            ForEach(playlists) { playlist in
-                                NavigationLink(value: Destination.playlist(playlist.id)) {
-                                    PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首")
-                                }.buttonStyle(.interactiveCard)
-                            }
-                        case .albums:
-                            ForEach(account.likedAlbums) { album in
-                                NavigationLink(value: Destination.album(album.id)) {
-                                    CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.artistName)
-                                }.buttonStyle(.interactiveCard)
-                            }
-                        case .artists:
-                            ForEach(account.likedArtists) { artist in
-                                NavigationLink(value: Destination.artist(artist.id)) {
-                                    ProfileDetailArtistCardBody(artist: artist)
-                                }.buttonStyle(.interactiveCard)
-                            }
+                    switch section {
+                    case .createdPlaylists, .subscribedPlaylists:
+                        CompactProfileCardShelf(items: playlists) { playlist, width in
+                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                                PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首",
+                                                  size: width, cornerRadius: 10)
+                            }.buttonStyle(.interactiveCard)
+                        }
+                    case .albums:
+                        CompactProfileCardShelf(items: account.likedAlbums) { album, width in
+                            NavigationLink(value: Destination.album(album.id)) {
+                                CoverCardBody(coverURL: album.picUrl?.resizedImageURL(160),
+                                              title: album.name, subtitle: album.artistName,
+                                              size: width, cornerRadius: 10)
+                            }.buttonStyle(.interactiveCard)
+                        }
+                    case .artists:
+                        CompactProfileCardShelf(items: account.likedArtists) { artist, width in
+                            NavigationLink(value: Destination.artist(artist.id)) {
+                                VStack(spacing: 6) {
+                                    CachedAsyncImage(url: artist.picUrl?.resizedImageURL(128))
+                                        .frame(width: width, height: width)
+                                        .clipShape(Circle())
+                                    Text(artist.name)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .frame(width: width, alignment: .leading)
+                                }
+                            }.buttonStyle(.interactiveCard)
                         }
                     }
-                    .padding(.horizontal, Theme.Layout.contentInset)
                 }
                 PlayerClearanceSpacer()
             }.padding(.top, Theme.Spacing.component)

@@ -31,9 +31,6 @@ private struct ExploreCategoryShelf: View {
         self.category = category
     }
 
-    /// Same cover size as the home shelves and radar cards.
-    private var cardWidth: CGFloat { HomeLayout.coverSize }
-
     var body: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
             SectionHeader(title: LocalizedStringKey(category), action: {
@@ -55,14 +52,8 @@ private struct ExploreCategoryShelf: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                HomeCoverShelf(items: model.playlists, loading: pageLoading, cardWidth: cardWidth) { playlist in
-                    NavigationLink(value: Destination.playlist(playlist.id)) {
-                        PlaylistCoverCard(playlist: playlist, size: cardWidth,
-                                          cornerRadius: HomeLayout.coverCornerRadius) {
-                            Task { await play(playlist) }
-                        }
-                    }
-                    .buttonStyle(.interactiveCard)
+                CompactPlaylistShelf(playlists: model.playlists) { playlist in
+                    Task { await play(playlist) }
                 }
             }
         }

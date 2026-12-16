@@ -1,14 +1,13 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
     @Environment(\.openDestination) private var openDestination
     @StateObject private var storageModel = StorageSpaceModel()
     @State private var pendingStorageDeletion: StorageItem?
     @State private var automaticCacheLimitMB: Int?
-    @State private var showsDisclaimer = false
     @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
     @ObservedObject private var equalizer = EqualizerSettings.shared
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
@@ -21,20 +20,6 @@ struct SettingsView: View {
     #if DEBUG
     @State private var showsOnboardingPreview = false
     #endif
-
-    /// iPhone presents settings in a sheet with its own stack; Mac and iPad
-    /// show them in the main content column and push shared destinations.
-    private enum SettingsPage: Hashable {
-        case licenses
-    }
-
-    private var usesMainColumn: Bool {
-        #if os(iOS)
-        UIDevice.current.userInterfaceIdiom == .pad
-        #else
-        true
-        #endif
-    }
 
     var body: some View {
         settingsForm
@@ -117,11 +102,7 @@ struct SettingsView: View {
 
                 if account.provider == .netease { SyncSettingsSection() }
 
-                if usesMainColumn {
-                    AboutSections(licensesRoute: Destination.openSourceLicenses, showsDisclaimer: $showsDisclaimer)
-                } else {
-                    AboutSections(licensesRoute: SettingsPage.licenses, showsDisclaimer: $showsDisclaimer)
-                }
+                AboutSections()
             }
             .pageFormRows()
         }
@@ -136,7 +117,6 @@ struct SettingsView: View {
         #endif
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)
-        .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
         #if os(iOS)
         .sheet(isPresented: $showsAudioEffects) {
             AudioEffectsView(initialTab: audioEffectsInitialTab)
@@ -149,12 +129,6 @@ struct SettingsView: View {
                            onFinish: { showsOnboardingPreview = false })
         }
         #endif
-        .navigationDestination(for: SettingsPage.self) { page in
-            switch page {
-            case .licenses:
-                OpenSourceLicensesView()
-            }
-        }
     }
 
 }

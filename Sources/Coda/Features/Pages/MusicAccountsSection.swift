@@ -24,7 +24,7 @@ struct MusicAccountsSection: View {
                     ForEach(guestProviders) { provider in guestCard(provider) }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 8)
             }
             .listRowInsets(EdgeInsets())
             .accessibilityIdentifier("musicAccountCards")
@@ -81,7 +81,7 @@ struct MusicAccountsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 72, height: 72)
+            .frame(width: 48, height: 48)
             .clipShape(Circle())
             .overlay(Circle().strokeBorder(isCurrent ? Theme.accent : .clear, lineWidth: 2))
             .overlay(alignment: .bottomTrailing) {
@@ -92,7 +92,7 @@ struct MusicAccountsSection: View {
                 }
             }
             .padding(.top, 4)
-            Text(item.nickname).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(item.nickname).font(.caption.weight(.semibold)).lineLimit(1)
             Text(item.provider.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Text(membershipTitle(item))
                 .font(.caption)
@@ -145,7 +145,7 @@ struct MusicAccountsSection: View {
                     .font(.system(size: 28))
                     .foregroundStyle(.tertiary)
             }
-            .frame(width: 72, height: 72)
+            .frame(width: 52, height: 52)
             .overlay(Circle().strokeBorder(isCurrent ? Theme.accent : .clear, lineWidth: 2))
             .overlay(alignment: .bottomTrailing) {
                 if isCurrent {

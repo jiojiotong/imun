@@ -673,15 +673,18 @@ struct AccountDetailsView: View {
             async let profile: Void = loadDetail(force: force)
             async let ranking: Void = loadRecords(force: force)
             await account.refreshLibrary(force: force)
-            isLoadingCollections = account.likedAlbums.isEmpty && account.likedArtists.isEmpty
-            await account.refreshSublists(force: force)
-            isLoadingCollections = false
+            if account.provider.supports(.collectionAlbums) || account.provider.supports(.collectionArtists) {
+                isLoadingCollections = account.likedAlbums.isEmpty && account.likedArtists.isEmpty
+                await account.refreshSublists(force: force)
+                isLoadingCollections = false
+            }
             _ = await (profile, ranking)
         }
     }
 
     private func profileHeader(_ profile: UserProfile) -> some View {
-        ProfileDetailHeader(imageURL: profile.avatarUrl, title: profile.nickname, category: "账户") {
+        ProfileDetailHeader(imageURL: profile.avatarUrl, title: profile.nickname, category: "账户",
+                            artworkSizeOverride: 96) {
             if let signature = profile.signature, !signature.isEmpty {
                 Text(signature)
                     .font(Theme.Typography.secondary)
@@ -869,74 +872,82 @@ struct AccountDetailsView: View {
                     .padding(.horizontal, layout.contentInset)
                     .padding(.vertical, Theme.Spacing.control)
             } else {
-                ProfileDetailCoverShelf(itemCount: playlists.count, resetKey: playlists.first?.id) { visibleCount in
-                    ForEach(playlists.prefix(visibleCount)) { playlist in
-                        Button {
-                            openDestination(.playlist(playlist.id))
-                        } label: {
-                            PlaylistCoverCard(playlist: playlist,
-                                              subtitle: String(localized: "\(playlist.trackCount) 首歌曲"))
-                        }
-                        .buttonStyle(.interactiveCard)
+                CompactProfileCardShelf(items: playlists) { playlist, width in
+                    Button {
+                        openDestination(.playlist(playlist.id))
+                    } label: {
+                        PlaylistCoverCard(playlist: playlist,
+                                          subtitle: String(localized: "\(playlist.trackCount) 首歌曲"),
+                                          size: width, cornerRadius: 10)
                     }
+                    .buttonStyle(.interactiveCard)
                 }
             }
         }
     }
 
     private var collectedAlbumsSection: some View {
-        collectionSection("收藏的专辑", section: .albums, count: account.likedAlbums.count, emptyMessage: "还没有收藏专辑") { visibleCount in
-            ForEach(account.likedAlbums.prefix(visibleCount)) { album in
-                Button {
-                    openDestination(.album(album.id))
-                } label: {
-                    CoverCardBody(
-                        coverURL: album.picUrl?.resizedImageURL(384),
-                        title: album.name,
-                        subtitle: album.artistName
-                    )
+        VStack(alignment: .leading, spacing: layout.sectionSpacing) {
+            SectionHeader(title: "收藏的专辑", subtitle: "\(account.likedAlbums.count)",
+                          action: accountModuleAction(.librarySection(.albums)))
+                .padding(.horizontal, layout.contentInset)
+            if account.likedAlbums.isEmpty {
+                collectionEmptyState("还没有收藏专辑")
+            } else {
+                CompactProfileCardShelf(items: account.likedAlbums) { album, width in
+                    Button { openDestination(.album(album.id)) } label: {
+                        CoverCardBody(coverURL: album.picUrl?.resizedImageURL(160), title: album.name,
+                                      subtitle: album.artistName, size: width, cornerRadius: 10)
+                    }
+                    .buttonStyle(.interactiveCard)
                 }
-                .buttonStyle(.interactiveCard)
             }
         }
     }
 
     private var collectedArtistsSection: some View {
-        collectionSection("收藏的歌手", section: .artists, count: account.likedArtists.count, emptyMessage: "还没有收藏歌手") { visibleCount in
-            ForEach(account.likedArtists.prefix(visibleCount)) { artist in
-                Button {
-                    openDestination(.artist(artist.id))
-                } label: {
-                    ProfileDetailArtistCardBody(artist: artist)
+        VStack(alignment: .leading, spacing: layout.sectionSpacing) {
+            SectionHeader(title: "收藏的歌手", subtitle: "\(account.likedArtists.count)",
+                          action: accountModuleAction(.librarySection(.artists)))
+                .padding(.horizontal, layout.contentInset)
+            if account.likedArtists.isEmpty {
+                collectionEmptyState("还没有收藏歌手")
+            } else {
+                CompactProfileCardShelf(items: account.likedArtists) { artist, width in
+                    Button { openDestination(.artist(artist.id)) } label: {
+                        VStack(spacing: 6) {
+                            CachedAsyncImage(url: artist.picUrl?.resizedImageURL(128))
+                                .frame(width: width, height: width)
+                                .clipShape(Circle())
+                            Text(artist.name)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .frame(width: width, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.interactiveCard)
                 }
-                .buttonStyle(.interactiveCard)
             }
         }
     }
 
-    private func collectionSection<Content: View>(
-        _ title: LocalizedStringKey, section: LibrarySection, count: Int, emptyMessage: LocalizedStringKey,
-        @ViewBuilder content: @escaping (Int) -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: layout.sectionSpacing) {
-            SectionHeader(title: title, subtitle: "\(count)",
-                          action: accountModuleAction(.librarySection(section)))
-                .padding(.horizontal, layout.contentInset)
-            if count == 0 {
-                if isLoadingCollections {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 100)
-                } else {
-                    Group {
-                        if let error = account.sublistsError { Text(error) } else { Text(emptyMessage) }
-                    }
-                        .font(Theme.Typography.secondary)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, layout.contentInset)
-                        .padding(.vertical, Theme.Spacing.control)
-                }
+    private func collectionEmptyState(_ message: LocalizedStringKey) -> some View {
+        Group {
+            if isLoadingCollections {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 100)
+            } else if let error = account.sublistsError {
+                Text(error)
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, layout.contentInset)
+                    .padding(.vertical, Theme.Spacing.control)
             } else {
-                ProfileDetailCoverShelf(itemCount: count, content: content)
+                Text(message)
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, layout.contentInset)
+                    .padding(.vertical, Theme.Spacing.control)
             }
         }
     }

@@ -40,16 +40,19 @@ struct ProfileDetailHeader<Details: View, Actions: View>: View {
     let imageURL: String?
     let title: String
     let category: LocalizedStringKey
+    var artworkSizeOverride: CGFloat? = nil
     @ViewBuilder var details: () -> Details
     @ViewBuilder var actions: () -> Actions
     private var layout = ProfileDetailLayout()
 
     init(imageURL: String?, title: String, category: LocalizedStringKey,
+         artworkSizeOverride: CGFloat? = nil,
          @ViewBuilder details: @escaping () -> Details,
          @ViewBuilder actions: @escaping () -> Actions) {
         self.imageURL = imageURL
         self.title = title
         self.category = category
+        self.artworkSizeOverride = artworkSizeOverride
         self.details = details
         self.actions = actions
     }
@@ -89,7 +92,8 @@ struct ProfileDetailHeader<Details: View, Actions: View>: View {
 
     private var phoneHeader: some View {
         MusicLibraryHeaderLayout(title: title, icon: nil, coverURL: imageURL,
-                                 circularCover: true, usesPlaylistActions: true) {
+                                 circularCover: true, artworkSizeOverride: artworkSizeOverride,
+                                 usesPlaylistActions: true) {
             Text(category)
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(.secondary)
@@ -101,11 +105,11 @@ struct ProfileDetailHeader<Details: View, Actions: View>: View {
     }
 
     private var avatar: some View {
-        CachedAsyncImage(url: imageURL?.resizedImageURL(layout.isCompact ? 384 : 512))
-            .frame(width: layout.isCompact ? 100 : 180, height: layout.isCompact ? 100 : 180)
+        CachedAsyncImage(url: imageURL?.resizedImageURL(layout.isCompact ? 256 : 384))
+            .frame(width: layout.isCompact ? 76 : 144, height: layout.isCompact ? 76 : 144)
             .clipShape(Circle())
-            .shadow(color: .black.opacity(layout.isCompact ? 0.2 : 0.25),
-                    radius: layout.isCompact ? 10 : 16, y: layout.isCompact ? 4 : 8)
+            .shadow(color: .black.opacity(layout.isCompact ? 0.18 : 0.22),
+                    radius: layout.isCompact ? 7 : 12, y: layout.isCompact ? 3 : 6)
             .accessibilityLabel(Text(title))
     }
 

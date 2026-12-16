@@ -312,9 +312,11 @@ struct PlaylistDetailView: View {
     }
 
     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
+        let supportsSave = canSubscribe(detail)
         PlaylistPrimaryActions(
             isSaved: detail.subscribed || isOwnPlaylist,
-            canSave: canSubscribe(detail),
+            canSave: supportsSave,
+            showsSaveButton: supportsSave,
             canPlay: !playable.isEmpty,
             isSaving: isSubscribing,
             onToggleSaved: { toggleSubscribe(detail) },
@@ -398,9 +400,11 @@ struct PlaylistDetailView: View {
     }
 
     private func canSubscribe(_ detail: PlaylistDetail) -> Bool {
-        account.provider.supports(.playlistSubscriptions) && account.isLoggedIn && !isOwnPlaylist && !PlatformMusicAPI.shared.isQQRadio(detail.id) &&
-            (account.provider != .qishui || (detail.qishuiFeed == nil && detail.specialType != 5 &&
-                !PlatformMusicAPI.shared.isQishuiChart(detail.id))) &&
+        account.provider.supports(.playlistSubscriptions) && account.isLoggedIn && !isOwnPlaylist &&
+            !PlatformMusicAPI.shared.isQQRadio(detail.id) &&
+            (account.provider != .qishui || (detail.qishuiFeed == nil &&
+                detail.specialType != 5 && !PlatformMusicAPI.shared.isQishuiChart(detail.id) &&
+                !PlatformMusicAPI.shared.isQishuiRadio(detail.id))) &&
             (account.provider != .bodian || PlatformMusicAPI.shared.isBodianCollectible(detail.id))
     }
 
@@ -415,7 +419,7 @@ struct PlaylistDetailView: View {
                 try await NeteaseAPI.subscribePlaylist(id: detail.id, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 model.detail?.subscribed = target
-                await account.refreshLibrary()
+                await account.refreshLibrary(force: true)
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 ToastCenter.shared.show(error.localizedDescription)

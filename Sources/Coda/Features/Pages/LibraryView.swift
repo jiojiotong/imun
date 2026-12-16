@@ -33,7 +33,9 @@ struct LibraryView: View {
             guard account.provider.supports(.profileStatistics), let uid = account.authenticatedAccountID else {
                 profileDetail.reset()
                 await account.refreshLibrary(force: force)
-                if account.provider.supports(.collectionArtists) { await account.refreshSublists(force: force) }
+                if account.provider.supports(.collectionAlbums) || account.provider.supports(.collectionArtists) {
+                    await account.refreshSublists(force: force)
+                }
                 return
             }
             await profileDetail.load(lifetime: 60,
@@ -102,7 +104,8 @@ struct LibraryView: View {
                     subtitle: profileSubtitle,
                     avatarURL: nil,
                     metadataText: profileMetadata,
-                    circularArtwork: true, showsAvatar: false
+                    circularArtwork: true, showsAvatar: false,
+                    artworkSizeOverride: 96
                 ) {
                     profileActions
                 }
@@ -151,15 +154,14 @@ struct LibraryView: View {
                     if account.likedAlbums.isEmpty {
                         emptyNote(collectionEmptyMessage("还没有收藏专辑")).padding(.horizontal, 16)
                     } else {
-                    ProfileDetailCoverShelf(itemCount: account.likedAlbums.count, resetKey: account.likedAlbums.first?.id) { visibleCount in
-                        ForEach(account.likedAlbums.prefix(visibleCount)) { album in
+                        CompactProfileCardShelf(items: account.likedAlbums) { album, width in
                             NavigationLink(value: Destination.album(album.id)) {
-                                CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                              title: album.name, subtitle: album.artistName)
+                                CoverCardBody(coverURL: album.picUrl?.resizedImageURL(160),
+                                              title: album.name, subtitle: album.artistName,
+                                              size: width, cornerRadius: 10)
                             }
                             .buttonStyle(.interactiveCard)
                         }
-                    }
                     }
                 }
                 if account.provider.supports(.collectionArtists) || !account.likedArtists.isEmpty {
@@ -169,14 +171,21 @@ struct LibraryView: View {
                     if account.likedArtists.isEmpty {
                         emptyNote(collectionEmptyMessage("还没有收藏歌手")).padding(.horizontal, 16)
                     } else {
-                    ProfileDetailCoverShelf(itemCount: account.likedArtists.count, resetKey: account.likedArtists.first?.id) { visibleCount in
-                        ForEach(account.likedArtists.prefix(visibleCount)) { artist in
+                        CompactProfileCardShelf(items: account.likedArtists) { artist, width in
                             NavigationLink(value: Destination.artist(artist.id)) {
-                                ProfileDetailArtistCardBody(artist: artist)
+                                VStack(spacing: 6) {
+                                    CachedAsyncImage(url: artist.picUrl?.resizedImageURL(128))
+                                        .frame(width: width, height: width)
+                                        .clipShape(Circle())
+                                    Text(artist.name)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .frame(width: width, alignment: .leading)
+                                }
                             }
                             .buttonStyle(.interactiveCard)
                         }
-                    }
                     }
                 }
             }
@@ -320,14 +329,13 @@ struct LibraryView: View {
                             if account.likedAlbums.isEmpty {
                                 emptyNote(collectionEmptyMessage("还没有收藏专辑"))
                             } else {
-                            collectionShelf(count: account.likedAlbums.count) { visibleCount in
-                                ForEach(account.likedAlbums.prefix(visibleCount)) { album in
-                                    NavigationLink(value: Destination.album(album.id)) {
-                                        CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                      title: album.name, subtitle: album.artistName)
-                                    }
-                                    .buttonStyle(.interactiveCard)
+                            CompactProfileCardShelf(items: account.likedAlbums) { album, width in
+                                NavigationLink(value: Destination.album(album.id)) {
+                                    CoverCardBody(coverURL: album.picUrl?.resizedImageURL(160),
+                                                  title: album.name, subtitle: album.artistName,
+                                                  size: width, cornerRadius: 10)
                                 }
+                                .buttonStyle(.interactiveCard)
                             }
                             }
                         } header: {
@@ -342,13 +350,20 @@ struct LibraryView: View {
                             if account.likedArtists.isEmpty {
                                 emptyNote(collectionEmptyMessage("还没有收藏歌手"))
                             } else {
-                            collectionShelf(count: account.likedArtists.count) { visibleCount in
-                                ForEach(account.likedArtists.prefix(visibleCount)) { artist in
-                                    NavigationLink(value: Destination.artist(artist.id)) {
-                                        ProfileDetailArtistCardBody(artist: artist)
+                            CompactProfileCardShelf(items: account.likedArtists) { artist, width in
+                                NavigationLink(value: Destination.artist(artist.id)) {
+                                    VStack(spacing: 6) {
+                                        CachedAsyncImage(url: artist.picUrl?.resizedImageURL(128))
+                                            .frame(width: width, height: width)
+                                            .clipShape(Circle())
+                                        Text(artist.name)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .frame(width: width, alignment: .leading)
                                     }
-                                    .buttonStyle(.interactiveCard)
                                 }
+                                .buttonStyle(.interactiveCard)
                             }
                             }
                         } header: {
@@ -386,22 +401,13 @@ struct LibraryView: View {
             .padding(.vertical, Theme.Spacing.control)
     }
 
-    private func collectionShelf<Content: View>(count: Int, @ViewBuilder content: @escaping (Int) -> Content) -> some View {
-        ProfileDetailCoverShelf(itemCount: count, content: content)
-            .padding(.vertical, 8)
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-    }
-
     private func playlistShelf(_ playlists: [PlaylistSummary]) -> some View {
-        ProfileDetailCoverShelf(itemCount: playlists.count, resetKey: playlists.first?.id) { visibleCount in
-            ForEach(playlists.prefix(visibleCount)) { playlist in
-                NavigationLink(value: Destination.playlist(playlist.id)) {
-                    PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首")
-                }
-                .buttonStyle(.interactiveCard)
+        CompactProfileCardShelf(items: playlists) { playlist, width in
+            NavigationLink(value: Destination.playlist(playlist.id)) {
+                PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首",
+                                  size: width, cornerRadius: 10)
             }
+            .buttonStyle(.interactiveCard)
         }
         .padding(.vertical, 8)
         .listRowInsets(EdgeInsets())
@@ -411,7 +417,8 @@ struct LibraryView: View {
 
     private func profileHeader(_ profile: UserProfile) -> some View {
         MusicLibraryHeaderLayout(title: profile.nickname, icon: nil, coverURL: profile.avatarUrl,
-                                 circularCover: true, usesPlaylistActions: true) {
+                                 circularCover: true, artworkSizeOverride: 96,
+                                 usesPlaylistActions: true) {
             EmptyView()
         } metadata: {
             VStack(alignment: .leading, spacing: 6) {

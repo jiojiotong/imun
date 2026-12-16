@@ -174,6 +174,9 @@ final class AccountStore: ObservableObject {
         success = fetchedPlaylists != nil && fetchedLiked != nil && pendingLikes == 0 && likeTasks.isEmpty
         saveSnapshot()
         syncPlaylistContents()
+        if provider.supports(.collectionAlbums) || provider.supports(.collectionArtists) {
+            Task { await refreshSublists(force: force) }
+        }
     }
 
     private func observeLibraryNetwork() {
@@ -215,24 +218,34 @@ final class AccountStore: ObservableObject {
             likedAlbums = []; likedArtists = []
             return
         }
-        if provider == .netease, authenticatedAccountID == nil { return }
-        let scope = offlineScope
-        guard isLoggedIn, let scope,
+        guard let scope = offlineScope,
               let ticket = sublistsRefresh.begin(key: scope, lifetime: 300, force: force) else { return }
         var success = false
         defer { sublistsRefresh.finish(ticket, success: success) }
-        async let albums = Self.attempt { try await NeteaseAPI.likedAlbums() }
-        async let artists = Self.attempt { try await NeteaseAPI.likedArtists() }
+        async let albums = loadLikedAlbumsIfSupported()
+        async let artists = loadLikedArtistsIfSupported()
         let (albumResult, artistResult) = await (albums, artists)
         guard sublistsRefresh.accepts(ticket), scope == offlineScope else { return }
         let fetchedAlbums = try? albumResult.get(), fetchedArtists = try? artistResult.get()
         success = fetchedAlbums != nil && fetchedArtists != nil
-        // An expired login says so; other failures keep the generic retry hint.
+        // A provider that does not expose a collection type is a successful empty list.
+        // An actual failed request retains its previous snapshot and displays retry state.
         let errors: [Error?] = [albumResult.failure, artistResult.failure]
         let expired = errors.contains { $0 is QQMusicSessionError }
         sublistsError = success ? nil : expired ? QQMusicSessionError.expired.localizedDescription : String(localized: "收藏加载失败，请重试")
         likedAlbums = fetchedAlbums ?? likedAlbums
         likedArtists = fetchedArtists ?? likedArtists
+        libraryRevision += 1
+    }
+
+    private func loadLikedAlbumsIfSupported() async -> Result<[AlbumSummary], Error> {
+        guard provider.supports(.collectionAlbums) else { return .success([]) }
+        return await Self.attempt { try await NeteaseAPI.likedAlbums() }
+    }
+
+    private func loadLikedArtistsIfSupported() async -> Result<[ArtistSummary], Error> {
+        guard provider.supports(.collectionArtists) else { return .success([]) }
+        return await Self.attempt { try await NeteaseAPI.likedArtists() }
     }
 
     private static func attempt<T>(_ body: () async throws -> T) async -> Result<T, Error> {
