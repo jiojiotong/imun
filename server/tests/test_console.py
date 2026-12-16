@@ -63,17 +63,22 @@ def exercise():
         assert info['users']==1 and info['traffic'][-1]['requests']>=1
         assert c.get(base+'users?q=admin-test').json()['total']==1
         controls=info['settings']
-        post('settings',{**controls,'registration':False,'netease':False})
+        def delta(before,**changes):
+            return dict(expected={k:before[k] for k in changes},changes=changes)
+        post('settings',delta(controls,registration=False))
+        off=post('settings',delta(controls,netease=False,netease_licensed=False))
+        assert not off['registration']
+        assert c.post(base+'settings',headers=headers,json=delta(controls,registration=True)).status_code==409
         assert c.post('/v1/auth/register',json=account).status_code==403
         assert c.get('/v1/catalog/playlists?provider=netease').status_code==503
-        assert c.post(base+'settings',headers=headers,json={**controls,'netease_licensed':True}).status_code==409
+        assert c.post(base+'settings',headers=headers,json=delta(off,netease=True,netease_licensed=True)).status_code==409
         export={'provider':'netease','reference':'test-export','expires':'2099-05-01T00:00:00Z',
                 'playlists':[{'provider':'netease','id':'83','title':'Example','items':[
                      {'id':'23','title':'Sample','provider':'netease','kind':'song','metadata':{'album':'Sample','extra':'omit'}}]}]}
         document=root/'netease.json'
         document.write_text(json.dumps(export))
         licensed.reload_exports()
-        post('settings',{**controls,'netease_licensed':True})
+        post('settings',delta(off,netease=True,netease_licensed=True))
         assert c.get('/v1/catalog/playlists?provider=netease').json()[0]['track_count']==1
         match=c.get('/v1/catalog/search/songs?q=sample&provider=netease').json()
         assert len(match)==1 and match[0]['metadata']=={'album':'Sample'}
@@ -82,7 +87,8 @@ def exercise():
         document.write_text(json.dumps(export))
         licensed.reload_exports()
         assert c.get('/v1/catalog/playlists/netease/83').status_code==503
-        post('settings',controls)
+        post('settings',delta(controls,shelf_seconds=827))
+        post('settings',delta({**off,'netease':True,'netease_licensed':True},netease=True,netease_licensed=False,registration=True))
         post('users/1/state',{'active':False})
         assert c.get('/v1/me/favorites',headers=auth).status_code==401
         post('users/1/state',{'active':True})
@@ -93,7 +99,12 @@ def exercise():
         assert c.post('/v1/auth/login',json=account).status_code==401
         assert c.post('/v1/auth/login',json={**account,'password':reset}).status_code==200
         with patch.object(PROVIDERS['netease'],'playlists',AsyncMock(return_value=[CatalogItem(id='2',provider='netease',title='A',kind='playlist')])), patch.object(PROVIDERS['netease'],'playlist',AsyncMock(return_value=CatalogDetail(provider='netease',id='2'))):
+            assert post('providers/netease/check')['status']=='empty'
+            song=CatalogItem(provider='netease',kind='song',id='123',title='A')
+            PROVIDERS['netease'].playlist.return_value=CatalogDetail(provider='netease',id='2',items=[song])
             assert post('providers/netease/check')['ok']
+        assert c.get(base+'logs?kind=events').json()['items']
+        assert c.get(base+'logs?kind=errors&day=2000-01-01').json()['items']==[]
         post('cache')
         details=post('backup')
         with sqlite3.connect(root/'backups'/details['file']) as db:
@@ -109,10 +120,11 @@ def exercise():
         assert c.post(base+'login',headers=headers,json={'password':old_password}).status_code==401
         post('login',{'password':admin_password})
         assert c.get(base+'overview').status_code==200
-        post('settings',{**controls,'shelf_seconds':828})
+        post('settings',delta({'shelf_seconds':827},shelf_seconds=828))
     with TestClient(app,base_url='https://testserver') as c:
         post('login',{'password':admin_password})
         again=c.get(base+'overview')
+        assert again.json()['providers']['netease']['probe']['ok']
         assert again.json()['settings']['shelf_seconds']==828
         assert not any(v in again.text for v in (code,admin_password,account['password'],reset))
         print('Admin access, state, login, isolation, backup, cache, controls and restart OK')

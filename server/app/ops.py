@@ -41,6 +41,12 @@ class OptionStore(Base):
     value: Mapped[dict] = mapped_column(JSON)
 
 
+class ProbeRecord(Base):
+    __tablename__ = 'imun_probe_records'
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    result: Mapped[dict] = mapped_column(JSON)
+
+
 class Audit(Base):
     __tablename__ = 'imun_events'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -89,6 +95,7 @@ class ServiceState:
 
     def boot(self):
         with SessionLocal() as db:
+            self.checks = {r.name:r.result for r in db.scalars(select(ProbeRecord))}
             row = db.get(OptionStore, 1)
             self.controls = Controls.model_validate(row.value) if row else Controls(registration=settings.register_enabled)
             db.execute(delete(AdminSession).where(AdminSession.expires <= int(time.time())))

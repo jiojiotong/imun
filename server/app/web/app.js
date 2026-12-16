@@ -23,12 +23,19 @@ function notify(text){$('notice').textContent=text;$('notice').hidden=false;clea
 async function api(path,body){
  const options={credentials:'same-origin',cache:'no-store',redirect:'error'};
  if(body!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json','X-Imun-Console':'1'},body:JSON.stringify(body)});
- const r=await fetch('./api/'+path,options);
- const data=await r.json().catch(()=>({}));
+ const controller=new AbortController();options.signal=controller.signal;
+ const timer=setTimeout(()=>controller.abort(),path==='backup'?60000:25000);
+ let r,data;
+ try{
+  r=await fetch('./api/'+path,options);
+  data=await r.json().catch(()=>null);
+ }catch(e){throw Error((controller.signal.aborted?'请求超时':'网络连接失败')+(body===undefined?'，请重试':'，请刷新核实操作结果'))}
+ finally{clearTimeout(timer)}
  if(!r.ok){
   if(r.status===401 && !$('shell').hidden){showLogin(true);$('authError').textContent='登录已过期，请重新登录。'}
-  throw Error(data.detail || `请求失败（${r.status}）`);
+  throw Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`);
  }
+ if(!data)throw Error("未收到有效响应，请刷新后核实");
  return data;
 }
 function showLogin(initialized){
@@ -68,14 +75,18 @@ $('operation').onsubmit=async e=>{
 const passwordField=(id,text,min=6,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="${current||min===10?128:12}" placeholder="${current?'请输入原密码':min===10?'至少 10 位':'6 到 12 位'}"></label>`;
 const pair=min=>passwordField('newPass','新密码',min)+passwordField('repeat','确认新密码',min);
 function checkedPassword(){if($('newPass').value!==$('repeat').value)throw Error('两次密码不一致');return $('newPass').value}
+function savePatch(changes){
+ const expected=Object.fromEntries(Object.keys(changes).map(k=>[k,state.data.settings[k]]));
+ return ()=>api('settings',{changes,expected});
+}
 function providerCard(key,p,detail=false){
  const links={netease:['https://developer.music.163.com/','网易云音乐开放平台'],qishui:['https://music.douyin.com/','汽水音乐合作平台']};
  const last=p.probe, mode=p.licensed?'合作目录':'游客访问';
- const health=!p.enabled?chip('已暂停','gray'):p.licensed&&!p.available?chip('授权不可用','warn'):!last||last.licensed!==p.licensed?chip('待检测','gray'):last.ok?chip('可用'):chip('异常','warn');
+ const health=!p.enabled?chip('已暂停','gray'):p.licensed&&!p.available?chip('授权不可用','warn'):!last||last.licensed!==p.licensed?chip('待检测','gray'):Date.now()/1000-last.at>=1800?chip('待重新检测','gray'):last.ok?chip('可用'):chip(({partial:'部分异常',empty:'数据异常'})[last.status]||'连接失败','warn');
  const expiry=p.expires?new Date(p.expires*1000).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'}):'';
  const label={absent:'未配置合作授权',valid:'已载入合作目录',expired:'合作目录已过期',invalid:'合作目录格式错误'}[p.status];
  return `<article class="panel"><div class="between"><div class="service"><span class="mark ${key}">${icon('music')}</span><div><h2>${providers[key]}</h2><small>${mode}</small></div></div>${health}</div>
- ${row('测试记录',last?`${stamp(last.at)} · ${last.ms} ms · ${last.detail}`:'还没有测试记录',button('probe','测试歌单','',key))}
+ ${row('测试记录',last?`${stamp(last.at)} · ${last.ms} ms · ${last.detail}`:'还没有测试记录',p.enabled?button('probe','测试歌单','',key):'')}
  ${detail?`${row('合作授权',label+(p.reference?' · '+p.reference:'')+(expiry?' · 到期 '+expiry:''))}
  <div class="controls"><select id="mode-${key}" aria-label="${providers[key]}的目录模式"><option value="public">游客访问</option><option value="licensed" ${p.available?'':'disabled'} ${p.licensed?'selected':''}>合作目录</option><option value="paused" ${p.enabled?'':'selected'}>暂停服务</option></select>${button('mode','应用','',key)}</div>
  <div class="note">${key==='qishui'?'游客可读取公开歌单、电台和场景。搜索范围仅限已读取的公开歌单。切换合作目录仅影响歌单和搜索。':'通过游客接口读取公开歌单与歌曲搜索结果。'}<br>本服务未登录个人平台账号。合作目录须取得平台许可后由服务器载入。<br><a href="${links[key][0]}" target="_blank" rel="noopener noreferrer">前往${links[key][1]} ↗</a></div>`:''}</article>`;
@@ -92,7 +103,7 @@ function home(d){
  <div class="between"><h2>平台连接</h2>${button('platform','平台管理')}</div>${providersGrid(d,false)}`;
 }
 function users(){const {items,page,total}=state.people;return `<article class="panel">
- <form id="filter"><input type="search" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
+ <form id="filter"><input type="search" maxlength="120" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
  <small>共 ${fmt(total)} 个用户</small>
  ${items.map(u=>`<div class="row user"><div><b>${esc(u.email)}</b> ${u.active?chip('正常'):chip('已禁用','warn')}<small>#${u.id} · 注册于 ${stamp(u.since)} · ${fmt(u.favorites)} 项收藏</small></div><div class="actions">${button('reset','重置密码','',u.id)}${button('toggle',u.active?'禁用':'启用',u.active?'danger':'',u.id)}</div></div>`).join('') || `<div class="empty">${icon('users')}${state.query?'没有匹配的用户':'还没有注册用户'}</div>`}
  <div class="between pager"><button data-action="prev" ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(total/20))}</small><button data-action="next" ${page*20>=total?'disabled':''}>下一页</button></div></article>`}
@@ -106,8 +117,24 @@ function settings(d){
  ${row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))}
  ${row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')}
  ${d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join('')}</article></div>
- <article class="panel"><h2>近 7 天接口异常</h2><p>按日和接口汇总 HTTP 4xx、5xx 响应，不记录搜索词或密码。</p>${d.errors.map(e=>row(e.route,stamp(e.at),`<b>${fmt(e.count)} 次</b>`)).join('')||'<div class="empty">暂无异常记录</div>'}</article>
- <article class="panel"><h2>管理操作记录</h2>${d.events.map(e=>row(e.action,e.target,`<small>${stamp(e.at)}</small>`)).join('')||'<div class="empty">暂无记录</div>'}</article>`;
+ ${historyPanel('errors','近 7 天接口异常')}${historyPanel('events','管理操作记录 · 近 90 天')}`;
+}
+function historyPanel(kind,title){
+ return `<article class="panel" data-history="${kind}"><h2>${title}</h2>
+ <div class="controls"><input type="date" aria-label="${title}日期">${button('day','筛选')}${button('allDays','全部')}</div>
+ <div class="entries" aria-live="polite">加载中…</div></article>`;
+}
+async function loadHistory(panel,page,day){
+ const kind=panel.dataset.history, box=panel.querySelector('.entries');
+ const token=String(Number(panel.dataset.request||0)+1);panel.dataset.request=token;
+ box.textContent='加载中…';
+ try{
+  const result=await api(`logs?kind=${kind}&page=${page}`+(day?'&day='+encodeURIComponent(day):''));
+  if(!panel.isConnected||panel.dataset.request!==token)return;
+  panel.dataset.day=day;
+  const rows=result.items.map(e=>kind==='errors'?row(e.route,stamp(e.at),`<b>${fmt(e.count)} 次</b>`):row(e.action,e.target,`<small>${stamp(e.at)}</small>`)).join('');
+  box.innerHTML=(rows||'<div class="empty">暂无记录</div>')+`<div class="between">${result.page>1?button('logPage','上一页','',result.page-1):'<span></span>'}<small>${result.page} / ${result.pages}</small>${result.page<result.pages?button('logPage','下一页','',result.page+1):'<span></span>'}</div>`;
+ }catch(err){if(panel.dataset.request===token)box.textContent=err.message+'，点击筛选重试'}
 }
 async function refresh(){
  const n=++state.task, tab=state.tab;
@@ -116,10 +143,14 @@ async function refresh(){
  try{
    const d=await api(tab==='users'?`users?page=${state.page}&q=${encodeURIComponent(state.query)}`:'overview');
    if(n!==state.task)return;
-   if(tab==='users')state.people=d;else state.data=d;
+   if(tab==='users'){state.people=d;state.page=d.page;}else state.data=d;
    $('content').innerHTML=tab==='users'?users():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   if(tab==='settings')document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
- }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';$('content').innerHTML=`<div class="panel">${esc(err.message)}</div>`}}
+ }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';if(tab==='users'){
+    state.people={items:[],page:1,total:0};state.page=1;
+    $('content').innerHTML=users();document.querySelector('#content .empty').textContent=err.message;
+   }else $('content').innerHTML=`<div class="panel">${esc(err.message)}</div>`}}
  finally{if(n===state.task)$('refreshButton').disabled=false}
 }
 function jump(tab){state.tab=tab;$('content').replaceChildren();window.scrollTo(0,0);refresh()}
@@ -127,26 +158,44 @@ document.querySelector('nav').onclick=e=>{const t=e.target.closest('[data-tab]')
 $('refreshButton').onclick=refresh;
 $('content').onsubmit=e=>{
  e.preventDefault();const form=e.target;
- if(form.id==='filter'){state.query=form.querySelector('input').value.trim();state.page=1;refresh()}
+ if(form.id==='filter'){const query=form.querySelector('input').value.trim();if(query.length>120)return notify('搜索内容最多 120 个字符');state.query=query;state.page=1;refresh()}
  if(form.id==='config'){
-  const s={...state.data.settings};for(const el of form.querySelectorAll('input'))s[el.name]=el.type==='checkbox'?el.checked:el.valueAsNumber;
-  modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',()=>api('settings',s));
+  const s={};for(const el of form.querySelectorAll('input')){
+    const next=el.type==='checkbox'?el.checked:el.valueAsNumber;
+    if(!el.disabled&&state.data.settings[el.name]!==next)s[el.name]=next;
+  }
+  if(!Object.keys(s).length)return notify('设置未更改');
+  modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',savePatch(s));
  }
 };
 $('content').onclick=async e=>{
  const el=e.target.closest('[data-action]');if(!el)return;
  const {action,id}=el.dataset;const user=state.people?.items.find(u=>u.id===Number(id));
+ if(['day','allDays','logPage'].includes(action)){
+  const panel=el.closest('[data-history]'),input=panel.querySelector('input');
+  if(action==='allDays')input.value='';
+  if(action==='logPage')input.value=panel.dataset.day||'';
+  return loadHistory(panel,Number(id)||1,input.value);
+ }
  if(action==='platform')jump('music');
- if(action==='prev'||action==='next'){state.page+=action==='next'?1:-1;await refresh()}
+ if(action==='prev'||action==='next'){if($('refreshButton').disabled)return;
+  const next=state.people.page+(action==='next'?1:-1);
+  if(next<1||next>Math.ceil(state.people.total/20))return;
+  document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
  if(action==='probe'){
    el.disabled=true;el.textContent='检测中…';
-   try{const info=await api(`providers/${id}/check`,{});notify(info.detail);await refresh()}
-   catch(err){notify(err.message)}finally{el.disabled=false;el.textContent='测试歌单'}
+   try{const info=await api(`providers/${id}/check`,{});if(!el.isConnected)return;
+    notify(info.detail);
+    const panel=el.closest('article'),choice=$('mode-'+id)?.value;
+    const provider=state.data.providers[id];provider.probe=info;
+    panel.outerHTML=providerCard(id,provider,state.tab==='music');
+    if(choice)$('mode-'+id).value=choice}
+   catch(err){if(el.isConnected)notify(err.message)}finally{el.disabled=false;el.textContent='测试歌单'}
  }
  if(action==='mode'){
    const mode=$('mode-'+id).value;
-   const flags={...state.data.settings,[id]:mode!=='paused',[id+'_licensed']:mode==='licensed'};
-   modal('更改'+providers[id]+'连接',mode==='paused'?'该平台的目录将暂停访问，已收藏的记录仍会保留。':'新的歌单与搜索来源将立即生效。',()=>api('settings',flags));
+   const flags={[id]:mode!=='paused',[id+'_licensed']:mode==='licensed'};
+   modal('更改'+providers[id]+'连接',mode==='paused'?'该平台的目录将暂停访问，已收藏的记录仍会保留。':'新的歌单与搜索来源将立即生效。',savePatch(flags));
  }
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),()=>api(`users/${id}/state`,{active:!user.active}));
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',()=>api(`users/${id}/password`,{password:checkedPassword()}),pair(10),'重置密码');
@@ -155,4 +204,12 @@ $('content').onclick=async e=>{
  if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',()=>api('backup',{}));
 };
 async function start(){try{const s=await api('session');if(s.authenticated)await enter();else showLogin(s.initialized)}catch(e){$('starting').textContent='无法连接管理服务，请刷新页面重试。'}}
+setInterval(()=>{
+ if(!['home','music'].includes(state.tab))return;
+ for(const el of document.querySelectorAll('[data-action="probe"]')){
+  const p=state.data?.providers[el.dataset.id];
+  if(p?.probe&&p.probe.licensed===p.licensed&&(!p.licensed||p.available)&&Date.now()/1000-p.probe.at>=1800)
+   el.closest('article').querySelector('.chip').outerHTML=chip('待重新检测','gray');
+ }
+},30000);
 start();

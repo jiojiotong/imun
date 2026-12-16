@@ -1,6 +1,8 @@
 """Operator routes. The normal App access token never grants admin access."""
 import os
-from datetime import datetime, timedelta, timezone
+from .ops import ProbeRecord
+from pydantic import ValidationError
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import secrets
 import sqlite3
@@ -64,10 +66,39 @@ async def overview(db: Session=Depends(db_session)):
                             **catalog.mode_info(p)} for p in PROVIDERS}}
 
 
+@router.get('/logs')
+def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_session)):
+    size=15
+    if kind=='events':
+        query=select(Audit)
+        if day:
+            start=int(datetime.combine(day,datetime.min.time(),tzinfo=LOCAL).timestamp())
+            query=query.where(Audit.at>=start,Audit.at<start+86400)
+        total=db.scalar(select(func.count()).select_from(query.subquery()))
+        pages=max(1,(total+size-1)//size)
+        page=min(page,pages)
+        records=db.scalars(query.order_by(Audit.id.desc()).offset((page-1)*size).limit(size))
+        items=[dict(action=x.action,target=x.target,at=x.at) for x in records]
+    elif kind=='errors':
+        start=(datetime.now(LOCAL).date()-timedelta(days=6)).isoformat()
+        query=select(Traffic).where(Traffic.day>=start)
+        if day:
+            query=query.where(Traffic.day==day.isoformat())
+        rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in r.failures.items()]
+        rows.sort(key=lambda x:(x['at'],x['route']),reverse=True)
+        pages=max(1,(len(rows)+size-1)//size)
+        page=min(page,pages)
+        items=rows[(page-1)*size:page*size]
+    else:
+        raise HTTPException(422,'未知记录类型')
+    return dict(page=page,pages=pages,items=items)
+
+
 @router.get('/users')
 def users(q:str=Query('',max_length=120),page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_session)):
     match=User.email.contains(q.strip().lower(),autoescape=True)
     total=db.scalar(select(func.count(User.id)).where(match))
+    page=min(page,max(1,(total+19)//20))
     counts=select(func.count(Favorite.id)).where(Favorite.user_id==User.id).scalar_subquery()
     records=db.execute(select(User,counts).where(match).order_by(User.id.desc()).limit(20).offset((page-1)*20))
     return {'total':total,'page':page,'items':[{'id':u.id,'email':u.email,'active':u.is_active,
@@ -113,16 +144,43 @@ def reset(uid:int,value:PasswordReset,db:Session=Depends(db_session)):
     return {'ok':True}
 
 
+class SettingsPatch(BaseModel, extra='forbid'):
+    changes: dict
+    expected: dict
+
+
 @router.post('/settings')
-async def save(value:Controls,db:Session=Depends(db_session)):
-    if value.registration and not settings.register_enabled:
+async def save(patch:SettingsPatch,db:Session=Depends(db_session)):
+    current=controls()
+    updates=patch.changes
+    if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
+        raise HTTPException(422,'请刷新页面后重新提交修改项')
+    for key,old in patch.expected.items():
+        if type(old)!=type(current[key]) or old!=current[key]:
+            raise HTTPException(409,'其他窗口已修改这项设置，请刷新后重新确认')
+    try:
+        value=Controls.model_validate({**runtime.controls.model_dump(),**updates})
+    except ValidationError:
+        raise HTTPException(422,'设置超出允许范围，请检查输入')
+    if updates.get('registration') and not settings.register_enabled:
         raise HTTPException(409,'服务器配置已锁定注册开关')
+    invalidate=[]
     for name in PROVIDERS:
-        if getattr(value, name+'_licensed') and not catalog.mode_info(name)['available']:
+        keys={name,name+'_licensed'}
+        if not keys.intersection(updates):
+            continue
+        if not keys<=updates.keys():
+            raise HTTPException(422,'请同时提交平台状态和目录模式')
+        if getattr(value,name+'_licensed') and not catalog.mode_info(name)['available']:
             raise HTTPException(409,'尚未配置有效的合作目录')
+        if any(updates[k]!=current[k] for k in keys):
+            invalidate.append(name)
+            db.execute(delete(ProbeRecord).where(ProbeRecord.name==name))
     db.merge(OptionStore(id=1,value=value.model_dump()))
     event(db,'更新服务设置',', '.join(k for k,v in controls().items() if v!=getattr(value,k))[:110])
     db.commit()
+    for name in invalidate:
+        runtime.checks.pop(name,None)
     runtime.controls=value
     runtime.version+=1
     catalog._cache.clear()
@@ -134,25 +192,44 @@ async def probe(name:str,db:Session=Depends(db_session)):
     if name not in PROVIDERS:
         raise HTTPException(404,'未知平台')
     import asyncio
+    runtime.available(name)
+    version=runtime.version
     started=time.monotonic()
-    result={'ok':False,'count':0,'at':int(time.time()),'detail':'公开歌单暂不可用',
-            'licensed':getattr(runtime.controls,name+'_licensed')}
+    result={'ok':False,'count':0,'licensed':getattr(runtime.controls,name+'_licensed')}
+    rows=None
+    samples=[]
+    async def check(adapter,item):
+        try:
+            detail=await adapter.playlist(item.id)
+            if detail.id==item.id and detail.provider==name:
+                return sum(t.kind=='song' and bool(t.id) for t in detail.items)
+        except Exception:
+            pass
+        return -1
     try:
         async with asyncio.timeout(18):
             adapter=catalog.backend(name)
             rows=await adapter.playlists(5)
             result['count']=len(rows)
-            if rows:
-                summary=min(rows,key=lambda x:x.track_count or 10000)
-                detail=await adapter.playlist(summary.id)
-                if detail.id==summary.id and detail.provider==name:
-                    result.update(ok=True,detail=f'读取到 {len(rows)} 个歌单，抽查到 {len(detail.items)} 首可读歌曲')
+            samples=await asyncio.gather(*(check(adapter,item) for item in rows[:3]))
     except Exception:
-        result['detail']='目录请求失败，请稍后重试' if not result['count'] else '歌单列表可用，抽查详情失败'
-    result['ms']=round(1000*(time.monotonic()-started))
-    runtime.checks[name]=result
-    event(db,'目录测试通过' if result['ok'] else '目录测试失败',name)
+        pass
+    good=sum(n>0 for n in samples)
+    status='failed'
+    if good:
+        status='ok' if good==len(samples) else 'partial'
+    elif 0 in samples or rows==[]:
+        status='empty'
+    message=(f'抽查 {len(samples)} 张，{good} 张可读，{samples.count(0)} 张为空，{samples.count(-1)} 张失败'
+             if samples else '歌单列表为空' if status=='empty' else '目录请求失败或超时，请重试')
+    if version!=runtime.version:
+        raise HTTPException(409,'检测期间设置或缓存发生变化，请重新检测')
+    result.update(ok=status=='ok',status=status,detail=message,at=int(time.time()),
+                  ms=round(1000*(time.monotonic()-started)))
+    db.merge(ProbeRecord(name=name,result=result))
+    event(db,{'ok':'目录测试通过','partial':'目录部分异常','empty':'目录数据为空','failed':'目录测试失败'}[status],name)
     db.commit()
+    runtime.checks[name]=result
     return result
 
 
