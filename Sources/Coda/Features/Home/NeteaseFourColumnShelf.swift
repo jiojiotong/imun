@@ -5,6 +5,7 @@ import SwiftUI
 /// horizontal scrolling instead of creating a second row.
 struct CompactPlaylistShelf: View {
     let playlists: [PlaylistSummary]
+    var loading = HorizontalPageLoading()
     var subtitle: (PlaylistSummary) -> String? = { _ in nil }
     let onPlay: (PlaylistSummary) -> Void
 
@@ -15,26 +16,31 @@ struct CompactPlaylistShelf: View {
             let inset = Theme.Layout.contentInset
             let available = max(1, proxy.size.width - inset * 2)
             let cardWidth = max(1, (available - spacing * 3) / 4)
-            ScenePreservingScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: spacing) {
-                    ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.playlist(playlist.id)) {
-                            PlaylistCoverCard(
-                                playlist: playlist,
-                                subtitle: subtitle(playlist),
-                                size: cardWidth,
-                                cornerRadius: 12) {
-                                    onPlay(playlist)
-                                }
+            HorizontalPagingScrollView(
+                itemCount: playlists.count,
+                resetKey: playlists.first.map { AnyHashable($0.id) } ?? AnyHashable(0),
+                pageSize: 12, spacing: spacing, loading: loading) { visibleCount in
+                    LazyHStack(alignment: .top, spacing: spacing) {
+                        ForEach(playlists.prefix(visibleCount)) { playlist in
+                            NavigationLink(value: Destination.playlist(playlist.id)) {
+                                PlaylistCoverCard(
+                                    playlist: playlist,
+                                    subtitle: subtitle(playlist),
+                                    size: cardWidth,
+                                    cornerRadius: 12) {
+                                        onPlay(playlist)
+                                    }
+                            }
+                            .buttonStyle(.interactiveCard)
+                            .frame(width: cardWidth)
                         }
-                        .buttonStyle(.interactiveCard)
-                        .frame(width: cardWidth)
                     }
+                } placeholder: {
+                    HorizontalCardLoadingColumn(rows: 1, width: cardWidth, cornerRadius: 10)
                 }
-                .padding(.horizontal, inset)
-            }
-            .compatScrollClipDisabled()
+                .compatScrollClipDisabled()
+                .frame(height: cardWidth + 58)
         }
-        .frame(height: 150)
+        .frame(minHeight: 142)
     }
 }

@@ -52,7 +52,7 @@ private struct ExploreCategoryShelf: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                CompactPlaylistShelf(playlists: model.playlists) { playlist in
+                CompactPlaylistShelf(playlists: model.playlists, loading: pageLoading) { playlist in
                     Task { await play(playlist) }
                 }
             }
