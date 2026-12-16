@@ -316,7 +316,6 @@ struct PlaylistDetailView: View {
         PlaylistPrimaryActions(
             isSaved: detail.subscribed || isOwnPlaylist,
             canSave: supportsSave,
-            showsSaveButton: supportsSave,
             canPlay: !playable.isEmpty,
             isSaving: isSubscribing,
             onToggleSaved: { toggleSubscribe(detail) },
@@ -324,6 +323,7 @@ struct PlaylistDetailView: View {
                 player.play(tracks: playable, source: detail.playSource,
                             context: .playlist(id: playlistID, name: detail.name))
             },
+            showsSaveButton: supportsSave,
             horizontalPadding: horizontalPadding
         ) {
             playlistMoreMenu(detail)
