@@ -83,6 +83,20 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(c.get('/v1/catalog/playlists/netease/xyz').status_code,422)
             self.assertEqual(c.get('/v1/catalog/playlists?provider=bad').status_code,404)
 
+    def test_music_index(self):
+        from app.catalog import PROVIDERS, _cache, library
+        from app.schemas import CatalogDetail, CatalogItem
+        song=CatalogItem(id='12323',provider='netease',kind='song',title='本地曲库验证')
+        detail=CatalogDetail(id='345678',provider='netease',title='测试歌单',items=[song,song])
+        url='/v1/catalog/playlists/netease/345678'
+        with TestClient(self.app) as c, patch.object(PROVIDERS['netease'],'playlist',AsyncMock(return_value=detail)) as fetch:
+            self.assertEqual(c.get(url).status_code,200)
+            _cache.clear()
+            self.assertEqual([i['id'] for i in c.get(url).json()['items']],['12323','12323'])
+            self.assertEqual(fetch.await_count,1)
+            self.assertEqual(len(library.matches('netease','song',song.title,10,0)),1)
+            self.assertEqual(c.get('/admin/api/library').status_code,401)
+
     def test_qishui_stale(self):
         from app.catalog import _cache, runtime, PROVIDERS
         from app.schemas import CatalogDetail

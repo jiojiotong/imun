@@ -271,3 +271,10 @@ def backup(db:Session=Depends(db_session)):
         return {'file':label}
     finally:
         tmp.unlink(missing_ok=True)
+
+
+@router.get('/library')
+def browse_library(kind:str='song',provider:str='',q:str=Query('',max_length=100),page:int=Query(1,ge=1,le=100000)):
+    if kind not in ('song','playlist') or (provider and provider not in PROVIDERS):
+        raise HTTPException(422,'请选择歌曲或歌单及有效来源')
+    return catalog.library.matches(provider,kind,q.strip(),15,(page-1)*15,True)

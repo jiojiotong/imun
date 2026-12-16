@@ -145,6 +145,7 @@ async function refresh(){
    if(n!==state.task)return;
    if(tab==='users'){state.people=d;state.page=d.page;}else state.data=d;
    $('content').innerHTML=tab==='users'?users():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   if(tab==='music')mountLibrary();
    if(tab==='settings')document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
  }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';if(tab==='users'){
@@ -213,3 +214,23 @@ setInterval(()=>{
  }
 },30000);
 start();
+
+function mountLibrary(){
+ const panel=document.createElement('article');panel.className='panel';$('content').append(panel);
+ panel.innerHTML=`<h2>本地曲库</h2><p>自动收录公开目录，按平台去重。推荐列表保留 1 天，歌单详情保留 7 天后尝试更新。</p>
+ <strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
+ <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
+ <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索曲库</button></form><section></section>`;
+ const form=panel.querySelector('form'),results=panel.querySelector('section');let task=0;
+ async function load(page){
+  const ticket=++task;results.textContent='正在查询…';
+  try{
+   const d=await api('library?page='+page+'&'+new URLSearchParams(new FormData(form)));
+   if(ticket!==task)return;
+   panel.querySelector('strong').textContent=`已收录 ${fmt(d.totals.song||0)} 首歌曲 · ${fmt(d.totals.playlist||0)} 张歌单`;
+   results.innerHTML=(d.items.map(i=>row(i.title,i.subtitle,chip(providers[i.provider],'gray'))).join('')||'<p>没有匹配记录</p>')+`<div class="between pager"><button ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(d.total/15))}</small><button ${page*15>=d.total?'disabled':''}>下一页</button></div>`;
+   const [prev,next]=results.querySelectorAll('button');prev.onclick=()=>load(page-1);next.onclick=()=>load(page+1);
+  }catch(e){if(ticket===task)results.textContent=e.message}
+ }
+ form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};load(1);
+}

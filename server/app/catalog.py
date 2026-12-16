@@ -10,6 +10,7 @@ from .schemas import CatalogItem, CatalogDetail
 from .transport import UpstreamProviderError
 from .licensed import backend, mode_info
 from .ops import runtime
+from . import music_index as library
 
 router = APIRouter(prefix='/v1/catalog')
 _cache = OrderedDict()
@@ -68,11 +69,36 @@ async def _cached(key, seconds, fetch):
     return await asyncio.shield(task)
 
 
+async def indexed(adapter,kind,fetch,remote='shelf',limit=0):
+    name=adapter.name
+    if adapter is not PROVIDERS[name]:
+        return await fetch()
+    local=await library.run(library.read,name,remote,limit)
+    if local:
+        return local
+    try:
+        async with asyncio.timeout(16):
+            value=await fetch()
+    except (TimeoutError,UpstreamProviderError) as exc:
+        if isinstance(exc,UpstreamProviderError) and exc.status_code and exc.status_code<500:
+            raise
+        previous=await library.run(library.read,name,remote,limit,True)
+        if previous:
+            return previous
+        raise
+    if not (value if kind=='list' else value.items):
+        previous=await library.run(library.read,name,remote,limit,True)
+        if previous:
+            return previous
+    await library.run(library.store,name,kind,value,limit)
+    return value
+
+
 @router.get('/playlists', response_model=list[CatalogItem])
 async def playlists(provider: str, limit: int = Query(30, ge=1, le=100)):
     adapter = _adapter(provider)
     count = min(limit, settings.catalog_max_limit)
-    return await _cached((provider, 'list', count), runtime.controls.shelf_seconds, lambda: adapter.playlists(count))
+    return await _cached((provider, 'list', count), runtime.controls.shelf_seconds, lambda: indexed(adapter,'list',lambda: adapter.playlists(count),limit=count))
 
 
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
@@ -80,7 +106,7 @@ async def playlist(provider: str, remote_id: str):
     adapter = _adapter(provider)
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
         raise HTTPException(422, '歌单编号格式无效')
-    return await _cached((provider, 'detail', remote_id), runtime.controls.detail_seconds, lambda: adapter.playlist(remote_id))
+    return await _cached((provider, 'detail', remote_id), runtime.controls.detail_seconds, lambda: indexed(adapter,'detail',lambda: adapter.playlist(remote_id),remote_id))
 
 
 @router.get('/search/songs', response_model=list[CatalogItem])
@@ -104,7 +130,23 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
 
     async def page(adapter):
         key = adapter.name, 'songs', text, count, offset
-        return await _cached(key, 30, lambda: adapter.search_songs(text, count, offset))
+        async def lookup():
+            if adapter is not PROVIDERS[adapter.name]:
+                return await adapter.search_songs(text,count,offset)
+            local=await library.run(library.matches,adapter.name,'song',text,count,offset) or []
+            if len(local)==count:
+                return local
+            try:
+                async with asyncio.timeout(16):
+                    result=await adapter.search_songs(text,count,offset)
+            except (TimeoutError,UpstreamProviderError):
+                if local:
+                    return local
+                raise
+            await library.run(library.store,adapter.name,'songs',result)
+            seen={x.id for x in result}
+            return (result+[x for x in local if x.id not in seen])[:count]
+        return await _cached(key,30,lookup)
 
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
