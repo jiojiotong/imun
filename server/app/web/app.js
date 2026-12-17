@@ -1,8 +1,8 @@
 'use strict';
 const $ = id=>document.getElementById(id);
-const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
+const names={home:'服务概览',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{}};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -25,7 +25,10 @@ function restoreUI(){
  try{
   const saved=JSON.parse(sessionStorage.getItem(UI_KEY)||'null');
   if(!saved)return;
-  if(names[saved.tab])state.tab=saved.tab;
+  // The old platform tab moved into settings; a saved platform tab
+  // lands on the platform-accounts section there instead of nowhere.
+  if(saved.tab==='music'){state.tab='settings';state.scrollPlatform=true}
+  else if(names[saved.tab])state.tab=saved.tab;
   if(typeof saved.repoAddress==='string'&&saved.repoAddress)state.repoAddress=saved.repoAddress;
   if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems;
   if(saved.repoProbeLogs&&typeof saved.repoProbeLogs==='object')state.repoProbeLogs=saved.repoProbeLogs;
@@ -37,6 +40,10 @@ function restoreUI(){
  }catch(e){/* corrupted storage: start fresh */}
 }
 restoreUI();
+// Legacy platform deep links land on the settings platform section.
+if(['#music','#platform','#platform-accounts'].includes(location.hash)){
+ state.tab='settings';state.scrollPlatform=true;
+}
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -76,6 +83,7 @@ async function api(path,body,signal){
  return data;
 }
 function showLogin(initialized,clearUI=false){
+ clearAccountTimers();
  state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;
  if(state.repoProbeRun){state.repoProbeRun.stop=true;state.repoProbeRun.controller?.abort()}
  if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.sourceProbeLogs={};
@@ -152,13 +160,17 @@ function users(){const {items,page,total}=state.people;return `<article class="p
 function settings(d){
  const s=d.settings;
  const number=(key,name,min,max)=>`<label class="row"><div>${name}<small>${min} 到 ${max}</small></div><input type="number" required min="${min}" max="${max}" name="${key}" value="${s[key]}"></label>`;
- return `<div class="grid"><form class="panel" id="config"><h2>服务设置</h2>
+ return `<article class="panel accounts" id="platformAccounts"><div class="panel-head"><h2>平台账户</h2></div><div class="account-grid"></div></article>
+ <div class="grid"><form class="panel" id="config"><h2>服务设置</h2>
  <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
  ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>
  <article class="panel"><h2>维护</h2>${row('管理员密码','修改后其他设备将退出登录',button('password','修改'))}
  ${row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))}
  ${row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')}
  ${d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join('')}</article></div>
+ <div class="panel-head settings-subhead"><h2>平台目录</h2></div>
+ ${providersGrid(d,true)}
+ <article class="panel" id="libraryPanel"></article>
  ${historyPanel('errors','近 7 天接口异常')}${historyPanel('events','管理操作记录 · 近 90 天')}`;
 }
 function historyPanel(kind,title){
@@ -196,10 +208,13 @@ async function refresh(){
    const d=await api(tab==='users'?`users?page=${state.page}&q=${encodeURIComponent(state.query)}`:tab==='sources'?'audio-sources':'overview');
    if(n!==state.task)return;
    if(tab==='users'){state.people=d;state.page=d.page;}else if(tab==='sources')state.sources=d;else state.data=d;
-   $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   clearAccountTimers();
+   $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='settings'?settings(d):home(d);
    if(tab==='home')mountPlatformStatus();
-   if(tab==='music')mountLibrary();
-   if(tab==='settings')document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
+   if(tab==='settings'){mountAccounts();mountLibrary();
+    document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
+    if(state.scrollPlatform){state.scrollPlatform=false;
+     $('platformAccounts')?.scrollIntoView({behavior:'smooth',block:'start'})}}
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
  }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';if(tab==='users'){
     state.people={items:[],page:1,total:0};state.page=1;
@@ -207,7 +222,12 @@ async function refresh(){
    }else $('content').innerHTML=`<div class="panel">${esc(err.message)}</div>`}}
  finally{if(n===state.task)$('refreshButton').disabled=false}
 }
-function jump(tab){state.tab=tab;saveUI();$('content').replaceChildren();window.scrollTo(0,0);refresh()}
+function jump(tab){
+ if(tab==='music'){tab='settings';state.scrollPlatform=true}
+ state.tab=tab;saveUI();clearAccountTimers();$('content').replaceChildren();
+ if(!state.scrollPlatform)window.scrollTo(0,0);
+ refresh();
+}
 document.querySelector('nav').onclick=e=>{const t=e.target.closest('[data-tab]');if(t)jump(t.dataset.tab)};
 $('refreshButton').onclick=refresh;
 $('content').onsubmit=e=>{
@@ -232,7 +252,7 @@ $('content').onclick=async e=>{
   if(action==='logPage')input.value=panel.dataset.day||'';
   return loadHistory(panel,Number(id)||1,input.value);
  }
- if(action==='platform')jump('music');
+ if(action==='platform'){state.scrollPlatform=true;jump('settings')}
  if(action==='prev'||action==='next'){if($('refreshButton').disabled)return;
   const next=state.people.page+(action==='next'?1:-1);
   if(next<1||next>Math.ceil(state.people.total/20))return;
@@ -243,7 +263,7 @@ $('content').onclick=async e=>{
     notify(info.detail);
     const panel=el.closest('article'),choice=$('mode-'+id)?.value;
     const provider=state.data.providers[id];provider.probe=info;
-    panel.outerHTML=providerCard(id,provider,state.tab==='music');
+    panel.outerHTML=providerCard(id,provider,true);
     if(choice)$('mode-'+id).value=choice}
    catch(err){if(el.isConnected)notify(err.message)}finally{el.disabled=false;el.textContent='测试歌单'}
  }
@@ -261,7 +281,7 @@ $('content').onclick=async e=>{
 };
 async function start(){try{const s=await api('session');if(s.authenticated)await enter();else showLogin(s.initialized)}catch(e){$('starting').textContent='无法连接管理服务，请刷新页面重试。'}}
 setInterval(()=>{
- if(!['home','music'].includes(state.tab))return;
+ if(!['home','settings'].includes(state.tab))return;
  for(const el of document.querySelectorAll('[data-action="probe"]')){
   const p=state.data?.providers[el.dataset.id];
   if(p?.probe&&p.probe.licensed===p.licensed&&(!p.licensed||p.available)&&Date.now()/1000-p.probe.at>=1800)
@@ -283,8 +303,7 @@ function mountPlatformStatus(){
  }
 }
 function mountLibrary(){
- mountAccounts();
- const panel=document.createElement('article');panel.className='panel';$('content').append(panel);
+ const panel=$('libraryPanel');if(!panel)return;
  panel.innerHTML=`<h2>本地曲库</h2><strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
  <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
  <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索曲库</button></form><section></section>`;
@@ -302,11 +321,16 @@ function mountLibrary(){
  form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};load(1);
 }
 
+// QR/status polling timers for the platform account cards; cleared when
+// leaving the page or re-rendering so polling never outlives its card.
+const accountTimers=new Set();
+function clearAccountTimers(){
+ for(const id of accountTimers)clearTimeout(id);
+ accountTimers.clear();
+}
 function mountAccounts(){
- const section=document.createElement('article');section.className='panel accounts';
- section.innerHTML='<div class="panel-head"><h2>平台账号</h2></div><div class="account-grid"></div>';
- $('content').prepend(section);
- const grid=section.querySelector('.account-grid');
+ const grid=document.querySelector('#platformAccounts .account-grid');
+ if(!grid)return;
  for(const [p,name] of Object.entries(providers)){
   const card=document.createElement('section');card.className='account-card';card.dataset.provider=p;grid.append(card);
   card.innerHTML=`<div class="account-head"><span class="mark ${p}">${icon('music')}</span><div class="account-title"><h3>${esc(name)}</h3><small class="account-sub">正在查询…</small></div><span class="badge gray">查询中</span></div><div class="account-body"></div><p class="account-msg" aria-live="polite"></p><div class="account-ops"></div><p class="account-test" aria-live="polite" hidden></p>`;
@@ -336,7 +360,10 @@ function mountAccounts(){
    }catch(e){if(card.isConnected){testOut.classList.add('bad');testOut.textContent='测试失败 · '+e.message}}
    finally{if(btn.isConnected){btn.disabled=false;btn.classList.remove('loading');btn.textContent='测试'}}
   }
-  function later(current,delay){setTimeout(()=>{if(current===seq)run('check')},delay)}
+  function later(current,delay){
+   const id=setTimeout(()=>{accountTimers.delete(id);if(current===seq)run('check')},delay);
+   accountTimers.add(id);
+  }
   async function run(action){
    const current=++seq,live=()=>card.isConnected&&current===seq&&!$('shell').hidden;
    if(!live())return;
