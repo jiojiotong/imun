@@ -148,6 +148,94 @@ class QishuiLoginTests(unittest.TestCase):
         result = asyncio.run(acc.check())
         self.assertEqual(result['status'], 'waiting')
 
+    def _account_with_verify(self, poll_payloads):
+        acc = make_account(poll_payloads)
+        acc.launched = []
+        acc._launch_verification = acc.launched.append
+        return acc
+
+    def test_2046_starts_verification_then_repolls_with_biz(self):
+        acc = self._account_with_verify([
+            {'message': 'error', 'data': {
+                'error_code': 2046, 'verify_from': 'verify',
+                'url': 'https://lf3-static.bytetos.com/obj/verify.js',
+                'biz_params': {'scene': 'qr', 'token': 'must-not-leak'},
+                'event_params': '{"verify_reason":"risk"}'}},
+            {'message': 'success', 'data': {
+                'status': '3', 'error_code': 0,
+                'session_cookie': 'sessionid_ss=fake-session'}},
+        ])
+        result = asyncio.run(acc.check())
+        self.assertEqual(result['status'], 'verification_required')
+        self.assertTrue(result['verify'])
+        self.assertEqual(acc.verify_state, 'running')
+        self.assertEqual(len(acc.launched), 1)
+        self.assertEqual(acc.launched[0]['url'],
+                         'https://lf3-static.bytetos.com/obj/verify.js')
+        # While running, check stays in verification without re-polling.
+        again = asyncio.run(acc.check())
+        self.assertEqual(again['status'], 'verification_required')
+        self.assertEqual(len(acc.captured), 1)
+        # User completes the official challenge; next check re-polls the
+        # same token with biz_params + isResend and connects.
+        acc.verify_state = 'done'
+        result = asyncio.run(acc.check())
+        self.assertEqual(result['status'], 'connected')
+        address, _method, _headers, body = acc.captured[1]
+        self.assertIn('isResend=true', address)
+        self.assertIn('scene=qr', body)
+        self.assertNotIn('must-not-leak', body)
+
+    def test_2046_verify_center_expands_pack_verify_ways(self):
+        acc = self._account_with_verify([
+            {'message': 'error', 'data': {
+                'error_code': 2046, 'verify_from': 'verify_center',
+                'biz_params': '{}'}},
+            {'message': 'success', 'data': {
+                'url': {'host': 'lf3-static.bytetos.com',
+                        'path': '/obj/verify.js'},
+                'biz_params': {'scene': 'center'}}},
+        ])
+        result = asyncio.run(acc.check())
+        self.assertEqual(result['status'], 'verification_required')
+        self.assertIn('/passport/safe/pack_verify_ways_data/',
+                      acc.captured[1][0])
+        self.assertEqual(acc.launched[0]['url'],
+                         'https://lf3-static.bytetos.com/obj/verify.js')
+        self.assertEqual(acc.verify_biz, {'scene': 'center'})
+
+    def test_2046_rejects_non_official_verification_url(self):
+        acc = self._account_with_verify([
+            {'message': 'error', 'data': {
+                'error_code': 2046, 'url': 'https://evil.example.com/x.js'}},
+        ])
+        result = asyncio.run(acc.check())
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(acc.launched, [])
+
+    def test_verification_failed_or_cancelled_ends_flow(self):
+        acc = self._account_with_verify([
+            {'message': 'error', 'data': {
+                'error_code': 2046,
+                'url': 'https://lf3-static.bytetos.com/obj/verify.js'}},
+        ])
+        asyncio.run(acc.check())
+        acc.verify_state = 'cancelled'
+        acc.verify_message = '安全验证未完成，可以重新扫码。'
+        result = asyncio.run(acc.check())
+        self.assertEqual(result['status'], 'failed')
+
+    def test_verification_url_and_params_shapes(self):
+        url = QishuiAccount._verification_url
+        self.assertEqual(url('/obj/v.js'), 'https://api.qishui.com/obj/v.js')
+        self.assertIsNone(url('http://lf3-static.bytetos.com/v.js'))
+        self.assertIsNone(url({'host': 'evil.com/x', 'path': '/v.js'}))
+        params = QishuiAccount._verification_params
+        self.assertEqual(params('{"a":1,"token":"x"}'), {'a': '1'})
+        self.assertEqual(params('a=1&b=2'), {'a': '1', 'b': '2'})
+        self.assertEqual(params({'aid': '386088'}, protecting=False),
+                         {'aid': '386088'})
+
 
 if __name__ == '__main__':
     unittest.main()

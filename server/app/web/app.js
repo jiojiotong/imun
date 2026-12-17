@@ -398,7 +398,7 @@ function mountAccounts(){
   const sub=card.querySelector('.account-sub'),badge=card.querySelector('.badge'),body=card.querySelector('.account-body'),msg=card.querySelector('.account-msg'),ops=card.querySelector('.account-ops'),testOut=card.querySelector('.account-test');
   const labels={waiting:'等待扫码',scanned:'已扫码，请在手机确认',processing:'正在确认登录',expired:'二维码已过期',verification_required:'需要本人完成安全验证',failed:'登录未完成',unverified:'账号暂未通过校验',idle:'未登录'};
   const badgeCls={connected:'green',waiting:'amber',scanned:'amber',processing:'amber',expired:'red',failed:'red',verification_required:'red',unverified:'red',idle:'gray'};
-  const active=new Set(['waiting','scanned','processing']);
+  const active=new Set(['waiting','scanned','processing','verification_required']);
   let seq=0,until=0,errors=0,connected=false;
   function setBadge(status,text){badge.className='badge '+(badgeCls[status]||'gray');badge.textContent=text}
   function buttons(){
@@ -409,6 +409,79 @@ function mountAccounts(){
    main.onclick=()=>run(connected?'logout':'start');
    ops.replaceChildren(test,main);
   }
+  // Remote view of the official verification component running in the
+  // server browser: screenshot polling + pointer relay. The user solves
+  // the challenge themselves; nothing is automated.
+  let shotTimer=0,verifyOpen=false,pendingEvents=[],flushTimer=0;
+  function stopShot(){if(shotTimer){clearTimeout(shotTimer);accountTimers.delete(shotTimer);shotTimer=0}}
+  function flushEvents(){
+   flushTimer=0;
+   if(!pendingEvents.length)return;
+   const events=pendingEvents;pendingEvents=[];
+   api(`accounts/${p}/verify_input`,{events}).catch(()=>{});
+  }
+  function queueEvent(e){
+   pendingEvents.push(e);
+   if(e.t==='up'||pendingEvents.length>=20)flushEvents();
+   else if(!flushTimer)flushTimer=setTimeout(flushEvents,120);
+  }
+  function showVerify(){
+   if(verifyOpen){if(!shotTimer)startShot();return}
+   verifyOpen=true;
+   const wrap=document.createElement('div');wrap.className='verify-wrap';
+   const hint=document.createElement('p');hint.className='verify-hint';
+   hint.textContent='在下面完成官方安全验证（滑块/点选照常拖动点击）';
+   const image=new Image();image.alt='汽水安全验证';image.draggable=false;
+   image.className='verify-shot';
+   const cancel=document.createElement('button');cancel.type='button';
+   cancel.className='btn-ghost verify-cancel';cancel.textContent='取消验证';
+   cancel.onclick=()=>{api(`accounts/${p}/verify_cancel`,{}).catch(()=>{})};
+   // SMS-code path: tap the code field in the screenshot first, then
+   // type the code received on the bound phone here and send it into
+   // the official component. Slider/tap challenges need no typing.
+   const textRow=document.createElement('div');textRow.className='verify-text';
+   const input=document.createElement('input');
+   input.placeholder='短信验证码（先点上方输入框）';
+   input.inputMode='numeric';input.autocomplete='one-time-code';
+   const send=document.createElement('button');send.type='button';
+   send.className='primary';send.textContent='输入';
+   send.onclick=()=>{
+    const text=input.value.trim();if(!text)return;
+    queueEvent({t:'text',text});flushEvents();input.value='';
+   };
+   const enter=document.createElement('button');enter.type='button';
+   enter.className='btn-ghost';enter.textContent='回车';
+   enter.onclick=()=>{queueEvent({t:'key',key:'Enter'});flushEvents()};
+   textRow.append(input,send,enter);
+   wrap.append(hint,image,textRow,cancel);body.replaceChildren(wrap);
+   const pos=e=>{const r=image.getBoundingClientRect();
+    return {x:Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),
+            y:Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))}};
+   let down=false;
+   image.addEventListener('pointerdown',e=>{e.preventDefault();
+    image.setPointerCapture(e.pointerId);down=true;
+    queueEvent({t:'down',...pos(e)})});
+   image.addEventListener('pointermove',e=>{if(down)queueEvent({t:'move',...pos(e)})});
+   const release=e=>{if(!down)return;down=false;queueEvent({t:'up',...pos(e)})};
+   image.addEventListener('pointerup',release);
+   image.addEventListener('pointercancel',release);
+   image.addEventListener('wheel',e=>{e.preventDefault();
+    queueEvent({t:'wheel',...pos(e),dy:e.deltaY})},{passive:false});
+   verifyImage=image;
+   startShot();
+  }
+  let verifyImage=null;
+  async function startShot(){
+   if(!verifyOpen||!card.isConnected||!verifyImage)return;
+   try{
+    const r=await api(`accounts/${p}/verify_shot`,{});
+    if(r.image&&verifyOpen)verifyImage.src='data:image/jpeg;base64,'+r.image;
+   }catch(_){}
+   if(verifyOpen&&card.isConnected&&foldOpen('accounts')){
+    shotTimer=setTimeout(startShot,700);accountTimers.add(shotTimer);
+   }else shotTimer=0;
+  }
+  function hideVerify(){verifyOpen=false;stopShot()}
   async function runTest(){
    const btn=ops.querySelector('.btn-test');if(!btn||btn.disabled)return;
    btn.disabled=true;btn.classList.add('loading');btn.textContent='测试中…';
@@ -438,16 +511,19 @@ function mountAccounts(){
     errors=0;msg.textContent=r.message||'';
     connected=!!r.connected;
     if(r.qr){
+     hideVerify();
      const wrap=document.createElement('div');wrap.className='qr-wrap';
      const image=new Image(196,196);image.alt=name+'登录二维码';image.src='data:image/png;base64,'+r.qr;
      wrap.append(image);body.replaceChildren(wrap);
-    }else if(connected||!active.has(r.status))body.replaceChildren();
+    }else if(r.verify&&r.status==='verification_required'){
+     showVerify();
+    }else if(connected||!active.has(r.status)){hideVerify();body.replaceChildren()}
     if(!until&&active.has(r.status)&&(r.qr||r.expires_in>0))until=Date.now()+Math.min(600,Number(r.expires_in)||180)*1000;
     const label=connected?'已登录':(labels[r.status]||'未登录');
     state.accountStatus[p]=label;
     const sum=$('accountsSummary');if(sum)sum.textContent=accountsSummary();
     setBadge(connected?'connected':r.status,label);
-    sub.textContent=connected?(r.nickname||'已登录'):(active.has(r.status)?'扫码确认':label);
+    sub.textContent=connected?(r.nickname||'已登录'):(r.status==='verification_required'?'完成安全验证':active.has(r.status)?'扫码确认':label);
     if(!connected&&active.has(r.status)&&until){
      if(Date.now()<until){later(current,Math.min(10,Math.max(2,Number(r.retry_after)||3.5))*1000);return}
      setBadge('failed','确认超时');sub.textContent='未能及时确认登录，请刷新核实';

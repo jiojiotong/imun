@@ -13,10 +13,11 @@ locks = {p: asyncio.Lock() for p in ('netease', 'qishui')}
 cleanup = {}
 deadlines = {}
 retries = {}
-PENDING = {'waiting', 'scanned', 'processing'}
+PENDING = {'waiting', 'scanned', 'processing', 'verification_required'}
 STAGES = {'poll_begin', 'poll_request', 'poll_response', 'profile_request', 'profile_response',
           'qrcode_request', 'qrcode_response', 'browser_launch', 'browser_context', 'browser_page',
-          'passport_homepage', 'sdk_init',
+          'passport_homepage', 'sdk_init', 'verify_ways_request', 'verify_ways_response',
+          'verify_component', 'verify_completed',
           'initialize', 'ready', 'persist', 'status_route', 'cleanup', 'unknown'}
 
 
@@ -83,7 +84,25 @@ def _diagnose(p, action, module, status, started, exc=None):
     return stage, code, http
 
 
-async def account(p, action):
+async def account(p, action, payload=None):
+    if action in ('verify_shot', 'verify_input', 'verify_cancel'):
+        # Remote view of the official verification component running in
+        # the server browser. Deliberately outside the platform lock so
+        # slider drags never queue behind a poll; qishui only.
+        if p != 'qishui':
+            raise HTTPException(404, '不支持的平台操作')
+        module = import_module('.account_qishui', __package__)
+        try:
+            async with asyncio.timeout(10):
+                if action == 'verify_shot':
+                    return await module.verify_screenshot()
+                if action == 'verify_input':
+                    events = (payload or {}).get('events')
+                    return await module.verify_input(
+                        events if isinstance(events, list) else [])
+                return await module.verify_cancel()
+        except Exception:
+            raise HTTPException(502, '安全验证画面暂时不可用，请稍后重试。') from None
     if p not in locks or action not in ('start', 'check', 'logout', 'recommendations', 'test'):
         raise HTTPException(404, '不支持的平台操作')
     module = import_module('.account_' + p, __package__)
@@ -143,10 +162,14 @@ async def account(p, action):
             raise HTTPException(504 if transient else 502, f'{reason}（{detail}）') from None
         status = result.get('status', 'idle')
         _diagnose(p, action, module, status, started)
-        if action == 'start' and result.get('qr') and status in PENDING:
-            ttl = max(1, min(600, int(result.get('expires_in', 180))))
-            deadlines[p] = time.monotonic() + ttl
-            cleanup[p] = asyncio.create_task(expire(p, module, ttl))
+        if status in PENDING and result.get('expires_in'):
+            # Start sets the QR deadline; verification extends it, so
+            # reschedule cleanup whenever the flow reports more time.
+            ttl = max(1, min(600, int(result['expires_in'])))
+            if deadlines.get(p, 0) < time.monotonic() + ttl - 5:
+                _forget(p)
+                deadlines[p] = time.monotonic() + ttl
+                cleanup[p] = asyncio.create_task(expire(p, module, ttl))
         if status not in PENDING or result.get('connected'):
             _forget(p)
         elif p in deadlines:

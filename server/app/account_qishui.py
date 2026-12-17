@@ -1,6 +1,6 @@
 """Qishui QR account bridge. Uses official api.qishui.com and Passport's real browser signer."""
 from __future__ import annotations
-import asyncio, base64, hashlib, json, math, os, secrets, time, uuid
+import asyncio, base64, hashlib, json, logging, math, os, re, secrets, time, uuid
 from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,7 @@ except ImportError:  # dependency is optional until this provider is used
     async_playwright = None
 
 ORIGIN = "https://api.qishui.com"
+log = logging.getLogger("imun.platform_login")
 EXE = os.getenv("QISHUI_CHROMIUM", "/usr/bin/chromium")
 ARGS = os.getenv("QISHUI_CHROMIUM_ARGS",
     "--no-sandbox --disable-gpu --disable-dev-shm-usage --disable-software-rasterizer").split()
@@ -33,6 +34,71 @@ except Exception:
         end = _js.index(";\n", start)
         return ast.literal_eval(_js[start:end])
     BOOTSTRAP, SEND_SCRIPT = _literal("BOOTSTRAP"), _literal("SEND_SCRIPT")
+
+# Official verification component runner, ported from the Swift client's
+# verificationScript (QishuiPassportSession). Runs on the api.qishui.com
+# origin inside the QR flow's browser context; resolves {status:true}
+# only when the user completes the official challenge and the component
+# fires verifyFinishCallback. Nothing here solves the challenge.
+VERIFY_SCRIPT = r"""
+async ({decision, general}) => {
+    window.codaVerificationCancelled = false;
+    const setMeta = (selector, create) => { document.head.querySelectorAll(selector).forEach(n=>n.remove()); document.head.prepend(create()); };
+    setMeta('meta[name="viewport"]', () => Object.assign(document.createElement('meta'), {name:'viewport', content:'width=device-width,initial-scale=1,viewport-fit=cover'}));
+    setMeta('meta[charset]', () => { const m = document.createElement('meta'); m.setAttribute('charset','utf-8'); return m; });
+    if (!document.getElementById('coda-verify-style')) {
+        const style = document.createElement('style');
+        style.id = 'coda-verify-style';
+        style.textContent = 'html,body{margin:0;padding:0;width:100%;height:100%;background:#fff;}';
+        document.head.appendChild(style);
+    }
+    const resource = new URL(decision.url);
+    const allowed = ['qishui.com','zijieapi.com','yhgfb-cn-static.com','bytetos.com','bytegoofy.com','bytegecko.com'];
+    if (resource.protocol !== 'https:' || !allowed.some(h=>resource.hostname===h || resource.hostname.endsWith('.'+h))) throw new Error('verification origin');
+    const load = address => new Promise((resolve,reject)=>{
+        const script = document.createElement('script');
+        script.charset='utf-8';
+        script.crossOrigin='anonymous';
+        script.src=address;
+        const timeout=setTimeout(()=>reject(new Error('component timeout')),15000);
+        script.onload=()=>{clearTimeout(timeout);resolve();};
+        script.onerror=()=>{clearTimeout(timeout);reject(new Error('component unavailable'));};
+        document.head.appendChild(script);
+    });
+    if (!window.React || !window.ReactDOM) throw new Error('react unavailable');
+    window.ucSecondVerifyReact=window.React;
+    window.ucSecondVerifyReactDom=window.ReactDOM;
+    let event={};
+    if (typeof decision.event_params==='string') {try{event=JSON.parse(decision.event_params);}catch(_){}}
+    else if (decision.event_params && typeof decision.event_params==='object') event=decision.event_params;
+    resource.searchParams.set('aid','386088');
+    resource.searchParams.set('verify_reason',String(event.verify_reason||''));
+    resource.searchParams.set('verify_scene',String(event.verify_scene||''));
+    window.$$account_verify_portrait_id=String(decision.verify_portrait_id||'');
+    if (typeof window.ucWebSecondVerify!=='function') await load(resource.href);
+    if (typeof window.ucWebSecondVerify!=='function') throw new Error('verification unavailable');
+    if (window.codaVerificationCancelled) return {status:false};
+    document.body.replaceChildren();
+    return await new Promise(resolve=>{
+        let finished=false;
+        const timer=setTimeout(()=>finish({status:false}),600000);
+        const finish=result=>{
+            if(finished)return;
+            finished=true;clearTimeout(timer);window.codaCancelVerification=null;
+            resolve({status:result?.status===true});
+        };
+        window.codaCancelVerification=()=>finish({status:false});
+        window.ucWebSecondVerify({
+            ...decision,aid:386088,isNewVerifyUI:true,event_params:event,generalParams:general,
+            verifyFinishCallback:finish,
+            newSecondVerifyWebOptions:{host:'https://api.qishui.com',verifyAppName:'汽水音乐移动端'},
+            newSecondVerificationCall:{reportAppLog:()=>{}},
+            fun:decision.verify_from==='verify_center'?'verify_center':'verify',uc_account_verify_version:'1.0.29',
+            monitorTime:{startTime:Date.now(),fetchEndTime:Date.now(),scriptLoadStartTime:0,scriptLoadEndTime:Date.now(),renderStartTime:Date.now()}
+        });
+    });
+}
+"""
 
 def _expiry(raw, now):
     try:
@@ -73,6 +139,17 @@ class QishuiAccount:
         self.next_poll = self.transients = self.profile_attempts = 0
         self.confirmed = False
         self.has_session_cookie = False
+        # Official risk-control verification (2046): the component is a JS
+        # bundle (decision.url) that must run in this browser context with
+        # the decision object and finish via verifyFinishCallback; it is
+        # not a page the admin's phone can open standalone. The admin
+        # operates it through a screenshot + input relay (see
+        # verify_screenshot/verify_input); only the user solves it.
+        self.verify_state = None  # None | running | done | failed | cancelled
+        self.verify_task = None
+        self.verify_page = None
+        self.verify_biz = {}
+        self.verify_message = ''
         # Client/device identifiers (not account credentials), persisted
         # like the Swift client's passport identity so every QR flow
         # presents the same device. Without the full passport request
@@ -295,10 +372,318 @@ class QishuiAccount:
         image=base64.b64encode(buf.getvalue()).decode()
         return {"qr": image, "status": "waiting", "expires_in": math.ceil(self.expires - now)}
 
+    # --- Official verification (2046) -------------------------------------
+    VERIFY_HOSTS = ('qishui.com', 'zijieapi.com', 'yhgfb-cn-static.com',
+                    'bytetos.com', 'bytegoofy.com', 'bytegecko.com')
+    VERIFY_VIEWPORT = {'width': 390, 'height': 700}
+
+    @classmethod
+    def _verification_url(cls, value):
+        from urllib.parse import urlsplit
+        if isinstance(value, str):
+            address = value.strip()
+        elif isinstance(value, dict):
+            host = str(value.get('host') or '').strip()
+            if host.lower().startswith('https://'):
+                host = host[8:]
+            if not host or any(c in host for c in '/@?#'):
+                return None
+            path = str(value.get('path') or '').strip()
+            if not path.startswith('/'):
+                path = '/' + path
+            address = 'https://' + host + path
+        else:
+            return None
+        if address.startswith('/'):
+            address = ORIGIN + address
+        parts = urlsplit(address)
+        host = (parts.hostname or '').lower()
+        if parts.scheme != 'https' or parts.username or parts.password:
+            return None
+        if not any(host == h or host.endswith('.' + h) for h in cls.VERIFY_HOSTS):
+            return None
+        return address
+
+    @staticmethod
+    def _verification_params(value, protecting=True):
+        """Same flattening as Swift verificationParameters: dict / JSON
+        string / query string -> form strings, identity keys protected."""
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            obj = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            try:
+                obj = json.loads(text)
+                if not isinstance(obj, dict):
+                    raise ValueError
+            except ValueError:
+                from urllib.parse import parse_qsl
+                if '=' not in text or text.startswith('{'):
+                    raise ValueError('invalid verification params')
+                obj = dict(parse_qsl(text, keep_blank_values=True))
+                if not obj:
+                    raise ValueError('invalid verification params')
+        else:
+            raise ValueError('invalid verification params')
+        protected = {'token', 'aid', 'cookie', 'sessionid', 'sessionid_ss',
+                     'next', 'device_id', 'did', 'install_id', 'iid',
+                     'mstoken', 'account_sdk_source_info'}
+        result = {}
+        for key, item in obj.items():
+            if protecting and str(key).lower() in protected:
+                continue
+            if isinstance(item, (dict, list)):
+                result[str(key)] = json.dumps(item, ensure_ascii=False,
+                                              separators=(',', ':'))
+            elif isinstance(item, bool):
+                result[str(key)] = 'true' if item else 'false'
+            elif item is None:
+                result[str(key)] = ''
+            else:
+                result[str(key)] = str(item)
+        return result
+
+    def _general_params(self):
+        return {'device_id': self.device_id, 'install_id': self.install_id,
+                'did': self.device_id, 'iid': self.install_id,
+                'device_platform': 'PC', 'version_code': '3.5.2'}
+
+    @staticmethod
+    def _decision_summary(decision):
+        # Structure only, never values that could be tickets/tokens: keys,
+        # verify_from, component host/path, and short enum-like way/type
+        # fields so the actual challenge kind (SMS/slider/...) is visible
+        # in logs after a real scan. The client itself never parses the
+        # ways; ucWebSecondVerify renders them from the decision.
+        from urllib.parse import urlsplit
+        ways = []
+        def scan(value, depth=0):
+            if depth > 3 or len(ways) >= 12:
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    name = str(key).lower()
+                    if any(w in name for w in ('way', 'type', 'scene', 'reason')) \
+                            and isinstance(item, (str, int)) \
+                            and re.fullmatch(r'[A-Za-z0-9_\-]{1,40}', str(item)):
+                        ways.append(f'{name}={item}')
+                    else:
+                        scan(item, depth + 1)
+            elif isinstance(value, list):
+                for item in value[:8]:
+                    scan(item, depth + 1)
+        scan(decision)
+        url = decision.get('url')
+        host = path = ''
+        if isinstance(url, str):
+            parts = urlsplit(url)
+            host, path = parts.hostname or '', parts.path[:120]
+        elif isinstance(url, dict):
+            host = str(url.get('host') or '')[:80]
+            path = str(url.get('path') or '').split('?')[0][:120]
+        event = decision.get('event_params')
+        if isinstance(event, str):
+            try:
+                event = json.loads(event)
+            except ValueError:
+                event = {}
+        return {
+            'keys': sorted(str(k)[:48] for k in decision.keys()),
+            'verify_from': str(decision.get('verify_from') or '')[:40],
+            'url_host': host, 'url_path': path,
+            'event_keys': sorted(str(k)[:48] for k in event.keys())
+            if isinstance(event, dict) else [],
+            'ways': ways,
+        }
+
+    async def _begin_verification(self, obj, data):
+        decision = {**obj, **data}
+        decision.pop('data', None)
+        decision.setdefault('verify_portrait_id', self.portrait_id)
+        if str(decision.get('verify_from') or '') == 'verify_center':
+            payload = dict(decision)
+            payload['aid'] = '386088'
+            payload.pop('is_login', None)
+            payload.update(self._general_params())
+            self.last_stage = 'verify_ways_request'
+            r = await self._passport_call(
+                '/passport/safe/pack_verify_ways_data/', 'POST',
+                form=self._verification_params(payload, protecting=False))
+            self.last_stage = 'verify_ways_response'
+            expanded, _code, _status = self._unpack(r)
+            decision.update(expanded)
+        url = self._verification_url(decision.get('url'))
+        if not url:
+            return _result('failed', message='汽水安全验证组件暂时不可用，请重新扫码。')
+        decision['url'] = url
+        log.warning('platform_login provider=qishui stage=verify_decision %s',
+                    json.dumps(self._decision_summary(decision),
+                               ensure_ascii=False))
+        try:
+            self.verify_biz = self._verification_params(decision.get('biz_params'))
+        except ValueError:
+            return _result('failed', message='汽水安全验证参数无法识别，请重新扫码。')
+        self.scanned = True
+        self.expires = max(self.expires, time.time() + 600)
+        self.verify_state = 'running'
+        self.verify_message = ''
+        self.last_stage = 'verify_component'
+        self._launch_verification(decision)
+        return _result('verification_required', verify=True, retry_after=2,
+                       expires_in=math.ceil(self.expires - time.time()),
+                       message='汽水要求本人完成官方安全验证，点「完成安全验证」操作。')
+
+    def _launch_verification(self, decision):
+        self.verify_task = asyncio.create_task(self._run_verification(decision))
+
+    async def _bridge_route(self, route):
+        # Mirror the Swift native bridge: the component's cross-origin
+        # calls (auth.zijieapi.com / bff-pc.qishui.com) are fetched with
+        # this context's cookies and fulfilled with CORS headers, since
+        # the component runs on the api.qishui.com origin.
+        request = route.request
+        cors = {'Access-Control-Allow-Origin': ORIGIN,
+                'Access-Control-Allow-Credentials': 'true',
+                'Access-Control-Allow-Headers': '*',
+                'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'}
+        try:
+            if request.method == 'OPTIONS':
+                await route.fulfill(status=204, headers=cors)
+                return
+            response = await self.context.request.fetch(request)
+            headers = {k: v for k, v in response.headers.items()
+                       if k.lower() not in ('content-encoding', 'content-length',
+                                            'transfer-encoding', 'set-cookie')}
+            headers.update(cors)
+            await route.fulfill(status=response.status, headers=headers,
+                                body=await response.body())
+        except Exception:
+            try:
+                await route.abort()
+            except Exception:
+                pass
+
+    async def _run_verification(self, decision):
+        try:
+            page = self.verify_page = await self.context.new_page()
+            await page.set_viewport_size(self.VERIFY_VIEWPORT)
+            for host in ('auth.zijieapi.com', 'bff-pc.qishui.com'):
+                await self.context.route(f'https://{host}/**', self._bridge_route)
+            await page.goto(ORIGIN + '/', wait_until='domcontentloaded',
+                            timeout=15000)
+            assets = Path(__file__).with_name('assets')
+            for name in ('react.production.min.js',
+                         'react-dom.production.min.js'):
+                await page.add_script_tag(
+                    content=(assets / name).read_text(encoding='utf-8'))
+            result = await page.evaluate(
+                VERIFY_SCRIPT, {'decision': decision,
+                                'general': self._general_params()})
+            if self.verify_state == 'cancelled':
+                return
+            if isinstance(result, dict) and result.get('status') is True:
+                self.verify_state = 'done'
+                self.last_stage = 'verify_completed'
+            else:
+                self.verify_state = 'failed'
+                self.verify_message = '安全验证未完成，可以重新扫码。'
+        except Exception:
+            if self.verify_state != 'cancelled':
+                self.verify_state = 'failed'
+                self.verify_message = '汽水安全验证组件未能加载，请重新扫码。'
+        finally:
+            for host in ('auth.zijieapi.com', 'bff-pc.qishui.com'):
+                try:
+                    await self.context.unroute(f'https://{host}/**',
+                                               self._bridge_route)
+                except Exception:
+                    pass
+            if self.verify_page:
+                try:
+                    await self.verify_page.close()
+                except Exception:
+                    pass
+                self.verify_page = None
+
+    async def verify_screenshot(self):
+        if self.verify_state != 'running' or not self.verify_page:
+            return {'status': self.verify_state or 'idle'}
+        shot = await self.verify_page.screenshot(type='jpeg', quality=70)
+        return {'status': 'running',
+                'image': base64.b64encode(shot).decode(),
+                'width': self.VERIFY_VIEWPORT['width'],
+                'height': self.VERIFY_VIEWPORT['height']}
+
+    async def verify_input(self, events):
+        if self.verify_state != 'running' or not self.verify_page:
+            return {'status': self.verify_state or 'idle'}
+        page = self.verify_page
+        width, height = (self.VERIFY_VIEWPORT['width'],
+                         self.VERIFY_VIEWPORT['height'])
+        for event in (events or [])[:60]:
+            if not isinstance(event, dict):
+                continue
+            kind = event.get('t')
+            def pos():
+                x = min(1.0, max(0.0, float(event.get('x', 0)))) * width
+                y = min(1.0, max(0.0, float(event.get('y', 0)))) * height
+                return x, y
+            try:
+                if kind == 'down':
+                    x, y = pos(); await page.mouse.move(x, y)
+                    await page.mouse.down()
+                elif kind == 'move':
+                    x, y = pos(); await page.mouse.move(x, y)
+                elif kind == 'up':
+                    x, y = pos(); await page.mouse.move(x, y)
+                    await page.mouse.up()
+                elif kind == 'wheel':
+                    x, y = pos(); await page.mouse.move(x, y)
+                    await page.mouse.wheel(0, float(event.get('dy', 0)))
+                elif kind == 'text':
+                    await page.keyboard.type(str(event.get('text', ''))[:64])
+                elif kind == 'key' and event.get('key') in (
+                        'Enter', 'Backspace', 'Tab', 'Escape'):
+                    await page.keyboard.press(event['key'])
+            except (TypeError, ValueError):
+                continue
+        return {'status': 'running'}
+
+    async def verify_cancel(self):
+        if self.verify_state == 'running':
+            self.verify_state = 'cancelled'
+            if self.verify_page:
+                try:
+                    await self.verify_page.evaluate(
+                        'window.codaCancelVerification?.()')
+                except Exception:
+                    pass
+        return {'status': self.verify_state or 'idle'}
+
     async def check(self) -> dict[str, Any]:
         self.last_http = self.last_error_code = None
         if not self.token or time.time() >= self.expires:
             return _result('failed' if self.confirmed else 'expired')
+        if self.verify_state == 'running':
+            return _result('verification_required', verify=True, retry_after=2,
+                           expires_in=math.ceil(self.expires - time.time()),
+                           message='汽水要求本人完成官方安全验证，点「完成安全验证」操作。')
+        form_extra, query_extra = None, None
+        if self.verify_state == 'done':
+            # Verification finished in the component; re-poll the same QR
+            # token with biz_params + isResend, exactly like Swift.
+            self.verify_state = None
+            form_extra, query_extra = self.verify_biz, {'isResend': 'true'}
+            self.verify_biz = {}
+            self.next_poll = self.last_poll = 0
+        elif self.verify_state in ('failed', 'cancelled'):
+            message = self.verify_message or '安全验证未完成，可以重新扫码。'
+            self.verify_state = None
+            return _result('failed', message=message)
         now = time.monotonic()
         if now < self.next_poll or now - self.last_poll < POLL_MIN:
             return _result('processing' if self.scanned or self.transients else 'waiting',
@@ -308,16 +693,22 @@ class QishuiAccount:
         if self.confirmed:
             return await self._verify()
         self.last_stage = 'poll_request'
-        r = await self._passport_call('/passport/web/check_qrconnect/', 'POST', form=dict(
-            token=self.token, need_logo='false', need_short_url='false',
-            is_frontier='true', is_new_login='1', next=ORIGIN))
+        form = dict(token=self.token, need_logo='false', need_short_url='false',
+                    is_frontier='true', is_new_login='1', next=ORIGIN)
+        for key, value in (form_extra or {}).items():
+            form.setdefault(key, value)
+        r = await self._passport_call('/passport/web/check_qrconnect/', 'POST',
+                                      form=form, extra_query=query_extra)
         self.last_stage = 'poll_response'
+        # _unpack needs the whole object for the 2046 decision; re-parse.
+        obj = json.loads(r['text']) if isinstance(r.get('text'), str) else {}
         data, code, status = self._unpack(r)
         # Session may arrive as data.session_cookie rather than Set-Cookie;
         # inject before any verify path (2156 soft-verify or confirmed).
         await self._inject_session_cookie(data)
         if code == 2046:
-            return _result('verification_required', message='汽水要求本人完成官方安全验证，后台暂不支持此步骤。')
+            return await self._begin_verification(
+                obj if isinstance(obj, dict) else {}, data)
         if status in ('expired', 'timeout', '-1') or code in (2, 10001):
             return _result('expired')
         if status in ('cancelled', 'canceled'):
@@ -463,11 +854,31 @@ async def check():
     obj = _default
     try:
         result = await (obj.check() if pending else obj.restore())
-        if result['status'] in ('expired','verification_required','failed','unverified'):
+        if result['status'] in ('expired','failed','unverified') or (
+                result['status'] == 'verification_required'
+                and not result.get('verify')):
             await close_account()
         return result
     finally:
         _snapshot(obj)
+
+
+async def verify_screenshot():
+    if not _default:
+        return {'status': 'idle'}
+    return await _default.verify_screenshot()
+
+
+async def verify_input(events):
+    if not _default:
+        return {'status': 'idle'}
+    return await _default.verify_input(events)
+
+
+async def verify_cancel():
+    if not _default:
+        return {'status': 'idle'}
+    return await _default.verify_cancel()
 
 
 async def logout():

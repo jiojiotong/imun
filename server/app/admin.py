@@ -7,7 +7,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, SecretStr, Field
@@ -24,9 +24,9 @@ router = APIRouter(prefix='/admin/api', dependencies=[Depends(admin_only)])
 
 
 @router.post('/accounts/{provider}/{action}')
-async def platform_account(provider:str,action:str):
+async def platform_account(provider:str,action:str,payload:dict|None=Body(None)):
     from .platform_login import account
-    return await account(provider,action)
+    return await account(provider,action,payload)
 
 
 @router.get('/accounts/{provider}/recommendations')
