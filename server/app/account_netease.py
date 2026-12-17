@@ -56,6 +56,27 @@ def _code(raw):
     return int(text)
 
 
+def _extract_cookies(client):
+    """Flatten the httpx jar without CookieConflict.
+
+    Upstream sets the same name (e.g. MUSIC_R_T) on several domains/paths;
+    dict(client.cookies) raises CookieConflict on duplicates (2026-12-17:
+    QR confirmed, profile verified, persist died). Iterate the raw jar and
+    keep one value per name, preferring interface.music.163.com, then
+    music.163.com, then parent-domain cookies.
+    """
+    rank = {'interface.music.163.com': 3, 'music.163.com': 2,
+            '.music.163.com': 1, '163.com': 0, '.163.com': 0}
+    best = {}
+    for cookie in client.cookies.jar:
+        if not cookie.name or cookie.value is None:
+            continue
+        score = rank.get(cookie.domain or '', -1)
+        if cookie.name not in best or score >= best[cookie.name][0]:
+            best[cookie.name] = (score, cookie.value)
+    return {name: value for name, (score, value) in best.items()}
+
+
 def _result(status, **extra):
     return dict(configured=True, connected=status == 'connected', status=status, **extra)
 
@@ -69,7 +90,7 @@ def _enc(payload):
 
 async def _post(client, endpoint, payload):
     body = dict(payload)
-    body.setdefault("csrf_token", client.cookies.get("__csrf", ""))
+    body.setdefault("csrf_token", _extract_cookies(client).get("__csrf", ""))
     r = await client.post(_BASE + "/weapi" + endpoint, data=_enc(body),
                           headers={"Referer": _BASE + "/", "User-Agent": _UA})
     r.raise_for_status()
@@ -82,7 +103,7 @@ async def _post(client, endpoint, payload):
 async def _qr_post(client, endpoint, payload):
     """Desktop plain-/api QR transport with the persistent device profile."""
     global last_message
-    cookies = {k: v for k, v in client.cookies.items()}
+    cookies = _extract_cookies(client)
     r = await client.post(
         "https://interface.music.163.com/api" + endpoint,
         data={k: str(v) for k, v in payload.items()},
@@ -204,7 +225,7 @@ async def check() -> dict:
                 return await _finish('failed', message='手机已确认，但网易云账号资料校验未通过。')
             return _result('processing', message='手机已确认，正在核实网易云账号。')
         last_stage = 'persist'
-        _save({'cookies': dict(f['client'].cookies), 'user_id': person['userId'],
+        _save({'cookies': _extract_cookies(f['client']), 'user_id': person['userId'],
                'nickname': person.get('nickname', '')})
         return await _finish('connected', nickname=person.get('nickname', ''))
 
