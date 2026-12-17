@@ -76,8 +76,10 @@ def _diagnose(p, action, module, status, started, exc=None):
         message = str(getattr(owner, 'last_message', '') or '')[:200]
         message = re.sub(r'[A-Za-z0-9_\-]{32,}', '<redacted>', message)
     if action == 'start' or status not in ('idle', 'waiting') or code or exc:
-        log.warning('platform_login provider=%s action=%s stage=%s status=%s type=%s code=%s http=%s duration_ms=%d msg=%r',
-                    p, action, stage, status, kind, code, http, int((time.monotonic()-started)*1000), message)
+        log.warning('platform_login provider=%s action=%s stage=%s status=%s type=%s code=%s http=%s session=%s duration_ms=%d msg=%r',
+                    p, action, stage, status, kind, code, http,
+                    getattr(owner, 'has_session_cookie', '-'),
+                    int((time.monotonic()-started)*1000), message)
     return stage, code, http
 
 

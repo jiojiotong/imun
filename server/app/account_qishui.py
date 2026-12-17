@@ -1,6 +1,6 @@
 """Qishui QR account bridge. Uses official api.qishui.com and Passport's real browser signer."""
 from __future__ import annotations
-import asyncio, base64, json, math, os, secrets, time
+import asyncio, base64, hashlib, json, math, os, secrets, time, uuid
 from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,40 @@ class QishuiAccount:
         self.last_error_code = self.last_http = None
         self.next_poll = self.transients = self.profile_attempts = 0
         self.confirmed = False
+        self.has_session_cookie = False
+        # Client/device identifiers (not account credentials), persisted
+        # like the Swift client's passport identity so every QR flow
+        # presents the same device. Without the full passport request
+        # shape below, confirmation polls answer 2156 (risk control)
+        # and no session is ever issued.
+        self.device_id, self.install_id, self.portrait_id = self._identity()
+
+    @staticmethod
+    def _identity():
+        path = STATE_DIR / 'qishui-device.json'
+        try:
+            saved = json.loads(path.read_text())
+            device, install, portrait = (str(saved['device_id']),
+                                         str(saved['install_id']),
+                                         str(saved['portrait_id']))
+            if (len(device) == 16 and device.isdigit()
+                    and len(install) == 15 and install.isdigit()
+                    and portrait.endswith('.login')):
+                return device, install, portrait
+        except Exception:
+            pass
+        device = str(secrets.randbelow(9_000_000_000_000_000) + 1_000_000_000_000_000)
+        install = str(secrets.randbelow(900_000_000_000_000) + 100_000_000_000_000)
+        portrait = str(uuid.uuid4()) + '.login'
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text(json.dumps({'device_id': device,
+                                        'install_id': install,
+                                        'portrait_id': portrait}))
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return device, install, portrait
 
     def _unpack(self, response):
         self.last_http = response.get('status')
@@ -138,6 +172,37 @@ class QishuiAccount:
             raise RuntimeError('汽水登录组件未就绪')
         self.last_stage = 'ready'
 
+    # Cookies the confirmed poll may hand back in data.session_cookie
+    # instead of Set-Cookie. Without injecting them the browser context
+    # never holds a session and /luna/pc/me answers 1000016 forever
+    # (the 02:50 stuck-at-verifying loop). Same allowlist as the Swift
+    # client's accountCookies.
+    SESSION_COOKIES = {'sessionid', 'sessionid_ss', 'sid_guard', 'sid_tt',
+                       'uid_tt', 'uid_tt_ss', 'ssid_ucp_v1', 'session_tlb_tag',
+                       'passport_csrf_token', 'passport_csrf_token_default'}
+
+    async def _inject_session_cookie(self, data):
+        raw = data.get('session_cookie') if isinstance(data, dict) else None
+        pairs = {}
+        if isinstance(raw, str):
+            for part in raw.split(';'):
+                name, sep, value = part.partition('=')
+                if sep:
+                    pairs[name.strip()] = value.strip()
+        elif isinstance(raw, dict):
+            pairs = {str(k): str(v) for k, v in raw.items()}
+        cookies = [{'name': name, 'value': value, 'domain': '.qishui.com',
+                    'path': '/', 'secure': True}
+                   for name, value in pairs.items()
+                   if name in self.SESSION_COOKIES and value
+                   and len(value) <= 4096
+                   and not any(c.isspace() or ord(c) < 32 for c in value)]
+        self.has_session_cookie = any(
+            c['name'] in ('sessionid', 'sessionid_ss') for c in cookies)
+        if cookies and self.context:
+            await self.context.add_cookies(cookies)
+        return self.has_session_cookie
+
     async def _save(self):
         STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp=STATE.with_suffix(".tmp")
@@ -158,14 +223,54 @@ class QishuiAccount:
                 raise TimeoutError('browser network timeout') from None
             raise
 
+    async def _passport_call(self, path, method='POST', form=None, extra_query=None):
+        """Passport request with the same shape the Swift client sends:
+        device query params plus csrf/stub/trace headers. The bare
+        aid-only shape passes unscanned polls but confirmation is
+        risk-controlled (2156) and no session cookie is issued."""
+        trace = uuid.uuid4().hex
+        query = {
+            'aid': '386088', 'passport_jssdk_version': '2.4.13',
+            'passport_jssdk_type': 'normal', 'is_from_ttaccountsdk': '1',
+            'language': 'zh', 'account_sdk_source': 'web', 'p_js_v': '2.4.13',
+            'p_js_t': 'pro', 'p_zt': '3.3.5', 'p_ver': '1.0.29',
+            'p_bd': '1.0.0.41', 'is_from_iesaccountsaas': '1',
+            'request_host': 'app%3A%2F%2Fresources', 'is_new_login': '1',
+            'device_platform': 'PC', 'version_code': '3.5.2',
+            'device_id': self.device_id, 'did': self.device_id,
+            'install_id': self.install_id, 'iid': self.install_id,
+            'biz_trace_id': trace[:8],
+        }
+        query.update(extra_query or {})
+        body = None
+        headers = {
+            'X-Tt-Passport-Verify-Portrait': self.portrait_id,
+            'X-Tt-Passport-Trace-Id': trace[:8],
+            'X-Tt-Trace-Id': f'00-{trace}-{trace[:16]}-01',
+        }
+        if form is not None:
+            body = urlencode(sorted(form.items()), quote_via=quote)
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+            headers['X-Ss-Stub'] = hashlib.md5(body.encode()).hexdigest().upper()
+        if self.context:
+            try:
+                jar = {c['name']: c['value'] for c in await self.context.cookies()}
+                csrf = jar.get('passport_csrf_token') or jar.get('passport_csrf_token_default')
+                if csrf:
+                    headers['X-Tt-Passport-Csrf-Token'] = csrf
+            except Exception:
+                pass
+        address = ORIGIN + path + '?' + urlencode(sorted(query.items()), quote_via=quote)
+        return await self._passport(address, method, headers, body)
+
     async def start(self) -> dict[str, Any]:
         await self._open()
         self.token = self.last_http = self.last_error_code = None
         self.scanned = self.confirmed = False
         self.next_poll = self.transients = self.profile_attempts = self.last_poll = 0
-        q = "aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1&next=https%3A%2F%2Fapi.qishui.com&need_logo=false&need_short_url=false&is_new_login=1"
         self.last_stage = 'qrcode_request'
-        r = await self._passport(ORIGIN + "/passport/web/get_qrcode/?" + q, "GET")
+        r = await self._passport_call('/passport/web/get_qrcode/', 'GET', extra_query={
+            'next': ORIGIN, 'need_logo': 'false', 'need_short_url': 'false'})
         self.last_stage = 'qrcode_response'
         data, code, _ = self._unpack(r)
         if code == 2046:
@@ -203,13 +308,14 @@ class QishuiAccount:
         if self.confirmed:
             return await self._verify()
         self.last_stage = 'poll_request'
-        q = 'aid=386088&passport_jssdk_version=2.4.13&passport_jssdk_type=normal&is_from_ttaccountsdk=1'
-        form = urlencode(sorted(dict(token=self.token, need_logo='false', need_short_url='false',
-                         is_frontier='true', is_new_login='1', next=ORIGIN).items()), quote_via=quote)
-        r = await self._passport(ORIGIN + '/passport/web/check_qrconnect/?' + q, 'POST',
-                                 {'Content-Type':'application/x-www-form-urlencoded'}, form)
+        r = await self._passport_call('/passport/web/check_qrconnect/', 'POST', form=dict(
+            token=self.token, need_logo='false', need_short_url='false',
+            is_frontier='true', is_new_login='1', next=ORIGIN))
         self.last_stage = 'poll_response'
         data, code, status = self._unpack(r)
+        # Session may arrive as data.session_cookie rather than Set-Cookie;
+        # inject before any verify path (2156 soft-verify or confirmed).
+        await self._inject_session_cookie(data)
         if code == 2046:
             return _result('verification_required', message='汽水要求本人完成官方安全验证，后台暂不支持此步骤。')
         if status in ('expired', 'timeout', '-1') or code in (2, 10001):
@@ -252,6 +358,12 @@ class QishuiAccount:
         return await self._verify()
 
     async def _verify(self, restoring=False, soft=False):
+        if not self.has_session_cookie and self.context:
+            try:
+                names = {c['name'] for c in await self.context.cookies()}
+                self.has_session_cookie = bool(names & {'sessionid', 'sessionid_ss'})
+            except Exception:
+                pass
         self.last_stage = 'profile_request'
         self.last_http = self.last_error_code = None
         me = await self.context.request.get(ORIGIN + '/luna/pc/me?aid=386088', timeout=7000, max_redirects=0)
