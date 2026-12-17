@@ -1,11 +1,14 @@
 """Isolated NetEase QR login; credentials are saved only after profile verification.
 
-Transport is the weapi path from login-v1 (music.163.com + params/encSecKey
-encryption, desktop Safari UA): that build scanned without the phone-side
-"device environment abnormal" risk block. The later eapi transport
-(interface.music.163.com) triggered the block, so QR login, profile,
-logout and recommendations all stay on weapi. Credential format
-{cookies, user_id, nickname} is unchanged from both versions.
+QR transport is the desktop client's plain /api path
+(interface.music.163.com/api/login/qrcode/*, form type=3, persistent
+device profile cookies, chainId in the QR URL) -- the path current
+public implementations (api-enhanced) use. The weapi QR path now answers
+8821 after phone confirmation (risk control demanding NetEase's captcha
+SDK; reproduced 2026-12-17 and reported publicly), and the eapi path
+triggered the phone-side device-environment block. Profile, logout and
+recommendations stay on weapi. Credential format
+{cookies, user_id, nickname} is unchanged.
 """
 import asyncio, base64, json, os, time
 from pathlib import Path
@@ -17,6 +20,7 @@ from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
 from .schemas import CatalogItem
+from . import netease_eapi as _eapi_mod
 
 _BASE = "https://music.163.com"
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -27,6 +31,7 @@ _lock = asyncio.Lock()
 _flow = None
 last_stage = 'initialize'
 last_error_code = None
+last_message = ''
 def _store_path():
     return Path(os.environ.get("NETEASE_CREDENTIALS_PATH", "/data/platforms/netease.json"))
 
@@ -74,6 +79,24 @@ async def _post(client, endpoint, payload):
     return result
 
 
+async def _qr_post(client, endpoint, payload):
+    """Desktop plain-/api QR transport with the persistent device profile."""
+    global last_message
+    cookies = {k: v for k, v in client.cookies.items()}
+    r = await client.post(
+        "https://interface.music.163.com/api" + endpoint,
+        data={k: str(v) for k, v in payload.items()},
+        headers={"Referer": _BASE + "/", "User-Agent": _eapi_mod.UA,
+                 "Content-Type": "application/x-www-form-urlencoded",
+                 "Cookie": _eapi_mod._profile_cookies(cookies)})
+    r.raise_for_status()
+    result = r.json()
+    if not isinstance(result, dict):
+        raise ValueError('invalid platform response')
+    last_message = str(result.get('message') or result.get('msg') or '')[:200]
+    return result
+
+
 async def _profile(client):
     global last_stage, last_error_code
     last_stage, last_error_code = 'profile_request', None
@@ -99,12 +122,13 @@ async def start() -> dict:
         if _flow: await _flow["client"].aclose(); _flow = None
         client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False)
         try:
-            data = await _post(client, "/login/qrcode/unikey", {"type": 3, "csrf_token": ""})
+            data = await _qr_post(client, "/login/qrcode/unikey", {"type": 3})
             last_stage = 'qrcode_response'
             last_error_code = _code(data.get('code'))
             key = data.get("unikey")
             if last_error_code != 200 or not isinstance(key, str) or not key: raise RuntimeError("NetEase QR key unavailable")
-            url = _BASE + "/login?codekey=" + quote(key, safe="")
+            url = (_BASE + "/login?codekey=" + quote(key, safe="")
+                   + "&chainId=" + quote(_eapi_mod.chain_id(), safe=""))
             import io
             out = io.BytesIO(); make_qr(url).save(out, format="PNG")
             _flow = {"client": client, "key": key, "created": time.monotonic(), "last": 0.0, "status": "waiting"}
@@ -144,7 +168,7 @@ async def check() -> dict:
         f['last'] = now
         if not f.get('confirmed'):
             last_stage = 'poll_request'
-            data = await _post(f['client'], '/login/qrcode/client/login', {'key': f['key'], 'type': 3, 'csrf_token': ''})
+            data = await _qr_post(f['client'], '/login/qrcode/client/login', {'key': f['key'], 'type': 3})
             last_stage = 'poll_response'
             code = _code(data.get('code'))
             if code == 800:
@@ -154,8 +178,16 @@ async def check() -> dict:
                 f['status'] = 'scanned' if code == 802 else 'waiting'
                 f['unknown'] = 0
                 return _result(f['status'])
+            if code in (8821, 8810, -462):
+                # Risk-control rejection (8821: captcha SDK demanded on the
+                # old weapi path). Retrying the same QR cannot pass; fail
+                # fast with the upstream wording instead of spinning.
+                last_error_code = code
+                return await _finish('failed', message=(
+                    f'网易云风控拦截（{code}）：{last_message or "请切换其他登录方式"}。'
+                    '不要反复扫码；稍后再试，或改用网页登录导入 Cookie。'))
             if code != 803:
-                # Unknown business states (including 8821) are not QR expiry.
+                # Unknown business states are not QR expiry.
                 last_error_code = code
                 f['unknown'] = f.get('unknown', 0) + 1
                 if f['unknown'] > 3:
