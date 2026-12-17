@@ -2,7 +2,6 @@
 const $ = id=>document.getElementById(id);
 const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
 const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{}};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
@@ -143,8 +142,7 @@ function home(d){
   .map(e=>`${e.code}×${fmt(e.count)}`).join('、');
  return `<div class="metrics">${metric('注册用户',d.users,'已禁用 '+fmt(d.disabled)+' 人')}${metric('今日新增',d.new,'北京时间 0 点起')}${metric('收藏总量',total,'歌曲、歌单等 5 类')}${metric('今日请求',last.requests,'失败 '+fmt(last.errors)+' 次'+(breakdown?'（'+breakdown+'）':''))}</div>
  <div class="grid"><article class="panel"><div class="between"><h2>近 7 天请求量</h2>${chip('运行中')}</div><p>只统计 App 接口（/v1），不含管理后台与探活请求；失败含未登录 401 与上游错误，构成见今日请求下方与设置页接口异常</p><div class="chart">${bars}</div><small>服务启动于 ${stamp(d.started)}</small></article>
- <article class="panel"><h2>收藏分布</h2>${Object.entries(types).map(([k,v])=>row(v,'',`<strong>${fmt(d.favorites[k])}</strong>`)).join('')}</article></div>
- <div class="between"><h2>平台连接</h2>${button('platform','平台管理')}</div>${providersGrid(d,false)}`;
+ <article class="panel platform-panel"><div class="panel-head"><h2>平台状态</h2>${button('platform','平台管理')}</div>${Object.entries(providers).map(([k,name])=>`<div class="row platform-row" data-platform="${k}"><div class="service"><span class="mark ${k}">${icon('music')}</span><div class="platform-title"><b>${esc(name)}</b><small class="platform-sub">正在查询…</small></div></div><span class="badge gray platform-badge">查询中</span></div>`).join('')}</article></div>`;
 }
 function users(){const {items,page,total}=state.people;return `<article class="panel">
  <form id="filter"><input type="search" maxlength="120" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
@@ -199,6 +197,7 @@ async function refresh(){
    if(n!==state.task)return;
    if(tab==='users'){state.people=d;state.page=d.page;}else if(tab==='sources')state.sources=d;else state.data=d;
    $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   if(tab==='home')mountPlatformStatus();
    if(tab==='music')mountLibrary();
    if(tab==='settings')document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
@@ -271,6 +270,18 @@ setInterval(()=>{
 },30000);
 start();
 
+// Overview platform rows: read-only login state from the existing account
+// check endpoint (same one the platform page polls). No login action here.
+function mountPlatformStatus(){
+ for(const el of document.querySelectorAll('.platform-row')){
+  const badge=el.querySelector('.platform-badge'),sub=el.querySelector('.platform-sub');
+  api(`accounts/${el.dataset.platform}/check`,{}).then(r=>{
+   if(!el.isConnected)return;
+   if(r.connected){badge.className='badge green platform-badge';badge.textContent='已登录';sub.textContent=r.nickname||'已登录'}
+   else{badge.className='badge gray platform-badge';badge.textContent='未登录';sub.textContent='未登录'}
+  }).catch(()=>{if(el.isConnected){badge.className='badge gray platform-badge';badge.textContent='查询失败';sub.textContent='状态查询失败'}});
+ }
+}
 function mountLibrary(){
  mountAccounts();
  const panel=document.createElement('article');panel.className='panel';$('content').append(panel);

@@ -117,3 +117,12 @@ dialog.wide{width:min(760px,94vw)}
  .src-actions button{font-size:13px}
  .src-import{min-width:68px}
 }
+
+/* --- overview platform status --- */
+.platform-panel .panel-head{margin-bottom:6px}
+.platform-panel .panel-head button{min-height:37px;padding:7px 11px;font-size:13px}
+.platform-row{min-height:70px}
+.platform-row .service{min-width:0}
+.platform-title{min-width:0}
+.platform-title b{display:block;font-size:15px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.platform-title small{display:block;font-size:12.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
