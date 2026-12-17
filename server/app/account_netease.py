@@ -7,7 +7,7 @@ import httpx
 from qrcode import make as make_qr
 
 from .schemas import CatalogItem
-from .netease_eapi import post as _eapi
+from .netease_eapi import post as _eapi, chain_id as _chain_id
 
 _BASE = "https://music.163.com"
 _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
@@ -73,7 +73,7 @@ async def start() -> dict:
             last_error_code = _code(data.get('code'))
             key = data.get("unikey")
             if last_error_code != 200 or not isinstance(key, str) or not key: raise RuntimeError("NetEase QR key unavailable")
-            url = _BASE + "/login?codekey=" + quote(key, safe="")
+            url = _BASE + "/login?codekey=" + quote(key, safe="") + "&chainId=" + quote(_chain_id(), safe="")
             import io
             out = io.BytesIO(); make_qr(url).save(out, format="PNG")
             _flow = {"client": client, "key": key, "created": time.monotonic(), "last": 0.0, "status": "waiting"}
