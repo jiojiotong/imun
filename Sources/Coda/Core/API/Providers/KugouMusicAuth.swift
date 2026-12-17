@@ -15,6 +15,7 @@ final class KugouMusicAuth: ObservableObject {
     private let defaults = ProviderCredentialDefaults.shared
     private let key = "beans.kugou.auth.v2"
     private var auth: [String: String] = [:]
+    private var persistenceDisabled = false
 
     private init() {
         #if os(macOS)
