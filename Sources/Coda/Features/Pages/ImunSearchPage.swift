@@ -36,7 +36,7 @@ struct ImunSearchPage: View {
                 }
                 .padding(12).background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal, Theme.Layout.contentInset).padding(.top, 8)
-                Text("网易云公开搜索 · 汽水公开歌单内的歌曲")
+                Text("网易云 · 汽水音乐")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
                 if keyword.isEmpty {
                     ImunRecommendationSection(provider: "qishui").padding(.top, 12)

@@ -131,6 +131,20 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
     async def page(adapter):
         key = adapter.name, 'songs', text, count, offset
         async def lookup():
+            if adapter.name == 'qishui':
+                # Logged-in account search (official /luna/pc/search/track
+                # through the server browser signer). The public fallback
+                # only searches songs inside public playlists, which is
+                # why 晴天 found no Qishui results at all.
+                try:
+                    from . import account_qishui
+                    async with asyncio.timeout(14):
+                        rows = await account_qishui.search_songs(text, count, offset)
+                    if rows:
+                        await library.run(library.store, 'qishui', 'songs', rows)
+                        return rows
+                except Exception:
+                    pass
             if adapter is not PROVIDERS[adapter.name]:
                 return await adapter.search_songs(text,count,offset)
             local=await library.run(library.matches,adapter.name,'song',text,count,offset) or []

@@ -23,6 +23,12 @@ enum UnblockResolver {
     }
 
     static let sourceTimeout: TimeInterval = 8
+    /// The music-source-only path races quality tiers with their own
+    /// deadlines and may add a cross-platform identity fallback, so
+    /// its cap sits above the per-source race timeout. Typical
+    /// resolves finish far earlier; this only bounds the worst case
+    /// where every backend hangs.
+    static let musicSourceTimeout: TimeInterval = 12
     static let totalTimeout: TimeInterval = 15
     /// Qishui runs after the others and needs time to fetch and decrypt.
     static let qishuiTimeout: TimeInterval = 20
@@ -80,7 +86,7 @@ enum UnblockResolver {
         let attempted: Set<AudioSourceID> = [source.id]
         let stream = await attempt(source, query: UnblockQuery(track: track),
                                    quality: quality, purpose: purpose,
-                                   timeout: sourceTimeout)
+                                   timeout: musicSourceTimeout)
         guard let stream else {
             return Resolution(source: nil, attemptedSources: attempted)
         }

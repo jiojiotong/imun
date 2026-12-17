@@ -13,12 +13,12 @@ struct CustomUnblockSource: UnblockSource {
     static let tokenOrder = ["128k", "320k", "flac", "flac24bit"]
     /// Streams below this are previews or placeholders, not the track.
     static let minimumBitrate: Double = 96_000
-    /// Seconds of the race's 8-second source budget the loops may spend
-    /// before handing back the fallback they already found.
-    static let resolveTimeBudget: TimeInterval = 6
-    /// Seconds the identity search may take: it runs inside the same 8
-    /// seconds, and a 12-second platform timeout would otherwise eat the
-    /// whole budget before the source loop even starts.
+    /// Seconds the loops may spend before handing back the fallback
+    /// they already found instead of trying more tiers/platforms.
+    static let resolveTimeBudget: TimeInterval = 9
+    /// Seconds the identity search may take: it runs inside the same
+    /// budget, and a 12-second platform timeout would otherwise eat
+    /// the whole budget before the source loop even starts.
     static let identityTimeout: TimeInterval = 5
     /// Seconds an identity search must take to count as a real answer: an
     /// empty result faster than this is likely the shared search backend
@@ -37,6 +37,57 @@ struct CustomUnblockSource: UnblockSource {
     /// Seconds to wait before retrying one failed `musicURL` call (batch 12,
     /// Alger `RetryHelper` with fewer retries: one retry, not two).
     static let musicURLRetryDelay: TimeInterval = 1
+    /// Seconds the resolve waits for script loads before racing with the
+    /// subset that is ready. Server sync can enable fifteen scripts at
+    /// once; the slowest init (12s cap) must not gate the first tap.
+    /// Loads that miss the deadline keep running into the store cache.
+    static let loadDeadline: TimeInterval = 2.5
+    /// Per-candidate cap on one `musicURL` call. A hanging backend used
+    /// to hold its whole quality tier until the 15s call timeout, so
+    /// lower tiers (which often answer) were never reached inside the
+    /// resolver's 8s budget.
+    static let candidateTimeout: TimeInterval = 4
+    /// Delay before the second wave of sources joins a tier race. With
+    /// fifteen server-managed sources enabled, firing every backend at
+    /// once per song (plus prefetch) invites rate limiting; the last
+    /// winner and the first few sources go first, the rest only join
+    /// when nobody answered quickly.
+    static let waveDelay: TimeInterval = 1.2
+    /// Sources that start immediately in each tier race.
+    static let firstWaveCount = 4
+    /// Seconds the cross-platform identity fallback may take. It runs
+    /// only after the carried platform (wy/qs from the server catalog)
+    /// produced nothing confirmed, restoring the tx/kg/kw chances the
+    /// pre-server multi-platform catalog gave every track.
+    static let identityFallbackTimeout: TimeInterval = 3
+    /// UserDefaults key for the last source that served a confirmed
+    /// stream, so the next resolve races it in the first wave.
+    static let lastWinnerDefaultsKey = "imun.lastWinningSourceID"
+    /// Seconds a resolved address stays reusable for the same song.
+    /// The address is re-probed before reuse, so an expired link
+    /// falls back to a full resolve instead of failing playback.
+    static let resolvedCacheTTL: TimeInterval = 30 * 60
+
+    /// How long one quality tier may hold the race before the next
+    /// tier starts. FLAC gets the longest window (it is the preferred
+    /// tier and the logged winner when it answers); a tier that only
+    /// produced dead or hanging candidates must not eat the budget
+    /// the playable 320k tier needs.
+    static func tierDeadline(rank: Int) -> TimeInterval {
+        switch rank {
+        case 0: return 3
+        case 1: return 1.5
+        case 2: return 2.5
+        default: return 1.5
+        }
+    }
+
+    /// Start delay for one source in a tier race: the last winner and
+    /// the first `firstWaveCount` sources start at once, the rest
+    /// join after `waveDelay` if the race is still undecided.
+    static func waveDelay(sourceOrder: Int, isLastWinner: Bool) -> TimeInterval {
+        isLastWinner || sourceOrder < firstWaveCount ? 0 : waveDelay
+    }
 
     func isAvailable() async -> Bool {
         await CustomSourceStore.shared.hasEnabledSources
@@ -84,6 +135,8 @@ struct CustomUnblockSource: UnblockSource {
         let runtime: LXScriptRuntime
         let info: [String: Any]
         let failedKey: String
+        /// Wave start delay inside the tier race (see `waveDelay`).
+        var delay: TimeInterval = 0
 
         func attempt(reason: String = "") -> PlaybackLogReporter.Attempt {
             .init(sourceName: sourceName, sourceManagedID: managedID,
@@ -97,6 +150,8 @@ struct CustomUnblockSource: UnblockSource {
         case dead(Candidate, String)
         /// Cancelled race branch: not evidence about the source.
         case cancelled
+        /// The tier deadline elapsed with candidates still hanging.
+        case deadline
     }
 
     private struct TierOutcome {
@@ -106,17 +161,71 @@ struct CustomUnblockSource: UnblockSource {
         let failures: [(Candidate, String)]
     }
 
+    /// Loads every enabled script in parallel, but only waits
+    /// `loadDeadline` for the stragglers: a script whose init hangs
+    /// (update check, dead backend) used to hold the first tap for
+    /// its full 12s init timeout, because awaiting the store's
+    /// unstructured load task ignores cancellation. Loads that miss
+    /// the deadline keep running and land in the store cache, so the
+    /// next resolve sees them; this resolve races with what is ready.
     private static func loadSources(_ sources: [CustomSource]) async -> [LoadedSource] {
-        await withTaskGroup(of: LoadedSource?.self) { group in
+        guard !sources.isEmpty else { return [] }
+        let collector = LoadCollector(expected: sources.count)
+        return await withCheckedContinuation { continuation in
+            collector.attach(continuation)
             for (order, source) in sources.enumerated() {
-                group.addTask {
-                    guard let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: source.id) else { return nil }
-                    return LoadedSource(id: source.id, name: source.name, managedID: source.managedID, runtime: runtime, capabilities: capabilities, order: order)
+                Task {
+                    let loaded: LoadedSource?
+                    if let (runtime, capabilities) = try? await CustomSourceStore.shared.runtime(for: source.id) {
+                        loaded = LoadedSource(id: source.id, name: source.name, managedID: source.managedID, runtime: runtime, capabilities: capabilities, order: order)
+                    } else {
+                        loaded = nil
+                    }
+                    collector.add(loaded)
                 }
             }
-            var loaded: [LoadedSource] = []
-            for await item in group { if let item { loaded.append(item) } }
-            return loaded.sorted { $0.order < $1.order }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(Self.loadDeadline * 1_000_000_000))
+                collector.finish()
+            }
+        }
+    }
+
+    /// Collects script loads until all arrive or the deadline fires,
+    /// resuming the waiter exactly once. Late arrivals are dropped
+    /// here; the store has already cached their runtimes.
+    private final class LoadCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining: Int
+        private var loaded: [LoadedSource] = []
+        private var continuation: CheckedContinuation<[LoadedSource], Never>?
+        private var finished = false
+
+        init(expected: Int) { remaining = expected }
+
+        func attach(_ continuation: CheckedContinuation<[LoadedSource], Never>) {
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func add(_ source: LoadedSource?) {
+            lock.lock()
+            if let source { loaded.append(source) }
+            remaining -= 1
+            let done = remaining <= 0
+            lock.unlock()
+            if done { finish() }
+        }
+
+        func finish() {
+            lock.lock()
+            guard !finished, let continuation else { lock.unlock(); return }
+            finished = true
+            self.continuation = nil
+            let result = loaded.sorted { $0.order < $1.order }
+            lock.unlock()
+            continuation.resume(returning: result)
         }
     }
 
@@ -125,18 +234,25 @@ struct CustomUnblockSource: UnblockSource {
         return try await resolveIdentity(for: query)
     }
 
-    private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date) async -> (TierOutcome?, [(Candidate, String)]) {
+    private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date, rank: Int = 0) async -> (TierOutcome?, [(Candidate, String)]) {
         guard !candidates.isEmpty else { return (nil, []) }
         return await withTaskGroup(of: CandidateResult.self, returning: (TierOutcome?, [(Candidate, String)]).self) { group in
             for candidate in candidates {
                 group.addTask {
                     do {
-                        let raw = try await Self.musicURLWithRetry(runtime: candidate.runtime, platform: candidate.platform, quality: candidate.token, musicInfo: candidate.info, resolveStart: start, allowRetry: candidates.count == 1)
+                        if candidate.delay > 0 {
+                            try await Task.sleep(nanoseconds: UInt64(candidate.delay * 1_000_000_000))
+                        }
+                        let raw = try await Self.withTimeout(Self.candidateTimeout) {
+                            try await Self.musicURLWithRetry(runtime: candidate.runtime, platform: candidate.platform, quality: candidate.token, musicInfo: candidate.info, resolveStart: start, allowRetry: candidates.count == 1)
+                        }
                         let address = try await Self.resolveAudioUrl(raw)
                         switch try await Self.checkedStream(address, durationMS: durationMS) {
                         case .live(let stream): return .live(stream, candidate)
                         case .unreachable(let stream): return .unreachable(stream, candidate)
-                        case .dead(let reason): return .dead(candidate, reason)
+                        case .dead(let reason):
+                            Self.failedCache.record(candidate.failedKey)
+                            return .dead(candidate, reason)
                         }
                     } catch is CancellationError {
                         return .cancelled
@@ -150,8 +266,16 @@ struct CustomUnblockSource: UnblockSource {
                     }
                 }
             }
+            // A tier whose candidates only hang must hand over to the
+            // next tier instead of draining until the call timeout:
+            // the playable answer is usually one tier down.
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(Self.tierDeadline(rank: rank) * 1_000_000_000))
+                return .deadline
+            }
             var fallback: (UnblockStream, Candidate)?
             var failures: [(Candidate, String)] = []
+            var pending = candidates.count
             for await result in group {
                 switch result {
                 case .live(let stream, let candidate):
@@ -160,9 +284,24 @@ struct CustomUnblockSource: UnblockSource {
                     return (outcome, failures)
                 case .unreachable(let stream, let candidate):
                     if fallback == nil { fallback = (stream, candidate) }
+                    pending -= 1
                 case .dead(let candidate, let reason):
                     failures.append((candidate, reason))
-                case .cancelled: break
+                    pending -= 1
+                case .cancelled:
+                    pending -= 1
+                case .deadline:
+                    group.cancelAll()
+                    let outcome = fallback.map {
+                        TierOutcome(stream: $0.0, confirmed: false, winner: $0.1, failures: failures)
+                    }
+                    return (outcome, failures)
+                }
+                // Every candidate answered: do not sit out the rest of
+                // the tier deadline waiting for the timer task.
+                if pending <= 0 {
+                    group.cancelAll()
+                    break
                 }
             }
             let outcome = fallback.map {
@@ -174,6 +313,23 @@ struct CustomUnblockSource: UnblockSource {
 
     private func resolve(_ query: UnblockQuery, tokensForDeclared: ([String]) -> [String], automatic: Bool = true, report: Bool = false) async throws -> UnblockStream? {
         let resolveStart = Date()
+        let songKey = Self.identityCacheKey(for: query)
+        // A recently resolved address for this song, re-probed before
+        // reuse: repeat plays and skip-backs start in one probe
+        // instead of a fifteen-source race.
+        if automatic, let cached = Self.resolvedCache.get(songKey) {
+            if case .live(let stream) = try await Self.checkedStream(cached.address, durationMS: query.durationMS) {
+                if report {
+                    PlaybackLogReporter.shared.report([PlaybackLogEntry(
+                        title: query.title, artist: query.artists.joined(separator: "、"),
+                        platform: cached.platform, sourceName: cached.sourceName,
+                        sourceManagedID: cached.managedID, result: .success,
+                        reason: "", quality: cached.token)])
+                }
+                return stream
+            }
+            Self.resolvedCache.remove(songKey)
+        }
         let enabled = await CustomSourceStore.shared.enabledSources
         async let loadedTask = Self.loadSources(enabled)
         async let identityTask = Self.resolveIdentityIfNeeded(for: query)
@@ -185,28 +341,6 @@ struct CustomUnblockSource: UnblockSource {
             if found.durationMS > 0 { probeDurationMS = found.durationMS }
         }
         let loaded = await loadedTask
-        let songKey = Self.identityCacheKey(for: resolvedQuery)
-        // Prefer ordinary lossless first. Hi-Res is also lossless, but it
-        // is usually larger and slower to start; it remains the next tier.
-        let automaticOrder = ["flac", "flac24bit", "320k", "128k"]
-        var buckets: [[Candidate]] = []
-        for source in loaded {
-            for platform in Self.platforms(for: resolvedQuery, declared: source.capabilities) {
-                let declared = source.capabilities[platform] ?? []
-                guard let info = Self.musicInfo(platform: platform, query: resolvedQuery) else { continue }
-                let failedKey = "\(songKey)||\(source.id)||\(platform)"
-                if Self.failedCache.isFailed(failedKey) { continue }
-                let tokens = tokensForDeclared(declared)
-                for token in tokens {
-                    let rank: Int
-                    if automatic { rank = automaticOrder.firstIndex(of: token) ?? automaticOrder.count }
-                    else { rank = tokens.firstIndex(of: token) ?? 0 }
-                    while buckets.count <= rank { buckets.append([]) }
-                    buckets[rank].append(Candidate(sourceID: source.id, sourceName: source.name, managedID: source.managedID, platform: platform, token: token, runtime: source.runtime, info: info, failedKey: failedKey))
-                }
-            }
-        }
-        var fallback: TierOutcome?
         var failures: [PlaybackLogReporter.Attempt] = []
         // Playback-log reporting is fire-and-forget and never blocks
         // or fails playback; prefetch/quality-menu resolves skip it.
@@ -225,25 +359,116 @@ struct CustomUnblockSource: UnblockSource {
             }
             PlaybackLogReporter.shared.report(entries)
         }
-        for candidates in buckets {
-            guard !candidates.isEmpty else { continue }
-            try Task.checkCancellation()
-            let (outcome, tierFailures) = await Self.resolveTier(candidates, durationMS: probeDurationMS, start: resolveStart)
-            failures += tierFailures.map { $0.0.attempt(reason: $0.1) }
-            if let outcome {
-                if outcome.confirmed {
-                    reportOutcome(winner: outcome.winner)
-                    return outcome.stream
+        func finish(_ outcome: TierOutcome) -> UnblockStream {
+            if outcome.confirmed {
+                Self.lastWinner.record(sourceID: outcome.winner.sourceID)
+                if automatic {
+                    Self.resolvedCache.set(songKey, .init(
+                        address: outcome.stream.url.absoluteString,
+                        platform: outcome.winner.platform, token: outcome.winner.token,
+                        sourceName: outcome.winner.sourceName, managedID: outcome.winner.managedID))
                 }
-                if fallback == nil { fallback = outcome }
             }
-            if Date().timeIntervalSince(resolveStart) > Self.resolveTimeBudget, let fallback {
-                reportOutcome(winner: fallback.winner)
-                return fallback.stream
+            reportOutcome(winner: outcome.winner)
+            return outcome.stream
+        }
+        // Phase one: the platform the track carries. Server-catalog
+        // tracks carry only wy (NetEase) or qs (Qishui), so this is
+        // one platform across every source.
+        let primary = try await Self.raceBuckets(
+            Self.buildBuckets(query: resolvedQuery, loaded: loaded, songKey: songKey,
+                              tokensForDeclared: tokensForDeclared, automatic: automatic),
+            durationMS: probeDurationMS, start: resolveStart, failures: &failures)
+        if let primary, primary.confirmed { return finish(primary) }
+        // Phase two: cross-platform identity fallback. The pre-server
+        // catalog gave tracks QQ/KuGou/Kuwo IDs of their own, so a
+        // dead wy backend still left tx/kg/kw chances; server tracks
+        // lost those IDs, and qs is served by almost no source. When
+        // the carried platform produced nothing confirmed, search the
+        // sources for the same recording on another platform and race
+        // that instead of declaring the song unplayable.
+        let carried = resolvedQuery.lxPlatform
+        if let carried,
+           Date().timeIntervalSince(resolveStart) < Self.resolveTimeBudget,
+           let found = try await Self.resolveIdentity(for: query, excludingPlatform: carried) {
+            var alternate = query
+            alternate.lxPlatform = found.platform
+            alternate.lxPlatformID = found.id
+            // The alternate ID is the only handle the scripts need;
+            // stale QQ/KuGou handles from the carried track would
+            // shadow it in `carriedID`.
+            alternate.qqMid = nil
+            alternate.qqMediaMid = nil
+            alternate.kugouHash = nil
+            alternate.kugouAlbumAudioID = nil
+            let alternateDuration = found.durationMS > 0 ? found.durationMS : probeDurationMS
+            let outcome = try await Self.raceBuckets(
+                Self.buildBuckets(query: alternate, loaded: loaded, songKey: songKey,
+                                  tokensForDeclared: tokensForDeclared, automatic: automatic),
+                durationMS: alternateDuration, start: resolveStart, failures: &failures)
+            if let outcome, outcome.confirmed { return finish(outcome) }
+            if primary == nil, let outcome { return finish(outcome) }
+        }
+        if let primary { return finish(primary) }
+        reportOutcome(winner: nil)
+        return nil
+    }
+
+    /// Candidates grouped by quality rank for one query: every loaded
+    /// source x every platform the query carries an ID for. The last
+    /// winner races in the first wave regardless of list order.
+    private static func buildBuckets(query: UnblockQuery, loaded: [LoadedSource], songKey: String,
+                                     tokensForDeclared: ([String]) -> [String], automatic: Bool) -> [[Candidate]] {
+        // Prefer ordinary lossless first. Hi-Res is also lossless, but it
+        // is usually larger and slower to start; it remains the next tier.
+        let automaticOrder = ["flac", "flac24bit", "320k", "128k"]
+        let lastWinnerID = lastWinner.sourceID
+        var buckets: [[Candidate]] = []
+        for source in loaded {
+            for platform in Self.platforms(for: query, declared: source.capabilities) {
+                let declared = source.capabilities[platform] ?? []
+                guard let info = Self.musicInfo(platform: platform, query: query) else { continue }
+                let tokens = tokensForDeclared(declared)
+                for token in tokens {
+                    // Per-tier failure memory: a dead FLAC address must
+                    // not skip the same source's playable 320k next time.
+                    let failedKey = "\(songKey)||\(source.id)||\(platform)||\(token)"
+                    if Self.failedCache.isFailed(failedKey) { continue }
+                    let rank: Int
+                    if automatic { rank = automaticOrder.firstIndex(of: token) ?? automaticOrder.count }
+                    else { rank = tokens.firstIndex(of: token) ?? 0 }
+                    while buckets.count <= rank { buckets.append([]) }
+                    var candidate = Candidate(sourceID: source.id, sourceName: source.name, managedID: source.managedID, platform: platform, token: token, runtime: source.runtime, info: info, failedKey: failedKey)
+                    candidate.delay = min(
+                        waveDelay(sourceOrder: source.order, isLastWinner: source.id == lastWinnerID),
+                        tierDeadline(rank: rank) / 3)
+                    buckets[rank].append(candidate)
+                }
             }
         }
-        reportOutcome(winner: fallback?.winner)
-        return fallback?.stream
+        return buckets
+    }
+
+    /// Races tier buckets in rank order, each bounded by
+    /// `tierDeadline`. Returns the first confirmed outcome, else the
+    /// first unconfirmed fallback, else nil.
+    private static func raceBuckets(_ buckets: [[Candidate]], durationMS: Int, start: Date,
+                                    failures: inout [PlaybackLogReporter.Attempt]) async throws -> TierOutcome? {
+        var fallback: TierOutcome?
+        for (rank, candidates) in buckets.enumerated() {
+            guard !candidates.isEmpty else { continue }
+            try Task.checkCancellation()
+            let (outcome, tierFailures) = await Self.resolveTier(candidates, durationMS: durationMS, start: start, rank: rank)
+            failures += tierFailures.map { $0.0.attempt(reason: $0.1) }
+            if let outcome {
+                if outcome.confirmed { return outcome }
+                if fallback == nil { fallback = outcome }
+            }
+            if Date().timeIntervalSince(start) > Self.resolveTimeBudget, let fallback {
+                return fallback
+            }
+        }
+        return fallback
     }
 
     func qualityOptions(_ query: UnblockQuery) async throws -> [AudioQualityOption] {
@@ -446,20 +671,23 @@ struct CustomUnblockSource: UnblockSource {
     /// timeout; a final empty answer is recorded (see
     /// `takeEmptyIdentitySearchTitle`) so the player can name it.
     ///
-    /// The search is capped at `identityTimeout`: the race gives this
-    /// source 8 seconds in total, and a 12-second platform timeout would
-    /// otherwise eat the whole budget before the source loop starts.
-    /// A timed-out search counts as no identity, not an error.
-    private static func resolveIdentity(for query: UnblockQuery) async throws -> (platform: String, id: String, durationMS: Int)? {
-        let key = identityCacheKey(for: query)
+    /// The search is capped at `identityTimeout` (or
+    /// `identityFallbackTimeout` when excluding a platform that
+    /// already failed): a 12-second platform timeout would otherwise
+    /// eat the whole budget before the source loop starts. A timed-out
+    /// search counts as no identity, not an error. With
+    /// `excludingPlatform`, hits on that platform are ignored — the
+    /// point is a different platform's ID for the same recording.
+    private static func resolveIdentity(for query: UnblockQuery, excludingPlatform: String? = nil) async throws -> (platform: String, id: String, durationMS: Int)? {
+        let key = identityCacheKey(for: query) + "|not:" + (excludingPlatform ?? "")
         if let cached = identityCache.get(key) { return cached }
         try Task.checkCancellation()
+        let timeout = excludingPlatform == nil ? Self.identityTimeout : Self.identityFallbackTimeout
         let hits: [SourcedTrack]
         do {
-            hits = try await Self.withTimeout(Self.identityTimeout) {
+            hits = try await Self.withTimeout(timeout) {
                 let started = Date()
-                let artist = query.artists.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let keywords = artist.isEmpty ? [query.title] : [query.title, "\(query.title) \(artist)"]
+                let keywords = Self.identityKeywords(title: query.title, artists: query.artists)
                 let results = await AggregatedSearchService.search(keywords: keywords, limit: 10)
                 if !results.isEmpty { return results }
                 // An empty answer that arrived fast is likely the shared
@@ -475,6 +703,7 @@ struct CustomUnblockSource: UnblockSource {
             return nil
         }
         try Task.checkCancellation()
+        let usable = hits.filter { $0.platform != excludingPlatform && !$0.platformSongID.isEmpty }
         // An empty search is the one failure the player can name honestly
         // ("音乐源里没找到这首歌", the same line the explore page shows
         // for an empty result) instead of repeating Qishui's
@@ -482,25 +711,63 @@ struct CustomUnblockSource: UnblockSource {
         // match exactly records nothing: that is a different failure.
         // Recorded after the cancellation check, so a cancelled lookup
         // never leaves a stale empty mark behind.
-        if hits.isEmpty {
+        if usable.isEmpty {
             Self.lastEmptyIdentitySearch.record(title: query.title)
         }
-        let wantTitle = titleCore(query.title)
-        let wantArtist = query.artists.first.map { AggregatedSearchService.normalized($0) } ?? ""
-        let exactPair = !wantArtist.isEmpty ? hits.first {
-            titleCore($0.title) == wantTitle
-                && AggregatedSearchService.normalized($0.artist) == wantArtist
-        } : nil
-        // Only an exact title match is accepted: a fuzzy pick would hand the
-        // player a different song under this track's name. (The merged hits
-        // are already ordered exact-title-first, so the first exact hit is
-        // the right one.)
-        let pick = exactPair
-            ?? hits.first { titleCore($0.title) == wantTitle }
-        guard let pick else { return nil }
+        guard let pick = Self.identityPick(hits: usable, title: query.title, artists: query.artists) else { return nil }
         let found = (platform: pick.platform, id: pick.platformSongID, durationMS: pick.durationMS)
         identityCache.set(key, found)
         return found
+    }
+
+    /// Search keywords for the identity lookup: the cleaned title
+    /// core with the first artist first (version markers and
+    /// multi-artist strings are what make platform search miss),
+    /// then the raw title as a second chance.
+    static func identityKeywords(title: String, artists: [String]) -> [String] {
+        let core = titleCoreRaw(title)
+        // A persisted pre-split track may still carry "A / B" as one
+        // artist; search with the first credit only.
+        let artist = artists.first?
+            .components(separatedBy: " / ").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var keywords: [String] = []
+        if !artist.isEmpty { keywords.append("\(core) \(artist)") }
+        keywords.append(core)
+        if core != title { keywords.append(title) }
+        var seen = Set<String>()
+        return keywords.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Whether a search hit's artist string names one of the wanted
+    /// artists. Platforms join credits differently ("A / B", "A、B",
+    /// "A feat. B"), and the server catalog subtitle is one joined
+    /// string, so exact equality rejected genuine matches and left
+    /// only the riskier title-only pick.
+    static func artistMatches(want: [String], hit: String) -> Bool {
+        let hitParts = hit
+            .components(separatedBy: CharacterSet(charactersIn: "/、,&"))
+            .map { AggregatedSearchService.normalized($0) }
+            .filter { !$0.isEmpty }
+        let hitWhole = AggregatedSearchService.normalized(hit)
+        return want.contains { artist in
+            let wanted = AggregatedSearchService.normalized(artist)
+            guard !wanted.isEmpty else { return false }
+            return hitWhole == wanted || hitParts.contains(wanted)
+                || hitWhole.contains(wanted)
+        }
+    }
+
+    /// Picks the hit for the same recording: exact title core plus a
+    /// matching artist first, then exact title core only. Anything
+    /// else returns nil — a fuzzy pick would hand the player a
+    /// different song under this track's name.
+    static func identityPick(hits: [SourcedTrack], title: String, artists: [String]) -> SourcedTrack? {
+        let wantTitle = titleCore(title)
+        let exactPair = hits.first {
+            titleCore($0.title) == wantTitle && artistMatches(want: artists, hit: $0.artist)
+        }
+        return exactPair ?? hits.first { titleCore($0.title) == wantTitle }
     }
 
     /// The comparable core of a title: version markers are stripped from
@@ -510,6 +777,13 @@ struct CustomUnblockSource: UnblockSource {
     /// tail are removed; the core itself must still match exactly, so a
     /// different song never matches.
     private static func titleCore(_ raw: String) -> String {
+        AggregatedSearchService.normalized(titleCoreRaw(raw))
+    }
+
+    /// The title with version markers stripped, still readable:
+    /// used as a search keyword, where the normalized form would
+    /// lose the word boundaries platform search relies on.
+    static func titleCoreRaw(_ raw: String) -> String {
         var text = raw
         // Bracketed version markers: (Live), [Remaster], （现场）, 【DJ版】.
         text = text.replacingOccurrences(
@@ -523,7 +797,8 @@ struct CustomUnblockSource: UnblockSource {
         text = text.replacingOccurrences(
             of: "\\s+-\\s*(remaster(ed)?|live|acoustic|demo|instrumental)\\b.*$",
             with: "", options: [.regularExpression, .caseInsensitive])
-        return AggregatedSearchService.normalized(text)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? raw : trimmed
     }
 
     /// Runs `operation` with a deadline: whichever finishes first wins, the
@@ -541,8 +816,10 @@ struct CustomUnblockSource: UnblockSource {
         }
     }
 
-    private enum TimeoutError: Error {
+    private enum TimeoutError: LocalizedError {
         case timedOut
+
+        var errorDescription: String? { "音源请求超时" }
     }
 
     /// Identity lookups persisted across launches, so a recording the
@@ -648,6 +925,80 @@ struct CustomUnblockSource: UnblockSource {
             try await Task.sleep(nanoseconds: UInt64(Self.musicURLRetryDelay * 1_000_000_000))
             try Task.checkCancellation()
             return try await runtime.musicURL(platform: platform, quality: quality, musicInfo: musicInfo)
+        }
+    }
+
+    /// The source that served the last confirmed stream, persisted
+    /// so the next launch still races it in the first wave. Managed
+    /// sources keep their local UUID across syncs, so the ID stays
+    /// meaningful; a stale ID simply matches nothing.
+    private static let lastWinner = LastWinner()
+
+    private final class LastWinner: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: String?
+
+        var sourceID: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            if cached == nil {
+                cached = UserDefaults.standard.string(forKey: CustomUnblockSource.lastWinnerDefaultsKey)
+            }
+            return cached
+        }
+
+        func record(sourceID: String) {
+            lock.lock()
+            cached = sourceID
+            lock.unlock()
+            UserDefaults.standard.set(sourceID, forKey: CustomUnblockSource.lastWinnerDefaultsKey)
+        }
+    }
+
+    /// Recently resolved addresses by song, in memory only: repeat
+    /// plays re-probe the address instead of re-racing every source.
+    /// Entries expire after `resolvedCacheTTL` and are evicted on a
+    /// dead probe, so a stale link never blocks playback.
+    private static let resolvedCache = ResolvedCache()
+
+    private final class ResolvedCache: @unchecked Sendable {
+        struct Entry {
+            let address: String
+            let platform: String
+            let token: String
+            let sourceName: String
+            let managedID: Int?
+            var storedAt = Date()
+        }
+
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func get(_ key: String) -> Entry? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            if Date().timeIntervalSince(entry.storedAt) > CustomUnblockSource.resolvedCacheTTL {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return entry
+        }
+
+        func set(_ key: String, _ entry: Entry) {
+            lock.lock()
+            if entries.count > 200 {
+                let cutoff = Date().addingTimeInterval(-CustomUnblockSource.resolvedCacheTTL)
+                entries = entries.filter { $0.value.storedAt > cutoff }
+            }
+            entries[key] = entry
+            lock.unlock()
+        }
+
+        func remove(_ key: String) {
+            lock.lock()
+            entries.removeValue(forKey: key)
+            lock.unlock()
         }
     }
 

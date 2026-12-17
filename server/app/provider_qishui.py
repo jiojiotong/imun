@@ -9,7 +9,7 @@ import httpx
 
 from .config import settings
 from .provider_base import CatalogProvider, as_dict, as_list, first_text, string
-from .provider_qishui_data import qishui_playlist, qishui_song, track_entity, unwrap
+from .provider_qishui_data import discover_playlists, qishui_playlist, qishui_song, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
@@ -38,15 +38,18 @@ class QishuiCatalog(CatalogProvider):
         return data
 
     async def playlists(self, limit: int = 30) -> list[CatalogItem]:
-        page = await self._read('https://beta-luna.douyin.com/luna/discover/mix',
-                                json={'count': min(50, max(1, limit))})
-        found = {}
-        for block in as_list(page.get('inner_block')):
-            for resource in as_list(as_dict(block).get('resources')):
-                entity = as_dict(as_dict(resource).get('entity'))
-                item = qishui_playlist(as_dict(entity.get('playlist')))
-                if item:
-                    found.setdefault(item.id, item)
+        # One discover/mix call returns only ~8-10 playlists no matter the
+        # count; reroll (each call is a fresh random page) and dedupe until
+        # the shelf is full. Measured 2026-12-18: 5 rounds -> 41 unique.
+        found: dict[str, CatalogItem] = {}
+        for _ in range(6):
+            page = await self._read('https://beta-luna.douyin.com/luna/discover/mix',
+                                    json={'count': min(50, max(1, limit))})
+            before = len(found)
+            for item in discover_playlists(page):
+                found.setdefault(item.id, item)
+            if len(found) >= limit or len(found) == before:
+                break
         if not found:
             raise UpstreamProviderError(self.name, 'Public playlists unavailable')
         return list(found.values())[:limit]
@@ -60,13 +63,24 @@ class QishuiCatalog(CatalogProvider):
         for _ in range(40):
             data = await self._read('https://api.qishui.com/luna/pc/playlist/detail',
                                     params={'aid': '386088', 'playlist_id': remote_id,
-                                            'cursor': cursor, 'count': 50})
+                                            'cursor': cursor, 'count': 50,
+                                            'app_name': 'luna_pc',
+                                            'device_platform': 'windows',
+                                            'version_code': '30030000'})
             if data.get('playlist'):
                 item = qishui_playlist(as_dict(data['playlist']))
                 if not item or item.id != remote_id:
                     raise UpstreamProviderError(self.name, 'Playlist unavailable')
                 summary = item
-            if not summary or (summary.track_count and not isinstance(data.get('media_resources'), list)):
+            if not summary:
+                raise UpstreamProviderError(self.name, 'Incomplete playlist')
+            if not isinstance(data.get('media_resources'), list):
+                # Upstream answers later pages with media_resources=null
+                # (measured 2026-12-18: page 1 has 3 tracks + has_more,
+                # page 2 null). The Swift client returns what it has;
+                # raising here turned every such playlist into a 502.
+                if songs or not summary.track_count:
+                    break
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
             for resource in as_list(data.get('media_resources')):
                 entity = as_dict(as_dict(resource).get('entity')) or as_dict(resource)
@@ -101,8 +115,32 @@ class QishuiCatalog(CatalogProvider):
         async with self._lock:
             if not self._songs or time.monotonic() - self._seeded > 1800:
                 try:
-                    lists = await self.playlists(3)
-                    await asyncio.gather(*(self.playlist(p.id) for p in lists[:3]), return_exceptions=True)
+                    # Seed wide: 3 playlists held only a handful of songs,
+                    # so almost every query missed Qishui entirely. The
+                    # official search endpoint needs a signature the
+                    # server cannot produce (empty body, measured
+                    # 2026-12-18); account search is tried first in
+                    # catalog.py and this corpus is the fallback.
+                    lists = await self.playlists(30)
+                    semaphore = asyncio.Semaphore(6)
+
+                    async def detail(pid):
+                        async with semaphore:
+                            return await self.playlist(pid)
+
+                    await asyncio.gather(*(detail(p.id) for p in lists),
+                                         return_exceptions=True)
+                    feeds = await asyncio.gather(
+                        self.feed(mode={'id': 'default', 'scene': ''}),
+                        self.radios(), return_exceptions=True)
+                    now = time.monotonic()
+                    for feed in feeds:
+                        if isinstance(feed, list):
+                            for song in feed:
+                                if song.kind == 'song':
+                                    key = _term(' '.join((song.title, song.subtitle,
+                                                          song.metadata.get('album', ''))))
+                                    self._songs[song.id] = now, song, key
                     self._seeded = time.monotonic()
                 except UpstreamProviderError:
                     if not self._songs:

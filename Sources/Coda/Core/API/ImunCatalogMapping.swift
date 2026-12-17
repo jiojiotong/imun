@@ -1,6 +1,18 @@
 import Foundation
 
 extension ImunCatalogItem {
+    /// Splits a joined credit string ("A / B", "A、B") into single
+    /// artist names, in order, dropping empties and duplicates.
+    static func splitArtists(_ joined: String) -> [String] {
+        var seen = Set<String>()
+        // Only the spaced joiner splits, so names like "AC/DC" survive.
+        return joined
+            .replacingOccurrences(of: "、", with: " / ")
+            .components(separatedBy: " / ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     // The provider's string ID survives an offline snapshot and a round trip through favorites.
     static func from(_ song: ProviderSong) -> ImunCatalogItem? {
         guard song.source == .netease || song.source == .qishui else { return nil }
@@ -34,11 +46,19 @@ extension ImunCatalogItem {
         let songID = Int(id) ?? mapped
         let duration = min(max(0, durationMS ?? 0), 86_400_000)
         let album = metadata["album"] ?? ""
+        // The server joins credits into one subtitle string ("A / B");
+        // playback needs them split, like the pre-server catalog's
+        // per-artist refs: the identity search keywords and the LX
+        // `singer` field both miss on the joined string. Metadata
+        // carries the credits explicitly; subtitle is the fallback
+        // (and may be the album name when a song has no credits).
+        let credits = Self.splitArtists(metadata["artists"] ?? metadata["artist"] ?? subtitle)
         let song = ProviderSong(id: songID, name: title, artists: subtitle, album: album,
             coverURL: coverURL.isEmpty ? nil : URL(string: coverURL), duration: Double(duration) / 1000,
             source: origin, qishui: nil, catalogArtistID: metadata["artist_id"], catalogAlbumID: metadata["album_id"],
             lxPlatform: origin == .qishui ? "qs" : "wy", lxPlatformID: id)
-        return Track(id: mapped, song: song, artists: [ArtistRef(id: 0, name: subtitle)],
+        return Track(id: mapped, song: song,
+                     artists: credits.map { ArtistRef(id: 0, name: $0) },
                      album: AlbumRef(id: 0, name: album, picUrl: coverURL.isEmpty ? nil : coverURL))
     }
 }

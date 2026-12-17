@@ -81,9 +81,56 @@ struct CustomSourceTests {
 
     @Test func triesTheTracksOwnPlatformFirst() {
         let declared: LXScriptRuntime.Capabilities = ["wy": [], "tx": [], "kg": [], "kw": []]
-        #expect(CustomUnblockSource.platforms(for: .qq, declared: declared) == ["tx", "wy", "kg"])
-        #expect(CustomUnblockSource.platforms(for: .qishui, declared: declared) == ["wy", "tx", "kg"])
-        #expect(CustomUnblockSource.platforms(for: .netease, declared: ["kg": []]) == ["kg"])
+        func query(_ origin: MusicProvider) -> UnblockQuery {
+            UnblockQuery(origin: origin, title: "歌", artists: ["歌手"], album: "", durationMS: 0)
+        }
+        #expect(CustomUnblockSource.platforms(for: query(.qq), declared: declared) == ["tx", "wy", "kg", "kw"])
+        #expect(CustomUnblockSource.platforms(for: query(.qishui), declared: declared) == ["wy", "tx", "kg", "kw"])
+        #expect(CustomUnblockSource.platforms(for: query(.netease), declared: ["kg": []]) == ["kg"])
+    }
+
+    @Test func tierDeadlinesBoundHangingBackends() {
+        // FLAC gets the longest window; every tier hands over well
+        // inside the resolver cap instead of draining to the 15s
+        // script call timeout.
+        #expect(CustomUnblockSource.tierDeadline(rank: 0) == 3)
+        #expect(CustomUnblockSource.tierDeadline(rank: 2) == 2.5)
+        let total = (0...3).map { CustomUnblockSource.tierDeadline(rank: $0) }.reduce(0, +)
+        #expect(total < UnblockResolver.musicSourceTimeout)
+    }
+
+    @Test func waveDelayStartsLastWinnerAndFirstSourcesImmediately() {
+        #expect(CustomUnblockSource.waveDelay(sourceOrder: 0, isLastWinner: false) == 0)
+        #expect(CustomUnblockSource.waveDelay(sourceOrder: 3, isLastWinner: false) == 0)
+        #expect(CustomUnblockSource.waveDelay(sourceOrder: 14, isLastWinner: true) == 0)
+        #expect(CustomUnblockSource.waveDelay(sourceOrder: 14, isLastWinner: false) == CustomUnblockSource.waveDelay)
+    }
+
+    @Test func identityKeywordsCleanTitleAndCredits() {
+        #expect(CustomUnblockSource.identityKeywords(title: "晴天 (Live)", artists: ["周杰伦"])
+            == ["晴天 周杰伦", "晴天", "晴天 (Live)"])
+        // A pre-split joined credit searches with the first artist.
+        #expect(CustomUnblockSource.identityKeywords(title: "屋顶", artists: ["周杰伦 / 温岚"])
+            == ["屋顶 周杰伦", "屋顶"])
+        #expect(CustomUnblockSource.identityKeywords(title: "晴天", artists: []) == ["晴天"])
+    }
+
+    @Test func artistMatchesAcrossJoinStyles() {
+        #expect(CustomUnblockSource.artistMatches(want: ["周杰伦", "温岚"], hit: "周杰伦、温岚"))
+        #expect(CustomUnblockSource.artistMatches(want: ["周杰伦"], hit: "周杰伦 / 温岚"))
+        #expect(CustomUnblockSource.artistMatches(want: ["AC/DC"], hit: "AC/DC"))
+        #expect(!CustomUnblockSource.artistMatches(want: ["周杰伦"], hit: "林俊杰"))
+        #expect(!CustomUnblockSource.artistMatches(want: [], hit: "周杰伦"))
+    }
+
+    @Test func identityPickPrefersArtistMatchOnAnotherPlatform() {
+        func hit(_ platform: String, _ id: String, _ artist: String) -> SourcedTrack {
+            SourcedTrack(title: "屋顶", artist: artist, album: "", durationMS: 0,
+                         platform: platform, platformSongID: id, sourceName: "fixture", pictureURL: nil, meta: [:])
+        }
+        let hits = [hit("tx", "wrong", "别人"), hit("kg", "right", "周杰伦、温岚")]
+        #expect(CustomUnblockSource.identityPick(hits: hits, title: "屋顶 (Live)", artists: ["周杰伦", "温岚"])?.platformSongID == "right")
+        #expect(CustomUnblockSource.identityPick(hits: [hit("tx", "x", "别人")], title: "别的歌", artists: ["周杰伦"]) == nil)
     }
 
     @Test @MainActor func importsReplaceSourcesWithTheSameName() async throws {

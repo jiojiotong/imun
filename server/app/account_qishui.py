@@ -5,7 +5,7 @@ from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
 from .schemas import CatalogItem
-from .provider_qishui_data import qishui_playlist, unwrap
+from .provider_qishui_data import discover_playlists, qishui_song, track_entity, unwrap
 try:
     from playwright.async_api import async_playwright
 except ImportError:  # dependency is optional until this provider is used
@@ -868,12 +868,109 @@ class QishuiAccount:
     async def recommendations(self, count) -> list[CatalogItem] | None:
         if not self._logged_in: return None
         if not self.context: await self._open()
-        r = await self.context.request.post(ORIGIN + "/luna/discover/mix", params={"aid":"386088"}, data={"count":min(50,max(1,int(count)))})
+        # Same endpoint/shape as the Swift client (QishuiMusicAPI
+        # recommendedPlaylists): JSON body, inner_block[].resources[]
+        # .entity.playlist. The old code form-posted and parsed a
+        # playlists/items list that upstream never sends, so the admin
+        # test always counted 0. One call yields ~8-10; reroll to fill.
+        found: dict[str, CatalogItem] = {}
+        for _ in range(5):
+            r = await self.context.request.post(
+                ORIGIN + "/luna/discover/mix", params={"aid": "386088"},
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                data=json.dumps({"count": min(50, max(1, int(count)))}))
+            if r.status != 200:
+                break
+            before = len(found)
+            for item in discover_playlists(await r.json()):
+                found.setdefault(item.id, item)
+            if len(found) >= count or len(found) == before:
+                break
+        return list(found.values())[:count] or None
 
-        if r.status != 200: return None
-        raw = await r.json(); rows = (unwrap(raw).get("playlists") or unwrap(raw).get("items") or [])
-        result = [x for x in (qishui_playlist(x) for x in rows) if x is not None]
-        return result[:count] or None
+    async def _ensure_page(self):
+        """Signer page for account APIs (search). Restore opens only the
+        API context; the bdms SDK lives in a page on the qishui origin."""
+        if self.page:
+            return
+        if not self.context:
+            await self._open()
+        if self.page:
+            return
+        self.page = await self.context.new_page()
+        await self.page.goto(ORIGIN + "/", wait_until="domcontentloaded", timeout=12000)
+        seed = base64.urlsafe_b64encode(secrets.token_bytes(88)).decode().rstrip("=") + "=="
+        if await self.page.evaluate("async (securitySeed) => {" + BOOTSTRAP + "}", seed) is not True:
+            raise RuntimeError('汽水登录组件未就绪')
+
+    async def search_songs(self, query, limit, offset=0) -> list[CatalogItem] | None:
+        """Account search, same endpoint/shape as Swift signedPCRequest
+        (/luna/pc/search/track). Unsigned requests answer an empty body
+        (measured 2026-12-18); the request must go through the bdms SDK
+        in the logged-in browser page, like the passport calls."""
+        if not self._logged_in:
+            return None
+        await self._ensure_page()
+        found: dict[str, CatalogItem] = {}
+        cursor, visited = '0', set()
+        while len(found) < offset + limit and cursor not in visited and len(visited) < 10:
+            visited.add(cursor)
+            ts = int(time.time() * 1000)
+            params = {
+                'aid': '386088', 'app_name': 'luna_pc', 'region': 'cn',
+                'geo_region': 'cn', 'os_region': 'cn', 'sim_region': '',
+                'device_id': self.device_id, 'cdid': '', 'iid': self.install_id,
+                'version_name': '3.3.0', 'version_code': '30030000',
+                'channel': 'official', 'build_mode': 'master',
+                'network_carrier': '', 'ac': 'wifi', 'tz_name': 'Asia/Shanghai',
+                'resolution': '', 'device_platform': 'windows',
+                'device_type': 'Windows', 'os_version': 'Windows 11',
+                'fp': self.device_id, 'q': query, 'cursor': cursor, 'count': '20',
+            }
+            address = ORIGIN + '/luna/pc/search/track?' + urlencode(
+                sorted(params.items()), quote_via=quote)
+            result = await self.page.evaluate("""async (address) => {
+                await window.bdms.init({aid: 386088, paths: ['/luna/pc/search']});
+                const u = new URL(address);
+                u.searchParams.set('msToken', window.codaPassportToken);
+                return await new Promise((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('GET', u.href, true);
+                    xhr.withCredentials = true;
+                    xhr.timeout = 11000;
+                    xhr.setRequestHeader('Accept', 'application/json');
+                    xhr.setRequestHeader('x-luna-background-type', 'foreground');
+                    xhr.setRequestHeader('x-luna-is-background-req', '0');
+                    xhr.setRequestHeader('x-luna-is-local-user', '1');
+                    xhr.onload = () => resolve({status: xhr.status, text: xhr.responseText});
+                    xhr.onerror = () => reject(new Error('network'));
+                    xhr.ontimeout = () => reject(new Error('timeout'));
+                    xhr.send(null);
+                });
+            }""", address)
+            if result.get('status') != 200 or not result.get('text'):
+                break
+            body = unwrap(json.loads(result['text']))
+            groups = body.get('result_groups')
+            if not isinstance(groups, list):
+                break
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                for row in group.get('data') or []:
+                    if isinstance(row, dict):
+                        item = qishui_song(track_entity(row))
+                        if item:
+                            found.setdefault(item.id, item)
+            page = next((g for g in groups if isinstance(g, dict)
+                         and str(g.get('has_more')).lower() in ('true', '1')),
+                        groups[0] if groups else {})
+            nxt = str(page.get('next_cursor') or body.get('next_cursor') or '')
+            if str(page.get('has_more')).lower() not in ('true', '1') or not nxt:
+                break
+            cursor = nxt
+        rows = list(found.values())
+        return rows[offset:offset + limit] or None
 
 # Module-level async facade preserves the legacy account(port, action) call style.
 _default: QishuiAccount | None = None
@@ -955,3 +1052,19 @@ async def logout():
 
 async def recommendations(count):
     return await _default.recommendations(count) if _default else None
+
+
+async def search_songs(query, limit, offset=0):
+    """Account search for catalog aggregation; None when not logged in
+    (caller falls back to the public playlist corpus). Restores the
+    saved session on first use, like check() does."""
+    global _default
+    if not _default:
+        if not STATE.exists():
+            return None
+        _default = QishuiAccount()
+    if not _default._logged_in:
+        info = await _default.restore()
+        if not info.get('connected'):
+            return None
+    return await _default.search_songs(query, limit, offset)

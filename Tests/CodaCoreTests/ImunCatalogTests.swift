@@ -29,6 +29,22 @@ struct ImunCatalogTests {
         }
     }
 
+    @Test func serverCreditsSplitIntoSingleArtists() throws {
+        // The server joins credits into one subtitle; playback needs
+        // them split for identity-search keywords and the LX singer.
+        #expect(ImunCatalogItem.splitArtists("周杰伦 / 温岚") == ["周杰伦", "温岚"])
+        #expect(ImunCatalogItem.splitArtists("AC/DC") == ["AC/DC"])
+        #expect(ImunCatalogItem.splitArtists("") == [])
+        let item = ImunCatalogItem(id: "123", provider: "netease", kind: "song", title: "屋顶",
+                                   subtitle: "周杰伦 / 温岚", coverURL: "", durationMS: 1000,
+                                   trackCount: 0, playCount: 0,
+                                   metadata: ["album": "专辑", "artists": "周杰伦 / 温岚", "artist": "周杰伦"])
+        let track = try #require(item.track())
+        #expect(track.artists.map(\.name) == ["周杰伦", "温岚"])
+        #expect(track.platformSong?.lxPlatform == "wy")
+        #expect(track.platformSong?.lxPlatformID == "123")
+    }
+
     @Test func favoriteUsesProviderIDInsteadOfDatabaseID() throws {
         let json = #"{"id":42,"kind":"radio","provider":"qishui","remote_id":"7408841206895099931","title":"电台","subtitle":"","cover_url":"","payload":{"track_count":"6"}}"#
         let row = try JSONDecoder().decode(ImunFavorite.self, from: Data(json.utf8))

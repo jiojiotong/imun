@@ -12,9 +12,10 @@ def _cover(raw):
     cover = as_dict(raw)
     uri = first_text(cover.get('uri'))
     template = first_text(cover.get('template_prefix'))
-    if re.fullmatch(r'[\w/-]+', uri) and re.fullmatch(r'[\w-]+', template):
+    if re.fullmatch(r'[\w/.-]+', uri) and '..' not in uri and re.fullmatch(r'[\w-]+', template):
         return f'https://p3-luna.douyinpic.com/img/{uri}~{template}-resize:480:480.png'
-    urls = as_list(cover.get('urls'))
+    urls = [u for u in as_list(cover.get('urls'))
+            if isinstance(u, str) and not u.rstrip('/').endswith('/img')]
     return image_url(urls[0] if urls else raw)
 
 
@@ -30,6 +31,23 @@ def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
         cover_url=_cover(raw.get('url_cover') or raw.get('cover_url')),
         play_count=bounded_int(raw.get('count_play')),
         track_count=bounded_int(raw.get('count_tracks') or raw.get('track_count')))
+
+
+def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
+    """discover/mix shape: inner_block[].resources[].entity.playlist.
+
+    There is no top-level playlists/items list; parsing for one yields 0.
+    Each call returns only ~8-10 playlists regardless of count, so callers
+    reroll and dedupe to fill a shelf.
+    """
+    found: dict[str, CatalogItem] = {}
+    for block in as_list(unwrap(body).get('inner_block')):
+        for resource in as_list(as_dict(block).get('resources')):
+            entity = as_dict(as_dict(resource).get('entity'))
+            item = qishui_playlist(as_dict(entity.get('playlist')))
+            if item:
+                found.setdefault(item.id, item)
+    return list(found.values())
 
 
 def track_entity(resource: dict[str, Any]) -> dict[str, Any]:
