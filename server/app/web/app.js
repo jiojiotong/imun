@@ -2,7 +2,7 @@
 const $ = id=>document.getElementById(id);
 const names={home:'服务概览',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:''};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -18,7 +18,7 @@ function saveUI(){
    repoProbeRun:run&&!run.running?{total:run.total,done:run.done,ok:run.ok,failed:run.failed,skipped:run.skipped,stopped:!!run.stopped,running:false}:null,
    sourceProbeLogs:Object.fromEntries(Object.entries(state.sourceProbeLogs).filter(([,log])=>log.status!=='probing')),
    repoEnabled:state.repoEnabled,createEnabled:state.createEnabled,importEnabled:state.importEnabled,
-   repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen,importMode:state.importMode}));
+   repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen,importMode:state.importMode,settingsOpen:state.settingsOpen}));
  }catch(e){/* storage full/blocked: UI state is best-effort */}
 }
 function restoreUI(){
@@ -37,6 +37,9 @@ function restoreUI(){
   for(const key of ['repoEnabled','createEnabled','importEnabled','repoOlderOpen','repoRawOpen'])
    if(typeof saved[key]==='boolean')state[key]=saved[key];
   if(['repo','paste','raw'].includes(saved.importMode))state.importMode=saved.importMode;
+  if(saved.settingsOpen&&typeof saved.settingsOpen==='object')
+   for(const key of ['accounts','config','maintenance','library','errors','events'])
+    if(typeof saved.settingsOpen[key]==='boolean')state.settingsOpen[key]=saved.settingsOpen[key];
  }catch(e){/* corrupted storage: start fresh */}
 }
 restoreUI();
@@ -86,7 +89,7 @@ function showLogin(initialized,clearUI=false){
  clearAccountTimers();
  state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;
  if(state.repoProbeRun){state.repoProbeRun.stop=true;state.repoProbeRun.controller?.abort()}
- if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.sourceProbeLogs={};
+ if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.sourceProbeLogs={};state.settingsOpen={};
   try{sessionStorage.removeItem(UI_KEY)}catch(e){}}
  // A plain reload while signed out keeps the saved tab/repo state so it
  // is still there after signing back in; logout/expiry clears it.
@@ -145,24 +148,43 @@ function users(){const {items,page,total}=state.people;return `<article class="p
  <small>共 ${fmt(total)} 个用户</small>
  ${items.map(u=>`<div class="row user"><div><b>${esc(u.email)}</b> ${u.active?chip('正常'):chip('已禁用','warn')}<small>#${u.id} · 注册于 ${stamp(u.since)} · ${fmt(u.favorites)} 项收藏</small></div><div class="actions">${button('reset','重置密码','',u.id)}${button('toggle',u.active?'禁用':'启用',u.active?'danger':'',u.id)}</div></div>`).join('') || `<div class="empty">${icon('users')}${state.query?'没有匹配的用户':'还没有注册用户'}</div>`}
  <div class="between pager"><button data-action="prev" ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(total/20))}</small><button data-action="next" ${page*20>=total?'disabled':''}>下一页</button></div></article>`}
+// Settings sections are fold cards: collapsed by default, the whole
+// title row toggles, open state survives reload via sessionStorage.
+const foldOpen=key=>!!state.settingsOpen[key];
+function accountsSummary(){
+ const short={netease:'网易云',qishui:'汽水'};
+ return Object.keys(providers).map(k=>{
+  const st=state.accountStatus[k];
+  return short[k]+(st==null?'查询中':st);
+ }).join(' · ');
+}
+function fold(key,title,summary,body,attrs=''){
+ const open=foldOpen(key);
+ return `<article class="panel fold${open?' open':''}" data-fold="${key}" ${attrs}>
+ <button type="button" class="fold-head" data-fold-toggle="${key}" aria-expanded="${open}" aria-controls="fold-${key}">
+ <span class="fold-title"><span class="fold-name">${esc(title)}</span><small class="fold-summary"${key==='accounts'?' id="accountsSummary"':''}>${esc(summary)||'&nbsp;'}</small></span>
+ <svg class="fold-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+ <div class="fold-body" id="fold-${key}"><div class="fold-inner">${body}</div></div></article>`;
+}
 function settings(d){
  const s=d.settings;
  const number=(key,name,min,max)=>`<label class="row"><div>${name}<small>${min} 到 ${max}</small></div><input type="number" required min="${min}" max="${max}" name="${key}" value="${s[key]}"></label>`;
- return `<article class="panel accounts" id="platformAccounts"><div class="panel-head"><h2>平台账户</h2></div><div class="account-grid"></div></article>
- <div class="grid"><form class="panel" id="config"><h2>服务设置</h2>
+ return fold('accounts','平台账户',accountsSummary(),'<div class="account-grid"></div>','id="platformAccounts"')
+ +fold('config','服务设置',s.registration?'开放注册':'关闭注册',`<form id="config">
  <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
- ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>
- <article class="panel"><h2>维护</h2>${row('管理员密码','修改后其他设备将退出登录',button('password','修改'))}
- ${row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))}
- ${row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')}
- ${d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join('')}</article></div>
- <article class="panel" id="libraryPanel"></article>
- ${historyPanel('errors','近 7 天接口异常')}${historyPanel('events','管理操作记录 · 近 90 天')}`;
+ ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>`)
+ +fold('maintenance','维护',`缓存 ${fmt(d.cache_size)}/${fmt(d.cache_limit)} 条 · 备份 ${fmt(d.backups.length)} 份`,
+  row('管理员密码','修改后其他设备将退出登录',button('password','修改'))
+ +row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))
+ +row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')
+ +d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join(''))
+ +fold('library','本地曲库',state.librarySummary,'<div id="libraryPanel"></div>')
+ +historyPanel('errors','近 7 天接口异常')+historyPanel('events','管理操作记录 · 近 90 天');
 }
 function historyPanel(kind,title){
- return `<article class="panel" data-history="${kind}"><h2>${title}</h2>
+ return fold(kind,title,state[kind+'Summary']||'',`<div data-history="${kind}">
  <div class="controls"><input type="date" aria-label="${title}日期">${button('day','筛选')}${button('allDays','全部')}</div>
- <div class="entries" aria-live="polite">加载中…</div></article>`;
+ <div class="entries" aria-live="polite">加载中…</div></div>`);
 }
 async function loadHistory(panel,page,day){
  const kind=panel.dataset.history, box=panel.querySelector('.entries');
@@ -172,6 +194,9 @@ async function loadHistory(panel,page,day){
   const result=await api(`logs?kind=${kind}&page=${page}`+(day?'&day='+encodeURIComponent(day):''));
   if(!panel.isConnected||panel.dataset.request!==token)return;
   panel.dataset.day=day;
+  if(typeof result.total==='number'){state[kind+'Summary']='共 '+fmt(result.total)+' 条';
+   const sum=panel.closest('.fold')?.querySelector('.fold-summary');
+   if(sum)sum.textContent=state[kind+'Summary']}
   const rows=result.items.map(e=>kind==='errors'?row(e.route,stamp(e.at),`<b>${fmt(e.count)} 次</b>`):row(e.action,e.target,`<small>${stamp(e.at)}</small>`)).join('');
   box.innerHTML=(rows||'<div class="empty">暂无记录</div>')+`<div class="between">${result.page>1?button('logPage','上一页','',result.page-1):'<span></span>'}<small>${result.page} / ${result.pages}</small>${result.page<result.pages?button('logPage','下一页','',result.page+1):'<span></span>'}</div>`;
  }catch(err){if(panel.dataset.request===token)box.textContent=err.message+'，点击筛选重试'}
@@ -185,6 +210,23 @@ function captureSourceForm(){
  const older=document.querySelector('.repo-older');
  if(older)state.repoOlderOpen=older.open;
 }
+function toggleFold(head){
+ const key=head.dataset.foldToggle,card=head.closest('.fold');
+ const open=!card.classList.contains('open');
+ card.classList.toggle('open',open);
+ head.setAttribute('aria-expanded',String(open));
+ state.settingsOpen[key]=open;saveUI();
+ if(key==='accounts'){
+  // QR/status polling runs only while the section is expanded.
+  if(open)accountControllers.forEach(c=>c.resume());
+  else clearAccountTimers();
+ }
+ if(open&&(key==='errors'||key==='events')){
+  const panel=card.querySelector('[data-history]');
+  if(panel&&!panel.dataset.loaded){panel.dataset.loaded='1';loadHistory(panel,1,'')}
+ }
+ if(open&&key==='library')loadLibraryOnce();
+}
 async function refresh(){
  captureSourceForm();
  const n=++state.task, tab=state.tab;
@@ -195,11 +237,13 @@ async function refresh(){
    if(n!==state.task)return;
    if(tab==='users'){state.people=d;state.page=d.page;}else if(tab==='sources')state.sources=d;else state.data=d;
    clearAccountTimers();
+   if(tab==='settings'&&state.scrollPlatform)state.settingsOpen.accounts=true;
    $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='settings'?settings(d):home(d);
    if(tab==='home')mountPlatformStatus();
    if(tab==='settings'){mountAccounts();mountLibrary();
-    document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
-    if(state.scrollPlatform){state.scrollPlatform=false;
+    document.querySelectorAll('[data-history]').forEach(p=>{
+     if(foldOpen(p.dataset.history)){p.dataset.loaded='1';loadHistory(p,1,'')}});
+    if(state.scrollPlatform){state.scrollPlatform=false;saveUI();
      $('platformAccounts')?.scrollIntoView({behavior:'smooth',block:'start'})}}
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
  }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';if(tab==='users'){
@@ -230,6 +274,8 @@ $('content').onsubmit=e=>{
  if(form.id==='srcCreate'||form.id==='srcImport'||form.id==='srcRepo')submitSourceForm(form);
 };
 $('content').onclick=async e=>{
+ const head=e.target.closest('[data-fold-toggle]');
+ if(head){toggleFold(head);return}
  const el=e.target.closest('[data-action]');if(!el)return;
  const {action,id}=el.dataset;const user=state.people?.items.find(u=>u.id===Number(id));
  if(['day','allDays','logPage'].includes(action)){
@@ -265,9 +311,11 @@ function mountPlatformStatus(){
   }).catch(()=>{if(el.isConnected){badge.className='badge gray platform-badge';badge.textContent='查询失败';sub.textContent='状态查询失败'}});
  }
 }
+let libraryLoader=null;
+function loadLibraryOnce(){if(libraryLoader)libraryLoader()}
 function mountLibrary(){
  const panel=$('libraryPanel');if(!panel)return;
- panel.innerHTML=`<h2>本地曲库</h2><strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
+ panel.innerHTML=`<strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
  <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
  <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索曲库</button></form><section></section>`;
  const form=panel.querySelector('form'),results=panel.querySelector('section');let task=0;
@@ -276,23 +324,31 @@ function mountLibrary(){
   try{
    const d=await api('library?page='+page+'&'+new URLSearchParams(new FormData(form)));
    if(ticket!==task)return;
+   state.librarySummary=`歌曲 ${fmt(d.totals.song||0)} · 歌单 ${fmt(d.totals.playlist||0)}`;
+   const sum=panel.closest('.fold')?.querySelector('.fold-summary');
+   if(sum)sum.textContent=state.librarySummary;
    panel.querySelector('strong').textContent=`已收录 ${fmt(d.totals.song||0)} 首歌曲 · ${fmt(d.totals.playlist||0)} 张歌单`;
    results.innerHTML=(d.items.map(i=>row(i.title,i.subtitle,chip(providers[i.provider],'gray'))).join('')||'<p>没有匹配记录</p>')+`<div class="between pager"><button ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(d.total/15))}</small><button ${page*15>=d.total?'disabled':''}>下一页</button></div>`;
    const [prev,next]=results.querySelectorAll('button');prev.onclick=()=>load(page-1);next.onclick=()=>load(page+1);
   }catch(e){if(ticket===task)results.textContent=e.message}
  }
- form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};load(1);
+ form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};
+ let loaded=false;
+ libraryLoader=()=>{if(!loaded){loaded=true;load(1)}};
+ if(foldOpen('library'))loadLibraryOnce();
 }
 
 // QR/status polling timers for the platform account cards; cleared when
 // leaving the page or re-rendering so polling never outlives its card.
 const accountTimers=new Set();
+let accountControllers=[];
 function clearAccountTimers(){
  for(const id of accountTimers)clearTimeout(id);
  accountTimers.clear();
 }
 function mountAccounts(){
  const grid=document.querySelector('#platformAccounts .account-grid');
+ accountControllers=[];
  if(!grid)return;
  for(const [p,name] of Object.entries(providers)){
   const card=document.createElement('section');card.className='account-card';card.dataset.provider=p;grid.append(card);
@@ -324,6 +380,7 @@ function mountAccounts(){
    finally{if(btn.isConnected){btn.disabled=false;btn.classList.remove('loading');btn.textContent='测试'}}
   }
   function later(current,delay){
+   if(!foldOpen('accounts'))return;
    const id=setTimeout(()=>{accountTimers.delete(id);if(current===seq)run('check')},delay);
    accountTimers.add(id);
   }
@@ -345,6 +402,8 @@ function mountAccounts(){
     }else if(connected||!active.has(r.status))body.replaceChildren();
     if(!until&&active.has(r.status)&&(r.qr||r.expires_in>0))until=Date.now()+Math.min(600,Number(r.expires_in)||180)*1000;
     const label=connected?'已登录':(labels[r.status]||'未登录');
+    state.accountStatus[p]=label;
+    const sum=$('accountsSummary');if(sum)sum.textContent=accountsSummary();
     setBadge(connected?'connected':r.status,label);
     sub.textContent=connected?(r.nickname||'已登录'):(active.has(r.status)?'扫码确认':label);
     if(!connected&&active.has(r.status)&&until){
@@ -358,8 +417,11 @@ function mountAccounts(){
      msg.textContent='连接暂时中断，正在重试（'+errors+'/3）';later(current,4000);return
     }
     until=0;connected=false;msg.textContent=e.message;setBadge('failed','操作未完成');sub.textContent='登录操作未完成';buttons();
+    state.accountStatus[p]='查询失败';
+    const sum=$('accountsSummary');if(sum)sum.textContent=accountsSummary();
    }
   }
+  accountControllers.push({resume:()=>run('check')});
   run('check');
  }
 }
