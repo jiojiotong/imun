@@ -109,8 +109,13 @@ def exercise():
         assert first['enabled'] is True and first['source_url'] == ''
         assert first['created_at'].endswith('Z') and first['updated_at'].endswith('Z')
         assert set(first) == {'id', 'name', 'version', 'script', 'enabled',
-                              'source_url', 'created_at', 'updated_at'}
+                              'source_url', 'created_at', 'updated_at',
+                              'script_sha256', 'git_blob_sha'}
+        assert len(first['script_sha256']) == 64 and len(first['git_blob_sha']) == 40
 
+        dup = post('audio-sources', {'script': fake_script('测试音源', '1.2.3', '// changed')},
+                   expect=409)
+        assert '同名同版本' in dup.json()['detail'] or '脚本相同' in dup.json()['detail']
         second = post('audio-sources', {'name': '禁用源', 'script': fake_script('乙源', '2.0'),
                                         'enabled': False}).json()
         assert second['name'] == '禁用源' and second['enabled'] is False
@@ -178,7 +183,9 @@ def exercise():
         # Import URL validation never reaches the fetcher.
         calls = []
         real_fetch = audio_sources.fetch_import_script
-        audio_sources.fetch_import_script = lambda url: calls.append(url) or fake_script('导入源', '4.0')
+        audio_sources.fetch_import_script = (
+            lambda url: calls.append(url) or fake_script(
+                '导入源', '4.0' if 'pdone' in url else '4.1'))
         try:
             good_url = 'https://raw.githubusercontent.com/pdone/lx-music-source/main/source/a.js'
             for bad_url in (
@@ -220,9 +227,11 @@ def exercise():
             post('audio-sources/import', {'url': good_url}, expect=422)
 
             def upstream(url):
-                raise ScriptError('下载音源失败（HTTP 404）', status=502)
+                raise ScriptError('下载音源失败：文件不存在（HTTP 404），请检查 Raw 地址',
+                                  status=404)
             audio_sources.fetch_import_script = upstream
-            post('audio-sources/import', {'url': good_url}, expect=502)
+            missing = post('audio-sources/import', {'url': good_url}, expect=404)
+            assert '文件不存在（HTTP 404）' in missing.json()['detail']
         finally:
             audio_sources.fetch_import_script = real_fetch
 
@@ -240,16 +249,19 @@ def exercise():
                 audio_sources._http_client = real_client
 
         assert with_transport(lambda req: httpx.Response(200, text=fake_script())) == fake_script()
-        for handler, status in (
-                (lambda req: httpx.Response(302, headers={'Location': 'https://evil.example/a.js'}), 422),
-                (lambda req: httpx.Response(404, text='nope'), 502),
-                (lambda req: httpx.Response(200, content=b'x' * (MAX_SCRIPT_BYTES + 1)), 422),
+        for handler, status, needle in (
+                (lambda req: httpx.Response(302, headers={'Location': 'https://evil.example/a.js'}), 422, '重定向'),
+                (lambda req: httpx.Response(404, text='nope'), 404, '文件不存在（HTTP 404）'),
+                (lambda req: httpx.Response(403, text='rate'), 502, '限流'),
+                (lambda req: httpx.Response(429, text='rate'), 502, '限流'),
+                (lambda req: httpx.Response(503, text='x'), 502, '上游错误（HTTP 503）'),
+                (lambda req: httpx.Response(200, content=b'x' * (MAX_SCRIPT_BYTES + 1)), 422, '5 MB'),
         ):
             try:
                 with_transport(handler)
                 raise AssertionError('fetch should have failed')
             except ScriptError as exc:
-                assert exc.status == status, exc
+                assert exc.status == status and needle in str(exc), exc
 
         def timeout_handler(req):
             raise httpx.ConnectTimeout('slow', request=req)
@@ -261,7 +273,9 @@ def exercise():
 
         # Repository browsing: address forms, filtering, imported flag, cache.
         tree = [
-            {'type': 'blob', 'path': 'xinghai/3.2.23.js'},
+            {'type': 'blob', 'path': 'xinghai/3.2.23.js',
+             'sha': audio_sources.git_blob_sha(fake_script('导入源', '4.0'))},
+            {'type': 'blob', 'path': 'source/4.0.js'},
             {'type': 'blob', 'path': 'xinghai/latest.js'},
             {'type': 'blob', 'path': 'feichangdao/latest.js'},
             {'type': 'blob', 'path': 'source/a.js'},
@@ -291,15 +305,17 @@ def exercise():
             items = listed['items']
             assert [i['path'] for i in items] == [
                 'changqing/latest.js', 'feichangdao/latest.js', 'xinghai/latest.js',
-                'root.js', 'source/a.js', 'xinghai/3.2.23.js'], items
-            assert [i['latest'] for i in items] == [True, True, True, False, False, False]
+                'root.js', 'source/4.0.js', 'source/a.js', 'xinghai/3.2.23.js'], items
+            assert [i['latest'] for i in items] == [True, True, True, False, False, False, False]
             assert items[0]['name'] == 'changqing' and items[0]['version'] == ''
             assert items[3]['name'] == 'root' and items[3]['version'] == 'root'
             assert items[-1]['version'] == '3.2.23'
             assert items[2]['url'] == ('https://raw.githubusercontent.com/'
                                        'pdone/lx-music-source/main/xinghai/latest.js')
-            # The source imported above by Raw URL is marked, others are not.
-            assert [i['imported'] for i in items] == [False, False, False, False, True, False]
+            # Imported marking: same URL (source/a.js), same name+version
+            # (source/4.0.js vs imported 导入源 4.0 from source/), and same
+            # script bytes by git blob SHA (xinghai/3.2.23.js).
+            assert [i['imported'] for i in items] == [False, False, False, False, True, True, True], items
 
             # Another repository lists independently and caches separately.
             other_listed = post('audio-sources/repo-list',
@@ -401,6 +417,11 @@ def exercise():
         assert forced['script'] == fake_script('探活源', '5.0')
         post('audio-sources/probe-confirm',
              {'token': prepared['token'], 'status': 'ok'}, expect=404)
+        dup_probe = post('audio-sources/probe',
+                         {'script': fake_script('探活源', '5.0')}).json()
+        dup_confirm = post('audio-sources/probe-confirm',
+                           {'token': dup_probe['token'], 'status': 'ok'}, expect=409)
+        assert '未重复导入' in dup_confirm.json()['detail']
         post('audio-sources/probe', {'script': 'x', 'url': good_url}, expect=422)
         post('audio-sources/probe', {}, expect=422)
 
@@ -544,7 +565,14 @@ def exercise():
         assert '✗ 失败' in page.text and '? 未检测' in page.text
         assert 'repoProbeLogs' in page.text and 'expiresAt' in page.text
         assert '探活结果已过期，正在重新探活' in page.text
-        assert 'runBatch' in page.text and 'concurrency:3' in page.text
+        assert 'runBatch' in page.text and 'concurrency:2' in page.text
+        assert 'startDelayMs:400' in page.text and 'AbortController' in page.text
+        assert '正在停止…' in page.text and '耗时' in page.text
+        assert 'sessionStorage' in page.text and 'imun-admin-ui' in page.text
+        assert '脚本为空，请先粘贴脚本内容' in page.text
+        assert '未入库 · ' in page.text and '已导入音源' in page.text
+        assert '已删除音源' in page.text and '已保存音源' in page.text
+        assert 'today_error_breakdown' in page.text
         probe_page = c.get('/admin/probe.js')
         assert probe_page.status_code == 200 and 'ImunProbe' in probe_page.text
         assert 'PROBE_KEYWORDS' in probe_page.text and '探活没找到可测的歌' in probe_page.text

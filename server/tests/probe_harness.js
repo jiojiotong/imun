@@ -263,6 +263,33 @@ const deps = (media) => ({
   assert.deepStrictEqual(verdict,
     { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' });
 
+  // Media verify retries once on an upstream 521 (batch probing can trip
+  // upstream limits a single import does not), then reports ok.
+  {
+    let mediaCalls = 0;
+    verdict = await probeScript(searchable(`return Promise.resolve('https://cdn.example/song.mp3');`),
+      deps(async () => (++mediaCalls === 1
+        ? { ok: false, kind: 'dead', status: 521, message: '后端错误（HTTP 521）' }
+        : { ok: true, message: '地址可播' })));
+    assert.strictEqual(verdict.status, 'ok', JSON.stringify(verdict));
+    assert.strictEqual(mediaCalls, 2);
+  }
+
+  // Abort signal stops a hanging probe promptly as skipped.
+  {
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = probeScript(searchable(
+      `return new Promise(() => {});`),
+      deps(async () => ({ ok: true, message: '地址可播' })),
+      {}, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 60);
+    verdict = await pending;
+    assert.strictEqual(verdict.status, 'skipped', JSON.stringify(verdict));
+    assert.ok(verdict.message.includes('已停止探活'), verdict.message);
+    assert.ok(Date.now() - started < 3000, 'abort took too long');
+  }
+
   // Batch queue: concurrency capped at 3, verdicts counted, progress fires.
   {
     let active = 0, peak = 0, progressCalls = 0;

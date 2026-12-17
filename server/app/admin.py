@@ -70,8 +70,20 @@ async def overview(db: Session=Depends(db_session)):
                 errors.append({'route':key,'count':count,'at':last})
     recent = db.scalars(select(Audit).order_by(Audit.id.desc()).limit(30))
     path, files = backups()
+    # Today's failure composition (App /v1 routes only; admin console and
+    # probe-proxy traffic are never counted in Traffic). Lets the overview
+    # show whether failures are unauthenticated 401s, upstream 502s, etc.
+    today_row = traffic.get(now.date().isoformat())
+    today_breakdown = []
+    if today_row:
+        for key,(count,last) in today_row.failures.items():
+            code, _, route = key.partition(' ')
+            today_breakdown.append({'code':int(code) if code.isdigit() else 0,
+                                    'route':route,'count':count,'at':last})
+        today_breakdown.sort(key=lambda e:-e['count'])
     return {'users':users,'disabled':disabled,'new':new,'favorites':favorites,
-            'traffic':seven,'errors':sorted(errors,key=lambda e:e['at'],reverse=True)[:30],
+            'traffic':seven,'today_error_breakdown':today_breakdown,
+            'errors':sorted(errors,key=lambda e:e['at'],reverse=True)[:30],
             'settings':controls(),'registration_locked':not settings.register_enabled,
             'backup_supported':path is not None,'backups':files[:10], 'started':runtime.started,
             'cache_size':len(catalog._cache),'cache_limit':128,
@@ -378,6 +390,21 @@ def _validated(script, name=None, fallback_name=None):
         raise exc.http()
 
 
+def _reject_duplicate(db, script, name, version):
+    """Same script bytes, or same name+version, is already in the library.
+
+    Importing it again would sync two copies to the App; updating an
+    existing source goes through its edit action instead."""
+    digest = audio_sources.script_sha256(script)
+    for row in db.scalars(select(AudioSource)):
+        if audio_sources.script_sha256(row.script) == digest:
+            raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
+        if version and row.version == version and row.name == name:
+            raise HTTPException(
+                409, f'已有同名同版本音源「{name}」{version}，未重复导入；'
+                     '要更新请编辑已有音源')
+
+
 @router.get('/audio-sources')
 def list_audio_sources(db: Session = Depends(db_session)):
     rows = db.scalars(select(AudioSource).order_by(AudioSource.id))
@@ -387,6 +414,7 @@ def list_audio_sources(db: Session = Depends(db_session)):
 @router.post('/audio-sources')
 def create_audio_source(value: AudioSourceCreate, db: Session = Depends(db_session)):
     checked = _validated(value.script, name=value.name)
+    _reject_duplicate(db, value.script, checked['name'], checked['version'])
     source = AudioSource(name=checked['name'], script=value.script,
                          version=checked['version'], enabled=value.enabled, source_url='')
     db.add(source)
@@ -406,6 +434,7 @@ def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_sessi
     except ScriptError as exc:
         raise exc.http()
     checked = _validated(script)
+    _reject_duplicate(db, script, checked['name'], checked['version'])
     source = AudioSource(name=checked['name'], script=script,
                          version=checked['version'], enabled=value.enabled, source_url=url)
     db.add(source)
@@ -425,9 +454,21 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
         items = audio_sources.repo_source_list(repo)
     except ScriptError as exc:
         raise exc.http()
-    imported = {row for row in db.scalars(select(AudioSource.source_url)) if row}
+    rows = list(db.scalars(select(AudioSource)))
+    imported_urls = {row.source_url for row in rows if row.source_url}
+    imported_shas = {audio_sources.git_blob_sha(row.script) for row in rows}
     for item in items:
-        item['imported'] = item['url'] in imported
+        # Imported means: same URL, same script bytes (git blob SHA), or
+        # the same source at the same version already in the library —
+        # e.g. fish/latest.js imported, fish/1.9.0 must not import again.
+        item['imported'] = (
+            item['url'] in imported_urls
+            or bool(item.get('sha')) and item['sha'] in imported_shas
+            or bool(item.get('version')) and any(
+                row.version == item['version'] and (
+                    ('/' + item['name'] + '/') in (row.source_url or '')
+                    or item['name'].lower() in row.name.lower())
+                for row in rows))
     return {'repo': repo, 'items': items}
 
 
@@ -469,6 +510,7 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
     pending = audio_sources.take_pending_probe(value.token)
     if pending is None:
         raise HTTPException(404, '探活已过期，请重新导入')
+    _reject_duplicate(db, pending['script'], pending['name'], pending['version'])
     source = AudioSource(name=pending['name'], script=pending['script'],
                          version=pending['version'], enabled=value.enabled,
                          source_url=pending['source_url'])

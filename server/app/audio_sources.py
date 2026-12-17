@@ -5,6 +5,7 @@ the iOS LX runtime. The server never executes a script, never logs script
 content, and only imports .js files from raw.githubusercontent.com (any
 public GitHub repository the admin picks).
 """
+import hashlib
 import json
 import re
 import time
@@ -144,8 +145,23 @@ def fetch_import_script(url):
                 if 300 <= response.status_code < 400:
                     raise ScriptError("导入地址发生重定向，已拒绝")
                 if response.status_code != 200:
+                    # Name the real upstream status: a missing file is a
+                    # 404, not a generic gateway failure.
+                    code = response.status_code
+                    if code == 404:
+                        raise ScriptError(
+                            "下载音源失败：文件不存在（HTTP 404），请检查 Raw 地址",
+                            status=404)
+                    if code in (403, 429):
+                        raise ScriptError(
+                            f"下载音源失败：GitHub 限流或拒绝访问（HTTP {code}），"
+                            "请稍等几分钟再试", status=502)
+                    if code >= 500:
+                        raise ScriptError(
+                            f"下载音源失败：GitHub 上游错误（HTTP {code}），"
+                            "请稍后重试", status=502)
                     raise ScriptError(
-                        f"下载音源失败（HTTP {response.status_code}）", status=502)
+                        f"下载音源失败（HTTP {code}）", status=502)
                 for chunk in response.iter_bytes(64 * 1024):
                     total += len(chunk)
                     if total > MAX_SCRIPT_BYTES:
@@ -301,6 +317,9 @@ def repo_items_from_tree(tree, repo, branch):
             "url": url,
             "latest": latest,
             "version": "" if latest else filename[:-3],
+            # Git blob SHA from the tree: lets the console mark the exact
+            # same script as imported even under a different file name.
+            "sha": entry.get("sha") if isinstance(entry.get("sha"), str) else "",
             "_tier": 0 if latest else (1 if root else 2),
         })
     # Latest of each source first, then root-level files, then older versions.
@@ -324,6 +343,16 @@ def repo_source_list(repo):
     return [dict(item) for item in items]
 
 
+def script_sha256(script):
+    return hashlib.sha256(script.encode("utf-8")).hexdigest()
+
+
+def git_blob_sha(script):
+    """Git blob SHA-1 of the script bytes, matching tree entry SHAs."""
+    raw = script.encode("utf-8")
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
 def serialize(source, admin=False):
     item = {
         "id": source.id,
@@ -336,6 +365,8 @@ def serialize(source, admin=False):
     }
     if admin:
         item["created_at"] = source.created_at.isoformat() + "Z"
+        item["script_sha256"] = script_sha256(source.script)
+        item["git_blob_sha"] = git_blob_sha(source.script)
     return item
 
 
@@ -346,7 +377,6 @@ def serialize(source, admin=False):
 # behind SSRF guards. Nothing is stored until the probe passes (or the admin
 # explicitly forces it) and the token is confirmed.
 
-import hashlib
 import ipaddress
 import secrets
 import socket

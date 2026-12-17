@@ -224,11 +224,25 @@
           return { status: 'failed', message: '用' + song + '测：音源没有返回有效地址' };
         }
         let verdict;
-        try {
-          verdict = await trackedDeps.media(url, durationMS(hit));
-        } catch (err) {
-          return { status: 'skipped',
-            message: '用' + song + '测：播放地址验活请求失败（' + oneLine(err.message) + '），未能确认' };
+        for (let attempt = 0; ; attempt++) {
+          try {
+            verdict = await trackedDeps.media(url, durationMS(hit));
+          } catch (err) {
+            if (attempt === 0 && remaining() > 3000) {
+              await new Promise((resolve) => setTimeout(resolve, 900));
+              continue;
+            }
+            return { status: 'skipped',
+              message: '用' + song + '测：播放地址验活请求失败（' + oneLine(err.message) + '），未能确认' };
+          }
+          const upstreamFlake = !verdict.ok && (verdict.kind === 'timeout' ||
+            verdict.kind === 'network' ||
+            (verdict.kind === 'dead' && verdict.status >= 500));
+          if (upstreamFlake && attempt === 0 && remaining() > 3000) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            continue;
+          }
+          break;
         }
         if (verdict.ok) return { status: 'ok', message: '用' + song + '测的，' + okMessage };
         const detail = verdict.message || '播放地址已失效';
@@ -351,8 +365,9 @@
     };
 
     let budgetTimer = null;
+    const signal = options && options.signal;
     try {
-      return await Promise.race([
+      const racers = [
         run(),
         new Promise((resolve) => {
           budgetTimer = setTimeout(() => resolve({
@@ -360,7 +375,15 @@
             message: '探活超时（' + Math.round(totalBudgetMs / 1000) + ' 秒内没探完），未能确认',
           }), totalBudgetMs);
         }),
-      ]);
+      ];
+      if (signal) {
+        racers.push(new Promise((resolve) => {
+          const stopped = { status: 'skipped', message: '已停止探活，未能确认' };
+          if (signal.aborted) resolve(stopped);
+          else signal.addEventListener('abort', () => resolve(stopped), { once: true });
+        }));
+      }
+      return await Promise.race(racers);
     } catch (err) {
       if (isEnvError(err && err.message)) return skippedEnv;
       return { status: 'skipped', message: '探活未完成（' + oneLine(err && err.message) + '），未能确认' };
@@ -373,7 +396,8 @@
   /* Batch probe queue: at most `concurrency` tasks in flight (3 keeps a
      40-source list well under the server probe-proxy rate limit, since
      each probe is seconds of search/musicUrl/media round trips and one
-     source is capped at TOTAL_BUDGET_MS). shouldStop() is checked before
+     source is capped at TOTAL_BUDGET_MS; the admin UI runs 2 with a
+   stagger). shouldStop() is checked before
      taking the next item, so stopping lets in-flight probes finish and
      drops the rest of the queue. Task results carry a verdict status
      (ok/failed/skipped); a throwing task counts as failed. onProgress
@@ -383,7 +407,12 @@
     const concurrency = Math.max(1, Math.min(opts.concurrency || 3, items.length || 1));
     const summary = { total: items.length, done: 0, ok: 0, failed: 0, skipped: 0, stopped: false };
     let next = 0;
-    const runner = async () => {
+    const runner = async (slot) => {
+      // Stagger starts so concurrent probes do not hit the same upstream
+      // backends in the same instant.
+      if (slot && opts.startDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, slot * opts.startDelayMs));
+      }
       while (next < items.length) {
         if (opts.shouldStop && opts.shouldStop()) { summary.stopped = true; return; }
         const item = items[next++];
@@ -401,8 +430,8 @@
         if (opts.onProgress) opts.onProgress({ ...summary });
       }
     };
-    await Promise.all(Array.from({ length: concurrency }, runner));
-    if (opts.shouldStop && opts.shouldStop() && summary.done < summary.total) summary.stopped = true;
+    await Promise.all(Array.from({ length: concurrency }, (_, slot) => runner(slot)));
+    if (opts.shouldStop && opts.shouldStop()) summary.stopped = true;
     return summary;
   }
 

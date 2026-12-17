@@ -61,6 +61,11 @@ def exercise():
             return r.json()
         info=c.get(base+'overview').json()
         assert info['users']==1 and info['traffic'][-1]['requests']>=1
+        # Failure composition: only App /v1 routes are counted (admin and
+        # probe-proxy traffic never enter Traffic), broken down by code.
+        assert isinstance(info['today_error_breakdown'], list)
+        assert all(set(e)=={'code','route','count','at'} and e['route'].startswith('/v1')
+                   for e in info['today_error_breakdown'])
         assert c.get(base+'users?q=admin-test').json()['total']==1
         controls=info['settings']
         def delta(before,**changes):
