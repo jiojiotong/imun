@@ -25,10 +25,14 @@ enum QishuiError: LocalizedError {
     case signerFailed
     case invalidPlaylistName
     case loginRejected(code: Int, detail: String)
+    /// Non-2xx HTTP status from the native transport, kept apart from
+    /// business codes so a gateway 502 is not reported as a business rejection.
+    case http(Int)
     var errorDescription: String? {
         switch self {
-        case .business(let code): return "汽水音乐请求被拒绝（\(code)），请检查登录状态或稍后重试"
-        case .loginRejected(let code, let detail): return "汽水音乐登录未完成（\(code)）：\(detail)"
+        case .business(let code): return "汽水音乐请求被拒绝（业务码 \(code)），请检查登录状态或稍后重试"
+        case .http(let code): return "汽水音乐服务器返回 HTTP \(code)，请稍后重试"
+        case .loginRejected(let code, let detail): return "汽水音乐登录未完成（业务码 \(code)）：\(detail)"
         case .invalidResponse: return "汽水音乐返回了无法识别的数据，请稍后重试"
         case .expiredLogin: return "汽水音乐登录已失效，请使用汽水音乐 App 重新扫码"
         case .previewOnly: return "汽水音乐当前仅返回试听片段，暂时无法播放完整歌曲"
@@ -45,6 +49,16 @@ enum QishuiError: LocalizedError {
     var invitesUnblock: Bool {
         switch self {
         case .previewOnly, .unavailable: return true
+        default: return false
+        }
+    }
+
+    /// Gateway/server 5xx (HTTP or business code): worth a bounded retry
+    /// instead of ending the login on the first 502.
+    var isTransientServerError: Bool {
+        switch self {
+        case .http(let code), .business(let code): return (500...599).contains(code)
+        case .loginRejected(let code, _): return (500...599).contains(code)
         default: return false
         }
     }
@@ -276,6 +290,16 @@ final class QishuiMusicAPI: ObservableObject {
             if error == 7 || (error == 1049 && flow.scanned) {
                 flow.transientFailures += 1
                 if flow.transientFailures <= 3 {
+                    flow.nextPollAt = now().addingTimeInterval(5)
+                    qrCookies[token] = flow
+                    return .processing
+                }
+            }
+            // A gateway 5xx business code must not kill the flow or discard
+            // a confirmation already given: keep polling the same QR.
+            if (500...599).contains(error) {
+                flow.transientFailures += 1
+                if flow.transientFailures <= 10 {
                     flow.nextPollAt = now().addingTimeInterval(5)
                     qrCookies[token] = flow
                     return .processing
@@ -1045,7 +1069,15 @@ final class QishuiMusicAPI: ObservableObject {
         if passport && usesSignedPassport {
             let transport = passportSession ?? QishuiPassportSession()
             passportSession = transport
-            let result = try await transport.send(request)
+            let result: QishuiPassportSession.Response
+            do {
+                result = try await transport.send(request)
+            } catch {
+                // Failures are recorded too (stage + error kind only, never
+                // cookie/token values), so a 502 is diagnosable after the fact.
+                recordFailureDiagnostic(path: path, code: nil, error: error)
+                throw error
+            }
             try Task.checkCancellation()
             passportSignatureLength = result.signatureLength
             passportMSLength = result.msTokenLength
@@ -1062,7 +1094,10 @@ final class QishuiMusicAPI: ObservableObject {
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw QishuiError.invalidResponse }
         if [401, 403].contains(http.statusCode) { throw QishuiError.expiredLogin }
-        guard (200..<300).contains(http.statusCode) else { throw QishuiError.business(http.statusCode) }
+        guard (200..<300).contains(http.statusCode) else {
+            recordFailureDiagnostic(path: path, code: http.statusCode, error: QishuiError.http(http.statusCode))
+            throw QishuiError.http(http.statusCode)
+        }
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QishuiError.invalidResponse }
         if validatesBusiness { try Self.validate(body) }
         let headers = http.allHeaderFields.reduce(into: [String: String]()) { $0[String(describing: $1.key)] = String(describing: $1.value) }
@@ -1080,6 +1115,16 @@ final class QishuiMusicAPI: ObservableObject {
         entry["browserInfoPresent"] = (passportBrowserInfoLength ?? 0) > 0
         entry["sessionTokenMatches"] = passportTokenMatches ?? false
         appendDiagnostic(entry)
+    }
+    /// Stage + status/error kind only. No token, cookie value or identity.
+    private func recordFailureDiagnostic(path: String, code: Int?, error: Error) {
+        guard diagnostics else { return }
+        let stage = path.contains("get_qrcode") ? "create"
+            : path.contains("check_qrconnect") ? "poll"
+            : path.contains("/luna/pc/me") ? "profile" : "request"
+        appendDiagnostic(["stage": stage, "failed": true, "code": code ?? 0,
+                          "error": String(describing: type(of: error)),
+                          "time": ISO8601DateFormatter().string(from: now())])
     }
     private func recordVerificationDiagnostic(_ detail: [String: Any]) {
         guard diagnostics, !detail.isEmpty else { return }

@@ -343,8 +343,11 @@ final class MusicAccountManager: ObservableObject {
         isSwitching = true
         defer { isSwitching = false }
         if provider == .qishui {
-            let verified = try await QishuiMusicAPI.shared.profile(credentials: credentials)
-            guard QishuiMusicAPI.string(verified["id"]) == credentials["userid"] else { throw QishuiError.expiredLogin }
+            // Credentials reaching here were already profile-verified by the
+            // QR poll that produced them; calling /luna/pc/me again doubles
+            // the 502 exposure at save time for no new information.
+            guard !(credentials["userid"] ?? "").isEmpty,
+                  QishuiMusicAPI.validSessionID(credentials["sessionid"] ?? "") else { throw QishuiError.expiredLogin }
         } else if provider == .bodian {
             guard try await BodianMusicAPI.shared.validity(credentials: credentials) == .valid else { throw BodianError.authRequired }
         } else if provider == .kugou {
@@ -394,9 +397,10 @@ final class MusicAccountManager: ObservableObject {
             candidate.importCookies(credentials, nickname: nickname)
             userID = candidate.uin
         case .qishui:
-            let verified = try await QishuiMusicAPI.shared.profile(credentials: credentials)
-            guard QishuiMusicAPI.string(verified["id"]) == credentials["userid"] else { throw QishuiError.expiredLogin }
+            // Already profile-verified by the QR poll; see saveAndActivate.
+            guard QishuiMusicAPI.validSessionID(credentials["sessionid"] ?? "") else { throw QishuiError.expiredLogin }
             userID = credentials["userid"] ?? ""
+            avatar = credentials["avatar"]
         case .kugou:
             guard try await KugouMusicAPI.shared.loginValidity(credentials: credentials) == .valid else {
                 throw ProviderRequestError.unknown("酷狗登录已失效，请重新扫码登录")

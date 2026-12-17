@@ -22,6 +22,11 @@ struct NeteaseLoginSheet: View {
     @State private var phase: Phase = .loading
     @State private var qrImage: PlatformImage?
     @State private var unikey: String?
+    /// Stage shown in error text: 取二维码 / 等待扫码 / 保存账号.
+    @State private var loginStage = "取二维码"
+    /// Nickname of a scan-confirmed account whose save failed; non-nil shows
+    /// 重试保存 (credentials stay in isolatedClient, no rescan needed).
+    @State private var pendingSaveNickname: String?
     @State private var pollTask: Task<Void, Never>?
     /// Holds the new account's cookies while adding, so the active session is never touched.
     @State private var isolatedClient = NeteaseClient(configuration: .ephemeral, persistsCookies: false)
@@ -185,12 +190,21 @@ struct NeteaseLoginSheet: View {
                 case .failed(let message):
                     VStack(spacing: Theme.Spacing.small) {
                         Text(message).foregroundStyle(Theme.accent)
-                        Button("重新获取") {
-                            startLogin()
+                        if pendingSaveNickname != nil {
+                            Button("重试保存账号") {
+                                Task { await retrySave() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .controlSize(.small)
+                        } else {
+                            Button("重新获取") {
+                                startLogin()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.accent)
-                        .controlSize(.small)
                     }
                 }
             }
@@ -244,11 +258,17 @@ struct NeteaseLoginSheet: View {
                 if let existingKey {
                     key = existingKey
                 } else {
-                    key = addsAccount ? try await NeteaseAPI.qrKey(using: isolatedClient) : try await NeteaseAPI.qrKey()
+                    loginStage = "取二维码"
+                    // Fetching the unikey gets the same transient tolerance
+                    // polling already had: one gateway 502 must not end it.
+                    key = try await Self.withTransientRetry {
+                        addsAccount ? try await NeteaseAPI.qrKey(using: isolatedClient) : try await NeteaseAPI.qrKey()
+                    }
                     unikey = key
                     qrImage = Self.generateQR(from: NeteaseAPI.qrLoginURL(unikey: key))
                     phase = .waiting
                 }
+                loginStage = "等待扫码"
 
                 var consecutiveErrors = 0
                 while !Task.isCancelled {
@@ -274,11 +294,22 @@ struct NeteaseLoginSheet: View {
                     case 802:
                         phase = .scanned(check.nickname ?? "")
                     case 803 where addsAccount:
-                        let item = try await MusicAccountManager.shared.addAccount(
-                            provider: .netease, credentials: isolatedClient.authenticationCookies(), nickname: check.nickname ?? "")
-                        phase = .success
-                        ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
-                        dismiss()
+                        loginStage = "保存账号"
+                        // Confirmed already: retry saving only, same cookies.
+                        do {
+                            let item = try await Self.withTransientRetry {
+                                try await MusicAccountManager.shared.addAccount(
+                                    provider: .netease, credentials: isolatedClient.authenticationCookies(), nickname: check.nickname ?? "")
+                            }
+                            pendingSaveNickname = nil
+                            phase = .success
+                            ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
+                            dismiss()
+                        } catch {
+                            pendingSaveNickname = check.nickname ?? ""
+                            phase = .failed("保存账号失败：\(error.localizedDescription)（已确认的登录已保留，可重试保存，无需重新扫码）")
+                            qrImage = nil
+                        }
                         return
                     case 803:
                         phase = .success
@@ -293,11 +324,49 @@ struct NeteaseLoginSheet: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    phase = .failed(error.localizedDescription)
+                    phase = .failed("\(loginStage)失败：\(error.localizedDescription)")
                     qrImage = nil
                 }
             }
         }
+    }
+
+    /// Retries saving a scan-confirmed account; cookies never left isolatedClient.
+    private func retrySave() async {
+        guard let nickname = pendingSaveNickname else { return }
+        do {
+            let item = try await Self.withTransientRetry {
+                try await MusicAccountManager.shared.addAccount(
+                    provider: .netease, credentials: isolatedClient.authenticationCookies(), nickname: nickname)
+            }
+            pendingSaveNickname = nil
+            phase = .success
+            ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
+            dismiss()
+        } catch {
+            phase = .failed("保存账号失败：\(error.localizedDescription)（已确认的登录已保留，可重试保存，无需重新扫码）")
+        }
+    }
+
+    /// Bounded retry for transient failures (network blips, gateway 5xx):
+    /// 3 attempts total, 1s then 2s apart. Final answers are not retried.
+    private static func withTransientRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        var attempt = 0
+        while true {
+            do { return try await operation() }
+            catch is CancellationError { throw CancellationError() }
+            catch let error where isTransient(error) && attempt < 2 {
+                attempt += 1
+                try await Task.sleep(for: .seconds(attempt))
+            }
+        }
+    }
+
+    private static func isTransient(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        if case NeteaseAPIError.http(let status) = error { return (500...599).contains(status) }
+        let domain = (error as NSError).domain
+        return domain == NSPOSIXErrorDomain || domain == NSURLErrorDomain
     }
 
     // MARK: - Phone login
@@ -396,7 +465,7 @@ struct NeteaseLoginSheet: View {
             savedPhone = phone
         } catch {
             if !Task.isCancelled {
-                phoneMessage = error.localizedDescription
+                phoneMessage = "发送验证码失败：\(error.localizedDescription)"
                 phoneMessageIsError = true
             }
         }
@@ -414,8 +483,12 @@ struct NeteaseLoginSheet: View {
             if addsAccount {
                 try await NeteaseAPI.loginCellphone(phone: cleanedPhone, captcha: cleanedCaptcha, using: isolatedClient)
                 let profile = try? await NeteaseAPI.userAccount(using: isolatedClient)
-                let item = try await MusicAccountManager.shared.addAccount(
-                    provider: .netease, credentials: isolatedClient.authenticationCookies(), nickname: profile?.nickname ?? "")
+                // Login already succeeded and the captcha is spent: a save-step
+                // 502 retries saving only, never the captcha login.
+                let item = try await Self.withTransientRetry {
+                    try await MusicAccountManager.shared.addAccount(
+                        provider: .netease, credentials: isolatedClient.authenticationCookies(), nickname: profile?.nickname ?? "")
+                }
                 try Task.checkCancellation()
                 phase = .success
                 ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
@@ -432,7 +505,7 @@ struct NeteaseLoginSheet: View {
             }
         } catch {
             if !Task.isCancelled {
-                phoneMessage = error.localizedDescription
+                phoneMessage = "手机号登录失败：\(error.localizedDescription)"
                 phoneMessageIsError = true
             }
         }

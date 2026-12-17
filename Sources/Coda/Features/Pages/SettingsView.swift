@@ -29,11 +29,12 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Group {
+                // imun account and platform accounts coexist: configuring the
+                // imun server must not hide Qishui/NetEase account management.
                 if ImunServerAPI.isConfigured {
                     ImunAccountSection()
-                } else {
-                    MusicAccountsSection(presentation: accountsPresentation)
                 }
+                MusicAccountsSection(presentation: accountsPresentation)
                 #if DEBUG
                 TemporarySettingsSection(showOnboarding: { showsOnboardingPreview = true })
                 #endif
@@ -104,7 +105,7 @@ struct SettingsView: View {
                 }
                 #endif
 
-                if !ImunServerAPI.isConfigured && account.provider == .netease { SyncSettingsSection() }
+                if account.provider == .netease { SyncSettingsSection() }
 
                 AboutSections()
             }

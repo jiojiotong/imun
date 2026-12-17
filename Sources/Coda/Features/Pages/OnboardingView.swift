@@ -46,12 +46,20 @@ struct OnboardingView: View {
                 case .signIn:
                     Group {
                         if ImunServerAPI.isConfigured {
+                            // imun account and platform sign-in coexist here too:
+                            // neither blocks the other, and both are skippable.
                             Form {
                                 Section {
                                     Text("欢迎使用 imun").font(.title2.bold())
-                                    Text("浏览公开歌单无需登录。注册一个 imun 账号即可同步收藏。")
+                                    Text("浏览公开歌单无需登录。注册一个 imun 账号即可同步收藏，也可以登录音乐平台账号同步歌单与会员音质。")
                                 }
                                 ImunAccountSection()
+                                Section("音乐平台账号") {
+                                    ForEach(MusicProvider.allCases) { provider in
+                                        Button("登录\(provider.name)") { loginProvider = provider }
+                                            .disabled(manager.isSwitching)
+                                    }
+                                }
                                 Button("稍后再说", action: onFinish)
                             }
                         } else { signInPage }
@@ -70,8 +78,13 @@ struct OnboardingView: View {
             LoginSheet(addingProvider: provider)
                 .environmentObject(account)
         }
-        // Signing in activates the new account; the guide is done.
-        .onChange(of: ImunServerAPI.isConfigured ? imun.isLoggedIn : account.isLoggedIn) { loggedIn in
+        // Signing in (imun or any platform) activates the new account; the guide is done.
+        .onChange(of: imun.isLoggedIn) { loggedIn in
+            guard loggedIn, current == .signIn else { return }
+            loginProvider = nil
+            onFinish()
+        }
+        .onChange(of: account.isLoggedIn) { loggedIn in
             guard loggedIn, current == .signIn else { return }
             loginProvider = nil
             onFinish()
@@ -169,8 +182,8 @@ struct FirstLaunchOnboarding: ViewModifier {
             .task {
                 guard !CodaPaths.isOfflineUITest else { return }
                 // Existing users (saved accounts or an active session) skip the sign-in step.
-                let signedIn = ImunServerAPI.isConfigured ? ImunServerAPI.shared.isLoggedIn
-                    : (account.hasAuthCookie || !MusicAccountManager.shared.accounts.isEmpty)
+                let signedIn = ImunServerAPI.shared.isLoggedIn
+                    || account.hasAuthCookie || !MusicAccountManager.shared.accounts.isEmpty
                 if !completed, signedIn {
                     completed = true
                 }

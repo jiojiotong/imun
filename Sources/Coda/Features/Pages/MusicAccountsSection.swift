@@ -325,9 +325,13 @@ struct LoginSheet: View {
     var addingProvider: MusicProvider? = nil
     @EnvironmentObject private var account: AccountStore
     var body: some View {
+        // Platform sign-in always dispatches by platform. The imun account
+        // (ImunLoginSheet / ImunAccountSection) is a separate, coexisting
+        // entry in Settings and onboarding; it must not hijack this sheet,
+        // or Qishui/NetEase QR login becomes unreachable whenever the imun
+        // server URL is configured.
         let provider = addingProvider ?? account.provider
-        if ImunServerAPI.isConfigured { ImunLoginSheet() }
-        else if provider == .netease { NeteaseLoginSheet(addsAccount: addingProvider != nil) }
+        if provider == .netease { NeteaseLoginSheet(addsAccount: addingProvider != nil) }
         else { PlatformLoginSheet(provider: provider, addsAccount: addingProvider != nil) }
     }
 }

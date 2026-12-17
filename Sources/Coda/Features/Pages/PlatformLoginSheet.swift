@@ -17,6 +17,11 @@ struct PlatformLoginSheet: View {
     @StateObject private var qqAuth = QQMusicAuth(persistsSession: false)
     @State private var pending: PendingQR?
     @State private var isWaiting = false
+    /// Stage shown in error text: 取二维码 / 等待扫码 / 保存账号.
+    @State private var loginStage = "取二维码"
+    /// Credentials confirmed by scan but not yet saved; kept so a save-step
+    /// 502 only retries saving instead of forcing a rescan.
+    @State private var pendingSave: (credentials: [String: String], nickname: String)?
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
@@ -52,6 +57,14 @@ struct PlatformLoginSheet: View {
             }
             #endif
             Text(status).font(Theme.Typography.caption).foregroundStyle(statusIsError ? Theme.accent : .secondary).multilineTextAlignment(.center)
+            if pendingSave != nil {
+                Button("重试保存账号") {
+                    guard let save = pendingSave else { return }
+                    Task { await finish(credentials: save.credentials, nickname: save.nickname) }
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.small)
+                .disabled(isSaving)
+            }
             Button("刷新二维码") {
                 // An explicit refresh is the only path that discards the
                 // pending code; a task restart must reuse it (see login()).
@@ -155,13 +168,34 @@ struct PlatformLoginSheet: View {
                 image = nil
                 status = "正在获取二维码…"
                 statusIsError = false
-                qr = try await makeQR()
+                loginStage = "取二维码"
+                qr = try await withTransientRetry { try await makeQR() }
                 try Task.checkCancellation()
                 pending = qr
             }
+            loginStage = "等待扫码"
             if case .qqMusic(let app) = qr { try await waitQQMusic(app) } else { try await poll(qr) }
         } catch is CancellationError { return }
-        catch { if !Task.isCancelled { status = error.localizedDescription; statusIsError = true } }
+        catch {
+            if !Task.isCancelled {
+                status = "\(loginStage)失败：\(error.localizedDescription)"
+                statusIsError = true
+            }
+        }
+    }
+
+    /// Bounded retry for transient failures (network blips, gateway 5xx):
+    /// 3 attempts total, 1s then 2s apart. Final answers are not retried.
+    private func withTransientRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        var attempt = 0
+        while true {
+            do { return try await operation() }
+            catch is CancellationError { throw CancellationError() }
+            catch let error where Self.isTransient(error) && attempt < 2 {
+                attempt += 1
+                try await Task.sleep(for: .seconds(attempt))
+            }
+        }
     }
 
     private func makeQR() async throws -> PendingQR {
@@ -300,6 +334,10 @@ struct PlatformLoginSheet: View {
     private static func isTransient(_ error: Error) -> Bool {
         if error is URLError { return true }
         if case ProviderRequestError.network = error { return true }
+        // Gateway 5xx from Qishui (HTTP or business code) and its Passport
+        // transport's connection failures are retryable, not final answers.
+        if let qishui = error as? QishuiError, qishui.isTransientServerError { return true }
+        if case QishuiPassportError.network = error { return true }
         let domain = (error as NSError).domain
         return domain == NSPOSIXErrorDomain || domain == NSURLErrorDomain
     }
@@ -365,7 +403,8 @@ struct PlatformLoginSheet: View {
             image = nil
             status = "正在获取二维码…"
             statusIsError = false
-            let qr = try await qishuiAuth.qrCode()
+            loginStage = "取二维码"
+            let qr = try await withTransientRetry { try await qishuiAuth.qrCode() }
             try Task.checkCancellation()
             guard let decoded = Self.qrImage(qr.scanURL.absoluteString) else { throw QishuiError.invalidResponse }
             image = decoded
@@ -378,6 +417,7 @@ struct PlatformLoginSheet: View {
         }
         // Same transient tolerance as poll(): a network blip while the app
         // is backgrounded must not end the login with an error.
+        loginStage = "等待扫码"
         var failures = 0
         while !Task.isCancelled {
             try await Task.sleep(for: .seconds(3))
@@ -417,16 +457,26 @@ struct PlatformLoginSheet: View {
     }
     private func finish(credentials: [String: String], nickname: String) async {
         isSaving = true
+        loginStage = "保存账号"
         defer { isSaving = false }
         do {
-            if addsAccount {
-                let item = try await MusicAccountManager.shared.addAccount(provider: provider, credentials: credentials, nickname: nickname)
-                ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
-            } else {
-                try await MusicAccountManager.shared.saveAndActivate(provider: provider, credentials: credentials, nickname: nickname)
+            // The scan is already confirmed; a save-step 502 retries saving
+            // only, with the same credentials, never a rescan.
+            try await withTransientRetry {
+                if addsAccount {
+                    let item = try await MusicAccountManager.shared.addAccount(provider: provider, credentials: credentials, nickname: nickname)
+                    ToastCenter.shared.show(MusicAccountManager.shared.addedMessage(for: item))
+                } else {
+                    try await MusicAccountManager.shared.saveAndActivate(provider: provider, credentials: credentials, nickname: nickname)
+                }
             }
+            pendingSave = nil
             dismiss()
-        } catch { status = error.localizedDescription; statusIsError = true }
+        } catch {
+            pendingSave = (credentials, nickname)
+            status = "保存账号失败：\(error.localizedDescription)（已确认的登录已保留，可重试保存，无需重新扫码）"
+            statusIsError = true
+        }
     }
     private static func qrImage(_ value: String) -> PlatformImage? {
         let filter = CIFilter.qrCodeGenerator()
