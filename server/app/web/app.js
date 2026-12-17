@@ -215,8 +215,7 @@ setInterval(()=>{
 start();
 
 function mountLibrary(){
- const refreshFeed=mountPersonalFeeds();
- mountAccounts(refreshFeed);
+ mountAccounts();
  const panel=document.createElement('article');panel.className='panel';$('content').append(panel);
  panel.innerHTML=`<h2>本地曲库</h2><strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
  <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
@@ -235,7 +234,7 @@ function mountLibrary(){
  form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};load(1);
 }
 
-function mountAccounts(refreshFeed){
+function mountAccounts(){
  const section=document.createElement('article');section.className='panel accounts';
  section.innerHTML='<div class="panel-head"><h2>平台账号</h2></div><div class="account-grid"></div>';
  $('content').prepend(section);
@@ -294,7 +293,7 @@ function mountAccounts(refreshFeed){
      if(Date.now()<until){later(current,Math.min(10,Math.max(2,Number(r.retry_after)||3.5))*1000);return}
      setBadge('failed','确认超时');sub.textContent='未能及时确认登录，请刷新核实';
     }else if(until&&r.status==='idle'){setBadge('idle','未登录');sub.textContent='本次扫码已结束'}
-    until=0;buttons();refreshFeed(p,connected);
+    until=0;buttons();
    }catch(e){
     if(!live())return;
     if(action==='check'&&until>Date.now()&&e.retryable&&++errors<=3){
@@ -307,26 +306,3 @@ function mountAccounts(refreshFeed){
  }
 }
 
-function mountPersonalFeeds(){
- const panel=document.createElement('article');panel.className='panel feeds';
- panel.innerHTML='<div class="panel-head"><h2>账号推荐</h2></div><div class="feed-grid"></div>';
- $('content').prepend(panel);const grid=panel.querySelector('.feed-grid'),boxes={};
- for(const [p,name] of Object.entries(providers)){
-  const box=document.createElement('section');box.className='feed-card';
-  box.innerHTML=`<div class="account-head"><span class="mark ${p}">${icon('music')}</span><div class="account-title"><h3>${esc(name)}</h3><small>等待账号确认</small></div></div><div class="feed-list"></div>`;
-  grid.append(box);boxes[p]=box;
- }
- return async(p,connected)=>{
-  const box=boxes[p],status=box.querySelector('small'),list=box.querySelector('.feed-list'),current=Symbol();
-  box.loadId=current;list.replaceChildren();
-  if(!connected){status.textContent='未登录';return}
-  status.textContent='正在读取…';
-  try{
-   const d=await api(`accounts/${p}/recommendations`);
-   if(!box.isConnected||box.loadId!==current)return;
-   if(!d.connected){status.textContent='暂不可用';return}
-   status.textContent=(p==='netease'?'每日推荐歌曲':'账号发现歌单')+(d.items.length?` · ${d.items.length} 项`:' · 暂无数据');
-   list.innerHTML=d.items.map(i=>row(i.title,i.subtitle||'',chip(i.kind==='song'?'歌曲':'歌单','gray'))).join('');
-  }catch(e){if(box.loadId===current)status.textContent='读取失败：'+e.message}
- };
-}
