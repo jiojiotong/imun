@@ -130,11 +130,26 @@ def exercise():
                            'bytes': len(fake_script('丙源', '3.1').encode())}
 
         # Script validation: empty, oversize, missing markers, missing name.
-        for bad in ('', '   \n', 'const x = "musicUrl"  // ' + MARKER,
-                    'send(EVENT_NAMES.inited, {})  // ' + MARKER,
-                    fake_script(name=None)):
+        for bad in ('', '   \n', fake_script(name=None)):
             r = post('audio-sources/test', {'script': bad}, expect=422)
             assert MARKER not in r.text
+        # Either marker alone passes the static gate: obfuscated sources
+        # hide the musicUrl literal but still register via lx.on/inited;
+        # the probe, not this check, proves the source works.
+        obfuscated = ('/*\n * @name 混淆源\n * @version 9.9\n */\n'
+                      'const _0x1a2b = ["\\x6d\\x75\\x73\\x69\\x63"];  // ' + MARKER + '\n'
+                      'globalThis.lx.on(globalThis.lx.EVENT_NAMES.request, () => {});\n'
+                      'globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, { sources: {} });\n')
+        assert 'musicUrl' not in obfuscated
+        checked = post('audio-sources/test', {'script': obfuscated}).json()
+        assert checked['ok'] is True and checked['name'] == '混淆源'
+        checked = post('audio-sources/test',
+                       {'script': '/*\n * @name 只有地址\n */\nconst x = "musicUrl"  // ' + MARKER}).json()
+        assert checked['ok'] is True
+        # Neither marker: refused, with the new wording.
+        r = post('audio-sources/test',
+                 {'script': '/*\n * @name 假源\n */\nconst x = 1;  // ' + MARKER}, expect=422)
+        assert '没有 musicUrl，也没有初始化标记' in r.text and MARKER not in r.text
         big = fake_script() + 'x' * MAX_SCRIPT_BYTES
         r = post('audio-sources/test', {'script': big}, expect=422)
         assert MARKER not in r.text
@@ -492,6 +507,20 @@ def exercise():
         probe_page = c.get('/admin/probe.js')
         assert probe_page.status_code == 200 and 'ImunProbe' in probe_page.text
         assert 'PROBE_KEYWORDS' in probe_page.text and '探活没找到可测的歌' in probe_page.text
+        assert 'probe-worker.js' in probe_page.text and 'createObjectURL' not in probe_page.text
+        # CSP split: the admin page stays strict (worker-src 'self', no
+        # unsafe-eval); only the same-origin probe worker response allows
+        # eval, sealed with connect-src 'none'. A Blob worker inheriting the
+        # page CSP is what broke probing on a real phone.
+        page_csp = c.get('/admin/').headers['content-security-policy']
+        assert "worker-src 'self'" in page_csp and 'unsafe-eval' not in page_csp
+        assert 'unsafe-eval' not in probe_page.headers['content-security-policy']
+        worker_page = c.get('/admin/probe-worker.js')
+        assert worker_page.status_code == 200 and 'lxWorkerMain' in worker_page.text
+        worker_csp = worker_page.headers['content-security-policy']
+        assert "script-src 'unsafe-eval'" in worker_csp
+        assert "connect-src 'none'" in worker_csp and "default-src 'none'" in worker_csp
+        assert "worker-src 'none'" in worker_csp
 
         check_playlists(c, alice, bob)
     print('Audio sources, import guard, audit and playlist completion OK')

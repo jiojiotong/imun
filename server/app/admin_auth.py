@@ -97,6 +97,15 @@ def probe_script():
     return FileResponse(ASSETS/'probe.js',media_type='text/javascript')
 
 
+@router.get('/probe-worker.js')
+def probe_worker_script():
+    # Same-origin worker so this response carries its own CSP (set in
+    # main.controls): eval allowed for the untrusted LX script, everything
+    # else sealed. A Blob worker would inherit the admin page CSP instead
+    # and eval would be refused.
+    return FileResponse(ASSETS/'probe-worker.js',media_type='text/javascript')
+
+
 @router.get('/screen.css')
 def style():
     return FileResponse(ASSETS/'screen.css',media_type='text/css')

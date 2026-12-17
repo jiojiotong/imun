@@ -65,9 +65,12 @@ def validate_script(script, name=None, fallback_name=None):
         raise ScriptError("脚本不是有效的 UTF-8 文本")
     if size > MAX_SCRIPT_BYTES:
         raise ScriptError("脚本超过 5 MB")
-    if "musicUrl" not in script or not any(
+    # Either marker passes the static gate: obfuscated sources hide the
+    # musicUrl literal behind encoding but still register via lx.on/inited,
+    # and the liveness probe is what actually proves a source works.
+    if "musicUrl" not in script and not any(
             marker in script for marker in ("inited", "EVENT_NAMES", "lx.on")):
-        raise ScriptError("不是有效的 LX 音源脚本（缺少 musicUrl 或初始化标记）")
+        raise ScriptError("不是有效的 LX 音源脚本（没有 musicUrl，也没有初始化标记）")
     header = parse_header(script)
     resolved = clean_name(name or "") or clean_name(header.get("name", "")) \
         or clean_name(fallback_name or "")

@@ -1,16 +1,18 @@
 'use strict';
-/* Node harness for web/probe.js: mocks Worker with a vm context so the
-   sandbox shim and verdict logic run for real against fixture scripts. */
+/* Node harness for web/probe.js: mocks Worker with a vm context running the
+   real same-origin web/probe-worker.js, so the sandbox shim and verdict
+   logic run for real against fixture scripts. (CSP itself is not enforced
+   here; that needs a real browser.) */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
 
-let workerCode = null;
-global.Blob = class { constructor(parts) { workerCode = parts.join(''); } };
-global.URL.createObjectURL = () => 'blob:mock';
 global.Worker = class {
-  constructor() {
+  constructor(url) {
+    assert.ok(String(url).endsWith('probe-worker.js'), 'worker must load same-origin, got ' + url);
+    const workerCode = fs.readFileSync(
+      path.join(__dirname, '..', 'app', 'web', 'probe-worker.js'), 'utf8');
     const self = {
       setTimeout, clearTimeout, setInterval, clearInterval,
       TextEncoder, TextDecoder, atob, btoa, crypto: global.crypto,
@@ -127,6 +129,28 @@ const deps = (media) => ({
   verdict = await probeScript(emptySource, deps(async () => ({ ok: true, message: '地址可播' })));
   assert.deepStrictEqual(verdict,
     { status: 'skipped', message: '探活没找到可测的歌，未能确认' });
+
+  // Probe-environment errors (CSP refusing eval) are skipped, not failed:
+  // they say nothing about the source.
+  verdict = await probeScript(header('环境源') +
+    'throw new Error("Refused to evaluate a string as JavaScript because ' +
+    "'unsafe-eval' is not an allowed source of script in the following " +
+    'Content Security Policy directive: \\"default-src \'self\'\\"");',
+    deps(async () => ({ ok: true, message: '地址可播' })));
+  assert.deepStrictEqual(verdict,
+    { status: 'skipped', message: '探活环境受浏览器安全策略限制，未能确认' });
+
+  // No Worker support at all is likewise skipped.
+  const RealWorker = global.Worker;
+  global.Worker = class { constructor() { throw new Error('Worker is not defined'); } };
+  try {
+    verdict = await probeScript(searchable(`return Promise.resolve('https://cdn.example/song.mp3');`),
+      deps(async () => ({ ok: true, message: '地址可播' })));
+  } finally {
+    global.Worker = RealWorker;
+  }
+  assert.deepStrictEqual(verdict,
+    { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' });
 
   console.log('probe harness OK');
 })().catch((err) => { console.error(err); process.exit(1); });

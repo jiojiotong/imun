@@ -61,7 +61,14 @@ async def controls(request, call_next):
     if path.startswith('/v1/'):
         runtime.count(request,reply.status_code)
     if path.startswith('/admin'):
-        reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; worker-src blob:; style-src 'self'; img-src 'self' data:"
+        if path.endswith('/admin/probe-worker.js'):
+            # Dedicated CSP for the probe sandbox worker only: the untrusted
+            # LX script needs eval, but the worker gets no network, no
+            # subresources and no nested workers. The admin page CSP below
+            # stays strict (no unsafe-eval anywhere near the console).
+            reply.headers['Content-Security-Policy'] = "default-src 'none'; script-src 'unsafe-eval'; connect-src 'none'; worker-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'; img-src 'none'; style-src 'none'; font-src 'none'; media-src 'none'; manifest-src 'none'"
+        else:
+            reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; worker-src 'self'; style-src 'self'; img-src 'self' data:"
         reply.headers['X-Frame-Options']='DENY'
         reply.headers['Referrer-Policy']='no-referrer'
     reply.headers['Cache-Control']='private, no-store'
