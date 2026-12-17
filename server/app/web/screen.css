@@ -58,3 +58,11 @@ dialog.wide{width:min(760px,94vw)}
 .repo-head{margin:20px 0 2px}
 .repo-older,.repo-raw{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
 .repo-older summary,.repo-raw summary{cursor:pointer;font-weight:550;font-size:14px;padding:4px 0}
+.repo-probe-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:18px;padding:12px 14px;background:#fbf7f5;border:1px solid var(--line);border-radius:12px}
+.repo-probe-bar small{flex:1 1 180px;overflow-wrap:anywhere}
+.repo-probe-bar button{flex-shrink:0}
+.probe-log{margin-top:4px;overflow-wrap:anywhere}
+.probe-log.ok{color:var(--green)}
+.probe-log.failed{color:#c93125}
+.probe-log.skipped{color:#ba6a1b}
+.probe-log.probing{color:var(--muted)}

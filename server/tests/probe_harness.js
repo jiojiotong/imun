@@ -29,7 +29,7 @@ global.Worker = class {
   terminate() {}
 };
 global.window = global;
-const { probeScript } = require(path.join(__dirname, '..', 'app', 'web', 'probe.js'));
+const { probeScript, runBatch } = require(path.join(__dirname, '..', 'app', 'web', 'probe.js'));
 
 const header = (name) => '/*\n * @name ' + name + '\n * @version 1.0\n */\n';
 const searchable = (musicUrlBody) => header('探活源') + `
@@ -151,6 +151,38 @@ const deps = (media) => ({
   }
   assert.deepStrictEqual(verdict,
     { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' });
+
+  // Batch queue: concurrency capped at 3, verdicts counted, progress fires.
+  {
+    let active = 0, peak = 0, progressCalls = 0;
+    const items = Array.from({ length: 10 }, (_, i) => i);
+    const summary = await runBatch(items, async (i) => {
+      active++; peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active--;
+      if (i === 9) throw new Error('boom');
+      return { status: i % 3 === 0 ? 'ok' : i % 3 === 1 ? 'failed' : 'skipped' };
+    }, { concurrency: 3, onProgress: () => progressCalls++ });
+    assert.strictEqual(peak, 3, 'peak concurrency ' + peak);
+    assert.deepStrictEqual(summary,
+      { total: 10, done: 10, ok: 3, failed: 4, skipped: 3, stopped: false });
+    assert.strictEqual(progressCalls, 10);
+  }
+
+  // Stopping drops the remaining queue; in-flight probes finish.
+  {
+    let stop = false;
+    const seen = [];
+    const summary = await runBatch([1, 2, 3, 4, 5, 6], async (i) => {
+      seen.push(i);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (seen.length >= 3) stop = true;
+      return { status: 'ok' };
+    }, { concurrency: 3, shouldStop: () => stop });
+    assert.strictEqual(summary.stopped, true);
+    assert.strictEqual(summary.done, 3);
+    assert.strictEqual(seen.length, 3);
+  }
 
   console.log('probe harness OK');
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -504,6 +504,15 @@ def exercise():
         assert "$('srcScript').value=source.script" in page.text
         assert 'probeAndImport' in page.text and '仍要导入' in page.text
         assert '检测正常' in page.text and '未入库' in page.text
+        # One-click batch probe: button, per-row log line, progress counts,
+        # stop, and selective import reusing the probe token.
+        assert '一键探活' in page.text and 'src-probe-all' in page.text
+        assert '停止探活' in page.text and '探活不自动入库' in page.text
+        assert 'probe-log' in page.text and '✓ 正常' in page.text
+        assert '✗ 失败' in page.text and '? 未检测' in page.text
+        assert 'repoProbeLogs' in page.text and 'expiresAt' in page.text
+        assert '探活结果已过期，正在重新探活' in page.text
+        assert 'runBatch' in page.text and 'concurrency:3' in page.text
         probe_page = c.get('/admin/probe.js')
         assert probe_page.status_code == 200 and 'ImunProbe' in probe_page.text
         assert 'PROBE_KEYWORDS' in probe_page.text and '探活没找到可测的歌' in probe_page.text

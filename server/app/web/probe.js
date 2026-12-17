@@ -225,7 +225,42 @@
     }
   }
 
-  const api = { probeScript };
+  /* Batch probe queue: at most `concurrency` tasks in flight (3 keeps a
+     40-source list well under the server probe-proxy rate limit, since
+     each probe is seconds of search/musicUrl/media round trips).
+     shouldStop() is checked before taking the next item, so stopping lets
+     in-flight probes finish and drops the rest of the queue. Task results
+     carry a verdict status (ok/failed/skipped); a throwing task counts as
+     failed. onProgress receives a fresh summary after every completion. */
+  async function runBatch(items, task, options) {
+    const opts = options || {};
+    const concurrency = Math.max(1, Math.min(opts.concurrency || 3, items.length || 1));
+    const summary = { total: items.length, done: 0, ok: 0, failed: 0, skipped: 0, stopped: false };
+    let next = 0;
+    const runner = async () => {
+      while (next < items.length) {
+        if (opts.shouldStop && opts.shouldStop()) { summary.stopped = true; return; }
+        const item = items[next++];
+        let status;
+        try {
+          const result = await task(item);
+          status = result && result.status;
+        } catch (err) {
+          status = 'failed';
+        }
+        summary.done++;
+        if (status === 'ok') summary.ok++;
+        else if (status === 'skipped') summary.skipped++;
+        else summary.failed++;
+        if (opts.onProgress) opts.onProgress({ ...summary });
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, runner));
+    if (opts.shouldStop && opts.shouldStop() && summary.done < summary.total) summary.stopped = true;
+    return summary;
+  }
+
+  const api = { probeScript, runBatch };
   if (typeof window !== 'undefined') window.ImunProbe = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

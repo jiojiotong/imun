@@ -3,7 +3,7 @@ const $ = id=>document.getElementById(id);
 const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
 const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,repoProbeLogs:{},repoProbeRun:null};
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -33,13 +33,13 @@ async function api(path,body){
  finally{clearTimeout(timer)}
  if(!r.ok){
   if(r.status===401 && !$('shell').hidden){showLogin(true);$('authError').textContent='登录已过期，请重新登录。'}
-  throw Object.assign(Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`),{retryable:[502,503,504].includes(r.status)&&!data?.detail});
+  throw Object.assign(Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`),{status:r.status,retryable:[502,503,504].includes(r.status)&&!data?.detail});
  }
  if(!data)throw Error("未收到有效响应，请刷新后核实");
  return data;
 }
 function showLogin(initialized){
- state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;state.tab='home';state.repoItems=null;
+ state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;state.tab='home';state.repoItems=null;state.repoProbeLogs={};if(state.repoProbeRun)state.repoProbeRun.stop=true;state.repoProbeRun=null;
  if($('modal').open)$('modal').close();
  $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
  $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
@@ -309,21 +309,54 @@ function mountAccounts(){
 }
 
 
+function repoItemDone(item){
+ return item.imported||(state.sources||[]).some(s=>s.source_url===item.url);
+}
+function probeClock(at){
+ return new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+}
+function probeLogView(item){
+ const log=state.repoProbeLogs[item.url];
+ if(!log)return '';
+ const mark={probing:'… 探活中',ok:'✓ 正常',failed:'✗ 失败',skipped:'? 未检测'}[log.status]||log.status;
+ const text=log.status==='probing'?mark:`${mark} · ${log.message} · ${probeClock(log.at)}`;
+ return `<small class="probe-log ${esc(log.status)}">${esc(text)}</small>`;
+}
+function repoItemView(item,index){
+ const done=repoItemDone(item);
+ const probing=state.repoProbeLogs[item.url]?.status==='probing';
+ return `<div class="row" data-repo-index="${index}"><div><b>${esc(item.name)}</b> ${item.latest?chip('最新'):chip('版本 '+item.version,'gray')}
+ <small>${esc(item.path)}</small>${probeLogView(item)}</div>
+ <div class="actions">${done?'<button type="button" disabled>已导入</button>':probing?'<button type="button" disabled>探活中…</button>':button('src-repo-import','导入','primary',index)}</div></div>`;
+}
+function repoProbeBarView(){
+ const run=state.repoProbeRun;
+ const pending=(state.repoItems||[]).filter(item=>!repoItemDone(item)).length;
+ if(run?.running){
+  return `<div class="repo-probe-bar"><small>探活中 ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
+  <button type="button" data-action="src-probe-all" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
+ }
+ const summary=run?`<small>上次探活 ${fmt(run.done)}/${fmt(run.total)}${run.stopped?'（已停止）':''} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}，点「导入」选择性入库</small>`:'<small>一键探活全部未导入音源，结果写在每行下方，探活不自动入库</small>';
+ return `<div class="repo-probe-bar">${summary}
+ <button type="button" data-action="src-probe-all" class="primary" ${pending?'':'disabled'}>一键探活</button></div>`;
+}
+function updateRepoProbeBar(){
+ const bar=$('repoProbeBar');if(bar)bar.innerHTML=repoProbeBarView();
+}
+function updateRepoRow(index){
+ const rowEl=document.querySelector(`[data-repo-index="${index}"]`);
+ const item=(state.repoItems||[])[index];
+ if(rowEl&&item)rowEl.outerHTML=repoItemView(item,index);
+}
 function repoListView(){
  const items=state.repoItems;
  if(!items)return '';
- const importedUrls=new Set((state.sources||[]).map(s=>s.source_url).filter(Boolean));
- const render=(item,index)=>{
-  const done=item.imported||importedUrls.has(item.url);
-  return `<div class="row"><div><b>${esc(item.name)}</b> ${item.latest?chip('最新'):chip('版本 '+item.version,'gray')}
-  <small>${esc(item.path)}</small></div>
-  <div class="actions">${done?'<button type="button" disabled>已导入</button>':button('src-repo-import','导入','primary',index)}</div></div>`;
- };
  const latest=items.map((item,index)=>[item,index]).filter(([item])=>item.latest);
  const older=items.map((item,index)=>[item,index]).filter(([item])=>!item.latest);
  if(!items.length)return '<div class="empty">仓库里没有可导入的音源。</div>';
- return `${latest.length?`<h3 class="repo-head">最新版</h3>${latest.map(([item,index])=>render(item,index)).join('')}`:''}
- ${older.length?`<details class="repo-older"><summary>历史版本（${fmt(older.length)} 个）</summary>${older.map(([item,index])=>render(item,index)).join('')}</details>`:''}`;
+ return `<div id="repoProbeBar">${repoProbeBarView()}</div>
+ ${latest.length?`<h3 class="repo-head">最新版</h3>${latest.map(([item,index])=>repoItemView(item,index)).join('')}`:''}
+ ${older.length?`<details class="repo-older"><summary>历史版本（${fmt(older.length)} 个）</summary>${older.map(([item,index])=>repoItemView(item,index)).join('')}</details>`:''}`;
 }
 function sourcesView(){
  const items=state.sources||[];
@@ -353,14 +386,18 @@ function sourcesView(){
   <div class="actions"><button class="primary">导入音源</button></div></form></details></article></div>`;
 }
 
-async function probeAndImport(prepareBody,enabled,out){
- const say=text=>{if(out)out.textContent=text};
- say('正在抓取并探活…');
- const prepared=await api('audio-sources/probe',prepareBody);
- say('探活中：加载脚本、轮试几首常见歌、验证播放地址…');
- const verdict=await window.ImunProbe.probeScript(prepared.script,{
-  proxy:req=>api('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form}),
-  media:(url,durationMs)=>api('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
+function probeDeps(){
+ const call=async(path,body)=>{
+  try{return await api(path,body)}
+  catch(err){
+   if(err.status!==429)throw err;
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   return api(path,body);
+  }
+ };
+ return {
+  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form}),
+  media:(url,durationMs)=>call('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
   catalog:async(keyword)=>{
    const r=await fetch('../v1/catalog/search/songs?q='+encodeURIComponent(keyword||'晴天')+'&provider=netease&limit=5',{credentials:'same-origin',cache:'no-store'});
    if(!r.ok)return null;
@@ -368,7 +405,17 @@ async function probeAndImport(prepareBody,enabled,out){
    const hit=(Array.isArray(items)?items:[]).find(i=>String(i.title||'').includes(keyword||'晴天'))||items[0];
    return hit?{id:hit.id,name:hit.title,singer:hit.subtitle||'',duration_ms:hit.duration_ms||0}:null;
   },
- });
+ };
+}
+async function prepareAndProbe(prepareBody){
+ const prepared=await api('audio-sources/probe',prepareBody);
+ const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps());
+ return {prepared,verdict};
+}
+async function probeAndImport(prepareBody,enabled,out){
+ const say=text=>{if(out)out.textContent=text};
+ say('正在抓取并探活…');
+ const {prepared,verdict}=await prepareAndProbe(prepareBody);
  if(verdict.status==='ok'){
   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false});
   say('检测正常 · '+verdict.message+'，已入库');
@@ -386,16 +433,101 @@ async function probeAndImport(prepareBody,enabled,out){
   },'','仍要导入');
  return false;
 }
+async function probeRepoItem(item,index){
+ state.repoProbeLogs[item.url]={status:'probing',message:'',at:Date.now(),token:null,expiresAt:0};
+ updateRepoRow(index);
+ let log;
+ try{
+  const {prepared,verdict}=await prepareAndProbe({url:item.url});
+  log={status:verdict.status,message:verdict.message,at:Date.now(),
+       token:prepared.token,expiresAt:Date.now()+570000};
+ }catch(err){
+  log={status:'failed',message:err.message,at:Date.now(),token:null,expiresAt:0};
+ }
+ state.repoProbeLogs[item.url]=log;
+ updateRepoRow(index);
+ return log;
+}
+async function probeAllRepoItems(){
+ if(state.repoProbeRun?.running){
+  state.repoProbeRun.stop=true;
+  updateRepoProbeBar();
+  return;
+ }
+ const queue=(state.repoItems||[]).map((item,index)=>[item,index])
+  .filter(([item])=>!repoItemDone(item));
+ if(!queue.length)return notify('没有未导入的音源可探活');
+ const run={total:queue.length,done:0,ok:0,failed:0,skipped:0,stop:false,running:true,stopped:false};
+ state.repoProbeRun=run;
+ updateRepoProbeBar();
+ const summary=await window.ImunProbe.runBatch(queue,async([item,index])=>{
+  if(repoItemDone(item))return {status:'skipped'};
+  return probeRepoItem(item,index);
+ },{concurrency:3,shouldStop:()=>run.stop,onProgress:progress=>{
+  Object.assign(run,progress);updateRepoProbeBar();
+ }});
+ Object.assign(run,summary,{running:false});
+ updateRepoProbeBar();
+ notify(`探活${summary.stopped?'已停止':'完成'}：正常 ${summary.ok} · 失败 ${summary.failed} · 未检测 ${summary.skipped}，点「导入」选择性入库`);
+}
+async function confirmRepoImport(item,index,enabled,log,force){
+ try{
+  await api('audio-sources/probe-confirm',{token:log.token,enabled,status:log.status,force});
+ }catch(err){
+  if(err.status!==404)throw err;
+  notify('探活结果已过期，正在重新探活…');
+  const fresh=await probeRepoItem(item,index);
+  if(!fresh.token)throw Error(fresh.message||'重新探活失败，未入库');
+  if(fresh.status!=='ok'&&!force)
+   throw Error('重新探活未通过：'+fresh.message+'（未入库，可再点导入确认）');
+  await api('audio-sources/probe-confirm',
+   {token:fresh.token,enabled,status:fresh.status,force});
+  log=fresh;
+ }
+ item.imported=true;
+ const saved=state.repoProbeLogs[item.url];
+ if(saved)saved.token=null;
+ notify(log.status==='ok'?'检测正常，音源已入库':'音源已强制导入');
+ await refresh();
+}
+async function importRepoItem(item,index,el){
+ const form=$('srcRepo');
+ state.repoEnabled=form?form.elements.enabled.checked:state.repoEnabled;
+ let log=state.repoProbeLogs[item.url];
+ if(log?.status==='probing')return;
+ el.disabled=true;el.textContent='导入中…';
+ try{
+  if(!log?.token||log.expiresAt<=Date.now()){
+   if(log?.token)notify('探活结果已过期，正在重新探活…');
+   el.textContent='探活中…';
+   log=await probeRepoItem(item,index);
+   if(!log.token)throw Error(log.message||'探活失败，未入库');
+  }
+  if(log.status==='ok'){
+   await confirmRepoImport(item,index,state.repoEnabled,log,false);
+   return;
+  }
+  const label=log.status==='skipped'?'未检测':'检测失败';
+  modal('探活'+(log.status==='skipped'?'未完成':'未通过'),
+   label+'：'+log.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
+   ()=>confirmRepoImport(item,index,state.repoEnabled,log,true),'','仍要导入');
+  if(el.isConnected){el.disabled=false;el.textContent='导入'}
+ }catch(err){
+  notify(err.message);
+  updateRepoRow(index);
+ }
+}
 async function submitSourceForm(form){
  const submit=form.querySelector('button.primary');submit.disabled=true;
  try{
   if(form.id==='srcRepo'){
+   if(state.repoProbeRun?.running)return notify('探活进行中，先停止探活再重新列出');
    state.repoAddress=form.elements.repo.value.trim();
    state.repoEnabled=form.elements.enabled.checked;
    const out=form.querySelector('.src-result');out.textContent='正在读取仓库列表…';
    try{
     const r=await api('audio-sources/repo-list',{repo:state.repoAddress});
-    state.repoItems=r.items;
+    state.repoItems=r.items;state.repoProbeRun=null;
     out.textContent=`共 ${fmt(r.items.length)} 个音源，点「导入」逐个添加。`;
     $('repoList').innerHTML=repoListView();
    }catch(err){out.textContent=err.message;notify(err.message)}
@@ -422,20 +554,14 @@ async function sourceAction(action,id,el){
   finally{if(el.isConnected)el.disabled=false}
   return;
  }
+ if(action==='src-probe-all'){
+  await probeAllRepoItems();
+  return;
+ }
  if(action==='src-repo-import'){
-  const item=(state.repoItems||[])[Number(id)];
+  const index=Number(id),item=(state.repoItems||[])[index];
   if(!item||el.disabled)return;
-  const form=$('srcRepo');
-  state.repoEnabled=form?form.elements.enabled.checked:state.repoEnabled;
-  el.disabled=true;el.textContent='探活中…';
-  try{
-   const done=await probeAndImport({url:item.url},state.repoEnabled,null);
-   if(done)item.imported=true;
-   else if(el.isConnected){el.disabled=false;el.textContent='导入'}
-  }catch(err){
-   notify(err.message);
-   if(el.isConnected){el.disabled=false;el.textContent='导入'}
-  }
+  await importRepoItem(item,index,el);
   return;
  }
  if(!source)return;
