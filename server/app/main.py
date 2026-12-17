@@ -6,17 +6,18 @@ from .admin import router as admin_routes
 from .ops import runtime
 from .licensed import reload_exports
 from contextlib import asynccontextmanager
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from .catalog import router
-from sqlalchemy import and_, select, func
+from sqlalchemy import and_, delete as sql_delete, select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import settings
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
-from .db import Favorite, Playlist, PlaylistSong, User, db_session, init_db
+from . import audio_sources
+from .db import AudioSource, Favorite, Playlist, PlaylistSong, User, db_session, init_db
 from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
 from .security import current_user, hash_password, issue_token, verify_password
 
@@ -142,6 +143,14 @@ def delete_favorite(favorite_id: int, user: User = Depends(current_user), db: Se
     db.delete(favorite); db.commit()
 
 
+@app.get("/v1/me/audio-sources")
+def my_audio_sources(user: User = Depends(current_user), db: Session = Depends(db_session)):
+    # Enabled sources only; disabled ones stay invisible to normal users.
+    rows = db.scalars(select(AudioSource).where(AudioSource.enabled.is_(True))
+                      .order_by(AudioSource.id))
+    return [audio_sources.serialize(row) for row in rows]
+
+
 class PlaylistCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=512)
@@ -171,6 +180,30 @@ def create_playlist(value: PlaylistCreate, user: User = Depends(current_user), d
     return playlist
 
 
+class PlaylistWithSongCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    title: str = Field(min_length=1, max_length=512)
+    song: SongCreate
+
+
+# Declared before the {playlist_id} routes so "with-song" is never captured
+# as a playlist id.
+@app.post("/v1/me/playlists/with-song", response_model=PlaylistResponse)
+def create_playlist_with_song(value: PlaylistWithSongCreate, user: User = Depends(current_user),
+                              db: Session = Depends(db_session)):
+    playlist = Playlist(user_id=user.id, title=value.title)
+    db.add(playlist)
+    try:
+        db.flush()
+        db.add(PlaylistSong(playlist_id=playlist.id, provider=value.song.provider,
+                            remote_id=value.song.id, payload=value.song.model_dump_json()))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "歌单创建冲突，请重试")
+    return playlist
+
+
 def owned_playlist(playlist_id: int, user: User = Depends(current_user), db: Session = Depends(db_session)) -> Playlist:
     playlist = db.scalar(select(Playlist).where(Playlist.id == playlist_id, Playlist.user_id == user.id))
     if playlist is None:
@@ -197,3 +230,22 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
             raise
         return CatalogItem.model_validate_json(existing.payload)
     return value
+
+
+@app.delete("/v1/me/playlists/{playlist_id}/songs", status_code=204)
+def delete_playlist_song(provider: str = Query(min_length=1, max_length=32),
+                         remote_id: str = Query(min_length=1, max_length=256),
+                         playlist: Playlist = Depends(owned_playlist),
+                         db: Session = Depends(db_session)):
+    db.execute(sql_delete(PlaylistSong).where(
+        PlaylistSong.playlist_id == playlist.id,
+        PlaylistSong.provider == provider,
+        PlaylistSong.remote_id == remote_id))
+    db.commit()
+
+
+@app.delete("/v1/me/playlists/{playlist_id}", status_code=204)
+def delete_playlist(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
+    db.execute(sql_delete(PlaylistSong).where(PlaylistSong.playlist_id == playlist.id))
+    db.delete(playlist)
+    db.commit()

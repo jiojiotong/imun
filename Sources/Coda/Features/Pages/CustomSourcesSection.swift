@@ -123,12 +123,18 @@ struct CustomSourcesSection: View {
                                                    value: [source.id: proxy.frame(in: .global)])
                         }
                     }
+                    // Server-managed sources are removed and ordered by
+                    // account sync, not locally.
+                    .deleteDisabled(source.managedID != nil)
+                    .moveDisabled(source.managedID != nil)
             }
             #if os(iOS)
             .onMove { store.move(fromOffsets: $0, toOffset: $1) }
             #endif
             .onDelete { offsets in
-                offsets.map { store.sources[$0] }.forEach { store.remove($0.id) }
+                offsets.map { store.sources[$0] }
+                    .filter { $0.managedID == nil }
+                    .forEach { store.remove($0.id) }
             }
 
             Button { presentation.showsFileImporter = true } label: {
@@ -155,7 +161,7 @@ struct CustomSourcesSection: View {
                 actionLabel("检查更新", systemImage: "arrow.triangle.2.circlepath")
             }
             .modifier(AccountActionStyle())
-            .disabled(store.sources.isEmpty || store.isCheckingUpdates)
+            .disabled(!store.sources.contains { $0.managedID == nil } || store.isCheckingUpdates)
             Button { Task { await checkHealth() } } label: {
                 actionLabel("检测音源", systemImage: "magnifyingglass")
             }
@@ -199,21 +205,13 @@ struct CustomSourcesSection: View {
     private func row(_ source: CustomSource) -> some View {
         HStack(spacing: Theme.Spacing.control) {
             VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: Binding(get: { source.isEnabled }, set: { store.setEnabled(source.id, $0) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            availabilityDot(source)
-                            Text(source.name)
-                        }
-                        if let detail = Self.detail(source) {
-                            Text(detail)
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        status(source)
-                        updateOutcome(source)
-                        healthResult(source)
-                        searchBadge(source)
+                // Server-managed sources have no local on/off switch:
+                // they stay enabled while the account syncs them.
+                if source.managedID != nil {
+                    rowContent(source)
+                } else {
+                    Toggle(isOn: Binding(get: { source.isEnabled }, set: { store.setEnabled(source.id, $0) })) {
+                        rowContent(source)
                     }
                 }
                 if let notice = store.updateNotices[source.id] {
@@ -231,7 +229,7 @@ struct CustomSourcesSection: View {
                 }
             }
             #if os(macOS)
-            if store.sources.count > 1 {
+            if store.sources.count > 1, source.managedID == nil {
                 dragHandle(source)
             }
             #endif
@@ -242,14 +240,14 @@ struct CustomSourcesSection: View {
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
             }
-            if let address = source.sourceURL {
+            if source.managedID == nil, let address = source.sourceURL {
                 Button {
                     presentation.importLink(address)
                 } label: {
                     Label("重新下载", systemImage: "arrow.down.circle")
                 }
             }
-            if let index = store.sources.firstIndex(of: source) {
+            if source.managedID == nil, let index = store.sources.firstIndex(of: source) {
                 if index > 0 {
                     Button {
                         store.move(fromOffsets: [index], toOffset: index - 1)
@@ -265,11 +263,13 @@ struct CustomSourcesSection: View {
                     }
                 }
             }
-            Divider()
-            Button(role: .destructive) {
-                presentation.pendingDeletion = source
-            } label: {
-                Label("删除", systemImage: "trash")
+            if source.managedID == nil {
+                Divider()
+                Button(role: .destructive) {
+                    presentation.pendingDeletion = source
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
             }
         })
     }
@@ -315,6 +315,32 @@ struct CustomSourcesSection: View {
         }
     }
     #endif
+
+    private func rowContent(_ source: CustomSource) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                availabilityDot(source)
+                Text(source.name)
+                if source.managedID != nil {
+                    Text("服务器")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.accent.opacity(0.15)))
+                }
+            }
+            if let detail = Self.detail(source) {
+                Text(detail)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+            status(source)
+            updateOutcome(source)
+            healthResult(source)
+            searchBadge(source)
+        }
+    }
 
     /// Green when the script loaded and declared platforms, red when it failed,
     /// gray (breathing while loading) when it is off or not loaded yet.

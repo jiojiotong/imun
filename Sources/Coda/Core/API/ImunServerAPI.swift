@@ -65,6 +65,23 @@ struct ImunFavorite: Decodable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// One server-managed LX audio source. The server only returns enabled
+/// sources, ordered by `id`; the script runs on-device in the existing
+/// LX runtime and is never executed or proxied by the server.
+struct ImunAudioSource: Decodable, Identifiable, Sendable {
+    let id: Int
+    let name: String
+    let version: String
+    let script: String
+    let enabled: Bool
+    let sourceURL: String
+    let updatedAt: String
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, script, enabled
+        case sourceURL = "source_url", updatedAt = "updated_at"
+    }
+}
+
 private struct ImunFavoriteCreate: Encodable {
     let provider: String
     let kind: String
@@ -154,6 +171,8 @@ final class ImunServerAPI: ObservableObject {
     @Published private var loginState: ImunSession?
     @Published private(set) var tokenRevision = UUID()
     private var loginAttempt = UUID()
+    private var audioSourceSyncTask: Task<Void, Never>?
+    private var audioSourceSyncRevision: UUID?
     var email: String? { loginState?.email }
     var userID: Int? { loginState?.userID }
     var isLoggedIn: Bool { loginState != nil }
@@ -196,6 +215,9 @@ final class ImunServerAPI: ObservableObject {
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
         Task { await ImunFavoritesStore.shared.refresh() }
+        // A failed source sync must not fail the login; syncAudioSources
+        // swallows fetch errors and keeps the local copies.
+        Task { await syncAudioSources() }
     }
 
     /// Invalidates a pending authenticate call without changing the current
@@ -211,6 +233,10 @@ final class ImunServerAPI: ObservableObject {
         loginState = nil
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
+        // Server-managed sources belong to the account; local imports
+        // stay. The 401 and expired-session paths in `send` funnel
+        // through here, so they clear managed sources too.
+        CustomSourceStore.shared.clearManagedSources()
         AccountStore.shared.imunSessionChanged()
     }
 
@@ -279,6 +305,69 @@ final class ImunServerAPI: ObservableObject {
 
     func removeFavorite(id: Int) async throws {
         _ = try await send("v1/me/favorites/\(id)", method: "DELETE", authenticated: true)
+    }
+
+    /// The account's enabled server-managed audio sources, in server
+    /// order. A successful empty array means the server has no enabled
+    /// sources; any failure throws instead, so callers can tell "none"
+    /// apart from "unknown" and must not clear local copies on error.
+    func audioSources() async throws -> [ImunAudioSource] {
+        let (data, _) = try await send("v1/me/audio-sources", authenticated: true)
+        let items: [ImunAudioSource] = try decode(data)
+        // Validate the whole list before returning any of it: syncing a
+        // partially valid list would delete the sources it dropped.
+        var seen = Set<Int>()
+        for item in items {
+            guard item.id > 0, seen.insert(item.id).inserted,
+                  !item.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  item.script.utf8.count <= CustomSourceStore.maximumScriptSize
+            else { throw ImunAPIError.decoding }
+        }
+        // The contract returns enabled sources only; a disabled row is
+        // treated as absent, so sync removes its local copy.
+        return items.filter(\.enabled)
+    }
+
+    /// Fetches the server-managed sources and reconciles the local
+    /// store. Fetch failures leave local sources untouched (a 401 has
+    /// already logged out inside `send`, clearing managed sources);
+    /// with no session at all, managed sources are cleared because
+    /// they belong to an account. Concurrent calls for the same
+    /// session share one fetch, and a result fetched for a session
+    /// that has since been replaced is never committed.
+    func syncAudioSources() async {
+        guard isLoggedIn else {
+            CustomSourceStore.shared.clearManagedSources()
+            return
+        }
+        let revision = tokenRevision
+        if let task = audioSourceSyncTask, audioSourceSyncRevision == revision {
+            await task.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let items = try await self.audioSources()
+                guard self.isLoggedIn, self.tokenRevision == revision else { return }
+                CustomSourceStore.shared.syncManagedSources(items.map {
+                    CustomSourceStore.ManagedSource(
+                        managedID: $0.id, name: $0.name, version: $0.version,
+                        script: $0.script,
+                        sourceURL: $0.sourceURL.isEmpty ? nil : $0.sourceURL)
+                })
+            } catch {
+                // Network, server, or payload failure: keep the local
+                // managed sources exactly as they are.
+            }
+        }
+        audioSourceSyncTask = task
+        audioSourceSyncRevision = revision
+        await task.value
+        if audioSourceSyncRevision == revision {
+            audioSourceSyncTask = nil
+            audioSourceSyncRevision = nil
+        }
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {

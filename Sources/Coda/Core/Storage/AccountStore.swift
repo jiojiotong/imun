@@ -140,7 +140,13 @@ final class AccountStore: ObservableObject {
     func bootstrap() async {
         if ImunServerAPI.isConfigured {
             isBootstrapped = true
-            await ImunFavoritesStore.shared.refresh()
+            // Cold start with a saved session: refresh favorites and
+            // reconcile server-managed audio sources once. A failed
+            // source fetch keeps the local copies; no session clears
+            // the managed ones (they belong to the account).
+            async let favoritesRefresh: Void = ImunFavoritesStore.shared.refresh()
+            async let audioSourceSync: Void = ImunServerAPI.shared.syncAudioSources()
+            _ = await (favoritesRefresh, audioSourceSync)
             return
         }
         observeLibraryNetwork()

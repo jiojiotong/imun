@@ -63,6 +63,27 @@ class PlaylistSong(Base):
     payload: Mapped[str] = mapped_column(Text)
 
 
+class AudioSource(Base):
+    """Admin-managed LX script, synced to logged-in clients for playback.
+
+    sqlite_autoincrement keeps ids from being reused after deletion, so a
+    client's managedID can never silently point at a different source.
+    """
+
+    __tablename__ = "audio_sources"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    script: Mapped[str] = mapped_column(Text)
+    version: Mapped[str] = mapped_column(String(64), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
+                                                 onupdate=datetime.utcnow, nullable=False)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
 

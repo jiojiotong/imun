@@ -67,12 +67,14 @@ codefile=$(mktemp /opt/imun/first-use.XXXXXX)
 python3 -c 'import secrets,hashlib,sys; code=secrets.token_urlsafe(24); open(sys.argv[1],"w").write(code); print(hashlib.sha256(code.encode()).hexdigest())' "$codefile" | docker exec -i imun-catalog python -m app.activate
 ```
 
+音源管理在「音源」页：可粘贴 LX 脚本（最大 5 MB）、编辑、启停、删除、静态测试（服务器不执行脚本），或从 `https://raw.githubusercontent.com/pdone/lx-music-source/` 下的 .js Raw 地址导入（不跟随重定向）。启用的音源经 `GET /v1/me/audio-sources` 同步给已登录 App，禁用音源不对普通用户可见。因此管理路径的请求体上限需放宽到 6m（见下）。
+
 Nginx 需要为管理页面单独保留管理员会话，App API 仍需清除 Cookie。示例配置片段应放在目标域名的 HTTPS server 块内。
 
 ```nginx
 location = /imun/admin { return 302 /imun/admin/; }
 location ^~ /imun/admin/ {
-    client_max_body_size 16k;
+    client_max_body_size 6m;
     access_log off;
     proxy_pass http://127.0.0.1:18123/admin/;
     proxy_set_header Host $host;

@@ -130,11 +130,81 @@ struct CustomSourceTests {
     @Test func versionKeepsASingleV() {
         func source(_ version: String, _ author: String = "") -> CustomSource {
             CustomSource(id: "x", name: "x", summary: "", version: version, author: author, homepage: "",
-                         script: "", sourceURL: nil, isEnabled: true, importedAt: Date(), capabilities: nil)
+                         script: "", sourceURL: nil, isEnabled: true, importedAt: Date(), capabilities: nil,
+                         managedID: nil)
         }
         #expect(CustomSourcesSection.detail(source("5")) == "v5")
         #expect(CustomSourcesSection.detail(source("v5", "w")) == "v5 · w")
         #expect(CustomSourcesSection.detail(source("V3.0.0")) == "V3.0.0")
         #expect(CustomSourcesSection.detail(source("")) == nil)
+    }
+
+    @Test @MainActor func legacySourcesFileWithoutManagedIDStillLoads() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-legacy-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        // Shape written before `managedID` existed: no managedID key.
+        let legacy = #"[{"id":"old-1","name":"Old Source","summary":"","version":"1","author":"","homepage":"","script":"lx musicUrl","isEnabled":true,"importedAt":700000000}]"#
+        try Data(legacy.utf8).write(to: file)
+        let store = CustomSourceStore(fileURL: file)
+        #expect(store.sources.count == 1)
+        #expect(store.sources[0].managedID == nil)
+        #expect(store.sources[0].name == "Old Source")
+    }
+
+    @Test @MainActor func managedSyncKeepsLocalSourcesAndIdentity() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-managed-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = CustomSourceStore(fileURL: file)
+        let local = try await store.importScript(Data(Self.script.utf8), fileName: "fixture.js")
+        #expect(local.name == "Fixture Source")
+
+        // A managed source sharing the local name coexists, ahead of it.
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Fixture Source", version: "2", script: "lx musicUrl v1", sourceURL: "https://example.com/a.js"),
+            .init(managedID: 7, name: "Duplicate", version: "2", script: "lx musicUrl dup", sourceURL: nil),
+            .init(managedID: 9, name: "Second", version: "1", script: "lx musicUrl other", sourceURL: nil),
+        ])
+        #expect(store.sources.map(\.managedID) == [7, 9, nil])
+        #expect(store.sources.map(\.name) == ["Fixture Source", "Second", "Fixture Source"])
+        #expect(store.enabledSources.count == 3)
+        let managedID = store.sources[0].id
+
+        // Script update keeps the local UUID; a source missing from the
+        // list is removed; the local source is untouched throughout.
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Fixture Source", version: "3", script: "lx musicUrl v2", sourceURL: nil),
+        ])
+        #expect(store.sources.map(\.managedID) == [7, nil])
+        #expect(store.sources[0].id == managedID)
+        #expect(store.sources[0].script == "lx musicUrl v2")
+        #expect(store.sources[0].version == "3")
+        #expect(store.sources[1].id == local.id)
+
+        // Managed sources refuse local toggle/delete.
+        store.setEnabled(managedID, false)
+        #expect(store.sources[0].isEnabled)
+        store.remove(managedID)
+        #expect(store.sources.count == 2)
+
+        // Re-importing the same-named local script must not replace
+        // the managed source.
+        _ = try await store.importScript(Data(Self.script.utf8), fileName: "fixture.js")
+        #expect(store.sources.map(\.managedID) == [7, nil])
+
+        // An empty successful sync removes managed sources only, and
+        // the result persists across a reload.
+        store.syncManagedSources([])
+        #expect(store.sources.map(\.managedID) == [nil])
+        #expect(CustomSourceStore(fileURL: file).sources.map(\.managedID) == [nil])
+
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Fixture Source", version: "3", script: "lx musicUrl v2", sourceURL: nil),
+        ])
+        #expect(store.sources.count == 2)
+        // Clipboard export carries local sources only, never managed ones.
+        let exported = try store.exportData()
+        #expect(!exported.contains("lx musicUrl v2"))
+        store.clearManagedSources()
+        #expect(store.sources.map(\.id) == [local.id])
     }
 }

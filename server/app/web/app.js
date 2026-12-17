@@ -1,9 +1,9 @@
 'use strict';
 const $ = id=>document.getElementById(id);
-const names={home:'服务概览',music:'平台管理',users:'用户管理',settings:'系统设置'};
+const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
 const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
-const state={tab:'home',initialized:false,data:null,people:null,page:1,query:'',task:0};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0};
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -39,7 +39,7 @@ async function api(path,body){
  return data;
 }
 function showLogin(initialized){
- state.initialized=initialized;state.task++;state.people=state.data=null;state.query='';state.page=1;state.tab='home';
+ state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;state.tab='home';
  if($('modal').open)$('modal').close();
  $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
  $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
@@ -64,7 +64,7 @@ function modal(title,description,action,fields='',label='确认'){
  $('opTitle').textContent=title;$('opDescription').textContent=description;$('fields').innerHTML=fields;
  $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;$('modal').showModal();
 }
-$('modal').onclose=()=>{$('fields').replaceChildren();confirmAction=null};
+$('modal').onclose=()=>{$('fields').replaceChildren();$('modal').classList.remove('wide');confirmAction=null};
 $('cancel').onclick=()=>$('modal').close();
 $('operation').onsubmit=async e=>{
  e.preventDefault();if(!confirmAction)return;
@@ -140,10 +140,10 @@ async function refresh(){
  $('title').textContent=names[tab];$('updated').textContent='正在更新…';$('refreshButton').disabled=true;
  for(const el of document.querySelectorAll('nav button'))el.setAttribute('aria-current',el.dataset.tab===tab?'page':'false');
  try{
-   const d=await api(tab==='users'?`users?page=${state.page}&q=${encodeURIComponent(state.query)}`:'overview');
+   const d=await api(tab==='users'?`users?page=${state.page}&q=${encodeURIComponent(state.query)}`:tab==='sources'?'audio-sources':'overview');
    if(n!==state.task)return;
-   if(tab==='users'){state.people=d;state.page=d.page;}else state.data=d;
-   $('content').innerHTML=tab==='users'?users():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
+   if(tab==='users'){state.people=d;state.page=d.page;}else if(tab==='sources')state.sources=d;else state.data=d;
+   $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='music'?providersGrid(d,true):tab==='settings'?settings(d):home(d);
    if(tab==='music')mountLibrary();
    if(tab==='settings')document.querySelectorAll('[data-history]').forEach(p=>loadHistory(p,1,''));
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
@@ -167,6 +167,7 @@ $('content').onsubmit=e=>{
   if(!Object.keys(s).length)return notify('设置未更改');
   modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',savePatch(s));
  }
+ if(form.id==='srcCreate'||form.id==='srcImport')submitSourceForm(form);
 };
 $('content').onclick=async e=>{
  const el=e.target.closest('[data-action]');if(!el)return;
@@ -200,6 +201,7 @@ $('content').onclick=async e=>{
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),()=>api(`users/${id}/state`,{active:!user.active}));
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',()=>api(`users/${id}/password`,{password:checkedPassword()}),pair(10),'重置密码');
  if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',()=>api('password',{current:$('original').value,password:checkedPassword()}),passwordField('original','原密码',6,true)+pair(6),'保存');
+ if(action.startsWith('src-'))sourceAction(action,id,el);
  if(action==='cache')modal('清空目录缓存','下次打开歌单会重新请求数据，个人收藏不会变化。',()=>api('cache',{}));
  if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',()=>api('backup',{}));
 };
@@ -306,3 +308,78 @@ function mountAccounts(){
  }
 }
 
+
+function sourcesView(){
+ const items=state.sources||[];
+ const list=items.map(s=>`<div class="row"><div><b>${esc(s.name)}</b> ${s.enabled?chip('已启用'):chip('已禁用','gray')}
+  <small>#${s.id} · 版本 ${esc(s.version||'未标注')} · ${s.source_url?esc(s.source_url):'手动添加'} · 更新于 ${stamp(s.updated_at)}</small></div>
+  <div class="actions">${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'禁用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div></div>`).join('');
+ return `<article class="panel"><h2>音源列表</h2><p>启用的音源会同步到已登录的 App 并在手机上执行，服务器不执行脚本。共 ${fmt(items.length)} 个。</p>
+ ${list||'<div class="empty">还没有音源，在下方粘贴脚本或导入。</div>'}</article>
+ <div class="grid"><form class="panel" id="srcCreate"><h2>粘贴脚本添加</h2>
+  <label>名称（可空，默认取脚本头部 @name）<input name="name" maxlength="200" placeholder="例如：某某音源"></label>
+  <label>脚本内容<textarea name="script" required rows="10" spellcheck="false" placeholder="粘贴 LX 音源 .js 全文（最大 5 MB）"></textarea></label>
+  <label class="row"><div>添加后立即启用</div><input type="checkbox" name="enabled" checked></label>
+  <p class="src-result" aria-live="polite"></p>
+  <div class="actions"><button type="button" data-action="src-test">测试（静态校验）</button><button class="primary">创建音源</button></div></form>
+ <form class="panel" id="srcImport"><h2>从仓库导入</h2>
+  <p>仅支持 pdone/lx-music-source 仓库的 Raw 地址，例如 https://raw.githubusercontent.com/pdone/lx-music-source/main/…/xx.js</p>
+  <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/pdone/lx-music-source/…"></label>
+  <label class="row"><div>导入后立即启用</div><input type="checkbox" name="enabled" checked></label>
+  <div class="actions"><button class="primary">导入音源</button></div></form></div>`;
+}
+async function submitSourceForm(form){
+ const submit=form.querySelector('button.primary');submit.disabled=true;
+ try{
+  if(form.id==='srcCreate'){
+   const name=form.elements.name.value.trim();
+   await api('audio-sources',{...(name?{name}:{}),script:form.elements.script.value,enabled:form.elements.enabled.checked});
+  }else{
+   await api('audio-sources/import',{url:form.elements.url.value.trim(),enabled:form.elements.enabled.checked});
+  }
+  notify('音源已保存');await refresh();
+ }catch(err){notify(err.message)}finally{if(submit.isConnected)submit.disabled=false}
+}
+async function sourceAction(action,id,el){
+ const source=(state.sources||[]).find(s=>s.id===Number(id));
+ if(action==='src-test'){
+  const form=el.closest('form'),out=form.querySelector('.src-result');
+  el.disabled=true;out.textContent='正在校验…';
+  try{
+   const r=await api('audio-sources/test',{script:form.elements.script.value});
+   out.textContent=`校验通过 · ${r.name} · 版本 ${r.version||'未标注'} · ${fmt(r.bytes)} 字节（未执行脚本）`;
+  }catch(err){out.textContent='校验未通过 · '+err.message}
+  finally{if(el.isConnected)el.disabled=false}
+  return;
+ }
+ if(!source)return;
+ if(action==='src-toggle'){
+  el.disabled=true;
+  try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled});notify(source.enabled?'音源已禁用':'音源已启用');await refresh()}
+  catch(err){notify(err.message);if(el.isConnected)el.disabled=false}
+ }
+ if(action==='src-delete'){
+  modal('删除音源',`确定删除「${source.name}」吗？已同步到 App 的副本将在下次同步时移除。`,
+   ()=>api(`audio-sources/${id}/delete`,{}),'','删除');
+ }
+ if(action==='src-edit'){
+  modal('编辑音源','保存后，启用的音源将在 App 下次同步时更新。',async()=>{
+   await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked});
+  },`<label>名称（可空，默认取脚本头部 @name）<input id="srcName" maxlength="200"></label>
+     <label>脚本内容<textarea id="srcScript" required rows="14" spellcheck="false"></textarea></label>
+     <label class="row"><div>启用此音源</div><input type="checkbox" id="srcEnabled"></label>
+     <div class="actions"><button type="button" id="srcEditTest">测试（静态校验）</button></div>
+     <p class="src-result" id="srcEditResult" aria-live="polite"></p>`,'保存');
+  $('modal').classList.add('wide');
+  // Script/name go in via value properties, never innerHTML.
+  $('srcName').value=source.name;$('srcScript').value=source.script;$('srcEnabled').checked=source.enabled;
+  $('srcEditTest').onclick=async e=>{
+   e.target.disabled=true;$('srcEditResult').textContent='正在校验…';
+   try{
+    const r=await api('audio-sources/test',{script:$('srcScript').value});
+    $('srcEditResult').textContent=`校验通过 · ${r.name} · 版本 ${r.version||'未标注'} · ${fmt(r.bytes)} 字节（未执行脚本）`;
+   }catch(err){$('srcEditResult').textContent='校验未通过 · '+err.message}
+   finally{e.target.disabled=false}
+  };
+ }
+}

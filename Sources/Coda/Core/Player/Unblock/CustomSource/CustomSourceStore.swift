@@ -16,6 +16,12 @@ struct CustomSource: Codable, Identifiable, Hashable, Sendable {
     var importedAt: Date
     /// Platforms and tiers from the last successful load, shown before loading again.
     var capabilities: [String: [String]]?
+    /// Server audio-source ID for sources synced from the imun account;
+    /// nil for sources the user imported locally. Synthesized Codable
+    /// decodes a missing key as nil for optionals, so `sources.json`
+    /// files written before this field existed still load (as local
+    /// sources), and encoding omits the key when nil.
+    var managedID: Int?
 
     var info: [String: String] {
         ["name": name, "description": summary, "version": version, "author": author,
@@ -54,6 +60,18 @@ final class CustomSourceStore: ObservableObject {
         let kind: Kind
         /// "搜到 3 首，地址可播" / "拿到播放地址，可播" / the failure or skip reason.
         let message: String
+    }
+
+    /// One server-managed source as handed to `syncManagedSources`.
+    /// Defined here (not in the API layer) so the store does not depend
+    /// on the server response model; `ImunServerAPI` maps its decoded
+    /// `ImunAudioSource` rows onto this.
+    struct ManagedSource: Sendable {
+        let managedID: Int
+        let name: String
+        let version: String
+        let script: String
+        let sourceURL: String?
     }
 
     enum ImportError: LocalizedError {
@@ -149,7 +167,10 @@ final class CustomSourceStore: ObservableObject {
         }
         let header = Self.header(of: text)
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
-        let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
+        // Only a local source can be replaced by a local import: a
+        // server-managed source that happens to share the name must
+        // survive untouched, with the import coexisting beside it.
+        let existing = sources.firstIndex { $0.managedID == nil && $0.name == String(name.prefix(48)) }
         let source = CustomSource(
             id: existing.map { sources[$0].id } ?? UUID().uuidString,
             name: String(name.prefix(48)),
@@ -161,7 +182,8 @@ final class CustomSourceStore: ObservableObject {
             sourceURL: sourceURL,
             isEnabled: isEnabled ?? existing.map { sources[$0].isEnabled } ?? true,
             importedAt: Date(),
-            capabilities: nil)
+            capabilities: nil,
+            managedID: nil)
         if let existing {
             sources[existing] = source
         } else {
@@ -189,9 +211,12 @@ final class CustomSourceStore: ObservableObject {
         static let formatName = "coda.custom-sources"
     }
 
-    /// Every source, in order, with its script and on/off state.
+    /// Every local source, in order, with its script and on/off state.
+    /// Server-managed sources are excluded: they belong to the account
+    /// and re-importing an export must not duplicate them as local copies.
     func exportData() throws -> String {
-        let export = Export(sources: sources.map { .init(name: $0.name, script: $0.script, sourceURL: $0.sourceURL, isEnabled: $0.isEnabled) })
+        let export = Export(sources: sources.filter { $0.managedID == nil }
+            .map { .init(name: $0.name, script: $0.script, sourceURL: $0.sourceURL, isEnabled: $0.isEnabled) })
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return String(decoding: try encoder.encode(export), as: UTF8.self)
@@ -252,7 +277,9 @@ final class CustomSourceStore: ObservableObject {
         guard !isCheckingUpdates else { return (0, 0, 0, 0) }
         isCheckingUpdates = true
         defer { isCheckingUpdates = false }
-        let targets = sources
+        // Server-managed sources update through account sync, never by
+        // re-downloading their origin URL into a local copy.
+        let targets = sources.filter { $0.managedID == nil }
         var updated = 0, upToDate = 0, failed = 0, noSource = 0
         await withTaskGroup(of: (String, SourceUpdateOutcome).self) { group in
             for source in targets {
@@ -389,7 +416,11 @@ final class CustomSourceStore: ObservableObject {
     // MARK: - Editing
 
     func setEnabled(_ id: String, _ enabled: Bool) {
-        guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        // Server-managed sources are always on; the next sync would
+        // re-enable them anyway, so a local toggle must not pretend
+        // to switch one off.
+        guard let index = sources.firstIndex(where: { $0.id == id }),
+              sources[index].managedID == nil else { return }
         sources[index].isEnabled = enabled
         if !enabled {
             unload(id)
@@ -407,14 +438,123 @@ final class CustomSourceStore: ObservableObject {
     }
 
     func remove(_ id: String) {
+        // Server-managed sources leave only through sync (disabled or
+        // deleted on the server) or logout; a local delete would just
+        // be resurrected by the next sync.
+        guard let source = sources.first(where: { $0.id == id }),
+              source.managedID == nil else { return }
         unload(id)
         sources.removeAll { $0.id == id }
+        forgetState(id)
+        save()
+    }
+
+    /// Drops every per-source state entry for a source that is gone.
+    private func forgetState(_ id: String) {
         statuses[id] = nil
         updateNotices[id] = nil
         updateOutcomes[id] = nil
         healthResults[id] = nil
         supportsSearch[id] = nil
+    }
+
+    // MARK: - Server-managed sources
+
+    /// Reconciles the server-managed sources with a successfully
+    /// fetched server list. Callers must only call this after a
+    /// successful fetch: an empty list is the server explicitly
+    /// saying no sources are enabled, so every managed source is
+    /// removed; a failed fetch must not call this at all, leaving
+    /// the local copies untouched.
+    ///
+    /// Managed sources end up first, in server order, so playback
+    /// tries them before local imports; local sources keep their
+    /// relative order and are never renamed, replaced, or removed,
+    /// even when a managed source shares their name. An existing
+    /// managed source keeps its local UUID; its runtime is unloaded
+    /// only when the script actually changed.
+    func syncManagedSources(_ items: [ManagedSource]) {
+        var seen = Set<Int>()
+        let unique = items.filter { $0.managedID > 0 && seen.insert($0.managedID).inserted }
+        var existingByManagedID: [Int: CustomSource] = [:]
+        for source in sources {
+            if let managedID = source.managedID, existingByManagedID[managedID] == nil {
+                existingByManagedID[managedID] = source
+            }
+        }
+        var managed: [CustomSource] = []
+        var scriptChangedIDs: [String] = []
+        for item in unique {
+            let header = Self.header(of: item.script)
+            let rawName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = String((rawName.isEmpty ? (header["name"] ?? "") : rawName).prefix(48))
+            let rawVersion = item.version.trimmingCharacters(in: .whitespacesAndNewlines)
+            let version = String((rawVersion.isEmpty ? (header["version"] ?? "") : rawVersion).prefix(24))
+            let summary = String((header["description"] ?? "").prefix(200))
+            let author = String((header["author"] ?? "").prefix(48))
+            let homepage = String((header["homepage"] ?? "").prefix(200))
+            let sourceURL = item.sourceURL.flatMap { $0.isEmpty ? nil : $0 }
+            if var source = existingByManagedID[item.managedID] {
+                if source.script != item.script {
+                    scriptChangedIDs.append(source.id)
+                    source.capabilities = nil
+                }
+                source.name = name.isEmpty ? String(localized: "服务器音源") : name
+                source.summary = summary
+                source.version = version
+                source.author = author
+                source.homepage = homepage
+                source.script = item.script
+                source.sourceURL = sourceURL
+                source.isEnabled = true
+                managed.append(source)
+            } else {
+                managed.append(CustomSource(
+                    id: UUID().uuidString,
+                    name: name.isEmpty ? String(localized: "服务器音源") : name,
+                    summary: summary,
+                    version: version,
+                    author: author,
+                    homepage: homepage,
+                    script: item.script,
+                    sourceURL: sourceURL,
+                    isEnabled: true,
+                    importedAt: Date(),
+                    capabilities: nil,
+                    managedID: item.managedID))
+            }
+        }
+        let next = managed + sources.filter { $0.managedID == nil }
+        // An identical list (the common cold-start case) must not
+        // churn runtimes, the identity cache, or failure memory.
+        guard next != sources else { return }
+        let keptIDs = Set(next.map(\.id))
+        for source in sources where source.managedID != nil && !keptIDs.contains(source.id) {
+            unload(source.id)
+            forgetState(source.id)
+        }
+        for id in scriptChangedIDs {
+            unload(id)
+            updateOutcomes[id] = nil
+            healthResults[id] = nil
+        }
+        sources = next
         save()
+        Task { await UnblockFailureMemory.shared.removeAll() }
+    }
+
+    /// Removes every server-managed source (logout, or a cold start
+    /// with no session). Local imports are untouched.
+    func clearManagedSources() {
+        let removed = sources.filter { $0.managedID != nil }
+        guard !removed.isEmpty else { return }
+        for source in removed {
+            unload(source.id)
+            forgetState(source.id)
+        }
+        sources.removeAll { $0.managedID != nil }
+        save()
+        Task { await UnblockFailureMemory.shared.removeAll() }
     }
 
     func reload(_ id: String) async {

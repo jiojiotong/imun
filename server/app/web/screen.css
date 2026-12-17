@@ -47,3 +47,11 @@ nav button svg{width:21px;height:21px}
  nav button{min-height:52px}
  .panel,.metric{border-radius:16px}
 }
+
+/* --- audio sources --- */
+textarea{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:inherit;width:100%;border:1px solid #d6d7d5;border-radius:10px;outline:none;padding:11px 13px;background:#fff;margin-top:7px;resize:vertical}
+textarea:focus{outline:3px solid #ffb7a986;border-color:#d97968}
+dialog.wide{width:min(760px,94vw)}
+.src-result{font-size:13px;color:var(--muted);margin-top:12px;overflow-wrap:anywhere}
+.src-result:empty{display:none}
+#srcCreate .actions,#srcImport .actions{margin-top:18px}

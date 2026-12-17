@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel, SecretStr, Field
 from .admin_auth import admin_only
 from .config import settings
-from .db import User, Favorite, db_session, engine
+from . import audio_sources
+from .audio_sources import ScriptError
+from .db import AudioSource, User, Favorite, db_session, engine
 from .ops import LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation
 from .security import hash_password
 from . import catalog
@@ -290,3 +292,148 @@ def browse_library(kind:str='song',provider:str='',q:str=Query('',max_length=100
     if kind not in ('song','playlist') or (provider and provider not in PROVIDERS):
         raise HTTPException(422,'请选择歌曲或歌单及有效来源')
     return catalog.library.matches(provider,kind,q.strip(),15,(page-1)*15,True)
+
+
+# --- LX audio sources (admin-managed, synced to logged-in clients) ---
+# The server only stores scripts; it never executes them and never logs
+# script content. Audit entries carry only the action and source id/name.
+
+class AudioSourceCreate(BaseModel, extra='forbid'):
+    name: str | None = Field(default=None, max_length=200)
+    script: str
+    enabled: bool = Field(default=True, strict=True)
+
+
+class AudioSourceUpdate(BaseModel, extra='forbid'):
+    name: str | None = Field(default=None, max_length=200)
+    script: str | None = None
+    enabled: bool | None = Field(default=None, strict=True)
+
+
+class AudioSourceState(BaseModel, extra='forbid'):
+    enabled: bool = Field(strict=True)
+
+
+class AudioSourceImport(BaseModel, extra='forbid'):
+    url: str = Field(max_length=2048)
+    enabled: bool = Field(default=True, strict=True)
+
+
+class AudioSourceTest(BaseModel, extra='forbid'):
+    script: str
+
+
+class EmptyBody(BaseModel, extra='forbid'):
+    pass
+
+
+def get_source(db, source_id):
+    source = db.get(AudioSource, source_id)
+    if source is None:
+        raise HTTPException(404, '音源不存在')
+    return source
+
+
+def _source_event(db, action, source):
+    event(db, action, f'音源 #{source.id} {source.name}'[:120])
+
+
+def _validated(script, name=None, fallback_name=None):
+    try:
+        return audio_sources.validate_script(script, name=name, fallback_name=fallback_name)
+    except ScriptError as exc:
+        raise exc.http()
+
+
+@router.get('/audio-sources')
+def list_audio_sources(db: Session = Depends(db_session)):
+    rows = db.scalars(select(AudioSource).order_by(AudioSource.id))
+    return [audio_sources.serialize(row, admin=True) for row in rows]
+
+
+@router.post('/audio-sources')
+def create_audio_source(value: AudioSourceCreate, db: Session = Depends(db_session)):
+    checked = _validated(value.script, name=value.name)
+    source = AudioSource(name=checked['name'], script=value.script,
+                         version=checked['version'], enabled=value.enabled, source_url='')
+    db.add(source)
+    db.flush()
+    _source_event(db, '创建音源', source)
+    db.commit()
+    db.refresh(source)
+    return audio_sources.serialize(source, admin=True)
+
+
+# import/test are declared before /{source_id} so they are not captured as ids.
+@router.post('/audio-sources/import')
+def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_session)):
+    try:
+        url = audio_sources.validate_import_url(value.url)
+        script = audio_sources.fetch_import_script(url)
+    except ScriptError as exc:
+        raise exc.http()
+    checked = _validated(script)
+    source = AudioSource(name=checked['name'], script=script,
+                         version=checked['version'], enabled=value.enabled, source_url=url)
+    db.add(source)
+    db.flush()
+    _source_event(db, '导入音源', source)
+    db.commit()
+    db.refresh(source)
+    return audio_sources.serialize(source, admin=True)
+
+
+@router.post('/audio-sources/test')
+def test_audio_source(value: AudioSourceTest):
+    # Static validation only; the script is never executed on the server.
+    checked = _validated(value.script)
+    return {'ok': True, 'name': checked['name'], 'version': checked['version'],
+            'bytes': checked['bytes']}
+
+
+@router.post('/audio-sources/{source_id}')
+def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = Depends(db_session)):
+    source = get_source(db, source_id)
+    fields = value.model_fields_set
+    if 'script' in fields:
+        if value.script is None:
+            raise HTTPException(422, '脚本为空')
+        checked = _validated(value.script,
+                              name=value.name if 'name' in fields else None,
+                              fallback_name=source.name)
+        source.script = value.script
+        source.name = checked['name']
+        source.version = checked['version']
+    elif 'name' in fields:
+        name = audio_sources.clean_name(value.name or '')
+        if not name:
+            raise HTTPException(422, '请填写音源名称')
+        source.name = name
+    if 'enabled' in fields and value.enabled is not None:
+        source.enabled = value.enabled
+    source.updated_at = datetime.utcnow()
+    _source_event(db, '更新音源', source)
+    db.commit()
+    db.refresh(source)
+    return audio_sources.serialize(source, admin=True)
+
+
+@router.post('/audio-sources/{source_id}/state')
+def audio_source_state(source_id: int, value: AudioSourceState, db: Session = Depends(db_session)):
+    source = get_source(db, source_id)
+    if source.enabled != value.enabled:
+        source.enabled = value.enabled
+        source.updated_at = datetime.utcnow()
+        _source_event(db, '启用音源' if value.enabled else '禁用音源', source)
+        db.commit()
+        db.refresh(source)
+    return audio_sources.serialize(source, admin=True)
+
+
+@router.post('/audio-sources/{source_id}/delete')
+def delete_audio_source(source_id: int, value: EmptyBody, db: Session = Depends(db_session)):
+    source = get_source(db, source_id)
+    _source_event(db, '删除音源', source)
+    db.delete(source)
+    db.commit()
+    return {'ok': True}
