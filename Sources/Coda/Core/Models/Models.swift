@@ -568,7 +568,14 @@ extension String {
             .contains { host == $0 || host.hasSuffix("." + $0) }
     }
     func resizedImageURL(_ size: Int) -> URL? {
-        guard size > 0, var components = URLComponents(string: self) else { return nil }
+        // An empty cover must stay nil: URLComponents("") succeeds and the
+        // param append below would fabricate a relative "?param=…" URL
+        // that ImageCache then tries (and fails) to load per row.
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        guard size > 0, !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              components.scheme == "http" || components.scheme == "https",
+              components.host != nil else { return nil }
         if components.scheme == "http" { components.scheme = "https" }
         let host = components.host?.lowercased() ?? ""
         if host == "kugou.com" || host.hasSuffix(".kugou.com") {

@@ -134,7 +134,10 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
             if adapter is not PROVIDERS[adapter.name]:
                 return await adapter.search_songs(text,count,offset)
             local=await library.run(library.matches,adapter.name,'song',text,count,offset) or []
-            if len(local)==count:
+            # Index rows stored before search covers were filled have empty
+            # cover_url; serving a full local page would keep them forever.
+            # Fall through to upstream so the store overwrites them.
+            if len(local)==count and all(item.cover_url for item in local):
                 return local
             try:
                 async with asyncio.timeout(16):

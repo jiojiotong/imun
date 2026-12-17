@@ -27,6 +27,12 @@ private final class ThumbnailUpgradeProtocol: URLProtocol, @unchecked Sendable {
 struct ImageThumbnailTests {
     private let cover = "https://example.test/large-cover.jpg"
 
+    @Test func emptyOrRelativeCoverStaysNilInsteadOfFabricatingAParamURL() {
+        #expect("".resizedImageURL(128) == nil)
+        #expect("   ".resizedImageURL(128) == nil)
+        #expect("cover.jpg".resizedImageURL(128) == nil)
+    }
+
     @Test func resizingReplacesAnExistingSizeAndPreservesOtherParameters() throws {
         let url = try #require("http://example.test/cover.jpg?param=2048y2048&version=2".resizedImageURL(96))
         let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))

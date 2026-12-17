@@ -46,7 +46,16 @@ def image_url(value: Any) -> str:
     if isinstance(value, list):
         value = value[0] if value else ""
     url = string(value)
-    return url if url.startswith(("https://", "http://")) else ""
+    if not url.startswith(("https://", "http://")):
+        return ""
+    # NetEase's cover CDN serves the same object over https; the plain-http
+    # form it still returns for most playlists is blocked by ATS on iOS
+    # and blanked by the licensed export, so upgrade it here once.
+    if url.startswith("http://"):
+        host = url[7:].split("/", 1)[0].split(":", 1)[0].lower()
+        if host == "music.126.net" or host.endswith(".music.126.net"):
+            url = "https://" + url[7:]
+    return url
 
 
 def bounded_int(value: Any, default: int = 0) -> int:

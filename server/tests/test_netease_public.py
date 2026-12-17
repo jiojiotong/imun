@@ -25,14 +25,35 @@ class PublicCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.get.await_args.kwargs), {'params'})
 
     async def test_search(self):
-        song = {'id': 8, 'name': '夜曲', 'album': {'id': 9, 'name': 'A'}, 'duration': 42,
+        # /search/get albums carry picId only; the cover must be filled
+        # from one batched song-detail call or queues show no artwork.
+        song = {'id': 8, 'name': '夜曲', 'album': {'id': 9, 'name': 'A', 'picId': 109951}, 'duration': 42,
                 'artists': [{'id': 4, 'name': 'B'}, {'name': 'C'}], 'extra': 'ignored'}
-        self.get.return_value = {'code': 200, 'result': {'songs': [song]}}
+        detail = {'id': 8, 'name': '夜曲', 'al': {'id': 9, 'name': 'A',
+                  'picUrl': 'http://p2.music.126.net/x/109951.jpg'}}
+        self.get.side_effect = [{'code': 200, 'result': {'songs': [song]}},
+                                {'code': 200, 'songs': [detail]}]
         item, = await self.catalog.search_songs('夜曲', 2, 1)
-        self.assertEqual(self.get.await_args.kwargs['params'], {'s': '夜曲', 'limit': 2, 'offset': 1, 'type': 1})
+        self.assertEqual(self.get.await_args_list[0].kwargs['params'],
+                         {'s': '夜曲', 'limit': 2, 'offset': 1, 'type': 1})
+        self.assertEqual(json.loads(self.get.await_args.kwargs['params']['c']), [{'id': 8}])
+        self.assertEqual(item.cover_url, 'https://p2.music.126.net/x/109951.jpg')
         self.assertEqual(item.metadata, {'album_id': '9', 'album': 'A', 'artist_id': '4',
                                          'artist': 'B', 'artists': 'B / C'})
         self.assertEqual(item.duration_ms, 42)
+
+    async def test_search_cover_fill_failure_keeps_results(self):
+        song = {'id': 8, 'name': '夜曲', 'album': {'id': 9, 'name': 'A'}, 'artists': []}
+        self.get.side_effect = [{'code': 200, 'result': {'songs': [song]}}, {'code': 503}]
+        item, = await self.catalog.search_songs('夜曲', 2, 0)
+        self.assertEqual((item.id, item.cover_url), ('8', ''))
+
+    async def test_playlist_cover_http_upgraded_to_https(self):
+        self.get.return_value = {'code': 200, 'playlists': [
+            {'id': 18512323217, 'name': 'List',
+             'coverImgUrl': 'http://p2.music.126.net/y/1.jpg'}]}
+        item, = await self.catalog.playlists(1)
+        self.assertEqual(item.cover_url, 'https://p2.music.126.net/y/1.jpg')
 
     async def test_complete_in_source_order(self):
         ids = [1, 3, 2, 3]

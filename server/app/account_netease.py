@@ -19,6 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
+from .provider_base import image_url
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
 
@@ -249,7 +250,7 @@ def _song(row):
     album = row.get("al") or row.get("album") or {}; artists = row.get("ar") or row.get("artists") or []
     names = " / ".join(x.get("name", "") for x in artists if isinstance(x, dict))
     return CatalogItem(id=str(row["id"]), provider="netease", kind="song", title=str(row.get("name", "")), subtitle=names,
-        cover_url=album.get("picUrl", "") if isinstance(album, dict) else "", duration_ms=row.get("dt"),
+        cover_url=image_url(album.get("picUrl")) if isinstance(album, dict) else "", duration_ms=row.get("dt"),
         metadata={k:v for k,v in {"artist":names,"album":album.get("name", "") if isinstance(album,dict) else ""}.items() if v})
 
 

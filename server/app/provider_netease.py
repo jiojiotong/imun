@@ -75,7 +75,34 @@ class NeteaseCatalog(CatalogProvider):
         result = as_dict(data.get("result"))
         if result.get("songCount") == 0:
             return []
-        return [item for row in _rows(result.get("songs")) if (item := _song(as_dict(row)))][:limit]
+        items = [item for row in _rows(result.get("songs")) if (item := _song(as_dict(row)))][:limit]
+        await self._fill_covers(items)
+        return items
+
+    async def _fill_covers(self, items: list[CatalogItem]) -> None:
+        # /search/get albums carry only picId, never picUrl, so search
+        # results (and queues built from them) had no artwork at all.
+        # One batched song-detail call per page supplies al.picUrl.
+        missing = [item for item in items if not item.cover_url]
+        if not missing:
+            return
+        covers: dict[str, str] = {}
+        try:
+            for start in range(0, len(missing), _BATCH):
+                batch = missing[start:start + _BATCH]
+                query = json.dumps([{"id": int(item.id)} for item in batch],
+                                   separators=(",", ":"))
+                details = await self._get("/v3/song/detail", c=query)
+                for raw in _rows(details.get("songs")):
+                    song = _song(as_dict(raw))
+                    if song and song.cover_url:
+                        covers[song.id] = song.cover_url
+        except UpstreamProviderError:
+            # Artwork is best-effort: a detail outage must not fail search.
+            pass
+        for item in missing:
+            if cover := covers.get(item.id):
+                item.cover_url = cover
 
     async def playlist(self, remote_id: str) -> CatalogDetail:
         if not remote_id or _id(remote_id) != remote_id:
