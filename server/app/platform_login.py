@@ -82,7 +82,7 @@ def _diagnose(p, action, module, status, started, exc=None):
 
 
 async def account(p, action):
-    if p not in locks or action not in ('start', 'check', 'logout', 'recommendations'):
+    if p not in locks or action not in ('start', 'check', 'logout', 'recommendations', 'test'):
         raise HTTPException(404, '不支持的平台操作')
     module = import_module('.account_' + p, __package__)
     started = time.monotonic()
@@ -98,6 +98,23 @@ async def account(p, action):
             _forget(p)
         try:
             async with asyncio.timeout(20):
+                if action == 'test':
+                    # Real verification: profile check + one recommendations pull.
+                    if p in cleanup:
+                        return {'connected': False, 'ok': False, 'status': 'processing',
+                                'message': '扫码登录进行中，确认后再测试。',
+                                'ms': int((time.monotonic()-started)*1000)}
+                    info = await module.check()
+                    if not info.get('connected'):
+                        return {'connected': False, 'ok': False,
+                                'status': info.get('status', 'idle'),
+                                'message': info.get('message') or '账号未登录或校验未通过。',
+                                'ms': int((time.monotonic()-started)*1000)}
+                    rows = await module.recommendations(30)
+                    return {'connected': True, 'ok': True, 'status': 'connected',
+                            'nickname': info.get('nickname', ''),
+                            'recommendations': len(rows or []),
+                            'ms': int((time.monotonic()-started)*1000)}
                 if action == 'recommendations':
                     if p in cleanup or not (await module.check()).get('connected'):
                         return {'connected': False, 'items': []}

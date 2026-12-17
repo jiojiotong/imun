@@ -88,8 +88,7 @@ function providerCard(key,p,detail=false){
  return `<article class="panel"><div class="between"><div class="service"><span class="mark ${key}">${icon('music')}</span><div><h2>${providers[key]}</h2><small>${mode}</small></div></div>${health}</div>
  ${row('测试记录',last?`${stamp(last.at)} · ${last.ms} ms · ${last.detail}`:'还没有测试记录',p.enabled?button('probe','测试歌单','',key):'')}
  ${detail?`${row('合作授权',label+(p.reference?' · '+p.reference:'')+(expiry?' · 到期 '+expiry:''))}
- <div class="controls"><select id="mode-${key}" aria-label="${providers[key]}的目录模式"><option value="public">游客访问</option><option value="licensed" ${p.available?'':'disabled'} ${p.licensed?'selected':''}>合作目录</option><option value="paused" ${p.enabled?'':'selected'}>暂停服务</option></select>${button('mode','应用','',key)}</div>
- <div class="note">${key==='qishui'?'游客可读取公开歌单、电台和场景。搜索范围仅限已读取的公开歌单。切换合作目录仅影响歌单和搜索。':'通过游客接口读取公开歌单与歌曲搜索结果。'}<br>本服务未登录个人平台账号。合作目录须取得平台许可后由服务器载入。<br><a href="${links[key][0]}" target="_blank" rel="noopener noreferrer">前往${links[key][1]} ↗</a></div>`:''}</article>`;
+ <div class="controls"><select id="mode-${key}" aria-label="${providers[key]}的目录模式"><option value="public">游客访问</option><option value="licensed" ${p.available?'':'disabled'} ${p.licensed?'selected':''}>合作目录</option><option value="paused" ${p.enabled?'':'selected'}>暂停服务</option></select>${button('mode','应用','',key)}</div>`:''}</article>`;
 }
 function providersGrid(d,more){return `<div class="grid">${Object.keys(providers).map(k=>providerCard(k,d.providers[k],more)).join('')}</div>`}
 function metric(title,value,sub){return `<article class="metric"><p>${title}</p><strong>${fmt(value)}</strong><small>${esc(sub)}</small></article>`}
@@ -219,8 +218,7 @@ function mountLibrary(){
  const refreshFeed=mountPersonalFeeds();
  mountAccounts(refreshFeed);
  const panel=document.createElement('article');panel.className='panel';$('content').append(panel);
- panel.innerHTML=`<h2>本地曲库</h2><p>自动收录公开目录，按平台去重。推荐列表保留 1 天，歌单详情保留 7 天后尝试更新。</p>
- <strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
+ panel.innerHTML=`<h2>本地曲库</h2><strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
  <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
  <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索曲库</button></form><section></section>`;
  const form=panel.querySelector('form'),results=panel.querySelector('section');let task=0;
@@ -238,49 +236,71 @@ function mountLibrary(){
 }
 
 function mountAccounts(refreshFeed){
- const section=document.createElement('article');section.className='panel';
- section.innerHTML='<h2>平台账号</h2><p>使用对应的音乐 App 扫码，在手机上确认。平台账号与推荐仅管理员可见。</p>';
+ const section=document.createElement('article');section.className='panel accounts';
+ section.innerHTML='<div class="panel-head"><h2>平台账号</h2></div><div class="account-grid"></div>';
  $('content').prepend(section);
+ const grid=section.querySelector('.account-grid');
  for(const [p,name] of Object.entries(providers)){
-  const card=document.createElement('section');section.append(card);card.dataset.provider=p;
-  card.innerHTML=`<h3>${esc(name)}</h3><p aria-live="polite">正在查询…</p><div></div><small></small>`;
-  const status=card.querySelector('p'),ops=card.querySelector('div'),msg=card.querySelector('small');
+  const card=document.createElement('section');card.className='account-card';card.dataset.provider=p;grid.append(card);
+  card.innerHTML=`<div class="account-head"><span class="mark ${p}">${icon('music')}</span><div class="account-title"><h3>${esc(name)}</h3><small class="account-sub">正在查询…</small></div><span class="badge gray">查询中</span></div><div class="account-body"></div><p class="account-msg" aria-live="polite"></p><div class="account-ops"></div><p class="account-test" aria-live="polite" hidden></p>`;
+  const sub=card.querySelector('.account-sub'),badge=card.querySelector('.badge'),body=card.querySelector('.account-body'),msg=card.querySelector('.account-msg'),ops=card.querySelector('.account-ops'),testOut=card.querySelector('.account-test');
   const labels={waiting:'等待扫码',scanned:'已扫码，请在手机确认',processing:'正在确认登录',expired:'二维码已过期',verification_required:'需要本人完成安全验证',failed:'登录未完成',unverified:'账号暂未通过校验',idle:'未登录'};
+  const badgeCls={connected:'green',waiting:'amber',scanned:'amber',processing:'amber',expired:'red',failed:'red',verification_required:'red',unverified:'red',idle:'gray'};
   const active=new Set(['waiting','scanned','processing']);
-  let seq=0,until=0,errors=0;
-  function buttons(connected){
-   const b=document.createElement('button');b.type='button';b.textContent=connected?'退出平台账号':'扫码登录';
-   b.onclick=()=>run(connected?'logout':'start');ops.replaceChildren(b);
+  let seq=0,until=0,errors=0,connected=false;
+  function setBadge(status,text){badge.className='badge '+(badgeCls[status]||'gray');badge.textContent=text}
+  function buttons(){
+   const test=document.createElement('button');test.type='button';test.className='btn-test';test.textContent='测试';
+   test.onclick=runTest;
+   const main=document.createElement('button');main.type='button';main.className=connected?'btn-ghost danger':'primary';
+   main.textContent=connected?'退出账号':'扫码登录';
+   main.onclick=()=>run(connected?'logout':'start');
+   ops.replaceChildren(test,main);
   }
-  function later(current,delay){
-   setTimeout(()=>{if(current===seq)run('check')},delay);
+  async function runTest(){
+   const btn=ops.querySelector('.btn-test');if(!btn||btn.disabled)return;
+   btn.disabled=true;btn.classList.add('loading');btn.textContent='测试中…';
+   testOut.hidden=false;testOut.className='account-test';testOut.textContent='正在验证账号与推荐接口…';
+   try{
+    const r=await api(`accounts/${p}/test`,{});
+    if(!card.isConnected)return;
+    if(r.ok){testOut.classList.add('ok');testOut.textContent=`测试通过 · ${r.nickname||name} · 推荐 ${fmt(r.recommendations)} 项 · ${fmt(r.ms)} ms`}
+    else{testOut.classList.add('bad');testOut.textContent='测试未通过 · '+(r.message||'账号未登录')}
+   }catch(e){if(card.isConnected){testOut.classList.add('bad');testOut.textContent='测试失败 · '+e.message}}
+   finally{if(btn.isConnected){btn.disabled=false;btn.classList.remove('loading');btn.textContent='测试'}}
   }
+  function later(current,delay){setTimeout(()=>{if(current===seq)run('check')},delay)}
   async function run(action){
    const current=++seq,live=()=>card.isConnected&&current===seq&&!$('shell').hidden;
    if(!live())return;
-   if(action!=='check'){until=errors=0;msg.textContent='';status.textContent=action==='start'?'正在生成二维码…':'正在退出…'}
+   if(action!=='check'){until=errors=0;msg.textContent='';testOut.hidden=true;body.replaceChildren();
+    sub.textContent=action==='start'?'正在生成二维码…':'正在退出…';setBadge('processing',action==='start'?'生成中':'退出中')}
    ops.querySelectorAll('button').forEach(b=>b.disabled=true);
    try{
     const r=await api(`accounts/${p}/${action}`,{});
     if(!live())return;
     errors=0;msg.textContent=r.message||'';
+    connected=!!r.connected;
     if(r.qr){
-     const image=new Image(202,202);image.alt=name+'登录二维码';image.src='data:image/png;base64,'+r.qr;
-     ops.replaceChildren(image);
-    }
+     const wrap=document.createElement('div');wrap.className='qr-wrap';
+     const image=new Image(196,196);image.alt=name+'登录二维码';image.src='data:image/png;base64,'+r.qr;
+     wrap.append(image);body.replaceChildren(wrap);
+    }else if(connected||!active.has(r.status))body.replaceChildren();
     if(!until&&active.has(r.status)&&(r.qr||r.expires_in>0))until=Date.now()+Math.min(600,Number(r.expires_in)||180)*1000;
-    status.textContent=r.connected?('已登录'+(r.nickname?' · '+r.nickname:'')):(labels[r.status]||'未登录');
-    if(!r.connected&&active.has(r.status)&&until){
+    const label=connected?'已登录':(labels[r.status]||'未登录');
+    setBadge(connected?'connected':r.status,label);
+    sub.textContent=connected?(r.nickname||'已登录'):(active.has(r.status)?'扫码确认':label);
+    if(!connected&&active.has(r.status)&&until){
      if(Date.now()<until){later(current,Math.min(10,Math.max(2,Number(r.retry_after)||3.5))*1000);return}
-     status.textContent='未能及时确认登录，请刷新核实';
-    }else if(until&&r.status==='idle')status.textContent='本次扫码已结束';
-    until=0;buttons(r.connected);refreshFeed(p,!!r.connected);
+     setBadge('failed','确认超时');sub.textContent='未能及时确认登录，请刷新核实';
+    }else if(until&&r.status==='idle'){setBadge('idle','未登录');sub.textContent='本次扫码已结束'}
+    until=0;buttons();refreshFeed(p,connected);
    }catch(e){
     if(!live())return;
     if(action==='check'&&until>Date.now()&&e.retryable&&++errors<=3){
      msg.textContent='连接暂时中断，正在重试（'+errors+'/3）';later(current,4000);return
     }
-    until=0;msg.textContent=e.message;status.textContent='登录操作未完成';buttons(false);
+    until=0;connected=false;msg.textContent=e.message;setBadge('failed','操作未完成');sub.textContent='登录操作未完成';buttons();
    }
   }
   run('check');
@@ -288,23 +308,25 @@ function mountAccounts(refreshFeed){
 }
 
 function mountPersonalFeeds(){
- const panel=document.createElement('article');panel.className='panel';
- panel.innerHTML='<h2>账号推荐</h2><p>仅在平台账号已验证时显示。</p><div class="feed-grid"></div>';
- $('content').prepend(panel);const grid=panel.querySelector('div'),boxes={};
+ const panel=document.createElement('article');panel.className='panel feeds';
+ panel.innerHTML='<div class="panel-head"><h2>账号推荐</h2></div><div class="feed-grid"></div>';
+ $('content').prepend(panel);const grid=panel.querySelector('.feed-grid'),boxes={};
  for(const [p,name] of Object.entries(providers)){
-  const box=document.createElement('section');box.className='feed-card';box.innerHTML=`<h3>${esc(name)}</h3><p>等待账号确认</p><div></div>`;grid.append(box);boxes[p]=box;
+  const box=document.createElement('section');box.className='feed-card';
+  box.innerHTML=`<div class="account-head"><span class="mark ${p}">${icon('music')}</span><div class="account-title"><h3>${esc(name)}</h3><small>等待账号确认</small></div></div><div class="feed-list"></div>`;
+  grid.append(box);boxes[p]=box;
  }
  return async(p,connected)=>{
-  const box=boxes[p],status=box.querySelector('p'),list=box.querySelector('div'),current=Symbol();
+  const box=boxes[p],status=box.querySelector('small'),list=box.querySelector('.feed-list'),current=Symbol();
   box.loadId=current;list.replaceChildren();
-  if(!connected){status.textContent='未登录或账号暂不可用';return}
+  if(!connected){status.textContent='未登录';return}
   status.textContent='正在读取…';
   try{
    const d=await api(`accounts/${p}/recommendations`);
    if(!box.isConnected||box.loadId!==current)return;
-   if(!d.connected){status.textContent='账号推荐暂不可用';return}
+   if(!d.connected){status.textContent='暂不可用';return}
    status.textContent=(p==='netease'?'每日推荐歌曲':'账号发现歌单')+(d.items.length?` · ${d.items.length} 项`:' · 暂无数据');
    list.innerHTML=d.items.map(i=>row(i.title,i.subtitle||'',chip(i.kind==='song'?'歌曲':'歌单','gray'))).join('');
-  }catch(e){if(box.loadId===current)status.textContent='账号推荐读取失败：'+e.message}
+  }catch(e){if(box.loadId===current)status.textContent='读取失败：'+e.message}
  };
 }
