@@ -220,7 +220,23 @@ class QishuiAccount:
         scanned = status in ('1','scanned','scaned')
         self.scanned |= scanned or confirmed
         if code:
-            if (code in (7, 2156) or (code == 1049 and self.scanned)) and self.transients < 10:
+            if code == 2156 and self.transients < 10:
+                # Phone already shows logged in but poll returns 2156 instead
+                # of a confirmed status: the session cookie may already be
+                # in the browser context, so verify the profile directly
+                # instead of only re-polling until expiry.
+                self.scanned = True
+                self.transients += 1
+                self.next_poll = time.monotonic() + 5
+                try:
+                    verified = await self._verify(soft=True)
+                except TimeoutError:
+                    verified = None
+                if verified and verified.get('connected'):
+                    return verified
+                return _result('processing', retry_after=5,
+                               message='手机已确认，正在核实汽水账号。')
+            if (code == 7 or (code == 1049 and self.scanned)) and self.transients < 10:
                 self.transients += 1
                 self.next_poll = time.monotonic() + 5
                 return _result('processing', retry_after=5, message=f'汽水暂未确认（{code}），正在复查。')
@@ -235,7 +251,7 @@ class QishuiAccount:
         self.confirmed = True
         return await self._verify()
 
-    async def _verify(self, restoring=False):
+    async def _verify(self, restoring=False, soft=False):
         self.last_stage = 'profile_request'
         self.last_http = self.last_error_code = None
         me = await self.context.request.get(ORIGIN + '/luna/pc/me?aid=386088', timeout=7000, max_redirects=0)
@@ -253,6 +269,8 @@ class QishuiAccount:
             self._logged_in = False
             if restoring:
                 return _result('unverified', message='未能验证已保存的汽水账号。')
+            if soft:
+                return _result('processing', message='手机已确认，正在核实汽水账号。')
             self.profile_attempts += 1
             if self.profile_attempts >= 4:
                 return _result('failed', message='手机已确认，但汽水账号资料校验未通过。')

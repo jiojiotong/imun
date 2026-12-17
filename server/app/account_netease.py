@@ -1,15 +1,27 @@
-"""Isolated NetEase QR login; credentials are saved only after profile verification."""
+"""Isolated NetEase QR login; credentials are saved only after profile verification.
+
+Transport is the weapi path from login-v1 (music.163.com + params/encSecKey
+encryption, desktop Safari UA): that build scanned without the phone-side
+"device environment abnormal" risk block. The later eapi transport
+(interface.music.163.com) triggered the block, so QR login, profile,
+logout and recommendations all stay on weapi. Credential format
+{cookies, user_id, nickname} is unchanged from both versions.
+"""
 import asyncio, base64, json, os, time
 from pathlib import Path
 from urllib.parse import quote
 
 import httpx
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
 from .schemas import CatalogItem
-from .netease_eapi import post as _eapi, chain_id as _chain_id
 
 _BASE = "https://music.163.com"
+_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+_SECRET = "kumone2026abcDEF"
+_ENCSEC = ("38cef2efdbcc1cfd6a44d81620dae5d23091f50ef27e01a1b1bb7e998e0fde2d" + "7ab6002a9e79a3c195f661cbde80e21e6245997b11b54d28407115822f95d447" + "7cc06b5a77de46fab6568410abf1229abef81b4c8588f386149010d190bb0b04" + "f064be330bd877a4d4b99514febbdb4335b10744b13d9f7ee24d314d6e62cdc9")
 _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
 _lock = asyncio.Lock()
 _flow = None
@@ -43,10 +55,29 @@ def _result(status, **extra):
     return dict(configured=True, connected=status == 'connected', status=status, **extra)
 
 
+def _enc(payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    a = AES.new(b"0CoJUm6Qyw8W8jud", AES.MODE_CBC, b"0102030405060708").encrypt(pad(raw, 16))
+    b = AES.new(_SECRET.encode(), AES.MODE_CBC, b"0102030405060708").encrypt(pad(base64.b64encode(a), 16))
+    return {"params": base64.b64encode(b).decode(), "encSecKey": _ENCSEC}
+
+
+async def _post(client, endpoint, payload):
+    body = dict(payload)
+    body.setdefault("csrf_token", client.cookies.get("__csrf", ""))
+    r = await client.post(_BASE + "/weapi" + endpoint, data=_enc(body),
+                          headers={"Referer": _BASE + "/", "User-Agent": _UA})
+    r.raise_for_status()
+    result = r.json()
+    if not isinstance(result, dict):
+        raise ValueError('invalid platform response')
+    return result
+
+
 async def _profile(client):
     global last_stage, last_error_code
     last_stage, last_error_code = 'profile_request', None
-    data = await _eapi(client, '/nuser/account/get', {})
+    data = await _post(client, '/nuser/account/get', {})
     last_stage = 'profile_response'
     code = _code(data.get('code'))
     if code != 200:
@@ -68,12 +99,12 @@ async def start() -> dict:
         if _flow: await _flow["client"].aclose(); _flow = None
         client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False)
         try:
-            data = await _eapi(client, "/login/qrcode/unikey", {"type": 3})
+            data = await _post(client, "/login/qrcode/unikey", {"type": 3, "csrf_token": ""})
             last_stage = 'qrcode_response'
             last_error_code = _code(data.get('code'))
             key = data.get("unikey")
             if last_error_code != 200 or not isinstance(key, str) or not key: raise RuntimeError("NetEase QR key unavailable")
-            url = _BASE + "/login?codekey=" + quote(key, safe="") + "&chainId=" + quote(_chain_id(), safe="")
+            url = _BASE + "/login?codekey=" + quote(key, safe="")
             import io
             out = io.BytesIO(); make_qr(url).save(out, format="PNG")
             _flow = {"client": client, "key": key, "created": time.monotonic(), "last": 0.0, "status": "waiting"}
@@ -113,7 +144,7 @@ async def check() -> dict:
         f['last'] = now
         if not f.get('confirmed'):
             last_stage = 'poll_request'
-            data = await _eapi(f['client'], '/login/qrcode/client/login', {'key': f['key'], 'type': 3})
+            data = await _post(f['client'], '/login/qrcode/client/login', {'key': f['key'], 'type': 3, 'csrf_token': ''})
             last_stage = 'poll_response'
             code = _code(data.get('code'))
             if code == 800:
@@ -153,7 +184,7 @@ async def logout() -> dict:
         cred = _read()
         if cred:
             async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred.get("cookies", {})) as c:
-                try: await _eapi(c, "/logout", {})
+                try: await _post(c, "/logout", {})
                 except (ValueError,httpx.HTTPError): pass
         try: _store_path().unlink()
         except FileNotFoundError: pass
@@ -175,7 +206,7 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     if not cred: return None
     async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred.get("cookies", {})) as client:
         try:
-            data = await _eapi(client, "/v3/discovery/recommend/songs", {})
+            data = await _post(client, "/v3/discovery/recommend/songs", {})
         except (httpx.HTTPError, ValueError): return None
     songs = (data.get("data") or {}).get("dailySongs") or []
     return [item for row in songs[:max(0, min(int(count), 100))] if (item := _song(row))]
