@@ -3,7 +3,7 @@ const $ = id=>document.getElementById(id);
 const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
 const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{}};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{}};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -19,7 +19,7 @@ function saveUI(){
    repoProbeRun:run&&!run.running?{total:run.total,done:run.done,ok:run.ok,failed:run.failed,skipped:run.skipped,stopped:!!run.stopped,running:false}:null,
    sourceProbeLogs:Object.fromEntries(Object.entries(state.sourceProbeLogs).filter(([,log])=>log.status!=='probing')),
    repoEnabled:state.repoEnabled,createEnabled:state.createEnabled,importEnabled:state.importEnabled,
-   repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen}));
+   repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen,importMode:state.importMode}));
  }catch(e){/* storage full/blocked: UI state is best-effort */}
 }
 function restoreUI(){
@@ -34,6 +34,7 @@ function restoreUI(){
   if(saved.sourceProbeLogs&&typeof saved.sourceProbeLogs==='object')state.sourceProbeLogs=saved.sourceProbeLogs;
   for(const key of ['repoEnabled','createEnabled','importEnabled','repoOlderOpen','repoRawOpen'])
    if(typeof saved[key]==='boolean')state[key]=saved[key];
+  if(['repo','paste','raw'].includes(saved.importMode))state.importMode=saved.importMode;
  }catch(e){/* corrupted storage: start fresh */}
 }
 restoreUI();
@@ -185,9 +186,8 @@ function captureSourceForm(){
  if(imp)state.importEnabled=imp.elements.enabled.checked;
  if(repo){state.repoEnabled=repo.elements.enabled.checked;
   const address=repo.elements.repo.value.trim();if(address)state.repoAddress=address}
- const older=document.querySelector('.repo-older'),raw=document.querySelector('.repo-raw');
+ const older=document.querySelector('.repo-older');
  if(older)state.repoOlderOpen=older.open;
- if(raw)state.repoRawOpen=raw.open;
 }
 async function refresh(){
  captureSourceForm();
@@ -396,19 +396,27 @@ function probeLogView(item){
 function repoItemView(item,index){
  const done=repoItemDone(item);
  const probing=state.repoProbeLogs[item.url]?.status==='probing';
- return `<div class="row" data-repo-index="${index}"><div><b>${esc(item.name)}</b> ${item.latest?chip('最新'):chip('版本 '+item.version,'gray')}
- <small>${esc(item.path)}</small>${probeLogView(item)}</div>
- <div class="actions">${done?'<button type="button" disabled>已导入</button>':probing?'<button type="button" disabled>探活中…</button>':button('src-repo-import','导入','primary',index)}</div></div>`;
+ return `<div class="src-item" data-repo-index="${index}">
+  <div class="src-main">
+   <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip('v'+item.version,'gray')}</div>
+   <small class="src-meta" title="${esc(item.url)}">${esc(item.path)}</small>
+   ${probeLogView(item)}
+  </div>
+  <div class="src-side">${done?'<button type="button" class="src-import" disabled>已导入</button>':probing?'<button type="button" class="src-import" disabled>探活中…</button>':button('src-repo-import','导入','primary src-import',index)}</div>
+ </div>`;
 }
 function repoProbeBarView(){
  const run=state.repoProbeRun;
  const pending=(state.repoItems||[]).filter(item=>!repoItemDone(item)).length;
  if(run?.running){
-  return `<div class="repo-probe-bar"><small>${run.stop?'正在停止…':'探活中'} ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
+  const pct=run.total?Math.round(run.done/run.total*100):0;
+  return `<div class="src-probe-bar"><div class="src-probe-info"><small>${run.stop?'正在停止…':'探活中'} ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
+  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div></div>
   <button type="button" data-action="src-probe-all" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
  }
- const summary=run?`<small>上次探活 ${fmt(run.done)}/${fmt(run.total)}${run.stopped?'（已停止）':''} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}，点「导入」选择性入库</small>`:'<small>一键探活全部未导入音源，结果写在每行下方，探活不自动入库</small>';
- return `<div class="repo-probe-bar">${summary}
+ const summary=run?`正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`
+  :pending?`未导入 ${fmt(pending)} 个`:'全部已导入';
+ return `<div class="src-probe-bar"><small>${summary}</small>
  <button type="button" data-action="src-probe-all" class="primary" ${pending?'':'disabled'}>一键探活</button></div>`;
 }
 function updateRepoProbeBar(){
@@ -422,40 +430,74 @@ function updateRepoRow(index){
 function repoListView(){
  const items=state.repoItems;
  if(!items)return '';
+ if(!items.length)return '<div class="empty">仓库里没有可导入的音源。</div>';
  const latest=items.map((item,index)=>[item,index]).filter(([item])=>item.latest);
  const older=items.map((item,index)=>[item,index]).filter(([item])=>!item.latest);
- if(!items.length)return '<div class="empty">仓库里没有可导入的音源。</div>';
  return `<div id="repoProbeBar">${repoProbeBarView()}</div>
- ${latest.length?`<h3 class="repo-head">最新版</h3>${latest.map(([item,index])=>repoItemView(item,index)).join('')}`:''}
- ${older.length?`<details class="repo-older" ${state.repoOlderOpen?'open':''}><summary>历史版本（${fmt(older.length)} 个）</summary>${older.map(([item,index])=>repoItemView(item,index)).join('')}</details>`:''}`;
+ ${latest.length?`<h3 class="src-group">最新版 <span>${fmt(latest.length)}</span></h3><div class="src-list">${latest.map(([item,index])=>repoItemView(item,index)).join('')}</div>`:''}
+ ${older.length?`<details class="repo-older" ${state.repoOlderOpen?'open':''}><summary>历史版本 <span>${fmt(older.length)}</span></summary><div class="src-list">${older.map(([item,index])=>repoItemView(item,index)).join('')}</div></details>`:''}`;
+}
+function sourceOrigin(url){
+ if(!url)return '手动添加';
+ try{
+  const u=new URL(url);
+  const parts=u.pathname.split('/').filter(Boolean);
+  return (u.hostname==='raw.githubusercontent.com'?'GitHub':u.hostname)+' · '+parts.slice(-2).join('/');
+ }catch(e){return url}
+}
+function sourceItemView(s){
+ const log=state.sourceProbeLogs[s.id];
+ const meta=[s.version?'v'+s.version:'',sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
+  .filter(Boolean).join(' · ');
+ return `<div class="src-item src-owned${s.enabled?'':' is-off'}">
+  <div class="src-main">
+   <div class="src-title"><span class="src-dot" aria-hidden="true"></span><b>${esc(s.name)}</b>
+    <span class="src-state">${s.enabled?'已启用':'已停用'}</span>${capabilityChip(s.capabilities)}</div>
+   <small class="src-meta" title="${esc(s.source_url||'')}">${esc(meta)}</small>
+   ${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}
+  </div>
+  <div class="src-actions">${button('src-reprobe',log?.status==='probing'?'探活中…':'重新探活','',s.id)}${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'停用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div>
+ </div>`;
 }
 function sourcesView(){
  const items=state.sources||[];
- const list=items.map(s=>{const log=state.sourceProbeLogs[s.id];
-  return `<div class="row"><div><b>${esc(s.name)}</b> ${s.enabled?chip('已启用'):chip('已禁用','gray')} ${capabilityChip(s.capabilities)}
-  <small class="src-meta">#${s.id} · 版本 ${esc(s.version||'未标注')} · ${s.source_url?esc(s.source_url):'手动添加'} · 更新于 ${stamp(s.updated_at)}</small>${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}</div>
-  <div class="actions">${button('src-reprobe',log?.status==='probing'?'探活中…':'重新探活','',s.id)}${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'禁用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div></div>`}).join('');
- return `<article class="panel"><h2>音源列表</h2><p>启用的音源会同步到已登录的 App 并在手机上执行；导入前在本页沙箱探活，服务器不执行脚本。共 ${fmt(items.length)} 个。</p>
- ${list||'<div class="empty">还没有音源，在下方粘贴脚本或导入。</div>'}</article>
- <div class="grid"><form class="panel" id="srcCreate"><h2>粘贴脚本添加</h2>
-  <label>名称（可空，默认取脚本头部 @name）<input name="name" maxlength="200" placeholder="例如：某某音源"></label>
-  <label>脚本内容<textarea name="script" rows="10" spellcheck="false" placeholder="粘贴 LX 音源 .js 全文（最大 5 MB）"></textarea></label>
-  <label class="row"><div>添加后立即启用</div><input type="checkbox" name="enabled" ${state.createEnabled?'checked':''}></label>
-  <p class="src-result" aria-live="polite"></p>
-  <div class="actions"><button type="button" data-action="src-test">测试（静态校验）</button><button class="primary">创建音源</button></div></form>
- <article class="panel"><form id="srcRepo"><h2>从仓库导入</h2>
-  <p>填任意 GitHub 公开仓库地址，列出里面的音源，点「导入」先探活、通过才入库；探活失败不入库，可强制导入。</p>
-  <label>仓库地址<input name="repo" required maxlength="512" inputmode="url" value="${esc(state.repoAddress)}"></label>
-  <label class="row"><div>导入后立即启用</div><input type="checkbox" name="enabled" ${state.repoEnabled?'checked':''}></label>
-  <p class="src-result" aria-live="polite"></p>
-  <div class="actions"><button class="primary">列出音源</button></div></form>
-  <div id="repoList">${repoListView()}</div>
-  <details class="repo-raw" ${state.repoRawOpen?'open':''}><summary>用 Raw 地址导入</summary>
-  <form id="srcImport">
-  <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/仓库主/仓库/分支/…/xx.js"></label>
-  <label class="row"><div>导入后立即启用</div><input type="checkbox" name="enabled" ${state.importEnabled?'checked':''}></label>
-  <p class="src-result" aria-live="polite"></p>
-  <div class="actions"><button class="primary">导入音源</button></div></form></details></article></div>`;
+ const enabled=items.filter(s=>s.enabled).length;
+ const mode=state.importMode;
+ const seg=(key,label)=>`<button type="button" role="tab" data-action="src-mode" data-id="${key}" aria-selected="${mode===key}">${label}</button>`;
+ const switchRow=(checked)=>`<label class="src-switch"><span>导入后立即启用</span><input type="checkbox" name="enabled" ${checked?'checked':''}></label>`;
+ return `<article class="panel src-panel">
+  <div class="panel-head"><h2>已导入音源</h2>${items.length?`<small>${fmt(items.length)} 个 · ${fmt(enabled)} 个启用</small>`:''}</div>
+  ${items.length?`<div class="src-list">${items.map(sourceItemView).join('')}</div>`
+   :'<div class="empty">还没有音源，在下方添加。</div>'}
+ </article>
+ <article class="panel src-panel">
+  <div class="panel-head"><h2>添加音源</h2></div>
+  <div class="src-seg" role="tablist" aria-label="添加方式">${seg('repo','仓库导入')}${seg('paste','粘贴脚本')}${seg('raw','Raw 地址')}</div>
+
+  <form id="srcRepo" class="src-form" ${mode==='repo'?'':'hidden'}>
+   <label>仓库地址</label>
+   <div class="src-inline"><input name="repo" required maxlength="512" inputmode="url" value="${esc(state.repoAddress)}" placeholder="https://github.com/仓库主/仓库">
+   <button class="primary">列出音源</button></div>
+   ${switchRow(state.repoEnabled)}
+   <p class="src-result" aria-live="polite"></p>
+  </form>
+  <div id="repoList" ${mode==='repo'?'':'hidden'}>${repoListView()}</div>
+
+  <form id="srcCreate" class="src-form" ${mode==='paste'?'':'hidden'}>
+   <label>名称<input name="name" maxlength="200" placeholder="可空，默认取脚本头部 @name"></label>
+   <label>脚本内容<textarea name="script" rows="9" spellcheck="false" placeholder="粘贴 LX 音源 .js 全文（最大 5 MB）"></textarea></label>
+   ${switchRow(state.createEnabled)}
+   <p class="src-result" aria-live="polite"></p>
+   <div class="actions"><button type="button" data-action="src-test">测试</button><button class="primary">创建音源</button></div>
+  </form>
+
+  <form id="srcImport" class="src-form" ${mode==='raw'?'':'hidden'}>
+   <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/仓库主/仓库/分支/…/xx.js"></label>
+   ${switchRow(state.importEnabled)}
+   <p class="src-result" aria-live="polite"></p>
+   <div class="actions"><button class="primary">导入音源</button></div>
+  </form>
+ </article>`;
 }
 
 function probeDeps(signal){
@@ -626,7 +668,7 @@ async function submitSourceForm(form){
    try{
     const r=await api('audio-sources/repo-list',{repo:state.repoAddress});
     state.repoItems=r.items;state.repoProbeRun=null;
-    out.textContent=`共 ${fmt(r.items.length)} 个音源，点「导入」逐个添加。`;
+    out.textContent='';
     $('repoList').innerHTML=repoListView();
     saveUI();
    }catch(err){out.textContent=err.message;notify(err.message)}
@@ -677,6 +719,16 @@ async function reprobeSource(source,el){
  await refresh();
 }
 async function sourceAction(action,id,el){
+ if(action==='src-mode'){
+  if(state.importMode===id)return;
+  captureSourceForm();state.importMode=id;saveUI();
+  for(const b of document.querySelectorAll('.src-seg [data-action="src-mode"]'))
+   b.setAttribute('aria-selected',String(b.dataset.id===id));
+  $('srcRepo').hidden=$('repoList').hidden=id!=='repo';
+  $('srcCreate').hidden=id!=='paste';
+  $('srcImport').hidden=id!=='raw';
+  return;
+ }
  const source=(state.sources||[]).find(s=>s.id===Number(id));
  if(action==='src-test'){
   const form=el.closest('form'),out=form.querySelector('.src-result');
@@ -708,7 +760,7 @@ async function sourceAction(action,id,el){
  if(action==='src-reprobe'){await reprobeSource(source,el);return}
  if(action==='src-toggle'){
   el.disabled=true;
-  try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled});notify(source.enabled?`已禁用音源「${source.name}」`:`已启用音源「${source.name}」`);await refresh()}
+  try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled});notify(source.enabled?`已停用音源「${source.name}」`:`已启用音源「${source.name}」`);await refresh()}
   catch(err){notify(err.message);if(el.isConnected)el.disabled=false}
  }
  if(action==='src-delete'){
@@ -720,7 +772,7 @@ async function sourceAction(action,id,el){
    if(!$('srcScript').value.trim())throw Error('脚本为空，请粘贴脚本内容');
    const saved=await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked});
    return `已保存音源「${saved.name||source.name}」`;
-  },`<label>名称（可空，默认取脚本头部 @name）<input id="srcName" maxlength="200"></label>
+  },`<label>名称<input id="srcName" maxlength="200" placeholder="可空，默认取脚本头部 @name"></label>
      <label>脚本内容<textarea id="srcScript" required rows="14" spellcheck="false"></textarea></label>
      <label class="row"><div>启用此音源</div><input type="checkbox" id="srcEnabled"></label>
      <div class="actions"><button type="button" id="srcEditTest">测试（静态校验）</button></div>

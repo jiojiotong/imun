@@ -691,7 +691,8 @@ def exercise():
         assert 'audio-sources/probe' in page.text and 'esc(s.name)' in page.text
         assert 'audio-sources/repo-list' in page.text and '列出音源' in page.text
         assert 'https://github.com/pdone/lx-music-source' in page.text
-        assert '任意 GitHub 公开仓库' in page.text and '只支持 pdone' not in page.text
+        assert '仓库导入' in page.text and '粘贴脚本' in page.text and 'Raw 地址' in page.text
+        assert 'src-mode' in page.text and '只支持 pdone' not in page.text
         assert '已导入' in page.text and 'esc(item.path)' in page.text
         assert "$('srcScript').value=source.script" in page.text
         assert 'probeAndImport' in page.text and '仍要导入' in page.text
@@ -699,7 +700,7 @@ def exercise():
         # One-click batch probe: button, per-row log line, progress counts,
         # stop, and selective import reusing the probe token.
         assert '一键探活' in page.text and 'src-probe-all' in page.text
-        assert '停止探活' in page.text and '探活不自动入库' in page.text
+        assert '停止探活' in page.text and 'src-progress' in page.text
         assert 'probe-log' in page.text and '✓ 正常' in page.text
         assert '✗ 失败' in page.text and '? 未检测' in page.text
         assert 'repoProbeLogs' in page.text and 'expiresAt' in page.text
