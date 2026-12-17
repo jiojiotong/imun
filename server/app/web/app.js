@@ -129,18 +129,6 @@ function savePatch(changes,label='设置已保存'){
  const expected=Object.fromEntries(Object.keys(changes).map(k=>[k,state.data.settings[k]]));
  return async()=>{await api('settings',{changes,expected});return label};
 }
-function providerCard(key,p,detail=false){
- const links={netease:['https://developer.music.163.com/','网易云音乐开放平台'],qishui:['https://music.douyin.com/','汽水音乐合作平台']};
- const last=p.probe, mode=p.licensed?'合作目录':'游客访问';
- const health=!p.enabled?chip('已暂停','gray'):p.licensed&&!p.available?chip('授权不可用','warn'):!last||last.licensed!==p.licensed?chip('待检测','gray'):Date.now()/1000-last.at>=1800?chip('待重新检测','gray'):last.ok?chip('可用'):chip(({partial:'部分异常',empty:'数据异常'})[last.status]||'连接失败','warn');
- const expiry=p.expires?new Date(p.expires*1000).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'}):'';
- const label={absent:'未配置合作授权',valid:'已载入合作目录',expired:'合作目录已过期',invalid:'合作目录格式错误'}[p.status];
- return `<article class="panel"><div class="between"><div class="service"><span class="mark ${key}">${icon('music')}</span><div><h2>${providers[key]}</h2><small>${mode}</small></div></div>${health}</div>
- ${row('测试记录',last?`${stamp(last.at)} · ${last.ms} ms · ${last.detail}`:'还没有测试记录',p.enabled?button('probe','测试歌单','',key):'')}
- ${detail?`${row('合作授权',label+(p.reference?' · '+p.reference:'')+(expiry?' · 到期 '+expiry:''))}
- <div class="controls"><select id="mode-${key}" aria-label="${providers[key]}的目录模式"><option value="public">游客访问</option><option value="licensed" ${p.available?'':'disabled'} ${p.licensed?'selected':''}>合作目录</option><option value="paused" ${p.enabled?'':'selected'}>暂停服务</option></select>${button('mode','应用','',key)}</div>`:''}</article>`;
-}
-function providersGrid(d,more){return `<div class="grid">${Object.keys(providers).map(k=>providerCard(k,d.providers[k],more)).join('')}</div>`}
 function metric(title,value,sub){return `<article class="metric"><p>${title}</p><strong>${fmt(value)}</strong><small>${esc(sub)}</small></article>`}
 function home(d){
  const last=d.traffic.at(-1),peak=Math.max(1,...d.traffic.map(x=>x.requests));
@@ -168,8 +156,6 @@ function settings(d){
  ${row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))}
  ${row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')}
  ${d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join('')}</article></div>
- <div class="panel-head settings-subhead"><h2>平台目录</h2></div>
- ${providersGrid(d,true)}
  <article class="panel" id="libraryPanel"></article>
  ${historyPanel('errors','近 7 天接口异常')}${historyPanel('events','管理操作记录 · 近 90 天')}`;
 }
@@ -257,21 +243,6 @@ $('content').onclick=async e=>{
   const next=state.people.page+(action==='next'?1:-1);
   if(next<1||next>Math.ceil(state.people.total/20))return;
   document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
- if(action==='probe'){
-   el.disabled=true;el.textContent='检测中…';
-   try{const info=await api(`providers/${id}/check`,{});if(!el.isConnected)return;
-    notify(info.detail);
-    const panel=el.closest('article'),choice=$('mode-'+id)?.value;
-    const provider=state.data.providers[id];provider.probe=info;
-    panel.outerHTML=providerCard(id,provider,true);
-    if(choice)$('mode-'+id).value=choice}
-   catch(err){if(el.isConnected)notify(err.message)}finally{el.disabled=false;el.textContent='测试歌单'}
- }
- if(action==='mode'){
-   const mode=$('mode-'+id).value;
-   const flags={[id]:mode!=='paused',[id+'_licensed']:mode==='licensed'};
-   modal('更改'+providers[id]+'连接',mode==='paused'?'该平台的目录将暂停访问，已收藏的记录仍会保留。':'新的歌单与搜索来源将立即生效。',savePatch(flags,providers[id]+'连接已更新'));
- }
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword()});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
  if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(6),'保存');
@@ -280,14 +251,6 @@ $('content').onclick=async e=>{
  if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',async()=>{await api('backup',{});return '数据库备份已创建'});
 };
 async function start(){try{const s=await api('session');if(s.authenticated)await enter();else showLogin(s.initialized)}catch(e){$('starting').textContent='无法连接管理服务，请刷新页面重试。'}}
-setInterval(()=>{
- if(!['home','settings'].includes(state.tab))return;
- for(const el of document.querySelectorAll('[data-action="probe"]')){
-  const p=state.data?.providers[el.dataset.id];
-  if(p?.probe&&p.probe.licensed===p.licensed&&(!p.licensed||p.available)&&Date.now()/1000-p.probe.at>=1800)
-   el.closest('article').querySelector('.chip').outerHTML=chip('待重新检测','gray');
- }
-},30000);
 start();
 
 // Overview platform rows: read-only login state from the existing account
