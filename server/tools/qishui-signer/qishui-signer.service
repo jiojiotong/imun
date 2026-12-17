@@ -1,0 +1,15 @@
+[Unit]
+Description=Qishui app signature service (bdms.node under Wine)
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/imun/qishui-signer
+Environment=WINEDEBUG=-all
+Environment=QISHUI_BDMS_PATH=Z:\opt\imun\qishui-signer\app.asar.unpacked\bdms.node
+# Optional: Environment=QISHUI_SIGNER_TOKEN=<same as imun container>
+ExecStart=/usr/bin/wine /opt/imun/qishui-signer/node.exe signer-service.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

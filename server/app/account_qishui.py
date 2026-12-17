@@ -903,57 +903,84 @@ class QishuiAccount:
         if await self.page.evaluate("async (securitySeed) => {" + BOOTSTRAP + "}", seed) is not True:
             raise RuntimeError('汽水登录组件未就绪')
 
+    async def _sign(self, url, headers):
+        """App signature (x-helios/x-medusa) from the host signer service:
+        official bdms.node (metasecml) under Wine, 127.0.0.1 only. The web
+        bdms.js a_bogus is not enough for /luna/pc/search/* — measured
+        2026-12-18: a_bogus+msToken+login cookie still answers an empty
+        body / empty_search, in CN and US egress alike; with helios/medusa
+        the same request returns 20 tracks."""
+        import httpx
+        signer = os.getenv("QISHUI_SIGNER_URL", "http://127.0.0.1:18125/sign")
+        token = os.getenv("QISHUI_SIGNER_TOKEN", "")
+        payload = {"url": url, "method": "GET", "body": "", "headers": headers,
+                   "ts_ms": int(time.time() * 1000)}
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(signer, json=payload, headers=(
+                {"Authorization": f"Bearer {token}"} if token else {}))
+        r.raise_for_status()
+        signed = r.json().get("headers") or {}
+        signed = {str(k).lower(): str(v) for k, v in signed.items()}
+        if not signed.get("x-helios") or not signed.get("x-medusa"):
+            raise RuntimeError("qishui signer incomplete")
+        return {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
+
     async def search_songs(self, query, limit, offset=0) -> list[CatalogItem] | None:
-        """Account search, same endpoint/shape as Swift signedPCRequest
-        (/luna/pc/search/track). Unsigned requests answer an empty body
-        (measured 2026-12-18); the request must go through the bdms SDK
-        in the logged-in browser page, like the passport calls."""
+        """Logged-in account search: GET /luna/pc/search/track with the
+        PC client shape (3.7.0) plus app signature. Returns None when
+        not logged in or the signer/upstream fails, so the caller falls
+        back to the public playlist corpus."""
         if not self._logged_in:
             return None
-        await self._ensure_page()
+        if not self.context:
+            await self._open()
+        cookie = "; ".join(f"{c['name']}={c['value']}"
+                            for c in await self.context.cookies())
+        if not cookie:
+            return None
         found: dict[str, CatalogItem] = {}
         cursor, visited = '0', set()
         while len(found) < offset + limit and cursor not in visited and len(visited) < 10:
             visited.add(cursor)
-            ts = int(time.time() * 1000)
-            params = {
-                'aid': '386088', 'app_name': 'luna_pc', 'region': 'cn',
-                'geo_region': 'cn', 'os_region': 'cn', 'sim_region': '',
-                'device_id': self.device_id, 'cdid': '', 'iid': self.install_id,
-                'version_name': '3.3.0', 'version_code': '30030000',
-                'channel': 'official', 'build_mode': 'master',
-                'network_carrier': '', 'ac': 'wifi', 'tz_name': 'Asia/Shanghai',
-                'resolution': '', 'device_platform': 'windows',
-                'device_type': 'Windows', 'os_version': 'Windows 11',
-                'fp': self.device_id, 'q': query, 'cursor': cursor, 'count': '20',
+            params = [
+                ('aid', '386088'), ('app_name', 'luna_pc'), ('region', 'cn'),
+                ('geo_region', 'cn'), ('os_region', 'cn'), ('sim_region', ''),
+                ('device_id', self.device_id), ('cdid', ''), ('iid', self.install_id),
+                ('version_name', '3.7.0'), ('version_code', '30070000'),
+                ('channel', 'official'), ('build_mode', 'master'),
+                ('network_carrier', ''), ('ac', 'wifi'), ('tz_name', 'Asia/Shanghai'),
+                ('resolution', ''), ('device_platform', 'windows'),
+                ('device_type', 'Windows'), ('os_version', 'Windows 11'),
+                ('fp', self.device_id), ('q', query), ('cursor', cursor),
+                ('count', '20'), ('search_id', str(uuid.uuid4())),
+                ('search_method', 'input'),
+                ('_rticket', str(int(time.time() * 1000))),
+            ]
+            url = ORIGIN + '/luna/pc/search/track?' + urlencode(params, quote_via=quote)
+            headers = {
+                'User-Agent': 'LunaPC/3.7.0(452316191)',
+                'Accept': 'application/json', 'Accept-Encoding': 'identity',
+                'X-Luna-Background-Type': 'foreground',
+                'X-Luna-Is-Background-Req': '0', 'X-Luna-Is-Local-User': '0',
+                'Cookie': cookie,
             }
-            address = ORIGIN + '/luna/pc/search/track?' + urlencode(
-                sorted(params.items()), quote_via=quote)
-            result = await self.page.evaluate("""async (address) => {
-                await window.bdms.init({aid: 386088, paths: ['/luna/pc/search']});
-                const u = new URL(address);
-                u.searchParams.set('msToken', window.codaPassportToken);
-                return await new Promise((resolve, reject) => {
-                    const xhr = new XMLHttpRequest();
-                    xhr.open('GET', u.href, true);
-                    xhr.withCredentials = true;
-                    xhr.timeout = 11000;
-                    xhr.setRequestHeader('Accept', 'application/json');
-                    xhr.setRequestHeader('x-luna-background-type', 'foreground');
-                    xhr.setRequestHeader('x-luna-is-background-req', '0');
-                    xhr.setRequestHeader('x-luna-is-local-user', '1');
-                    xhr.onload = () => resolve({status: xhr.status, text: xhr.responseText});
-                    xhr.onerror = () => reject(new Error('network'));
-                    xhr.ontimeout = () => reject(new Error('timeout'));
-                    xhr.send(null);
-                });
-            }""", address)
-            if result.get('status') != 200 or not result.get('text'):
-                break
-            body = unwrap(json.loads(result['text']))
+            try:
+                signed = await self._sign(url, headers)
+            except Exception:
+                log.warning("qishui search signer unavailable")
+                return None
+            send = {k: v for k, v in headers.items() if k != 'Cookie'}
+            send.update(signed)
+            r = await self.context.request.get(url, headers=send)
+            if r.status != 200:
+                return None
+            text = await r.text()
+            if not text:
+                return None
+            body = unwrap(json.loads(text))
             groups = body.get('result_groups')
             if not isinstance(groups, list):
-                break
+                return None
             for group in groups:
                 if not isinstance(group, dict):
                     continue

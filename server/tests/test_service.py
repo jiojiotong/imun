@@ -67,7 +67,8 @@ class ServiceTests(unittest.TestCase):
         with TestClient(self.app) as c:
             a = AsyncMock(return_value=[CatalogItem(id=str(i),provider='netease',kind='song',title='专辑') for i in (1,2)])
             b = AsyncMock(return_value=[CatalogItem(id='1',provider='qishui',kind='song',title='专辑')])
-            with patch.object(PROVIDERS['netease'],'search_songs',a),patch.object(PROVIDERS['qishui'],'search_songs',b):
+            from app import account_qishui
+            with patch.object(PROVIDERS['netease'],'search_songs',a),patch.object(PROVIDERS['qishui'],'search_songs',b),patch.object(account_qishui,'search_songs',AsyncMock(return_value=None)):
                 url='/v1/catalog/search/songs?q=测试%2B歌曲&limit=2'
                 r=c.get(url)
                 self.assertEqual([x['provider'] for x in r.json()],['netease','qishui','netease'])

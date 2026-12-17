@@ -58,36 +58,64 @@ class CoverTest(unittest.TestCase):
 
 
 class AccountSearchTest(unittest.TestCase):
-    def test_parses_result_groups_and_paginates(self):
+    """Logged-in search needs x-helios/x-medusa app signature; web
+    a_bogus alone answers empty (measured 2026-12-18)."""
+
+    def _account(self, bodies, sign_error=False):
+        account = QishuiAccount()
+        account._logged_in = True
+        calls = []
+
+        class Response:
+            status = 200
+            def __init__(self, body): self._body = body
+            async def text(self): return json.dumps(self._body)
+
+        class Request:
+            async def get(self, url, headers=None):
+                calls.append((url, headers or {}))
+                return Response(bodies[len(calls) - 1])
+
+        class Context:
+            request = Request()
+            async def cookies(self):
+                return [{"name": "sessionid", "value": "x"}]
+
+        account.context = Context()
+
+        async def fake_sign(url, headers):
+            if sign_error:
+                raise RuntimeError("signer down")
+            assert headers["Cookie"] == "sessionid=x"
+            assert "device_id=" in url and "version_name=3.7.0" in url
+            return {"x-helios": "h", "x-medusa": "m"}
+
+        account._sign = fake_sign
+        return account, calls
+
+    def test_signed_search_parses_and_paginates(self):
         bodies = [
             {"result_groups": [{"data": [track(1, "晴天")],
                                 "has_more": True, "next_cursor": "20"}]},
             {"result_groups": [{"data": [track(2, "晴天娃娃")],
                                 "has_more": False, "next_cursor": ""}]},
         ]
-        account = QishuiAccount()
-        account._logged_in = True
-        calls = []
-
-        class Page:
-            async def evaluate(self, script, address):
-                calls.append(address)
-                return {"status": 200, "text": json.dumps(bodies[len(calls) - 1])}
-
-        async def ensure():
-            account.page = Page()
-
-        account._ensure_page = ensure
+        account, calls = self._account(bodies)
         rows = asyncio.run(account.search_songs("晴天", 30, 0))
         self.assertEqual([x.title for x in rows], ["晴天", "晴天娃娃"])
         self.assertTrue(all(x.provider == "qishui" for x in rows))
-        self.assertIn("/luna/pc/search/track?", calls[0])
-        self.assertIn("cursor=20", calls[1])
+        self.assertIn("/luna/pc/search/track?", calls[0][0])
+        self.assertIn("cursor=20", calls[1][0])
+        self.assertEqual(calls[0][1]["x-helios"], "h")
+        self.assertNotIn("Cookie", calls[0][1])
+
+    def test_signer_down_returns_none_for_corpus_fallback(self):
+        account, _ = self._account([], sign_error=True)
+        self.assertIsNone(asyncio.run(account.search_songs("晴天", 30)))
 
     def test_logged_out_returns_none(self):
         account = QishuiAccount()
         self.assertIsNone(asyncio.run(account.search_songs("晴天", 30)))
-
 
 if __name__ == "__main__":
     unittest.main()
