@@ -353,6 +353,66 @@ def git_blob_sha(script):
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
 
 
+# --- Declared capabilities --------------------------------------------------
+# Shape shared with the client: {"wy": {"actions": ["musicUrl", "search"],
+# "qualitys": ["128k", "320k", "flac"]}, ...} or None when unknown. The
+# probe sandbox reports whatever the script declares in its inited payload;
+# anything outside these whitelists is dropped, never stored. Invalid input
+# sanitizes to None instead of failing the import: capabilities are a label,
+# not a reason to refuse a script the probe just verified.
+CAPABILITY_PLATFORMS = ("wy", "tx", "kg", "kw", "mg", "qs")
+CAPABILITY_ACTIONS = ("musicUrl", "search", "musicSearch", "lyric", "pic")
+# Same order as the client's CustomUnblockSource.tokenOrder.
+CAPABILITY_QUALITYS = ("128k", "320k", "flac", "flac24bit")
+
+
+def sanitize_capabilities(value):
+    """Whitelist-filter a capabilities payload; None when nothing usable."""
+    if not isinstance(value, dict) or len(value) > 32:
+        return None
+    cleaned = {}
+    for platform in CAPABILITY_PLATFORMS:
+        entry = value.get(platform)
+        if not isinstance(entry, dict):
+            continue
+        actions = entry.get("actions")
+        qualitys = entry.get("qualitys")
+        # Oversized lists are forged/broken, not declarations: drop the
+        # field rather than scanning unbounded input.
+        if not isinstance(actions, list) or len(actions) > 64:
+            actions = []
+        if not isinstance(qualitys, list) or len(qualitys) > 64:
+            qualitys = []
+        entry_cleaned = {
+            "actions": [a for a in CAPABILITY_ACTIONS if a in actions],
+            "qualitys": [q for q in CAPABILITY_QUALITYS if q in qualitys],
+        }
+        if entry_cleaned["actions"] or entry_cleaned["qualitys"]:
+            cleaned[platform] = entry_cleaned
+    return cleaned or None
+
+
+def encode_capabilities(value):
+    """Sanitized capabilities as JSON text for the column, or None."""
+    cleaned = sanitize_capabilities(value)
+    return json.dumps(cleaned, separators=(",", ":")) if cleaned else None
+
+
+def decode_capabilities(stored):
+    """Column value (JSON text or None) back to the shared shape or None.
+
+    Stored garbage (hand-edited rows, older formats) reads as unknown
+    instead of leaking an unvalidated shape to clients."""
+    if isinstance(stored, dict):
+        return sanitize_capabilities(stored)
+    if not isinstance(stored, str) or not stored or len(stored) > 4096:
+        return None
+    try:
+        return sanitize_capabilities(json.loads(stored))
+    except ValueError:
+        return None
+
+
 def serialize(source, admin=False):
     item = {
         "id": source.id,
@@ -361,6 +421,7 @@ def serialize(source, admin=False):
         "script": source.script,
         "enabled": bool(source.enabled),
         "source_url": source.source_url or "",
+        "capabilities": decode_capabilities(getattr(source, "capabilities", None)),
         "updated_at": source.updated_at.isoformat() + "Z",
     }
     if admin:
@@ -393,18 +454,28 @@ PROBE_PLACEHOLDER_FLOOR = 300_000
 _pending_probes = {}
 
 
-def create_pending_probe(script, name, version, source_url):
+def create_pending_probe(script, name, version, source_url, source_id=None):
+    # source_id set means a re-probe of an already-imported source: confirm
+    # then only refreshes that row's capabilities (bound to this exact
+    # script hash) instead of importing a new row.
     now = time.monotonic()
     for token in [t for t, p in _pending_probes.items() if p["expires"] < now]:
         del _pending_probes[token]
     token = secrets.token_urlsafe(32)
     _pending_probes[token] = {
         "script": script, "name": name, "version": version,
-        "source_url": source_url,
+        "source_url": source_url, "source_id": source_id,
         "sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
         "expires": now + PROBE_TOKEN_SECONDS,
     }
     return token
+
+
+def peek_pending_probe(token):
+    pending = _pending_probes.get(token)
+    if pending is None or pending["expires"] < time.monotonic():
+        return None
+    return pending
 
 
 def take_pending_probe(token):

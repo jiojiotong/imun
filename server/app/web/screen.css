@@ -79,3 +79,4 @@ dialog.wide{width:min(760px,94vw)}
  .row .actions{flex-shrink:0}
  .probe-log{font-size:12.5px}
 }
+.chip.cap-search{background:var(--red-bg);color:var(--red)}

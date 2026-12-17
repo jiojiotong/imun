@@ -151,60 +151,187 @@ struct CustomSourceTests {
         #expect(store.sources[0].name == "Old Source")
     }
 
-    @Test @MainActor func managedSyncKeepsLocalSourcesAndIdentity() async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("custom-sources-managed-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: file) }
-        let store = CustomSourceStore(fileURL: file)
+    /// A store in its own directory, so the local-source backup file
+    /// `syncManagedSources` writes next to `sources.json` is isolated.
+    @MainActor
+    private func makeStore() throws -> (store: CustomSourceStore, directory: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom-sources-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return (CustomSourceStore(fileURL: directory.appendingPathComponent("sources.json")), directory)
+    }
+
+    @Test @MainActor func managedSyncClearsLocalSourcesAndBacksThemUp() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
         let local = try await store.importScript(Data(Self.script.utf8), fileName: "fixture.js")
         #expect(local.name == "Fixture Source")
+        #expect(store.supportsSearch[local.id] == false)
 
-        // A managed source sharing the local name coexists, ahead of it.
+        // A successful sync keeps only server sources, in server
+        // order, deduplicated; the local source is backed up first.
         store.syncManagedSources([
             .init(managedID: 7, name: "Fixture Source", version: "2", script: "lx musicUrl v1", sourceURL: "https://example.com/a.js"),
             .init(managedID: 7, name: "Duplicate", version: "2", script: "lx musicUrl dup", sourceURL: nil),
             .init(managedID: 9, name: "Second", version: "1", script: "lx musicUrl other", sourceURL: nil),
         ])
-        #expect(store.sources.map(\.managedID) == [7, 9, nil])
-        #expect(store.sources.map(\.name) == ["Fixture Source", "Second", "Fixture Source"])
-        #expect(store.enabledSources.count == 3)
-        let managedID = store.sources[0].id
+        #expect(store.sources.map(\.managedID) == [7, 9])
+        #expect(store.sources.map(\.name) == ["Fixture Source", "Second"])
+        #expect(store.supportsSearch[local.id] == nil)
+        let backupURL = directory.appendingPathComponent("sources-backup.json")
+        let backup = try JSONDecoder().decode([CustomSource].self, from: Data(contentsOf: backupURL))
+        #expect(backup.map(\.id) == [local.id])
+        #expect(backup.first?.script == Self.script)
+        let managedUUID = store.sources[0].id
 
-        // Script update keeps the local UUID; a source missing from the
-        // list is removed; the local source is untouched throughout.
+        // Script update keeps the local UUID; a source missing from
+        // the list is removed.
         store.syncManagedSources([
             .init(managedID: 7, name: "Fixture Source", version: "3", script: "lx musicUrl v2", sourceURL: nil),
         ])
-        #expect(store.sources.map(\.managedID) == [7, nil])
-        #expect(store.sources[0].id == managedID)
+        #expect(store.sources.map(\.managedID) == [7])
+        #expect(store.sources[0].id == managedUUID)
         #expect(store.sources[0].script == "lx musicUrl v2")
         #expect(store.sources[0].version == "3")
-        #expect(store.sources[1].id == local.id)
 
         // Managed sources refuse local toggle/delete.
-        store.setEnabled(managedID, false)
+        store.setEnabled(managedUUID, false)
         #expect(store.sources[0].isEnabled)
-        store.remove(managedID)
-        #expect(store.sources.count == 2)
+        store.remove(managedUUID)
+        #expect(store.sources.count == 1)
 
-        // Re-importing the same-named local script must not replace
-        // the managed source.
+        // Even with an identical managed list, a leftover local
+        // source is cleared; the first backup is not overwritten, a
+        // timestamped sibling is written instead.
+        let firstBackup = try Data(contentsOf: backupURL)
         _ = try await store.importScript(Data(Self.script.utf8), fileName: "fixture.js")
         #expect(store.sources.map(\.managedID) == [7, nil])
-
-        // An empty successful sync removes managed sources only, and
-        // the result persists across a reload.
-        store.syncManagedSources([])
-        #expect(store.sources.map(\.managedID) == [nil])
-        #expect(CustomSourceStore(fileURL: file).sources.map(\.managedID) == [nil])
-
         store.syncManagedSources([
             .init(managedID: 7, name: "Fixture Source", version: "3", script: "lx musicUrl v2", sourceURL: nil),
         ])
-        #expect(store.sources.count == 2)
-        // Clipboard export carries local sources only, never managed ones.
-        let exported = try store.exportData()
-        #expect(!exported.contains("lx musicUrl v2"))
+        #expect(store.sources.map(\.managedID) == [7])
+        #expect(try Data(contentsOf: backupURL) == firstBackup)
+        let backupFiles = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasPrefix("sources-backup") }
+        #expect(backupFiles.count == 2)
+
+        // An empty successful sync removes everything, persisted.
+        store.syncManagedSources([])
+        #expect(store.sources.isEmpty)
+        #expect(CustomSourceStore(fileURL: directory.appendingPathComponent("sources.json")).sources.isEmpty)
+
+        // Logout (`clearManagedSources`) removes managed sources.
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Fixture Source", version: "3", script: "lx musicUrl v2", sourceURL: nil),
+        ])
+        #expect(store.sources.count == 1)
         store.clearManagedSources()
-        #expect(store.sources.map(\.id) == [local.id])
+        #expect(store.sources.isEmpty)
+    }
+
+    @Test @MainActor func managedSyncKeepsLocalSourcesWhenBackupFails() async throws {
+        let (store, directory) = try makeStore()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        _ = try await store.importScript(Data(Self.script.utf8), fileName: "fixture.js")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Server", version: "1", script: "lx musicUrl v1", sourceURL: nil),
+        ])
+        // The backup could not be written, so the local source stays
+        // for this round instead of being lost.
+        #expect(store.sources.map(\.managedID) == [7, nil])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        store.syncManagedSources([
+            .init(managedID: 7, name: "Server", version: "1", script: "lx musicUrl v1", sourceURL: nil),
+        ])
+        #expect(store.sources.map(\.managedID) == [7])
+        #expect(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("sources-backup.json").path))
+    }
+
+    @Test @MainActor func serverCapabilitiesSeedLabelsUntilScriptLoads() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items: [CustomSourceStore.ManagedSource] = [
+            .init(managedID: 1, name: "Searchable", version: "1", script: "lx musicUrl a", sourceURL: nil,
+                  capabilities: [
+                      "wy": .init(actions: ["musicUrl", "search"], qualitys: ["128k", "flac"]),
+                      "kw": .init(actions: ["musicUrl"], qualitys: ["128k"]),
+                      "tx": .init(actions: ["lyric"], qualitys: []),
+                  ]),
+            .init(managedID: 2, name: "PlaybackOnly", version: "1", script: "lx musicUrl b", sourceURL: nil,
+                  capabilities: ["kg": .init(actions: ["musicUrl"], qualitys: ["320k"])]),
+            .init(managedID: 3, name: "Unprobed", version: "1", script: "lx musicUrl c", sourceURL: nil),
+        ]
+        store.syncManagedSources(items)
+        // Only `musicUrl` platforms land in `capabilities`, matching a
+        // loaded script's declaration; the badge is seeded per source.
+        #expect(store.sources[0].capabilities == ["wy": ["128k", "flac"], "kw": ["128k"]])
+        #expect(store.supportsSearch[store.sources[0].id] == true)
+        #expect(CustomSourcesSection.capabilitySummary(store.sources[0].capabilities) == "网易云、酷我 · 最高 flac")
+        #expect(store.supportsSearch[store.sources[1].id] == false)
+        #expect(store.sources[2].capabilities == nil)
+        #expect(store.supportsSearch[store.sources[2].id] == nil)
+
+        // Cold start: capabilities persisted, badge map empty; an
+        // identical sync still seeds the badges.
+        let reopened = CustomSourceStore(fileURL: directory.appendingPathComponent("sources.json"))
+        #expect(reopened.supportsSearch.isEmpty)
+        reopened.syncManagedSources(items)
+        #expect(reopened.sources.map(\.id) == store.sources.map(\.id))
+        #expect(reopened.supportsSearch[reopened.sources[0].id] == true)
+        #expect(reopened.supportsSearch[reopened.sources[1].id] == false)
+
+        // A script change re-seeds from the new declaration.
+        reopened.syncManagedSources([
+            .init(managedID: 1, name: "Searchable", version: "2", script: "lx musicUrl a2", sourceURL: nil,
+                  capabilities: ["wy": .init(actions: ["musicUrl"], qualitys: ["128k"])]),
+        ])
+        #expect(reopened.sources.count == 1)
+        #expect(reopened.sources[0].capabilities == ["wy": ["128k"]])
+        #expect(reopened.supportsSearch[reopened.sources[0].id] == false)
+    }
+
+    @Test @MainActor func loadedScriptCorrectsServerCapabilitySeed() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The server seed claims search; the fixture script declares
+        // `musicUrl` only, so loading must correct badge and tiers.
+        store.syncManagedSources([
+            .init(managedID: 1, name: "Fixture Source", version: "1", script: Self.script, sourceURL: nil,
+                  capabilities: ["wy": .init(actions: ["musicUrl", "musicSearch"], qualitys: ["128k"])]),
+        ])
+        let id = store.sources[0].id
+        #expect(store.supportsSearch[id] == true)
+        await store.loadEnabled()
+        #expect(store.supportsSearch[id] == false)
+        #expect(store.sources[0].capabilities == ["wy": ["128k", "320k", "flac"], "kw": ["128k"]])
+    }
+
+    @Test func decodesServerAudioSourceCapabilities() throws {
+        let json = #"""
+        [
+          {"id":1,"name":"A","version":"1","script":"lx","enabled":true,
+           "source_url":"","updated_at":"2026-12-18",
+           "capabilities":{"wy":{"actions":["musicUrl","search"],"qualitys":["128k","flac"]}}},
+          {"id":2,"name":"B","version":"1","script":"lx","enabled":true,
+           "source_url":"","updated_at":"2026-12-18","capabilities":null},
+          {"id":3,"name":"C","version":"1","script":"lx","enabled":true,
+           "source_url":"","updated_at":"2026-12-18"},
+          {"id":4,"name":"D","version":"1","script":"lx","enabled":true,
+           "source_url":"","updated_at":"2026-12-18",
+           "capabilities":{"kg":{}}}
+        ]
+        """#
+        let items = try JSONDecoder().decode([ImunAudioSource].self, from: Data(json.utf8))
+        #expect(items[0].capabilities?["wy"]?.actions == ["musicUrl", "search"])
+        #expect(items[0].capabilities?["wy"]?.qualitys == ["128k", "flac"])
+        #expect(items[1].capabilities == nil)
+        #expect(items[2].capabilities == nil)
+        #expect(items[3].capabilities?["kg"]?.actions == [])
+        #expect(items[3].capabilities?["kg"]?.qualitys == [])
     }
 }

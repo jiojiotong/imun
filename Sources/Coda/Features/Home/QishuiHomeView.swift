@@ -106,13 +106,13 @@ struct QishuiHomeView: View {
         .task(id: account.offlineScope) {
             await scenePlayer.load(loggedIn: account.isLoggedIn, force: true)
         }
-        .alert("还没导入音源", isPresented: $scenePlayer.showsNoSourceAlert) {
-            Button("去导入音源") {
+        .alert("还没有音源", isPresented: $scenePlayer.showsNoSourceAlert) {
+            Button("去设置") {
                 openDestination(.sidebar(.settings))
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("imun 的歌都来自音乐源，先去设置 → 自定义音源导入并开启音源。")
+            Text("imun 的歌都来自音乐源。音源由服务器统一管理，登录 imun 账号后自动同步；服务器暂无音源时，在管理后台导入后同步。")
         }
     }
 

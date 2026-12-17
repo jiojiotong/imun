@@ -88,8 +88,14 @@
     try {
       worker = new Worker(WORKER_URL);
     } catch (err) {
-      return { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' };
+      return { status: 'skipped', message: '浏览器不支持探活沙箱，未检测', capabilities: null };
     }
+    // Declared capabilities from the script's inited payload, in the shape
+    // the server stores ({platform: {actions, qualitys}}; name dropped).
+    // Null until the script inits; attached to every verdict, including
+    // budget/abort cutoffs after init, so confirm can store the label even
+    // when playback itself could not be verified from here.
+    let capabilities = null;
     const deadline = Date.now() + totalBudgetMs;
     const remaining = () => deadline - Date.now();
     // Track what the proxy last saw so a script error that merely relays
@@ -127,7 +133,17 @@
         }
         return;
       }
-      if (msg.type === 'inited') settle('inited', { sources: msg.sources });
+      if (msg.type === 'inited') {
+        const declared = {};
+        for (const [platform, source] of Object.entries(msg.sources || {})) {
+          declared[platform] = {
+            actions: Array.isArray(source.actions) ? Array.from(source.actions) : [],
+            qualitys: Array.isArray(source.qualitys) ? Array.from(source.qualitys) : [],
+          };
+        }
+        capabilities = Object.keys(declared).length ? declared : null;
+        settle('inited', { sources: msg.sources });
+      }
       else if (msg.type === 'load-error') settle('inited', { error: msg.error });
       else if (msg.type === 'reply') settle('call:' + msg.id, msg);
     };
@@ -383,10 +399,11 @@
           else signal.addEventListener('abort', () => resolve(stopped), { once: true });
         }));
       }
-      return await Promise.race(racers);
+      const verdict = await Promise.race(racers);
+      return { ...verdict, capabilities };
     } catch (err) {
-      if (isEnvError(err && err.message)) return skippedEnv;
-      return { status: 'skipped', message: '探活未完成（' + oneLine(err && err.message) + '），未能确认' };
+      if (isEnvError(err && err.message)) return { ...skippedEnv, capabilities };
+      return { status: 'skipped', message: '探活未完成（' + oneLine(err && err.message) + '），未能确认', capabilities };
     } finally {
       if (budgetTimer) clearTimeout(budgetTimer);
       worker.terminate();
@@ -435,7 +452,28 @@
     return summary;
   }
 
-  const api = { probeScript, runBatch };
+  /* Capability label shared by the imported list and the repo probe log:
+     支持搜索 (any platform declares search/musicSearch) vs 仅换地址,
+     platform names, and the best declared quality by tokenOrder. Returns
+     null for unknown (no capabilities observed yet). */
+  const PLATFORM_NAMES = { wy: '网易云', tx: 'QQ音乐', kg: '酷狗', kw: '酷我', mg: '咪咕', qs: '汽水' };
+  function capabilitySummary(capabilities) {
+    if (!capabilities || typeof capabilities !== 'object') return null;
+    const platforms = Object.keys(PLATFORM_NAMES).filter((p) => capabilities[p]);
+    if (!platforms.length) return null;
+    const searchable = platforms.some((p) => {
+      const actions = capabilities[p].actions || [];
+      return actions.includes('search') || actions.includes('musicSearch');
+    });
+    const bestQuality = TOKEN_ORDER.slice().reverse().find((token) =>
+      platforms.some((p) => (capabilities[p].qualitys || []).includes(token))) || null;
+    const parts = [searchable ? '支持搜索' : '仅换地址',
+                   platforms.map((p) => PLATFORM_NAMES[p]).join('/')];
+    if (bestQuality) parts.push('最高 ' + bestQuality);
+    return { searchable, platforms, bestQuality, text: parts.join(' · ') };
+  }
+
+  const api = { probeScript, runBatch, capabilitySummary };
   if (typeof window !== 'undefined') window.ImunProbe = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

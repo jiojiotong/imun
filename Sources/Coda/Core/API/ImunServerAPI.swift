@@ -65,9 +65,29 @@ struct ImunFavorite: Decodable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// One platform's declared capability, probed by the server when the
+/// source was imported: `{"actions":["musicUrl","search"],
+/// "qualitys":["128k","flac"]}`. Missing fields decode as empty so a
+/// partial probe never fails the whole source list.
+struct ImunAudioSourceCapability: Decodable, Sendable {
+    let actions: [String]
+    let qualitys: [String]
+
+    enum CodingKeys: String, CodingKey { case actions, qualitys }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        actions = try container.decodeIfPresent([String].self, forKey: .actions) ?? []
+        qualitys = try container.decodeIfPresent([String].self, forKey: .qualitys) ?? []
+    }
+}
+
 /// One server-managed LX audio source. The server only returns enabled
 /// sources, ordered by `id`; the script runs on-device in the existing
 /// LX runtime and is never executed or proxied by the server.
+/// `capabilities` is the server-probed declaration per platform, or
+/// nil when the script has not been probed; it only seeds the
+/// settings-page labels until the script loads on-device.
 struct ImunAudioSource: Decodable, Identifiable, Sendable {
     let id: Int
     let name: String
@@ -76,8 +96,9 @@ struct ImunAudioSource: Decodable, Identifiable, Sendable {
     let enabled: Bool
     let sourceURL: String
     let updatedAt: String
+    let capabilities: [String: ImunAudioSourceCapability]?
     enum CodingKeys: String, CodingKey {
-        case id, name, version, script, enabled
+        case id, name, version, script, enabled, capabilities
         case sourceURL = "source_url", updatedAt = "updated_at"
     }
 }
@@ -233,9 +254,9 @@ final class ImunServerAPI: ObservableObject {
         loginState = nil
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
-        // Server-managed sources belong to the account; local imports
-        // stay. The 401 and expired-session paths in `send` funnel
-        // through here, so they clear managed sources too.
+        // Server-managed sources belong to the account. The 401 and
+        // expired-session paths in `send` funnel through here, so
+        // they clear managed sources too.
         CustomSourceStore.shared.clearManagedSources()
         AccountStore.shared.imunSessionChanged()
     }
@@ -329,7 +350,9 @@ final class ImunServerAPI: ObservableObject {
     }
 
     /// Fetches the server-managed sources and reconciles the local
-    /// store. Fetch failures leave local sources untouched (a 401 has
+    /// store; a successful fetch is also what clears any leftover
+    /// local imports (backed up first, in the store). Fetch failures
+    /// leave every source untouched (a 401 has
     /// already logged out inside `send`, clearing managed sources);
     /// with no session at all, managed sources are cleared because
     /// they belong to an account. Concurrent calls for the same
@@ -354,7 +377,10 @@ final class ImunServerAPI: ObservableObject {
                     CustomSourceStore.ManagedSource(
                         managedID: $0.id, name: $0.name, version: $0.version,
                         script: $0.script,
-                        sourceURL: $0.sourceURL.isEmpty ? nil : $0.sourceURL)
+                        sourceURL: $0.sourceURL.isEmpty ? nil : $0.sourceURL,
+                        capabilities: $0.capabilities?.mapValues {
+                            CustomSourceStore.ManagedCapability(actions: $0.actions, qualitys: $0.qualitys)
+                        })
                 })
             } catch {
                 // Network, server, or payload failure: keep the local

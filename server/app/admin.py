@@ -350,6 +350,11 @@ class AudioSourceProbeConfirm(BaseModel, extra='forbid'):
     enabled: bool = Field(default=True, strict=True)
     status: str = Field(max_length=16)
     force: bool = Field(default=False, strict=True)
+    # Declared capabilities observed by the probe sandbox; sanitized
+    # server-side (whitelists in audio_sources). Typed as object so a
+    # malformed/forged value is dropped to unknown, not a 422 that would
+    # block an otherwise verified import.
+    capabilities: object | None = None
 
 
 class AudioSourceProbeRequest(BaseModel, extra='forbid'):
@@ -499,21 +504,66 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
             'script': script, 'source_url': source_url}
 
 
+@router.post('/audio-sources/{source_id}/reprobe')
+def prepare_audio_source_reprobe(source_id: int, value: EmptyBody,
+                                 db: Session = Depends(db_session)):
+    # Re-probe an imported source: stash its stored script under a one-time
+    # token bound to the source id + script hash. The browser sandbox runs
+    # the same probe as import; probe-confirm then refreshes only the
+    # capabilities label — no new row, no script/enabled change.
+    source = get_source(db, source_id)
+    token = audio_sources.create_pending_probe(
+        source.script, source.name, source.version or '',
+        source.source_url or '', source_id=source.id)
+    header = audio_sources.parse_header(source.script)
+    return {'token': token, 'source_id': source.id, 'name': source.name,
+            'version': source.version or '',
+            'description': str(header.get('description', ''))[:200],
+            'author': str(header.get('author', ''))[:48],
+            'homepage': str(header.get('homepage', ''))[:200],
+            'script': source.script, 'source_url': source.source_url or ''}
+
+
 @router.post('/audio-sources/probe-confirm')
 def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
                                db: Session = Depends(db_session)):
     if value.status not in ('ok', 'failed', 'skipped'):
         raise HTTPException(422, '探活结论无效')
-    if value.status != 'ok' and not value.force:
+    peeked = audio_sources.peek_pending_probe(value.token)
+    reprobe = peeked is not None and peeked.get('source_id') is not None
+    if value.status != 'ok' and not value.force and not reprobe:
         # Not stored; the token stays valid so the admin can still force.
         raise HTTPException(422, '探活未通过，未入库')
     pending = audio_sources.take_pending_probe(value.token)
     if pending is None:
         raise HTTPException(404, '探活已过期，请重新导入')
+    capabilities = audio_sources.encode_capabilities(value.capabilities)
+    if pending.get('source_id') is not None:
+        # Re-probe confirm: the token was bound to this source and the
+        # exact script bytes at prepare time; if the script was edited in
+        # between, the verdict describes a script that is no longer stored.
+        source = db.get(AudioSource, pending['source_id'])
+        if source is None:
+            raise HTTPException(404, '音源不存在')
+        if audio_sources.script_sha256(source.script) != pending['sha256']:
+            raise HTTPException(409, '脚本已变更，探活结果作废，请重新探活')
+        # A probe that never reached inited reports no capabilities; that
+        # unknown must not erase a previously known label.
+        if capabilities is not None:
+            source.capabilities = capabilities
+        source.updated_at = datetime.utcnow()
+        _source_event(db, '重新探活音源', source)
+        db.commit()
+        db.refresh(source)
+        return audio_sources.serialize(source, admin=True)
     _reject_duplicate(db, pending['script'], pending['name'], pending['version'])
+    # Capabilities are stored whenever the sandbox observed the script's
+    # declaration, including a forced import after a failed probe; a
+    # forced import with no declaration observed stores NULL (unknown).
     source = AudioSource(name=pending['name'], script=pending['script'],
                          version=pending['version'], enabled=value.enabled,
-                         source_url=pending['source_url'])
+                         source_url=pending['source_url'],
+                         capabilities=capabilities)
     db.add(source)
     db.flush()
     _source_event(db, '导入音源' if pending['source_url'] else '创建音源', source)
@@ -557,6 +607,11 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
         checked = _validated(value.script,
                               name=value.name if 'name' in fields else None,
                               fallback_name=source.name)
+        if value.script != source.script:
+            # Capabilities describe the old script's declaration; a changed
+            # script is unknown again until re-probed. Re-saving the same
+            # bytes (the edit dialog always sends the script) keeps them.
+            source.capabilities = None
         source.script = value.script
         source.name = checked['name']
         source.version = checked['version']

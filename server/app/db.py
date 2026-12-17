@@ -1,7 +1,7 @@
 from collections.abc import Generator
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from .config import settings
@@ -79,13 +79,28 @@ class AudioSource(Base):
     version: Mapped[str] = mapped_column(String(64), default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     source_url: Mapped[str] = mapped_column(Text, default="")
+    # Declared LX capabilities as JSON text ({platform: {actions, qualitys}}),
+    # captured by the admin probe sandbox at import/re-probe time. NULL means
+    # unknown (never probed, forced import, or script edited since probing).
+    # Deliberately unindexed: on old databases this column only appears via
+    # the init_db migration below, after create_all has already run.
+    capabilities: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
                                                  onupdate=datetime.utcnow, nullable=False)
 
 
-def init_db() -> None:
-    Base.metadata.create_all(engine)
+def init_db(bind=None) -> None:
+    bind = bind or engine
+    Base.metadata.create_all(bind)
+    # Migration for databases created before audio_sources.capabilities:
+    # create_all never alters existing tables, so add the column by hand.
+    # Existing rows keep NULL (= capability unknown) until re-probed.
+    columns = {column["name"] for column in inspect(bind).get_columns("audio_sources")}
+    if "capabilities" not in columns:
+        with bind.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE audio_sources ADD COLUMN capabilities TEXT"))
 
 
 def db_session() -> Generator[Session, None, None]:

@@ -12,15 +12,10 @@ struct SettingsView: View {
     @StateObject private var storageModel = StorageSpaceModel()
     @State private var pendingStorageDeletion: StorageItem?
     @State private var automaticCacheLimitMB: Int?
-    @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
     @ObservedObject private var equalizer = EqualizerSettings.shared
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
     @State private var showsAudioEffects = false
     @State private var audioEffectsInitialTab: AudioEffectsTab = .effects
-    #if os(iOS)
-    /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
-    @State private var editMode: EditMode = .inactive
-    #endif
     #if DEBUG
     @State private var showsOnboardingPreview = false
     #endif
@@ -47,7 +42,7 @@ struct SettingsView: View {
                 AutoMixSettingsSection()
                 #endif
 
-                CustomSourcesSection(presentation: customSourcesPresentation)
+                CustomSourcesSection()
 
                 #if os(iOS)
                 Section("音频") {
@@ -122,11 +117,6 @@ struct SettingsView: View {
         // Host presentations on the Form, never on a Section: iOS dismisses them when the List re-renders.
         #if os(macOS)
         .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
-        #endif
-        .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
-        #if os(iOS)
-        // Only while reordering custom sources: native grips, as in the play queue.
-        .environment(\.editMode, $editMode)
         #endif
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)

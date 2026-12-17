@@ -29,9 +29,12 @@ struct CustomSource: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-/// The user's imported audio sources: stored in Application Support, tried in
-/// list order before the built-in platforms. Scripts are evaluated only when a
-/// track needs them or the settings page is open.
+/// The account's server-managed audio sources: stored in Application
+/// Support, tried in list order before the built-in platforms. Scripts
+/// are evaluated only when a track needs them or the settings page is
+/// open. Local imports are no longer offered in the UI; any left over
+/// from older builds are backed up and removed by the first successful
+/// server sync (see `syncManagedSources`).
 @MainActor
 final class CustomSourceStore: ObservableObject {
     static let shared = CustomSourceStore()
@@ -62,16 +65,41 @@ final class CustomSourceStore: ObservableObject {
         let message: String
     }
 
+    /// One platform's server-declared capability for a managed source,
+    /// as probed when the source was imported into the admin backend.
+    /// Seeds the settings-page labels before the script loads; the
+    /// loaded script's own declaration then overwrites it.
+    struct ManagedCapability: Equatable, Sendable {
+        let actions: [String]
+        let qualitys: [String]
+
+        var supportsSearch: Bool {
+            actions.contains("search") || actions.contains("musicSearch")
+        }
+    }
+
     /// One server-managed source as handed to `syncManagedSources`.
     /// Defined here (not in the API layer) so the store does not depend
     /// on the server response model; `ImunServerAPI` maps its decoded
-    /// `ImunAudioSource` rows onto this.
+    /// `ImunAudioSource` rows onto this. `capabilities` is nil when the
+    /// server has not probed the script (labels then wait for load).
     struct ManagedSource: Sendable {
         let managedID: Int
         let name: String
         let version: String
         let script: String
         let sourceURL: String?
+        let capabilities: [String: ManagedCapability]?
+
+        init(managedID: Int, name: String, version: String, script: String,
+             sourceURL: String?, capabilities: [String: ManagedCapability]? = nil) {
+            self.managedID = managedID
+            self.name = name
+            self.version = version
+            self.script = script
+            self.sourceURL = sourceURL
+            self.capabilities = capabilities
+        }
     }
 
     enum ImportError: LocalizedError {
@@ -102,9 +130,11 @@ final class CustomSourceStore: ObservableObject {
     @Published private(set) var healthResults: [String: SourceHealthResult] = [:]
     /// True while a health-check run is in flight.
     @Published private(set) var isCheckingHealth = false
-    /// Source ID → whether the loaded script declares `search` (or
-    /// `musicSearch`) on any platform. Absent while the script has not
-    /// loaded yet. The settings page reads this for the search badge.
+    /// Source ID → whether the script declares `search` (or
+    /// `musicSearch`) on any platform. Seeded from the server-declared
+    /// capabilities at sync time, then corrected to the loaded
+    /// script's actual declaration. Absent while neither is known.
+    /// The settings page reads this for the search badge.
     @Published private(set) var supportsSearch: [String: Bool] = [:]
 
     private var runtimes: [String: LXScriptRuntime] = [:]
@@ -122,7 +152,12 @@ final class CustomSourceStore: ObservableObject {
     var enabledSources: [CustomSource] { sources.filter(\.isEnabled) }
     var hasEnabledSources: Bool { sources.contains(where: \.isEnabled) }
 
-    // MARK: - Import
+    // MARK: - Import (no longer exposed in the UI)
+    //
+    // Sources are managed on the server only. The import/export/update
+    // machinery below is kept for tests and as a restore path for the
+    // local-source backup, but nothing in the settings UI reaches it,
+    // and the next successful sync removes anything it adds.
 
     /// Imports a script file; an existing source with the same name is replaced.
     @discardableResult
@@ -460,19 +495,26 @@ final class CustomSourceStore: ObservableObject {
 
     // MARK: - Server-managed sources
 
-    /// Reconciles the server-managed sources with a successfully
-    /// fetched server list. Callers must only call this after a
-    /// successful fetch: an empty list is the server explicitly
-    /// saying no sources are enabled, so every managed source is
+    /// Reconciles the store with a successfully fetched server list,
+    /// leaving only server-managed sources. Callers must only call
+    /// this after a successful fetch: an empty list is the server
+    /// explicitly saying no sources are enabled, so everything is
     /// removed; a failed fetch must not call this at all, leaving
-    /// the local copies untouched.
+    /// every local copy (managed or not) untouched.
     ///
-    /// Managed sources end up first, in server order, so playback
-    /// tries them before local imports; local sources keep their
-    /// relative order and are never renamed, replaced, or removed,
-    /// even when a managed source shares their name. An existing
-    /// managed source keeps its local UUID; its runtime is unloaded
-    /// only when the script actually changed.
+    /// Managed sources keep server order. Local sources
+    /// (`managedID == nil`, left over from builds that allowed local
+    /// imports) are backed up next to `sources.json` and removed —
+    /// even when the managed list itself is unchanged. If the backup
+    /// cannot be written, the local sources stay for this round and
+    /// the next successful sync retries, so nothing is lost silently.
+    /// An existing managed source keeps its local UUID; its runtime
+    /// is unloaded only when the script actually changed.
+    ///
+    /// Server-declared capabilities seed `capabilities` and
+    /// `supportsSearch` so the settings page can label a source
+    /// before its script loads, but never overwrite a loaded
+    /// script's actual declaration; loading corrects the seed.
     func syncManagedSources(_ items: [ManagedSource]) {
         var seen = Set<Int>()
         let unique = items.filter { $0.managedID > 0 && seen.insert($0.managedID).inserted }
@@ -484,6 +526,10 @@ final class CustomSourceStore: ObservableObject {
         }
         var managed: [CustomSource] = []
         var scriptChangedIDs: [String] = []
+        // Search-badge seeds to apply even on the identical-list early
+        // return below (cold start: capabilities persisted, the
+        // in-memory badge map is still empty).
+        var searchSeeds: [String: Bool] = [:]
         for item in unique {
             let header = Self.header(of: item.script)
             let rawName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -494,10 +540,30 @@ final class CustomSourceStore: ObservableObject {
             let author = String((header["author"] ?? "").prefix(48))
             let homepage = String((header["homepage"] ?? "").prefix(200))
             let sourceURL = item.sourceURL.flatMap { $0.isEmpty ? nil : $0 }
+            // Only `musicUrl` platforms belong in `capabilities`,
+            // matching what a loaded script declares there.
+            let seededCapabilities = item.capabilities.map { declared in
+                declared.filter { $0.value.actions.contains("musicUrl") }
+                    .mapValues(\.qualitys)
+            }
             if var source = existingByManagedID[item.managedID] {
-                if source.script != item.script {
+                let scriptChanged = source.script != item.script
+                if scriptChanged {
                     scriptChangedIDs.append(source.id)
                     source.capabilities = nil
+                }
+                // A loaded script's declaration (persisted from the
+                // last load) is the truth; the server seed only fills
+                // in while none is known — a new source, or a script
+                // change, which nilled it just above. Seeding over a
+                // known declaration would also defeat the identical-
+                // list early return on every cold start.
+                if let seededCapabilities, source.capabilities == nil {
+                    source.capabilities = seededCapabilities
+                }
+                if let declared = item.capabilities,
+                   scriptChanged || runtimes[source.id] == nil {
+                    searchSeeds[source.id] = declared.values.contains(where: \.supportsSearch)
                 }
                 source.name = name.isEmpty ? String(localized: "服务器音源") : name
                 source.summary = summary
@@ -509,7 +575,7 @@ final class CustomSourceStore: ObservableObject {
                 source.isEnabled = true
                 managed.append(source)
             } else {
-                managed.append(CustomSource(
+                let source = CustomSource(
                     id: UUID().uuidString,
                     name: name.isEmpty ? String(localized: "服务器音源") : name,
                     summary: summary,
@@ -520,16 +586,27 @@ final class CustomSourceStore: ObservableObject {
                     sourceURL: sourceURL,
                     isEnabled: true,
                     importedAt: Date(),
-                    capabilities: nil,
-                    managedID: item.managedID))
+                    capabilities: seededCapabilities,
+                    managedID: item.managedID)
+                if let declared = item.capabilities {
+                    searchSeeds[source.id] = declared.values.contains(where: \.supportsSearch)
+                }
+                managed.append(source)
             }
         }
-        let next = managed + sources.filter { $0.managedID == nil }
+        let localSources = sources.filter { $0.managedID == nil }
+        let localsBackedUp = backupLocalSources(localSources)
+        let next = managed + (localsBackedUp ? [] : localSources)
+        for (id, supports) in searchSeeds where !scriptChangedIDs.contains(id) {
+            supportsSearch[id] = supports
+        }
         // An identical list (the common cold-start case) must not
         // churn runtimes, the identity cache, or failure memory.
+        // Leftover local sources make `next` differ, so they are
+        // still cleared even when the managed list is identical.
         guard next != sources else { return }
         let keptIDs = Set(next.map(\.id))
-        for source in sources where source.managedID != nil && !keptIDs.contains(source.id) {
+        for source in sources where !keptIDs.contains(source.id) {
             unload(source.id)
             forgetState(source.id)
         }
@@ -537,14 +614,55 @@ final class CustomSourceStore: ObservableObject {
             unload(id)
             updateOutcomes[id] = nil
             healthResults[id] = nil
+            // `unload` cleared the badge; re-seed it from the server
+            // declaration for the new script.
+            if let supports = searchSeeds[id] {
+                supportsSearch[id] = supports
+            }
         }
         sources = next
         save()
         Task { await UnblockFailureMemory.shared.removeAll() }
     }
 
+    /// Writes local sources about to be removed by a sync to
+    /// `sources-backup.json` next to `sources.json` (a timestamped
+    /// sibling when that file already exists, so an earlier backup is
+    /// never overwritten). Write-only: nothing reads it back; it
+    /// exists so a user's old local scripts are not silently lost.
+    /// Returns false when the backup could not be written, in which
+    /// case the caller keeps the local sources for now.
+    private func backupLocalSources(_ localSources: [CustomSource]) -> Bool {
+        guard !localSources.isEmpty else { return true }
+        let directory = fileURL.deletingLastPathComponent()
+        var backupURL = directory.appendingPathComponent("sources-backup.json")
+        if FileManager.default.fileExists(atPath: backupURL.path) {
+            let stamp = DateFormatter()
+            stamp.locale = Locale(identifier: "en_US_POSIX")
+            stamp.dateFormat = "yyyyMMdd-HHmmss"
+            backupURL = directory.appendingPathComponent(
+                "sources-backup-\(stamp.string(from: Date())).json")
+            if FileManager.default.fileExists(atPath: backupURL.path) {
+                backupURL = directory.appendingPathComponent(
+                    "sources-backup-\(UUID().uuidString).json")
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            try encoder.encode(localSources).write(to: backupURL, options: .atomic)
+            Self.log.info("backed up \(localSources.count) local sources to \(backupURL.lastPathComponent, privacy: .public)")
+            return true
+        } catch {
+            Self.log.error("local source backup failed, keeping them: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     /// Removes every server-managed source (logout, or a cold start
-    /// with no session). Local imports are untouched.
+    /// with no session). Any leftover local sources stay until the
+    /// next successful sync backs them up and clears them.
     func clearManagedSources() {
         let removed = sources.filter { $0.managedID != nil }
         guard !removed.isEmpty else { return }

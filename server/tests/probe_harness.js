@@ -29,7 +29,7 @@ global.Worker = class {
   terminate() {}
 };
 global.window = global;
-const { probeScript, runBatch } = require(path.join(__dirname, '..', 'app', 'web', 'probe.js'));
+const { probeScript, runBatch, capabilitySummary } = require(path.join(__dirname, '..', 'app', 'web', 'probe.js'));
 
 const header = (name) => '/*\n * @name ' + name + '\n * @version 1.0\n */\n';
 const searchable = (musicUrlBody) => header('探活源') + `
@@ -65,15 +65,33 @@ const deps = (media) => ({
         resolve(body.url);
       });
     });`), deps(async () => ({ ok: true, message: '地址可播' })));
-  assert.deepStrictEqual(verdict, { status: 'ok', message: '用《晴天》测的，搜到 1 首，地址可播' });
+  assert.deepStrictEqual(verdict, { status: 'ok', message: '用《晴天》测的，搜到 1 首，地址可播',
+    capabilities: { wy: { actions: ['search', 'musicUrl'], qualitys: ['128k', '320k'] } } });
+  // Capability label: searchable vs playback-only, platform names, best
+  // quality by tokenOrder, unknown stays null.
+  assert.deepStrictEqual(capabilitySummary(verdict.capabilities),
+    { searchable: true, platforms: ['wy'], bestQuality: '320k',
+      text: '支持搜索 · 网易云 · 最高 320k' });
+  assert.strictEqual(capabilitySummary(
+    { tx: { actions: ['musicUrl'], qualitys: ['128k', 'flac24bit', 'flac'] },
+      qs: { actions: ['musicUrl'], qualitys: [] } }).text,
+    '仅换地址 · QQ音乐/汽水 · 最高 flac24bit');
+  assert.strictEqual(capabilitySummary(
+    { kg: { actions: ['musicSearch'], qualitys: [] } }).text, '支持搜索 · 酷狗');
+  assert.strictEqual(capabilitySummary(null), null);
+  assert.strictEqual(capabilitySummary({}), null);
 
   // Dead address (410) and placeholder verdicts pass through as failed.
   verdict = await probeScript(searchable(`return Promise.resolve('https://cdn.example/dead.mp3');`),
     deps(async () => ({ ok: false, message: '播放地址已失效（HTTP 410）' })));
-  assert.deepStrictEqual(verdict, { status: 'failed', message: '用《晴天》测：播放地址已失效（HTTP 410）' });
+  assert.strictEqual(verdict.status, 'failed');
+  assert.strictEqual(verdict.message, '用《晴天》测：播放地址已失效（HTTP 410）');
+  assert.deepStrictEqual(verdict.capabilities,
+    { wy: { actions: ['search', 'musicUrl'], qualitys: ['128k', '320k'] } });
   verdict = await probeScript(searchable(`return Promise.resolve('https://cdn.example/voice.mp3');`),
     deps(async () => ({ ok: false, message: '地址是试听/占位音频' })));
-  assert.deepStrictEqual(verdict, { status: 'failed', message: '用《晴天》测：地址是试听/占位音频' });
+  assert.strictEqual(verdict.status, 'failed');
+  assert.strictEqual(verdict.message, '用《晴天》测：地址是试听/占位音频');
   verdict = await probeScript(searchable(`return Promise.resolve('https://cdn.example/x.ogg');`),
     deps(async () => ({ ok: false, message: '地址是 .ogg，iOS 无法播放' })));
   assert.strictEqual(verdict.status, 'failed');
@@ -97,7 +115,8 @@ const deps = (media) => ({
     send(EVENT_NAMES.inited, { sources: { wy: { name: 'wy', type: 'music',
       actions: ['musicUrl'], qualitys: ['128k'] } } });`;
   verdict = await probeScript(playbackOnly, deps(async () => ({ ok: true, message: '地址可播' })));
-  assert.deepStrictEqual(verdict, { status: 'ok', message: '用《晴天》测的，拿到播放地址，可播' });
+  assert.deepStrictEqual(verdict, { status: 'ok', message: '用《晴天》测的，拿到播放地址，可播',
+    capabilities: { wy: { actions: ['musicUrl'], qualitys: ['128k'] } } });
 
   // Playback-only tx source: preset tracks are tried.
   verdict = await probeScript(playbackOnly.replace(/wy/g, 'tx')
@@ -249,7 +268,7 @@ const deps = (media) => ({
     'Content Security Policy directive: \\"default-src \'self\'\\"");',
     deps(async () => ({ ok: true, message: '地址可播' })));
   assert.deepStrictEqual(verdict,
-    { status: 'skipped', message: '探活环境受浏览器安全策略限制，未能确认' });
+    { status: 'skipped', message: '探活环境受浏览器安全策略限制，未能确认', capabilities: null });
 
   // No Worker support at all is likewise skipped.
   const RealWorker = global.Worker;
@@ -261,7 +280,7 @@ const deps = (media) => ({
     global.Worker = RealWorker;
   }
   assert.deepStrictEqual(verdict,
-    { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' });
+    { status: 'skipped', message: '浏览器不支持探活沙箱，未检测', capabilities: null });
 
   // Media verify retries once on an upstream 521 (batch probing can trip
   // upstream limits a single import does not), then reports ok.

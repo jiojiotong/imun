@@ -3,7 +3,7 @@ const $ = id=>document.getElementById(id);
 const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
 const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,repoProbeLogs:{},repoProbeRun:null};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{}};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -12,11 +12,12 @@ function saveUI(){
  try{
   const logs={};
   for(const [url,log] of Object.entries(state.repoProbeLogs))
-   if(log.status!=='probing')logs[url]={status:log.status,message:log.message,at:log.at,durationMs:log.durationMs||0};
+   if(log.status!=='probing')logs[url]={status:log.status,message:log.message,at:log.at,durationMs:log.durationMs||0,capabilities:log.capabilities||null};
   const run=state.repoProbeRun;
   sessionStorage.setItem(UI_KEY,JSON.stringify({tab:state.tab,repoAddress:state.repoAddress,
    repoItems:state.repoItems,repoProbeLogs:logs,
    repoProbeRun:run&&!run.running?{total:run.total,done:run.done,ok:run.ok,failed:run.failed,skipped:run.skipped,stopped:!!run.stopped,running:false}:null,
+   sourceProbeLogs:Object.fromEntries(Object.entries(state.sourceProbeLogs).filter(([,log])=>log.status!=='probing')),
    repoEnabled:state.repoEnabled,createEnabled:state.createEnabled,importEnabled:state.importEnabled,
    repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen}));
  }catch(e){/* storage full/blocked: UI state is best-effort */}
@@ -30,6 +31,7 @@ function restoreUI(){
   if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems;
   if(saved.repoProbeLogs&&typeof saved.repoProbeLogs==='object')state.repoProbeLogs=saved.repoProbeLogs;
   if(saved.repoProbeRun&&typeof saved.repoProbeRun==='object')state.repoProbeRun=saved.repoProbeRun;
+  if(saved.sourceProbeLogs&&typeof saved.sourceProbeLogs==='object')state.sourceProbeLogs=saved.sourceProbeLogs;
   for(const key of ['repoEnabled','createEnabled','importEnabled','repoOlderOpen','repoRawOpen'])
    if(typeof saved[key]==='boolean')state[key]=saved[key];
  }catch(e){/* corrupted storage: start fresh */}
@@ -76,7 +78,7 @@ async function api(path,body,signal){
 function showLogin(initialized,clearUI=false){
  state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;
  if(state.repoProbeRun){state.repoProbeRun.stop=true;state.repoProbeRun.controller?.abort()}
- if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;
+ if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.sourceProbeLogs={};
   try{sessionStorage.removeItem(UI_KEY)}catch(e){}}
  // A plain reload while signed out keeps the saved tab/repo state so it
  // is still there after signing back in; logout/expiry clears it.
@@ -373,13 +375,23 @@ function repoItemDone(item){
 function probeClock(at){
  return new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 }
+function capabilityChip(capabilities){
+ const summary=window.ImunProbe?.capabilitySummary(capabilities);
+ if(!summary)return chip('能力未知','gray');
+ return chip(summary.text,summary.searchable?'cap-search':'gray');
+}
+function probeLogText(log){
+ const mark={probing:'… 探活中',ok:'✓ 正常',failed:'✗ 失败',skipped:'? 未检测'}[log.status]||log.status;
+ if(log.status==='probing')return mark;
+ const took=log.durationMs!=null?` · 耗时 ${(log.durationMs/1000).toFixed(1)} 秒`:'';
+ const summary=window.ImunProbe?.capabilitySummary(log.capabilities);
+ const cap=summary?` · ${summary.text}`:'';
+ return `${mark} · ${log.message}${cap}${took} · ${probeClock(log.at)}`;
+}
 function probeLogView(item){
  const log=state.repoProbeLogs[item.url];
  if(!log)return '';
- const mark={probing:'… 探活中',ok:'✓ 正常',failed:'✗ 失败',skipped:'? 未检测'}[log.status]||log.status;
- const took=log.durationMs!=null?` · 耗时 ${(log.durationMs/1000).toFixed(1)} 秒`:'';
- const text=log.status==='probing'?mark:`${mark} · ${log.message}${took} · ${probeClock(log.at)}`;
- return `<small class="probe-log ${esc(log.status)}">${esc(text)}</small>`;
+ return `<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`;
 }
 function repoItemView(item,index){
  const done=repoItemDone(item);
@@ -419,9 +431,10 @@ function repoListView(){
 }
 function sourcesView(){
  const items=state.sources||[];
- const list=items.map(s=>`<div class="row"><div><b>${esc(s.name)}</b> ${s.enabled?chip('已启用'):chip('已禁用','gray')}
-  <small class="src-meta">#${s.id} · 版本 ${esc(s.version||'未标注')} · ${s.source_url?esc(s.source_url):'手动添加'} · 更新于 ${stamp(s.updated_at)}</small></div>
-  <div class="actions">${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'禁用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div></div>`).join('');
+ const list=items.map(s=>{const log=state.sourceProbeLogs[s.id];
+  return `<div class="row"><div><b>${esc(s.name)}</b> ${s.enabled?chip('已启用'):chip('已禁用','gray')} ${capabilityChip(s.capabilities)}
+  <small class="src-meta">#${s.id} · 版本 ${esc(s.version||'未标注')} · ${s.source_url?esc(s.source_url):'手动添加'} · 更新于 ${stamp(s.updated_at)}</small>${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}</div>
+  <div class="actions">${button('src-reprobe',log?.status==='probing'?'探活中…':'重新探活','',s.id)}${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'禁用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div></div>`}).join('');
  return `<article class="panel"><h2>音源列表</h2><p>启用的音源会同步到已登录的 App 并在手机上执行；导入前在本页沙箱探活，服务器不执行脚本。共 ${fmt(items.length)} 个。</p>
  ${list||'<div class="empty">还没有音源，在下方粘贴脚本或导入。</div>'}</article>
  <div class="grid"><form class="panel" id="srcCreate"><h2>粘贴脚本添加</h2>
@@ -487,7 +500,7 @@ async function probeAndImport(prepareBody,enabled,out){
  const took=`（耗时 ${((Date.now()-started)/1000).toFixed(1)} 秒）`;
  if(verdict.status==='ok'){
   try{
-   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false});
+   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false,capabilities:verdict.capabilities||null});
   }catch(err){say('未入库 · '+err.message);throw err}
   say('检测正常 · '+verdict.message+took+'，已入库');
   notify(`已导入音源「${prepared.name}」（检测正常）`);
@@ -499,7 +512,7 @@ async function probeAndImport(prepareBody,enabled,out){
  modal('探活'+(verdict.status==='skipped'?'未完成':'未通过'),
   label+'：'+verdict.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
   async()=>{
-   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true});
+   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
    return `已强制导入音源「${prepared.name}」`;
   },'','仍要导入');
  return false;
@@ -512,7 +525,7 @@ async function probeRepoItem(item,index,signal){
  try{
   const {prepared,verdict}=await prepareAndProbe({url:item.url},signal);
   log={status:verdict.status,message:verdict.message,at:Date.now(),
-       durationMs:Date.now()-started,
+       durationMs:Date.now()-started,capabilities:verdict.capabilities||null,
        token:prepared.token,expiresAt:Date.now()+570000};
  }catch(err){
   log=err.aborted||signal?.aborted
@@ -555,7 +568,7 @@ async function probeAllRepoItems(){
 }
 async function confirmRepoImport(item,index,enabled,log,force){
  try{
-  await api('audio-sources/probe-confirm',{token:log.token,enabled,status:log.status,force});
+  await api('audio-sources/probe-confirm',{token:log.token,enabled,status:log.status,force,capabilities:log.capabilities||null});
  }catch(err){
   if(err.status!==404)throw err;
   notify('探活结果已过期，正在重新探活…');
@@ -564,7 +577,7 @@ async function confirmRepoImport(item,index,enabled,log,force){
   if(fresh.status!=='ok'&&!force)
    throw Error('重新探活未通过：'+fresh.message+'（未入库，可再点导入确认）');
   await api('audio-sources/probe-confirm',
-   {token:fresh.token,enabled,status:fresh.status,force});
+   {token:fresh.token,enabled,status:fresh.status,force,capabilities:fresh.capabilities||null});
   log=fresh;
  }
  item.imported=true;
@@ -644,6 +657,25 @@ async function submitSourceForm(form){
   notify(err.message);
  }finally{if(submit.isConnected)submit.disabled=false}
 }
+async function reprobeSource(source,el){
+ if(state.sourceProbeLogs[source.id]?.status==='probing')return;
+ state.sourceProbeLogs[source.id]={status:'probing',message:'',at:Date.now()};
+ el.disabled=true;el.textContent='探活中…';
+ const started=Date.now();
+ try{
+  const prepared=await api(`audio-sources/${source.id}/reprobe`,{});
+  const info={name:prepared.name,description:prepared.description||'',version:prepared.version,author:prepared.author||'',homepage:prepared.homepage||'',rawScript:prepared.script};
+  const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps(),info);
+  await api('audio-sources/probe-confirm',{token:prepared.token,enabled:source.enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
+  state.sourceProbeLogs[source.id]={status:verdict.status,message:verdict.message,at:Date.now(),durationMs:Date.now()-started,capabilities:verdict.capabilities||null};
+  notify(verdict.status==='ok'?`「${source.name}」重新探活正常，能力标签已更新`:`「${source.name}」重新探活${verdict.status==='skipped'?'未检测':'失败'}：${verdict.message}`);
+ }catch(err){
+  state.sourceProbeLogs[source.id]={status:'failed',message:err.message,at:Date.now(),durationMs:Date.now()-started,capabilities:null};
+  notify(err.message);
+ }
+ saveUI();
+ await refresh();
+}
 async function sourceAction(action,id,el){
  const source=(state.sources||[]).find(s=>s.id===Number(id));
  if(action==='src-test'){
@@ -673,6 +705,7 @@ async function sourceAction(action,id,el){
   return;
  }
  if(!source)return;
+ if(action==='src-reprobe'){await reprobeSource(source,el);return}
  if(action==='src-toggle'){
   el.disabled=true;
   try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled});notify(source.enabled?`已禁用音源「${source.name}」`:`已启用音源「${source.name}」`);await refresh()}

@@ -35,6 +35,42 @@ class ProbeHarnessTests(unittest.TestCase):
         assert 'probe harness OK' in result.stdout
 
 
+
+class CapabilitiesMigrationTests(unittest.TestCase):
+    def test_old_database_gains_capabilities_column(self):
+        # A database from before the capabilities column: init_db must add
+        # it in place, old rows read as unknown (NULL), and re-running is a
+        # no-op. Runs against a throwaway SQLite file with the old schema.
+        import sqlite3
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        os.environ.setdefault('DATABASE_URL', 'sqlite://')
+        os.environ.setdefault('JWT_SECRET', secrets.token_urlsafe(44))
+        from sqlalchemy import create_engine, inspect, text
+        from app.db import init_db
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'old.db'
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    'CREATE TABLE audio_sources ('
+                    'id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(200), '
+                    'script TEXT, version VARCHAR(64), enabled BOOLEAN NOT NULL, '
+                    'source_url TEXT, created_at DATETIME NOT NULL, '
+                    'updated_at DATETIME NOT NULL)')
+                conn.execute(
+                    "INSERT INTO audio_sources VALUES (1, '老源', 'x', '1.0', 1, '', "
+                    "'2026-01-01 00:00:00', '2026-01-01 00:00:00')")
+            engine = create_engine(f'sqlite:///{path}')
+            init_db(engine)
+            columns = {c['name'] for c in inspect(engine).get_columns('audio_sources')}
+            assert 'capabilities' in columns
+            with engine.connect() as conn:
+                row = conn.execute(text(
+                    'SELECT name, capabilities FROM audio_sources')).one()
+            assert row == ('老源', None)
+            init_db(engine)  # idempotent
+            engine.dispose()
+
+
 MARKER = 'SCRIPT_MARKER_DO_NOT_LOG'
 
 
@@ -55,7 +91,7 @@ def exercise():
     from app.audio_sources import MAX_SCRIPT_BYTES, ScriptError
     from app.db import SessionLocal, engine
     from app.admin_auth import digest
-    from app.ops import Audit, Operator
+    from app.ops import Audit, Operator, runtime
     from sqlalchemy import select
 
     root = Path(os.environ['TEST_AUDIO_DIR'])
@@ -109,8 +145,9 @@ def exercise():
         assert first['enabled'] is True and first['source_url'] == ''
         assert first['created_at'].endswith('Z') and first['updated_at'].endswith('Z')
         assert set(first) == {'id', 'name', 'version', 'script', 'enabled',
-                              'source_url', 'created_at', 'updated_at',
-                              'script_sha256', 'git_blob_sha'}
+                              'source_url', 'capabilities', 'created_at',
+                              'updated_at', 'script_sha256', 'git_blob_sha'}
+        assert first['capabilities'] is None  # never probed: unknown
         assert len(first['script_sha256']) == 64 and len(first['git_blob_sha']) == 40
 
         dup = post('audio-sources', {'script': fake_script('测试音源', '1.2.3', '// changed')},
@@ -126,7 +163,8 @@ def exercise():
         mine = c.get('/v1/me/audio-sources', headers=alice).json()
         assert [s['id'] for s in mine] == [first['id']]
         assert set(mine[0]) == {'id', 'name', 'version', 'script', 'enabled',
-                                'source_url', 'updated_at'}
+                                'source_url', 'capabilities', 'updated_at'}
+        assert mine[0]['capabilities'] is None
         assert mine[0]['enabled'] is True and mine[0]['script'] == fake_script()
 
         # Static test endpoint.
@@ -414,6 +452,7 @@ def exercise():
                       {'token': prepared['token'], 'status': 'skipped',
                        'force': True, 'enabled': False}).json()
         assert forced['name'] == '探活源' and forced['enabled'] is False
+        assert forced['capabilities'] is None
         assert forced['script'] == fake_script('探活源', '5.0')
         post('audio-sources/probe-confirm',
              {'token': prepared['token'], 'status': 'ok'}, expect=404)
@@ -436,6 +475,106 @@ def exercise():
         stored = post('audio-sources/probe-confirm',
                       {'token': by_url['token'], 'status': 'ok'}).json()
         assert stored['name'] == '地址探活源' and stored['source_url'] == good_url
+        assert stored['capabilities'] is None
+
+        # The console rate limiter (90/min) is not under test here and the
+        # capability checks below add many POSTs inside one minute.
+        runtime.hits.clear()
+
+        # Capabilities: confirm stores the sanitized declaration (unknown
+        # platforms/actions/qualitys and the name field dropped, canonical
+        # ordering), and both admin list and /v1/me carry it.
+        cap_probe = post('audio-sources/probe',
+                         {'script': fake_script('能力源', '7.0')}).json()
+        capped = post('audio-sources/probe-confirm', {
+            'token': cap_probe['token'], 'status': 'ok',
+            'capabilities': {
+                'wy': {'name': '网易云', 'actions': ['search', 'musicUrl', 'evil'],
+                       'qualitys': ['flac', '128k', 'hires']},
+                'tx': {'actions': ['musicUrl'], 'qualitys': ['320k']},
+                'xx': {'actions': ['search'], 'qualitys': ['flac']},
+                'kg': {'actions': 'search', 'qualitys': []},
+            }}).json()
+        expected_caps = {
+            'wy': {'actions': ['musicUrl', 'search'], 'qualitys': ['128k', 'flac']},
+            'tx': {'actions': ['musicUrl'], 'qualitys': ['320k']}}
+        assert capped['capabilities'] == expected_caps, capped['capabilities']
+        listed = {x['id']: x for x in c.get(base + 'audio-sources').json()}
+        assert listed[capped['id']]['capabilities'] == expected_caps
+        mine_caps = {x['id']: x for x in
+                     c.get('/v1/me/audio-sources', headers=alice).json()}
+        assert mine_caps[capped['id']]['capabilities'] == expected_caps
+
+        # Forged/oversized capabilities sanitize to unknown, never 422 and
+        # never stored raw.
+        for index, junk in enumerate((
+                'search', ['wy'], {'wy': {'actions': ['x'] * 500}},
+                {f'p{i}': {'actions': ['search']} for i in range(100)})):
+            junk_probe = post('audio-sources/probe', {
+                'script': fake_script('垃圾能力源', '7.1', f'// junk {index}')}).json()
+            junked = post('audio-sources/probe-confirm', {
+                'token': junk_probe['token'], 'status': 'failed', 'force': True,
+                'enabled': False, 'capabilities': junk}).json()
+            assert junked['capabilities'] is None, (junk, junked['capabilities'])
+            post(f"audio-sources/{junked['id']}/delete", {})
+        assert audio_sources.sanitize_capabilities(None) is None
+        assert audio_sources.decode_capabilities('not json') is None
+        assert audio_sources.decode_capabilities(
+            '{"wy":{"actions":["search"]}}') == \
+            {'wy': {'actions': ['search'], 'qualitys': []}}
+
+        # Rename / enable flips keep capabilities; editing the script
+        # clears them back to unknown; re-saving identical bytes keeps them.
+        renamed_caps = post(f"audio-sources/{capped['id']}",
+                            {'name': '能力源改名'}).json()
+        assert renamed_caps['capabilities'] == expected_caps
+        post(f"audio-sources/{capped['id']}/state", {'enabled': False})
+        flipped = post(f"audio-sources/{capped['id']}/state",
+                       {'enabled': True}).json()
+        assert flipped['capabilities'] == expected_caps
+        same = post(f"audio-sources/{capped['id']}",
+                    {'script': fake_script('能力源', '7.0')}).json()
+        assert same['capabilities'] == expected_caps
+        edited = post(f"audio-sources/{capped['id']}",
+                      {'script': fake_script('能力源', '7.0', '// changed')}).json()
+        assert edited['capabilities'] is None
+
+        # Re-probe: prepare binds token to source id + script hash, confirm
+        # updates only capabilities — no new row, script/enabled untouched.
+        before_ids = [x['id'] for x in c.get(base + 'audio-sources').json()]
+        reprobe = post(f"audio-sources/{capped['id']}/reprobe", {}).json()
+        assert reprobe['source_id'] == capped['id']
+        assert reprobe['script'] == fake_script('能力源', '7.0', '// changed')
+        new_caps = {'kw': {'actions': ['musicSearch', 'musicUrl'],
+                           'qualitys': ['128k', 'flac24bit']}}
+        reprobed = post('audio-sources/probe-confirm', {
+            'token': reprobe['token'], 'status': 'ok', 'enabled': False,
+            'capabilities': new_caps}).json()
+        assert reprobed['id'] == capped['id']
+        assert reprobed['capabilities'] == {
+            'kw': {'actions': ['musicUrl', 'musicSearch'],
+                   'qualitys': ['128k', 'flac24bit']}}
+        assert reprobed['enabled'] is True  # confirm enabled ignored on re-probe
+        assert reprobed['script'] == fake_script('能力源', '7.0', '// changed')
+        assert [x['id'] for x in c.get(base + 'audio-sources').json()] == before_ids
+        post('audio-sources/probe-confirm',
+             {'token': reprobe['token'], 'status': 'ok'}, expect=404)
+        post('audio-sources/999999/reprobe', {}, expect=404)
+        # A re-probe that never reached inited (no capabilities) keeps the
+        # known label, even on a skipped verdict without force.
+        reprobe2 = post(f"audio-sources/{capped['id']}/reprobe", {}).json()
+        kept = post('audio-sources/probe-confirm', {
+            'token': reprobe2['token'], 'status': 'skipped'}).json()
+        assert kept['capabilities'] == reprobed['capabilities']
+        # Editing the script between prepare and confirm voids the verdict.
+        reprobe3 = post(f"audio-sources/{capped['id']}/reprobe", {}).json()
+        post(f"audio-sources/{capped['id']}",
+             {'script': fake_script('能力源', '7.0', '// changed again')})
+        post('audio-sources/probe-confirm',
+             {'token': reprobe3['token'], 'status': 'ok',
+              'capabilities': new_caps}, expect=409)
+        after_void = {x['id']: x for x in c.get(base + 'audio-sources').json()}
+        assert after_void[capped['id']]['capabilities'] is None
 
         # SSRF guard: private/loopback/link-local targets never fetch.
         for bad in ('http://127.0.0.1/admin', 'http://[::1]/x', 'http://10.0.0.8/x',
@@ -573,8 +712,17 @@ def exercise():
         assert '未入库 · ' in page.text and '已导入音源' in page.text
         assert '已删除音源' in page.text and '已保存音源' in page.text
         assert 'today_error_breakdown' in page.text
+        assert '能力未知' in page.text and 'capabilityChip' in page.text
+        assert 'cap-search' in page.text and 'src-reprobe' in page.text
+        assert '重新探活' in page.text and 'reprobeSource' in page.text
+        assert 'capabilities:verdict.capabilities' in page.text
+        assert 'capabilities:log.capabilities' in page.text
+        assert 'capabilities:fresh.capabilities' in page.text
         probe_page = c.get('/admin/probe.js')
         assert probe_page.status_code == 200 and 'ImunProbe' in probe_page.text
+        assert 'capabilitySummary' in probe_page.text
+        assert '支持搜索' in probe_page.text and '仅换地址' in probe_page.text
+        assert '网易云' in probe_page.text and 'QQ音乐' in probe_page.text
         assert 'PROBE_KEYWORDS' in probe_page.text and '探活没找到可测的歌' in probe_page.text
         assert 'probe-worker.js' in probe_page.text and 'createObjectURL' not in probe_page.text
         # CSP split: the admin page stays strict (worker-src 'self', no
