@@ -441,24 +441,29 @@ def _probe_headers(headers, extra=None):
                 text = str(value)[:2048]
                 if not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
                     cleaned[name] = text
-    cleaned.setdefault("User-Agent", "Mozilla/5.0")
+    # Same default UA the iOS LX host sends; some backends gate on it.
+    cleaned.setdefault("User-Agent",
+                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
     if extra:
         cleaned.update(extra)
     return cleaned
 
 
-def _probe_http_client():
-    return httpx.Client(follow_redirects=False, trust_env=False, timeout=PROBE_TIMEOUT)
+def _probe_http_client(timeout=None):
+    return httpx.Client(follow_redirects=False, trust_env=False,
+                        timeout=timeout or PROBE_TIMEOUT)
 
 
-def fetch_public(url, method="GET", headers=None, body=None, max_bytes=PROBE_REQUEST_MAX_BYTES):
+def fetch_public(url, method="GET", headers=None, body=None,
+                 max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None):
     """Fetch a public URL, re-validating every redirect hop against SSRF."""
     current = validate_public_url(url)
     payload = body
     for _ in range(4):
         chunks, total = [], 0
         try:
-            with _probe_http_client() as client:
+            with _probe_http_client(timeout) as client:
                 with client.stream(method, current, headers=headers,
                                    content=payload) as response:
                     if 300 <= response.status_code < 400:
@@ -466,24 +471,28 @@ def fetch_public(url, method="GET", headers=None, body=None, max_bytes=PROBE_REQ
                         if not location:
                             raise ScriptError("上游重定向无效", status=502)
                         current = validate_public_url(urljoin(current, location))
-                        if response.status_code == 303:
+                        if response.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
+                            # URLSession turns these into a bodyless GET.
                             method, payload = "GET", None
                         continue
+                    truncated = False
                     for chunk in response.iter_bytes(64 * 1024):
                         total += len(chunk)
                         if total > max_bytes:
-                            # Media probe only needs the head; request proxy
-                            # treats an oversize body as a hard failure.
-                            if max_bytes == PROBE_MEDIA_MAX_BYTES:
-                                chunks.append(chunk[:max_bytes - (total - len(chunk))])
-                                break
-                            raise ScriptError("上游响应过大", status=502)
+                            # Keep the head and stop reading: scripts that
+                            # ask lx.request for a media/redirect URL only
+                            # need status + final URL, and the client host
+                            # would hand them the whole body anyway.
+                            chunks.append(chunk[:max_bytes - (total - len(chunk))])
+                            truncated = True
+                            break
                         chunks.append(chunk)
                     return {
                         "status": response.status_code,
                         "headers": {k.lower(): v for k, v in response.headers.items()},
                         "body": b"".join(chunks),
                         "url": current,
+                        "truncated": truncated,
                     }
         except ScriptError:
             raise
@@ -494,14 +503,26 @@ def fetch_public(url, method="GET", headers=None, body=None, max_bytes=PROBE_REQ
     raise ScriptError("上游重定向过多", status=502)
 
 
-def probe_request(url, method, headers, body, form):
+def probe_request(url, method, headers, body, form, form_data=None,
+                  binary=False, timeout_ms=0):
+    """Forward one lx.request from the probe sandbox, client-host shaped.
+
+    Mirrors LXScriptRuntime.perform: script headers pass through, a dict
+    body is JSON, form/formData are urlencoded, binary answers come back
+    base64, and the script's own timeout is honoured (capped)."""
     method = str(method or "GET").upper()
     if method not in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"):
         raise ScriptError("请求方法无效")
     payload = None
     cleaned = _probe_headers(headers)
-    if isinstance(form, dict) and form:
-        payload = urlencode({str(k): str(v) for k, v in list(form.items())[:64]}).encode()
+    form_values = form if isinstance(form, dict) and form else None
+    if form_values is None and isinstance(form_data, dict) and form_data:
+        form_values = form_data
+    if form_values:
+        payload = urlencode({str(k): str(v) for k, v in list(form_values.items())[:64]}).encode()
+        cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    elif isinstance(form_data, str) and form_data:
+        payload = form_data.encode("utf-8")
         cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
     elif isinstance(body, str) and body:
         payload = body.encode("utf-8")
@@ -510,23 +531,37 @@ def probe_request(url, method, headers, body, form):
     elif isinstance(body, (dict, list)):
         payload = json.dumps(body).encode("utf-8")
         cleaned.setdefault("Content-Type", "application/json")
-    result = fetch_public(url, method=method, headers=cleaned, body=payload)
+    timeout = None
+    if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+        seconds = min(float(timeout_ms) / 1000, 30.0)
+        timeout = httpx.Timeout(seconds, connect=min(5.0, seconds))
+    result = fetch_public(url, method=method, headers=cleaned, body=payload,
+                          timeout=timeout)
     raw = result.pop("body")
-    try:
-        result["body"] = raw.decode("utf-8")
-    except UnicodeDecodeError:
+    if binary:
         import base64
         result["body_base64"] = base64.b64encode(raw).decode()
-    keep = ("content-type", "content-length", "location", "set-cookie")
-    result["headers"] = {k: v for k, v in result["headers"].items() if k in keep}
+        result["body"] = None
+    else:
+        try:
+            result["body"] = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            import base64
+            result["body_base64"] = base64.b64encode(raw).decode()
+            result["body"] = None
+    # All response headers, like the client host (capped); scripts read
+    # location/content-type and occasionally custom signing headers.
+    result["headers"] = {k: v[:2048] for k, v in list(result["headers"].items())[:64]}
+    result["statusMessage"] = httpx.codes.get_reason_phrase(result["status"]) or ""
     return result
-
 
 def probe_media(url, duration_ms=0):
     """Strict address verdict, mirroring the client's probeURL."""
     try:
-        result = fetch_public(url, headers=_probe_headers(None, {"Range": "bytes=0-41"}),
-                              max_bytes=PROBE_MEDIA_MAX_BYTES)
+        # 6s like the client verification session, not the 10s request cap.
+        result = fetch_public(url, headers=_probe_headers({"User-Agent": "Mozilla/5.0"}, {"Range": "bytes=0-41"}),
+                              max_bytes=PROBE_MEDIA_MAX_BYTES,
+                              timeout=httpx.Timeout(6.0, connect=5.0))
     except ScriptError as exc:
         if exc.status == 502 and "超时" in str(exc):
             return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}

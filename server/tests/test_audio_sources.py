@@ -411,6 +411,7 @@ def exercise():
         finally:
             audio_sources.fetch_import_script = real_fetch
         assert by_url['source_url'] == good_url
+        assert 'description' in by_url and 'author' in by_url and 'homepage' in by_url
         stored = post('audio-sources/probe-confirm',
                       {'token': by_url['token'], 'status': 'ok'}).json()
         assert stored['name'] == '地址探活源' and stored['source_url'] == good_url
@@ -433,7 +434,19 @@ def exercise():
         def probe_handler(req):
             path = req.url.path
             if path == '/api':
-                return httpx.Response(200, json={'url': 'https://cdn.example/song.mp3'})
+                assert 'Chrome/120' in req.headers.get('user-agent', ''), req.headers
+                return httpx.Response(200, json={'url': 'https://cdn.example/song.mp3'},
+                                      headers={'X-Sign': 'abc'})
+            if path == '/echo':
+                return httpx.Response(200, json={
+                    'method': req.method,
+                    'content_type': req.headers.get('content-type', ''),
+                    'body': req.content.decode('utf-8', 'replace')})
+            if path == '/bin':
+                return httpx.Response(200, content=b'\x00\x01\x02hello',
+                                      headers={'Content-Type': 'application/octet-stream'})
+            if path == '/big':
+                return httpx.Response(200, content=b'x' * (3 * 1024 * 1024))
             if path == '/redir-private':
                 return httpx.Response(302, headers={'Location': 'http://127.0.0.1/admin'})
             if path == '/dead.mp3':
@@ -452,12 +465,31 @@ def exercise():
                                                'Content-Type': 'audio/mpeg'})
             return httpx.Response(404, text='nope')
 
-        audio_sources._probe_http_client = lambda: httpx.Client(
+        audio_sources._probe_http_client = lambda timeout=None: httpx.Client(
             transport=httpx.MockTransport(probe_handler), follow_redirects=False)
         try:
             proxied = post('audio-sources/probe-request',
                            {'url': 'https://backend.example/api', 'method': 'GET'}).json()
             assert proxied['status'] == 200 and 'cdn.example' in proxied['body']
+            assert proxied['headers'].get('x-sign') == 'abc', proxied['headers']
+            assert proxied['statusMessage'] == 'OK'
+            # formData dict and string both urlencode like the client host.
+            echoed = post('audio-sources/probe-request',
+                          {'url': 'https://backend.example/echo', 'method': 'POST',
+                           'form_data': {'a': '晴天', 'b': '2'}}).json()
+            assert 'application/x-www-form-urlencoded' in echoed['body'], echoed
+            assert 'a=%E6%99%B4%E5%A4%A9' in echoed['body'], echoed
+            echoed = post('audio-sources/probe-request',
+                          {'url': 'https://backend.example/echo', 'method': 'POST',
+                           'form_data': 'x=1&y=2', 'timeout_ms': 3000}).json()
+            assert 'x=1&y=2' in echoed['body'], echoed
+            # binary answers come back base64, oversize bodies truncate.
+            binary = post('audio-sources/probe-request',
+                          {'url': 'https://backend.example/bin', 'binary': True}).json()
+            assert binary['body'] is None and binary['body_base64'], binary
+            big = post('audio-sources/probe-request',
+                       {'url': 'https://backend.example/big'}).json()
+            assert big['truncated'] is True and len(big['body']) <= 2 * 1024 * 1024
             post('audio-sources/probe-request',
                  {'url': 'https://backend.example/redir-private'}, expect=422)
             for path, kind, needle in (

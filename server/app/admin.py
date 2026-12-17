@@ -346,6 +346,9 @@ class AudioSourceProbeRequest(BaseModel, extra='forbid'):
     headers: dict = Field(default_factory=dict)
     body: object | None = None
     form: dict | None = None
+    form_data: object | None = None
+    binary: bool = False
+    timeout_ms: int = Field(default=0, ge=0, le=120_000)
 
 
 class AudioSourceProbeMedia(BaseModel, extra='forbid'):
@@ -447,7 +450,11 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
     checked = _validated(script, name=value.name)
     token = audio_sources.create_pending_probe(
         script, checked['name'], checked['version'], source_url)
+    header = audio_sources.parse_header(script)
     return {'token': token, 'name': checked['name'], 'version': checked['version'],
+            'description': str(header.get('description', ''))[:200],
+            'author': str(header.get('author', ''))[:48],
+            'homepage': str(header.get('homepage', ''))[:200],
             'script': script, 'source_url': source_url}
 
 
@@ -478,7 +485,9 @@ def proxy_audio_source_probe_request(value: AudioSourceProbeRequest):
     # lx.request from the browser sandbox, forwarded behind SSRF guards.
     try:
         return audio_sources.probe_request(
-            value.url, value.method, value.headers, value.body, value.form)
+            value.url, value.method, value.headers, value.body, value.form,
+            form_data=value.form_data, binary=value.binary,
+            timeout_ms=value.timeout_ms)
     except ScriptError as exc:
         raise exc.http()
 

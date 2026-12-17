@@ -396,7 +396,7 @@ function probeDeps(){
   }
  };
  return {
-  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form}),
+  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form,form_data:req.formData,binary:req.binary,timeout_ms:req.timeout}),
   media:(url,durationMs)=>call('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
   catalog:async(keyword)=>{
    const r=await fetch('../v1/catalog/search/songs?q='+encodeURIComponent(keyword||'晴天')+'&provider=netease&limit=5',{credentials:'same-origin',cache:'no-store'});
@@ -409,7 +409,8 @@ function probeDeps(){
 }
 async function prepareAndProbe(prepareBody){
  const prepared=await api('audio-sources/probe',prepareBody);
- const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps());
+ const info={name:prepared.name,description:prepared.description||'',version:prepared.version,author:prepared.author||'',homepage:prepared.homepage||'',rawScript:prepared.script};
+ const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps(),info);
  return {prepared,verdict};
 }
 async function probeAndImport(prepareBody,enabled,out){

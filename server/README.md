@@ -67,7 +67,7 @@ codefile=$(mktemp /opt/imun/first-use.XXXXXX)
 python3 -c 'import secrets,hashlib,sys; code=secrets.token_urlsafe(24); open(sys.argv[1],"w").write(code); print(hashlib.sha256(code.encode()).hexdigest())' "$codefile" | docker exec -i imun-catalog python -m app.activate
 ```
 
-音源管理在「音源」页：可粘贴 LX 脚本（最大 5 MB）、编辑、启停、删除、静态测试（服务器不执行脚本），或在「从仓库导入」填任意 GitHub 公开仓库地址（如预填的 `https://github.com/pdone/lx-music-source`）列出仓库内音源逐个导入，也可「一键探活」全部未导入音源（并发 3、可停止，结果日志写在每行下方、不自动入库，再选择性导入，探活通过的行复用探活令牌直接入库）（列表经 GitHub API 读取默认分支并按仓库缓存 10 分钟；也可折叠展开后用任意仓库的 .js Raw 地址导入，不跟随重定向）。粘贴、Raw 与仓库导入都先探活再入库：服务器抓取脚本后以一次性令牌暂存，脚本在管理员浏览器 Web Worker 沙箱里运行（轮试几首常见歌搜歌、调 musicUrl，播放型源用预置测试曲目），其 lx.request 经服务器 SSRF 防护代理转发、播放地址经服务器 Range 严格验活（2xx、iOS 可播格式、非试听/占位）；探活通过才入库，失败/未检测不入库、管理员可强制导入。启用的音源经 `GET /v1/me/audio-sources` 同步给已登录 App，禁用音源不对普通用户可见。因此管理路径的请求体上限需放宽到 6m（见下）。
+音源管理在「音源」页：可粘贴 LX 脚本（最大 5 MB）、编辑、启停、删除、静态测试（服务器不执行脚本），或在「从仓库导入」填任意 GitHub 公开仓库地址（如预填的 `https://github.com/pdone/lx-music-source`）列出仓库内音源逐个导入，也可「一键探活」全部未导入音源（并发 3、可停止，结果日志写在每行下方、不自动入库，再选择性导入，探活通过的行复用探活令牌直接入库）（列表经 GitHub API 读取默认分支并按仓库缓存 10 分钟；也可折叠展开后用任意仓库的 .js Raw 地址导入，不跟随重定向）。粘贴、Raw 与仓库导入都先探活再入库：服务器抓取脚本后以一次性令牌暂存，脚本在管理员浏览器 Web Worker 沙箱里运行（轮试几首常见歌搜歌、调 musicUrl，播放型源用预置测试曲目），其 lx.request 经服务器 SSRF 防护代理转发、播放地址经服务器 Range 严格验活（2xx、iOS 可播格式、非试听/占位）；单源探活有 60 秒总预算（超时判未检测、队列继续）；只有在手机上也会失败的证据（地址 410/404、试听占位、.ogg、脚本明确报错）才判检测失败，探活服务器出口连不上后端（上游 4xx/5xx、超时、搜不到歌、初始化超时）判未检测并写明原因。探活通过才入库，失败/未检测不入库、管理员可强制导入。启用的音源经 `GET /v1/me/audio-sources` 同步给已登录 App，禁用音源不对普通用户可见。因此管理路径的请求体上限需放宽到 6m（见下）。
 
 Nginx 需要为管理页面单独保留管理员会话，App API 仍需清除 Cookie。示例配置片段应放在目标域名的 HTTPS server 块内。
 

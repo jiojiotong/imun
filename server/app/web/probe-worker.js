@@ -15,7 +15,9 @@ function lxWorkerMain() {
     catch (e) { try { self[name] = undefined; } catch (e2) {} }
   }
   try { if (self.navigator) Object.defineProperty(self.navigator, 'sendBeacon', { value: undefined }); } catch (e) {}
-  self.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
+  self.console = { log() {}, info() {}, warn() {}, error() {}, debug() {},
+    group() {}, groupEnd() {}, groupCollapsed() {}, table() {}, dir() {},
+    time() {}, timeEnd() {}, trace() {}, assert() {}, count() {} };
 
   const pending = new Map();
   let requestSeq = 1;
@@ -77,6 +79,143 @@ function lxWorkerMain() {
     ).join('');
   };
 
+
+  // AES-128 encrypt (client parity: CBC uses PKCS#7 padding, ECB none) and
+  // raw RSA encrypt (left zero-padded to the block size, like the client),
+  // in plain JS so scripts that sign requests (e.g. wy weapi) probe for
+  // real instead of being waved through as uncheckable.
+  const aesSbox = (() => {
+    const p = new Uint8Array(256), q = new Uint8Array(256), sbox = new Uint8Array(256);
+    let x = 1, y = 1;
+    do {
+      x = x ^ ((x << 1) & 0xff) ^ (x & 0x80 ? 0x1b : 0);
+      y ^= (y << 1) & 0xff; y ^= (y << 2) & 0xff; y ^= (y << 4) & 0xff;
+      y &= 0xff; if (y & 0x80) y ^= 0x09;
+      p[x] = y; q[y] = x;
+    } while (x !== 1);
+    for (let i = 0; i < 256; i++) {
+      const v = q[i];
+      sbox[i] = (v ^ ((v << 1) | (v >> 7)) ^ ((v << 2) | (v >> 6)) ^
+                 ((v << 3) | (v >> 5)) ^ ((v << 4) | (v >> 4)) ^ 0x63) & 0xff;
+    }
+    return sbox;
+  })();
+  const aesEncryptBlock = (block, roundKeys) => {
+    const state = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) state[i] = block[i] ^ roundKeys[i];
+    const xtime = (v) => ((v << 1) ^ (v & 0x80 ? 0x1b : 0)) & 0xff;
+    for (let round = 1; round <= 10; round++) {
+      for (let i = 0; i < 16; i++) state[i] = aesSbox[state[i]];
+      const shifted = new Uint8Array(16);
+      for (let r = 0; r < 4; r++)
+        for (let c = 0; c < 4; c++) shifted[c * 4 + r] = state[((c + r) % 4) * 4 + r];
+      state.set(shifted);
+      if (round < 10) {
+        for (let c = 0; c < 4; c++) {
+          const a = state.slice(c * 4, c * 4 + 4);
+          state[c * 4] = xtime(a[0]) ^ (xtime(a[1]) ^ a[1]) ^ a[2] ^ a[3];
+          state[c * 4 + 1] = a[0] ^ xtime(a[1]) ^ (xtime(a[2]) ^ a[2]) ^ a[3];
+          state[c * 4 + 2] = a[0] ^ a[1] ^ xtime(a[2]) ^ (xtime(a[3]) ^ a[3]);
+          state[c * 4 + 3] = (xtime(a[0]) ^ a[0]) ^ a[1] ^ a[2] ^ xtime(a[3]);
+        }
+      }
+      for (let i = 0; i < 16; i++) state[i] ^= roundKeys[round * 16 + i];
+    }
+    return state;
+  };
+  const aesEncrypt = (buffer, mode, keyBytes, iv) => {
+    const key = toBytes(keyBytes);
+    if (key.length !== 16) throw new Error('PROBE_UNSUPPORTED_CRYPTO aes key length');
+    const roundKeys = new Uint8Array(176);
+    roundKeys.set(key);
+    let rcon = 1;
+    for (let i = 16; i < 176; i += 4) {
+      let temp = Array.from(roundKeys.slice(i - 4, i));
+      if (i % 16 === 0) {
+        temp = [aesSbox[temp[1]] ^ rcon, aesSbox[temp[2]], aesSbox[temp[3]], aesSbox[temp[0]]];
+        rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+      }
+      for (let j = 0; j < 4; j++) roundKeys[i + j] = roundKeys[i - 16 + j] ^ temp[j];
+    }
+    const isCBC = String(mode).toLowerCase().includes('cbc');
+    let data = Array.from(toBytes(buffer));
+    if (isCBC) {
+      const pad = 16 - (data.length % 16);
+      for (let i = 0; i < pad; i++) data.push(pad);
+    } else if (data.length % 16 !== 0) {
+      throw new Error('aesEncrypt failed');
+    }
+    const out = new Uint8Array(data.length);
+    let previous = isCBC ? toBytes(iv == null ? new Uint8Array(16) : iv) : null;
+    if (previous && previous.length !== 16) throw new Error('aesEncrypt failed');
+    for (let off = 0; off < data.length; off += 16) {
+      const block = data.slice(off, off + 16);
+      if (isCBC) for (let i = 0; i < 16; i++) block[i] ^= previous[i];
+      const encrypted = aesEncryptBlock(block, roundKeys);
+      out.set(encrypted, off);
+      previous = encrypted;
+    }
+    return out;
+  };
+  const rsaEncrypt = (buffer, publicKey) => {
+    if (typeof publicKey !== 'string') throw new Error('Invalid RSA key');
+    const der = b64Decode(publicKey.replace(/-----BEGIN PUBLIC KEY-----/g, '')
+      .replace(/-----END PUBLIC KEY-----/g, '').replace(/\s+/g, ''));
+    // Minimal DER walk: SEQUENCE { SEQUENCE { OID, NULL }, BIT STRING {
+    // 0x00, SEQUENCE { INTEGER modulus, INTEGER exponent } } }; a bare
+    // PKCS#1 SEQUENCE { INTEGER, INTEGER } is accepted too.
+    let pos = 0;
+    const readLength = () => {
+      let len = der[pos++];
+      if (len & 0x80) {
+        const count = len & 0x7f; len = 0;
+        for (let i = 0; i < count; i++) len = len * 256 + der[pos++];
+      }
+      return len;
+    };
+    const readTlv = () => {
+      const tag = der[pos++];
+      const len = readLength();
+      const start = pos; pos += len;
+      return { tag, start, len };
+    };
+    let outer = readTlv();
+    if (outer.tag !== 0x30) throw new Error('Invalid RSA key');
+    pos = outer.start;
+    let first = readTlv();
+    if (first.tag === 0x30) { // SPKI: skip algorithm id, enter bit string
+      const bitString = readTlv();
+      if (bitString.tag !== 0x03) throw new Error('Invalid RSA key');
+      pos = bitString.start + 1; // unused-bits byte
+      outer = readTlv();
+      if (outer.tag !== 0x30) throw new Error('Invalid RSA key');
+      pos = outer.start;
+      first = readTlv();
+    }
+    if (first.tag !== 0x02) throw new Error('Invalid RSA key');
+    const modulusBytes = der.slice(first.start, first.start + first.len);
+    const exponentTlv = readTlv();
+    if (exponentTlv.tag !== 0x02) throw new Error('Invalid RSA key');
+    const exponentBytes = der.slice(exponentTlv.start, exponentTlv.start + exponentTlv.len);
+    const toBigInt = (bytes) => bytes.reduce((acc, b) => (acc << 8n) | BigInt(b), 0n);
+    const modulus = toBigInt(modulusBytes);
+    const exponent = toBigInt(exponentBytes);
+    const blockSize = modulusBytes.length - (modulusBytes[0] === 0 ? 1 : 0);
+    const input = toBytes(buffer);
+    if (input.length > blockSize) throw new Error('rsaEncrypt failed');
+    const padded = new Uint8Array(blockSize);
+    padded.set(input, blockSize - input.length);
+    let result = 1n, base = toBigInt(padded) % modulus, exp = exponent;
+    while (exp > 0n) {
+      if (exp & 1n) result = (result * base) % modulus;
+      base = (base * base) % modulus;
+      exp >>= 1n;
+    }
+    const out = new Uint8Array(blockSize);
+    for (let i = blockSize - 1; i >= 0; i--) { out[i] = Number(result & 0xffn); result >>= 8n; }
+    return out;
+  };
+
   const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' };
   const PLATFORMS = ['kw', 'kg', 'tx', 'wy', 'mg', 'qs'];
   const lx = {
@@ -94,8 +233,10 @@ function lxWorkerMain() {
         method: String(opts.method || 'get').toUpperCase(),
         headers: opts.headers || {},
         body: opts.body === undefined ? null : opts.body,
-        form: opts.form || opts.formData || null,
+        form: opts.form || null,
+        formData: opts.formData === undefined ? null : opts.formData,
         binary: opts.binary === true,
+        timeout: typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0,
       });
       return () => { pending.delete(id); };
     },
@@ -135,8 +276,8 @@ function lxWorkerMain() {
           crypto.getRandomValues(bytes);
           return bytes;
         },
-        aesEncrypt() { throw new Error('PROBE_UNSUPPORTED_CRYPTO aesEncrypt'); },
-        rsaEncrypt() { throw new Error('PROBE_UNSUPPORTED_CRYPTO rsaEncrypt'); },
+        aesEncrypt,
+        rsaEncrypt,
       },
       buffer: {
         from(input, encoding) {
@@ -160,6 +301,18 @@ function lxWorkerMain() {
       },
     },
   };
+  // Freeze like the client host, except currentScriptInfo: the client
+  // knows it at setup time, the probe only learns it with the load
+  // message, so its holder object stays mutable and is filled in then.
+  const deepFreeze = (value) => {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function') || Object.isFrozen(value)) return;
+    Object.freeze(value);
+    for (const [key, child] of Object.entries(value)) {
+      if (value === lx && key === 'currentScriptInfo') continue;
+      deepFreeze(child);
+    }
+  };
+  deepFreeze(lx);
   Object.defineProperty(self, 'lx', { value: lx, writable: false, configurable: false, enumerable: true });
 
   self.onmessage = (event) => {
@@ -177,11 +330,13 @@ function lxWorkerMain() {
       }
       response.body = body;
       response.statusCode = response.status;
+      if (!response.statusMessage) response.statusMessage = String(response.status || '');
       callback(null, response, body);
       return;
     }
     if (msg.type === 'load') {
-      lx.currentScriptInfo = msg.info || {};
+      for (const key of Object.keys(lx.currentScriptInfo)) delete lx.currentScriptInfo[key];
+      Object.assign(lx.currentScriptInfo, msg.info || {});
       const inited = new Promise((resolve) => { initedResolve = resolve; });
       try {
         (0, eval)(msg.script);

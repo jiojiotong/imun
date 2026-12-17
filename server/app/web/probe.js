@@ -4,10 +4,15 @@
    give it its own CSP allowing eval while the admin page CSP stays strict;
    no DOM, no cookies, network globals removed); its lx.request calls are
    forwarded to the admin server proxy, and the playback address it returns
-   is Range-verified by the server. Verdicts mirror the client's strict
-   health check: ok / failed / skipped. Probe-environment failures (CSP
-   refusing eval, no Worker support) are skipped, never failed: they say
-   nothing about the source. */
+   is Range-verified by the server.
+
+   Verdicts: ok / failed / skipped. Only evidence that would also fail on
+   the phone counts as failed (dead 410/404 address, placeholder, .ogg,
+   explicit script error). Everything that merely proves the probe could
+   not confirm from the server's egress — total-budget timeout, init
+   timeout, upstream 5xx/timeout/transport errors, search finding nothing,
+   probe-environment limits — is skipped (未检测), never a death sentence:
+   the script will run on the phone, not on this server. */
 (function () {
   const WORKER_URL = (typeof document !== 'undefined' && document.currentScript &&
                       document.currentScript.src)
@@ -29,6 +34,12 @@
          { id: '60054704382', name: '东风破', singer: '周杰伦', interval: '' }],
   };
   const TOKEN_ORDER = ['128k', '320k', 'flac', 'flac24bit'];
+  // One source, one budget: loading + searching + musicUrl + media checks
+  // together may not exceed this, however many platforms/tracks/keywords
+  // the script declares. Attempts are also capped so a source with many
+  // slow backends cannot burn the whole batch queue slot.
+  const TOTAL_BUDGET_MS = 60000;
+  const MAX_VERIFY_ATTEMPTS = 8;
   function standardToken(declared) {
     const known = TOKEN_ORDER.filter((t) => (declared || []).includes(t));
     if (!known.length) return '128k';
@@ -58,17 +69,47 @@
     if (platform === 'kg') { info.hash = id.toUpperCase(); info.songmid = id.toUpperCase(); info.albumAudioId = ''; }
     return info;
   }
+  // Transport/upstream trouble seen through the server proxy: the backend
+  // may well answer the phone while refusing this server's egress.
+  const isUpstreamTrouble = (text) =>
+    /上游请求超时|上游请求失败|上游重定向|请求超时|取地址超时|搜索超时|请求失败（5\d\d）|HTTP 5\d\d|502|503|504|522|非 JSON|not valid JSON|Unexpected token/i
+      .test(String(text || ''));
 
   /* deps: { proxy(req)->{status,headers,body|body_base64},
-             media(url,durationMs)->{ok,message},
-             catalog()->hit|null  (netease 晴天 hit for playback-only wy) } */
-  async function probeScript(script, deps) {
+             media(url,durationMs)->{ok,kind,message},
+             catalog(keyword)->hit|null }
+     info: currentScriptInfo for the sandbox, shaped like the client's
+     ({name, description, version, author, homepage, rawScript}); some
+     scripts refuse to init without it. */
+  async function probeScript(script, deps, info, options) {
+    const totalBudgetMs = (options && options.totalBudgetMs) || TOTAL_BUDGET_MS;
+    const initTimeoutMs = (options && options.initTimeoutMs) || 12000;
     let worker;
     try {
       worker = new Worker(WORKER_URL);
     } catch (err) {
       return { status: 'skipped', message: '浏览器不支持探活沙箱，未检测' };
     }
+    const deadline = Date.now() + totalBudgetMs;
+    const remaining = () => deadline - Date.now();
+    // Track what the proxy last saw so a script error that merely relays
+    // an upstream 5xx can be told apart from a real script failure.
+    let lastProxyStatus = 0, lastProxyError = '';
+    const trackedDeps = {
+      ...deps,
+      proxy: async (req) => {
+        try {
+          const response = await deps.proxy(req);
+          lastProxyStatus = response && response.status || 0;
+          lastProxyError = '';
+          return response;
+        } catch (err) {
+          lastProxyStatus = err && err.status || 0;
+          lastProxyError = String((err && err.message) || err || '');
+          throw err;
+        }
+      },
+    };
     let seq = 0;
     const waiters = new Map();
     const settle = (key, value) => {
@@ -79,7 +120,7 @@
       const msg = event.data || {};
       if (msg.type === 'request') {
         try {
-          const response = await deps.proxy(msg);
+          const response = await trackedDeps.proxy(msg);
           worker.postMessage({ type: 'response', id: msg.id, response });
         } catch (err) {
           worker.postMessage({ type: 'response', id: msg.id, error: oneLine(err.message) || 'request failed' });
@@ -97,25 +138,31 @@
       }
     };
     const waitFor = (key, ms) => new Promise((resolve) => {
-      const timer = setTimeout(() => { waiters.delete(key); resolve(null); }, ms);
+      const timer = setTimeout(() => { waiters.delete(key); resolve(null); }, Math.max(1, ms));
       waiters.set(key, (value) => { clearTimeout(timer); resolve(value); });
     });
-    const call = async (source, action, info, ms) => {
+    const call = async (source, action, callInfo) => {
+      const budget = Math.min(15000, remaining());
+      if (budget <= 0) throw new Error('探活总时长已用完');
       const id = String(++seq);
-      worker.postMessage({ type: 'call', id, source, action, info });
-      const reply = await waitFor('call:' + id, ms || 15000);
+      const replyPromise = waitFor('call:' + id, budget);
+      worker.postMessage({ type: 'call', id, source, action, info: callInfo });
+      const reply = await replyPromise;
       if (!reply) throw new Error(action === 'musicUrl' ? '取地址超时' : '搜索超时');
       if (!reply.ok) throw new Error(reply.error || '音源没有返回有效数据');
       return reply;
     };
     const unsupported = (err) => String(err && err.message || '').includes('PROBE_UNSUPPORTED_CRYPTO');
     const skippedCrypto = { status: 'skipped', message: '浏览器探活不支持该脚本的加密方式，未检测' };
+    let verifyAttempts = 0, unconfirmedAttempts = 0;
 
-    try {
-      const loadedPromise = waitFor('inited', 12000);
-      worker.postMessage({ type: 'load', script, info: {} });
+    const run = async () => {
+      const loadedPromise = waitFor('inited', Math.min(initTimeoutMs, remaining()));
+      worker.postMessage({ type: 'load', script, info: info || {} });
       const loaded = await loadedPromise;
-      if (!loaded) return { status: 'failed', message: '加载失败：脚本未在限定时间内完成初始化' };
+      if (!loaded) {
+        return { status: 'skipped', message: '脚本初始化超时（' + Math.round(initTimeoutMs / 1000) + ' 秒内没完成初始化），未能确认' };
+      }
       if (loaded.error) {
         if (unsupported(loaded)) return skippedCrypto;
         if (isEnvError(loaded.error)) return skippedEnv;
@@ -125,36 +172,87 @@
       const platforms = Object.keys(sources).sort();
       if (!platforms.length) return { status: 'failed', message: '加载失败：脚本未声明任何平台' };
 
+      // Ranked outcomes: a verified-dead address (410/placeholder/.ogg)
+      // beats an explicit script error, which beats upstream trouble and
+      // other unconfirmed outcomes. Any ok wins immediately.
+      let deadFailure = null, scriptFailure = null, unconfirmed = null;
+      const record = (verdict) => {
+        if (!verdict || verdict.status === 'ok') return verdict;
+        if (verdict.status === 'skipped') unconfirmedAttempts++;
+        if (verdict.dead) deadFailure = deadFailure || verdict;
+        else if (verdict.status === 'failed') scriptFailure = scriptFailure || verdict;
+        else unconfirmed = verdict; // last unconfirmed wording wins
+        return null;
+      };
+      // A single platform's explicit error does not condemn the source
+      // while other attempts merely could not be confirmed from here.
+      const best = () => deadFailure || unconfirmed || scriptFailure ||
+        { status: 'skipped', message: '探活没找到可测的歌，未能确认' };
+      const strip = (verdict) => verdict && { status: verdict.status, message: verdict.message };
+
       const verify = async (platform, hit, okMessage) => {
-        const info = musicInfo(platform, hit);
-        if (!info) return { status: 'skipped', message: '没有可用的试播歌曲' };
+        const infoForTrack = musicInfo(platform, hit);
+        if (!infoForTrack) return { status: 'skipped', message: '没有可用的试播歌曲' };
+        if (verifyAttempts >= MAX_VERIFY_ATTEMPTS || remaining() <= 0) return null;
+        verifyAttempts++;
+        const song = '《' + (hit.name || hit.title || '测试歌曲') + '》';
         let url;
+        lastProxyStatus = 0; lastProxyError = '';
         try {
           const reply = await call(platform, 'musicUrl',
-            { type: standardToken(sources[platform].qualitys), musicInfo: info });
+            { type: standardToken(sources[platform].qualitys), musicInfo: infoForTrack });
           url = reply.url;
         } catch (err) {
           if (unsupported(err)) return skippedCrypto;
           if (isEnvError(err.message)) return skippedEnv;
-          return { status: 'failed', message: '用《' + (hit.name || hit.title || '测试歌曲') + '》测：拿不到播放地址：' + oneLine(err.message) };
+          const detail = oneLine(err.message);
+          if (lastProxyStatus >= 400) {
+            return { status: 'skipped',
+              message: '用' + song + '测：音源后端对探活服务器回 HTTP ' + lastProxyStatus + '，未能确认' };
+          }
+          if (/没找到|没搜到|找不到|not found/i.test(detail)) {
+            return { status: 'skipped',
+              message: '用' + song + '测：音源后端没找到这首歌（' + detail + '），未能确认' };
+          }
+          if (isUpstreamTrouble(detail) || isUpstreamTrouble(lastProxyError)) {
+            return { status: 'skipped',
+              message: '用' + song + '测：探活服务器连不上音源后端（' + detail + '），未能确认' };
+          }
+          return { status: 'failed', message: '用' + song + '测：拿不到播放地址：' + detail };
         }
-        const song = '《' + (hit.name || hit.title || '测试歌曲') + '》';
-        if (!url || !String(url).trim()) return { status: 'failed', message: '用' + song + '测：音源没有返回有效地址' };
-        const verdict = await deps.media(url, durationMS(hit));
-        if (!verdict.ok) return { status: 'failed', message: '用' + song + '测：' + (verdict.message || '播放地址已失效') };
-        return { status: 'ok', message: '用' + song + '测的，' + okMessage };
+        if (!url || !String(url).trim()) {
+          return { status: 'failed', message: '用' + song + '测：音源没有返回有效地址' };
+        }
+        let verdict;
+        try {
+          verdict = await trackedDeps.media(url, durationMS(hit));
+        } catch (err) {
+          return { status: 'skipped',
+            message: '用' + song + '测：播放地址验活请求失败（' + oneLine(err.message) + '），未能确认' };
+        }
+        if (verdict.ok) return { status: 'ok', message: '用' + song + '测的，' + okMessage };
+        const detail = verdict.message || '播放地址已失效';
+        if (verdict.kind === 'timeout' || verdict.kind === 'network' ||
+            (verdict.kind === 'dead' && verdict.status >= 500)) {
+          return { status: 'skipped',
+            message: '用' + song + '测：探活服务器验地址时' + detail + '，未能确认' };
+        }
+        return { status: 'failed', dead: true, message: '用' + song + '测：' + detail };
       };
 
       const searchable = platforms.filter((p) => p !== 'qs' &&
         (sources[p].actions.includes('search') || sources[p].actions.includes('musicSearch')));
       if (searchable.length) {
         // Several keywords in turn: a source that simply has no 晴天 must
-        // not be condemned. Empty results are "not found" (skipped);
-        // explicit errors and dead addresses are failures.
-        let verifyFailure = null, errorFailure = null, skipped = null;
+        // not be condemned. But a backend that errors the same way twice
+        // will not recover on keyword three; stop and fall through to the
+        // playback tracks below instead of burning the whole budget.
         for (const platform of searchable.slice(0, 2)) {
+          let searchErrors = 0, searched = 0;
           for (const keyword of PROBE_KEYWORDS) {
+            if (remaining() <= 0 || verifyAttempts >= MAX_VERIFY_ATTEMPTS || unconfirmedAttempts >= 3) break;
             let hits = [], error = null;
+            lastProxyStatus = 0; lastProxyError = '';
             for (let attempt = 0; attempt < 2; attempt++) {
               try {
                 const reply = await call(platform, 'search', { keyword, page: 1, limit: 20 });
@@ -180,58 +278,106 @@
                 break;
               }
             }
-            if (error) { errorFailure = errorFailure || { status: 'failed', message: error }; continue; }
+            searched++;
+            if (error) {
+              searchErrors++;
+              if (isUpstreamTrouble(error) || lastProxyStatus >= 500) {
+                record({ status: 'skipped',
+                  message: platform + ' 搜歌时探活服务器连不上音源后端（' + error + '），未能确认' });
+              } else if (/没找到|没搜到|未找到|找不到|not found|no results/i.test(error)) {
+                record({ status: 'skipped',
+                  message: platform + ' 搜「' + keyword + '」没找到结果，未能确认' });
+              } else {
+                record({ status: 'failed',
+                  message: platform + ' 搜「' + keyword + '」失败：' + error });
+              }
+              if (searchErrors >= 2) break;
+              continue;
+            }
             const usable = hits.filter((h) => musicInfo(platform, h));
             if (!usable.length) continue;
             const hit = usable.find((h) => String(h.name || '').includes(keyword)) || usable[0];
             const verdict = await verify(platform, hit, '搜到 ' + hits.length + ' 首，地址可播');
-            if (verdict.status === 'ok') return verdict;
-            if (verdict.status === 'failed') verifyFailure = verifyFailure || verdict;
-            else skipped = skipped || verdict;
+            if (verdict && verdict.status === 'ok') return strip(verdict);
+            record(verdict);
+          }
+          if (!deadFailure && !scriptFailure && searched > 0 && !unconfirmed) {
+            record({ status: 'skipped',
+              message: platform + ' 搜歌没找到结果（试了' + PROBE_KEYWORDS.join('、') + '），未能确认' });
           }
         }
-        if (verifyFailure) return verifyFailure;
-        if (errorFailure) return errorFailure;
-        return skipped || { status: 'skipped', message: '探活没找到可测的歌，未能确认' };
+        // Search alone never condemns or clears a source that also
+        // declares musicUrl platforms: fall through to preset tracks.
+        const hasPlayback = platforms.some((p) => p !== 'qs' &&
+          sources[p].actions.includes('musicUrl'));
+        if (!hasPlayback) return strip(best());
       }
 
-      // Playback-only source: preset test tracks per platform (wy also
-      // gets live catalog hits for each keyword), any playable wins.
-      let failure = null, skipped = null, tried = false;
+      // Playback tracks: one per platform in turn (round-robin), so a
+      // single dead platform cannot eat the budget before others are tried.
+      const trackLists = [];
       for (const platform of platforms) {
         if (platform === 'qs' || !sources[platform].actions.includes('musicUrl')) continue;
         const tracks = (PRESET_TRACKS[platform] || []).slice();
-        if (platform === 'wy' && deps.catalog) {
-          for (const keyword of PROBE_KEYWORDS) {
-            try {
-              const hit = await deps.catalog(keyword);
-              if (hit && !tracks.some((t) => String(t.id) === String(hit.id))) tracks.push(hit);
-            } catch (err) { /* catalog is best-effort */ }
-          }
+        if (platform === 'wy' && trackedDeps.catalog && remaining() > 0) {
+          try {
+            const hit = await Promise.race([
+              trackedDeps.catalog('晴天'),
+              new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+            ]);
+            if (hit && !tracks.some((t) => String(t.id) === String(hit.id))) tracks.push(hit);
+          } catch (err) { /* catalog is best-effort */ }
         }
-        for (const hit of tracks) {
-          tried = true;
-          const verdict = await verify(platform, hit, '拿到播放地址，可播');
-          if (verdict.status === 'ok') return verdict;
-          if (verdict.status === 'failed') failure = failure || verdict;
-          else skipped = skipped || verdict;
-        }
+        if (tracks.length) trackLists.push([platform, tracks]);
       }
-      if (failure) return failure;
-      if (!tried) return { status: 'skipped', message: '探活没找到可测的歌，未能确认' };
-      return skipped || { status: 'skipped', message: '探活没找到可测的歌，未能确认' };
+      let tried = false;
+      for (let round = 0; ; round++) {
+        let anyThisRound = false;
+        for (const [platform, tracks] of trackLists) {
+          if (round >= tracks.length) continue;
+          if (remaining() <= 0 || verifyAttempts >= MAX_VERIFY_ATTEMPTS || unconfirmedAttempts >= 3) break;
+          anyThisRound = true;
+          tried = true;
+          const verdict = await verify(platform, tracks[round], '拿到播放地址，可播');
+          if (verdict && verdict.status === 'ok') return strip(verdict);
+          record(verdict);
+        }
+        if (!anyThisRound || remaining() <= 0 || verifyAttempts >= MAX_VERIFY_ATTEMPTS || unconfirmedAttempts >= 3) break;
+      }
+      if (!tried && !deadFailure && !scriptFailure && !unconfirmed) {
+        return { status: 'skipped', message: '探活没找到可测的歌，未能确认' };
+      }
+      return strip(best());
+    };
+
+    let budgetTimer = null;
+    try {
+      return await Promise.race([
+        run(),
+        new Promise((resolve) => {
+          budgetTimer = setTimeout(() => resolve({
+            status: 'skipped',
+            message: '探活超时（' + Math.round(totalBudgetMs / 1000) + ' 秒内没探完），未能确认',
+          }), totalBudgetMs);
+        }),
+      ]);
+    } catch (err) {
+      if (isEnvError(err && err.message)) return skippedEnv;
+      return { status: 'skipped', message: '探活未完成（' + oneLine(err && err.message) + '），未能确认' };
     } finally {
+      if (budgetTimer) clearTimeout(budgetTimer);
       worker.terminate();
     }
   }
 
   /* Batch probe queue: at most `concurrency` tasks in flight (3 keeps a
      40-source list well under the server probe-proxy rate limit, since
-     each probe is seconds of search/musicUrl/media round trips).
-     shouldStop() is checked before taking the next item, so stopping lets
-     in-flight probes finish and drops the rest of the queue. Task results
-     carry a verdict status (ok/failed/skipped); a throwing task counts as
-     failed. onProgress receives a fresh summary after every completion. */
+     each probe is seconds of search/musicUrl/media round trips and one
+     source is capped at TOTAL_BUDGET_MS). shouldStop() is checked before
+     taking the next item, so stopping lets in-flight probes finish and
+     drops the rest of the queue. Task results carry a verdict status
+     (ok/failed/skipped); a throwing task counts as failed. onProgress
+     receives a fresh summary after every completion. */
   async function runBatch(items, task, options) {
     const opts = options || {};
     const concurrency = Math.max(1, Math.min(opts.concurrency || 3, items.length || 1));
