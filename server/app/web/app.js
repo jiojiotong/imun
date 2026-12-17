@@ -430,29 +430,43 @@ function mountAccounts(){
    verifyOpen=true;
    const wrap=document.createElement('div');wrap.className='verify-wrap';
    const hint=document.createElement('p');hint.className='verify-hint';
-   hint.textContent='在下面完成官方安全验证（滑块/点选照常拖动点击）';
+   hint.textContent='在下面画面里完成官方安全验证，验证方式在画面里选（滑块/点选直接拖动点击）；选了短信验证时，验证码填下方输入框，满 6 位自动送入';
    const image=new Image();image.alt='汽水安全验证';image.draggable=false;
    image.className='verify-shot';
    const cancel=document.createElement('button');cancel.type='button';
    cancel.className='btn-ghost verify-cancel';cancel.textContent='取消验证';
    cancel.onclick=()=>{api(`accounts/${p}/verify_cancel`,{}).catch(()=>{})};
-   // SMS-code path: tap the code field in the screenshot first, then
-   // type the code received on the bound phone here and send it into
-   // the official component. Slider/tap challenges need no typing.
+   // SMS-code path: one native field on the phone (numeric keyboard,
+   // one-time-code autofill). Six digits auto-send into the official
+   // component and the server reads the field back; the button is the
+   // manual fallback. No tapping the screenshot field first.
    const textRow=document.createElement('div');textRow.className='verify-text';
    const input=document.createElement('input');
-   input.placeholder='短信验证码（先点上方输入框）';
-   input.inputMode='numeric';input.autocomplete='one-time-code';
+   input.placeholder='短信验证码（选短信时填）';
+   input.type='text';input.inputMode='numeric';
+   input.autocomplete='one-time-code';input.maxLength=6;
+   input.setAttribute('aria-label','短信验证码');
    const send=document.createElement('button');send.type='button';
    send.className='primary';send.textContent='输入';
-   send.onclick=()=>{
-    const text=input.value.trim();if(!text)return;
-    queueEvent({t:'text',text});flushEvents();input.value='';
-   };
-   const enter=document.createElement('button');enter.type='button';
-   enter.className='btn-ghost';enter.textContent='回车';
-   enter.onclick=()=>{queueEvent({t:'key',key:'Enter'});flushEvents()};
-   textRow.append(input,send,enter);
+   let sending=false,lastSent='';
+   async function sendCode(){
+    const text=input.value.replace(/\D/g,'');
+    if(!text||sending||text===lastSent)return;
+    sending=true;send.disabled=true;send.textContent='填入中…';
+    try{
+     const r=await api(`accounts/${p}/verify_input`,{events:[{t:'text',text}]});
+     if(r.filled){lastSent=text;input.blur();
+      msg.textContent='验证码已填入，请点画面里的「验证」。'}
+     else msg.textContent=r.message||'没能把验证码填进输入框，请再点一次「输入」。';
+    }catch(e){msg.textContent='验证码没送进去（'+e.message+'），请再点一次「输入」。'}
+    sending=false;send.disabled=false;send.textContent='输入';
+   }
+   send.onclick=()=>{lastSent='';sendCode()};
+   input.addEventListener('input',()=>{
+    input.value=input.value.replace(/\D/g,'').slice(0,6);
+    if(input.value.length===6)sendCode();
+   });
+   textRow.append(input,send);
    wrap.append(hint,image,textRow,cancel);body.replaceChildren(wrap);
    const pos=e=>{const r=image.getBoundingClientRect();
     return {x:Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),

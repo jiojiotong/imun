@@ -645,13 +645,80 @@ class QishuiAccount:
                     x, y = pos(); await page.mouse.move(x, y)
                     await page.mouse.wheel(0, float(event.get('dy', 0)))
                 elif kind == 'text':
-                    await page.keyboard.type(str(event.get('text', ''))[:64])
+                    filled = await self._type_into_verify(
+                        page, str(event.get('text', ''))[:64])
+                    return {'status': 'running', 'filled': filled,
+                            'message': ('验证码已填入，请点画面里的「验证」。'
+                                        if filled else
+                                        '没能把验证码填进输入框，请点一下画面里的验证码框后再点「输入」。')}
                 elif kind == 'key' and event.get('key') in (
                         'Enter', 'Backspace', 'Tab', 'Escape'):
                     await page.keyboard.press(event['key'])
             except (TypeError, ValueError):
                 continue
         return {'status': 'running'}
+
+    # Finds the verification component's text field (SMS code box first),
+    # focuses it, types, and reads the value back. keyboard.type alone
+    # went nowhere when focus was not in the field (2026-12-18 SMS
+    # verify: placeholder stayed, code never landed).
+    _FIND_INPUT_JS = """() => {
+      const visible = el => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 40 && r.height > 12 && s.visibility !== 'hidden'
+          && s.display !== 'none' && !el.disabled && !el.readOnly;
+      };
+      const score = el => {
+        const hint = [el.placeholder, el.name, el.id, el.autocomplete,
+                      el.getAttribute('aria-label')].join(' ').toLowerCase();
+        let n = 0;
+        if (hint.includes('验证码') || hint.includes('code')) n += 10;
+        if (el.autocomplete === 'one-time-code') n += 8;
+        if (['tel', 'number'].includes(el.type)) n += 5;
+        if (el.inputMode === 'numeric') n += 4;
+        if (document.activeElement === el) n += 3;
+        return n;
+      };
+      const inputs = [...document.querySelectorAll(
+        'input[type="text"],input[type="tel"],input[type="number"],'
+        + 'input:not([type])')].filter(visible)
+        .sort((a, b) => score(b) - score(a));
+      document.querySelectorAll('[data-imun-verify-target]')
+        .forEach(el => el.removeAttribute('data-imun-verify-target'));
+      if (!inputs.length) return false;
+      inputs[0].setAttribute('data-imun-verify-target', '1');
+      return true;
+    }"""
+
+    async def _type_into_verify(self, page, text):
+        if not text:
+            return False
+        try:
+            if not await page.evaluate(self._FIND_INPUT_JS):
+                # No field found: fall back to raw typing in case the
+                # component uses a custom editor, but report unfilled.
+                await page.keyboard.type(text, delay=60)
+                return False
+            field = page.locator('[data-imun-verify-target="1"]').first
+            await field.click(timeout=3000)
+            await page.keyboard.press('Control+A')
+            await page.keyboard.press('Backspace')
+            await field.press_sequentially(text, delay=70, timeout=5000)
+            if await field.input_value(timeout=2000) == text:
+                return True
+            # React controlled field ignored keystrokes: set via the
+            # native value setter so React's tracker sees a change,
+            # then dispatch input/change and read back again.
+            await field.evaluate("""(el, value) => {
+              const setter = Object.getOwnPropertyDescriptor(
+                HTMLInputElement.prototype, 'value').set;
+              setter.call(el, value);
+              el.dispatchEvent(new Event('input', {bubbles: true}));
+              el.dispatchEvent(new Event('change', {bubbles: true}));
+            }""", text)
+            return await field.input_value(timeout=2000) == text
+        except Exception:
+            return False
 
     async def verify_cancel(self):
         if self.verify_state == 'running':

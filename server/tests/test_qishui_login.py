@@ -237,5 +237,73 @@ class QishuiLoginTests(unittest.TestCase):
                          {'aid': '386088'})
 
 
+class FakeVerifyField:
+    def __init__(self, page):
+        self.page = page
+
+    @property
+    def first(self):
+        return self
+
+    async def click(self, timeout=None):
+        self.page.focused = True
+
+    async def press_sequentially(self, text, delay=None, timeout=None):
+        if self.page.focused:
+            self.page.value += text
+
+    async def input_value(self, timeout=None):
+        return self.page.value
+
+    async def evaluate(self, script, arg):
+        self.page.value = arg
+
+
+class FakeVerifyPage:
+    """SMS verify page: typing only lands once the field is focused."""
+
+    def __init__(self, has_field=True):
+        self.value = ''
+        self.focused = False
+        self.has_field = has_field
+        self.keyboard = self
+
+    async def evaluate(self, script, arg=None):
+        return self.has_field
+
+    def locator(self, selector):
+        return FakeVerifyField(self)
+
+    async def press(self, key):
+        if key == 'Backspace' and self.focused:
+            self.value = ''
+
+    async def type(self, text, delay=None):
+        if self.focused:
+            self.value += text
+
+
+class VerifyTextInputTest(unittest.TestCase):
+    def _account(self, page):
+        acc = QishuiAccount()
+        acc.verify_state = 'running'
+        acc.verify_page = page
+        return acc
+
+    def test_text_event_focuses_field_and_reports_filled(self):
+        page = FakeVerifyPage()
+        result = asyncio.run(self._account(page).verify_input(
+            [{'t': 'text', 'text': '123456'}]))
+        self.assertTrue(result['filled'])
+        self.assertEqual(page.value, '123456')
+
+    def test_text_event_without_field_reports_unfilled(self):
+        page = FakeVerifyPage(has_field=False)
+        result = asyncio.run(self._account(page).verify_input(
+            [{'t': 'text', 'text': '123456'}]))
+        self.assertFalse(result['filled'])
+        self.assertIn('没能', result['message'])
+
+
 if __name__ == '__main__':
     unittest.main()

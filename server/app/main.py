@@ -47,7 +47,10 @@ async def controls(request, call_next):
     client = request.client.host if request.client else 'unknown'
     key = None
     if path.startswith('/admin/api/') and request.method == 'POST':
-        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media')) else 'console'
+        # verify_shot polls ~1.4/s and verify_input carries pointer/text
+        # events; sharing the 90/min console bucket starved them into
+        # 429s that silently dropped the SMS code (2026-12-18).
+        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media','/verify_shot','/verify_input','/verify_cancel')) else 'console'
     elif path.startswith('/v1/'):
         key = 'auth' if path.startswith('/v1/auth/') else 'api'
     try:
