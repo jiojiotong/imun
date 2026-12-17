@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .config import settings
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
-from . import audio_sources
+from . import audio_sources, playback_logs
 from .db import AudioSource, Favorite, Playlist, PlaylistSong, User, db_session, init_db
 from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
 from .security import current_user, hash_password, issue_token, verify_password
@@ -148,6 +148,18 @@ def delete_favorite(favorite_id: int, user: User = Depends(current_user), db: Se
     favorite = db.scalar(select(Favorite).where(and_(Favorite.id == favorite_id, Favorite.user_id == user.id)))
     if favorite is None: raise HTTPException(404, "收藏不存在")
     db.delete(favorite); db.commit()
+
+
+@app.post("/v1/me/playback-logs")
+def report_playback_logs(value: playback_logs.PlaybackLogBatch,
+                         user: User = Depends(current_user),
+                         db: Session = Depends(db_session)):
+    # Playback resolves on-device; the client reports which source
+    # served or failed each song. Names and verdicts only — the
+    # schema forbids extra fields, so no URL/token can land here.
+    if not runtime.allowed(('playback-logs', user.id), 120):
+        raise HTTPException(429, "操作频繁，请稍后再试")
+    return {"recorded": playback_logs.record(db, user.id, value)}
 
 
 @app.get("/v1/me/audio-sources")

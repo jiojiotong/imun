@@ -155,3 +155,17 @@ dialog.wide{width:min(760px,94vw)}
  .fold-inner{padding:0 16px}
  .fold.open .fold-inner{padding-bottom:16px}
 }
+
+/* --- playback logs --- */
+.playback-head{margin-top:2px}
+.playback-note{color:var(--muted);font-size:13px}
+.playback-summary{margin-top:10px;display:flex;flex-direction:column}
+.playback-source{display:flex;align-items:center;gap:14px;padding:9px 0;border-bottom:1px solid #eeeeec;font-size:14px;font-variant-numeric:tabular-nums}
+.playback-source b{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.playback-ok{color:var(--green);white-space:nowrap}
+.playback-bad{color:#c0392b;white-space:nowrap}
+.playback-list{margin-top:4px}
+.playback-row>div{min-width:0}
+.playback-row b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.playback-row small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.playback-row .playback-meta{white-space:normal;overflow-wrap:anywhere}

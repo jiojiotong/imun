@@ -90,6 +90,35 @@ class AudioSource(Base):
                                                  onupdate=datetime.utcnow, nullable=False)
 
 
+class PlaybackLog(Base):
+    """One client-reported playback attempt through one music source.
+
+    Playback resolution runs on-device (LX runtime), so the server only
+    learns which source served or failed a song from these reports.
+    Deliberately no URL/token/script columns: a report can never carry
+    a playable address. Pruned on write (see playback_logs.prune).
+    """
+
+    __tablename__ = "playback_logs"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(512))
+    artist: Mapped[str] = mapped_column(String(512), default="")
+    # LX platform code the source was asked on (wy/tx/kg/kw/mg/qs).
+    platform: Mapped[str] = mapped_column(String(32), default="")
+    source_name: Mapped[str] = mapped_column(String(200), index=True)
+    # audio_sources.id when the script is server-managed; NULL otherwise.
+    # No FK: logs must survive the source being deleted.
+    source_managed_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    result: Mapped[str] = mapped_column(String(8))  # success | fail
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    quality: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
+                                                 nullable=False, index=True)
+
+
 def init_db(bind=None) -> None:
     bind = bind or engine
     Base.metadata.create_all(bind)

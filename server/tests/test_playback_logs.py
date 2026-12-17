@@ -1,0 +1,128 @@
+"""Playback-log reporting + admin summary, isolated temp SQLite."""
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class PlaybackLogTests(unittest.TestCase):
+    def test_isolated_playback_logs(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(
+                [sys.executable, '-B', str(Path(__file__).resolve())], check=True,
+                cwd=Path(__file__).resolve().parents[1],
+                env={**os.environ,
+                     'DATABASE_URL': 'sqlite:///' + root + '/ops.db',
+                     'JWT_SECRET': secrets.token_urlsafe(44),
+                     'TEST_PLAYBACK_DIR': root})
+
+
+def entry(**overrides):
+    value = {'title': '晴天', 'artist': '周杰伦', 'platform': 'wy',
+             'source_name': 'fish_music', 'source_managed_id': 3,
+             'result': 'success', 'reason': '', 'quality': 'flac'}
+    value.update(overrides)
+    return value
+
+
+def exercise():
+    from datetime import datetime, timedelta
+    from time import time
+
+    from fastapi.testclient import TestClient
+
+    from app.admin_auth import digest
+    from app.db import PlaybackLog, SessionLocal, engine
+    from app.main import app
+    from app.ops import Operator
+    from app.playback_logs import MAX_ROWS
+
+    root = Path(os.environ['TEST_PLAYBACK_DIR'])
+    assert Path(engine.url.database) == root / 'ops.db'
+    code = secrets.token_urlsafe(24)
+    admin_secret = secrets.token_urlsafe(9)[:12]
+    headers = {'X-Imun-Console': '1', 'Origin': 'https://testserver'}
+    with TestClient(app, base_url='https://testserver') as c:
+        account = {'email': 'listener@example.com',
+                   'password': secrets.token_urlsafe(20)}
+        user = c.post('/v1/auth/register', json=account).json()
+        auth = {'Authorization': 'Bearer ' + user['access_token']}
+        path = '/v1/me/playback-logs'
+
+        # Unauthenticated reports are refused.
+        assert c.post(path, json={'items': [entry()]}).status_code == 401
+
+        # A mixed batch records both verdicts.
+        batch = {'items': [
+            entry(),
+            entry(source_name='非常刀', source_managed_id=5,
+                  result='fail', reason='HTTP 410'),
+        ]}
+        response = c.post(path, json=batch, headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json() == {'recorded': 2}
+
+        # Nothing URL-shaped or oversized can be stored.
+        assert c.post(path, headers=auth, json={'items': [
+            entry(url='https://cdn.example/song.mp3')]}).status_code == 422
+        assert c.post(path, headers=auth, json={'items': [
+            entry(result='fail', reason='https://cdn.example/x')]}).status_code == 422
+        assert c.post(path, headers=auth, json={'items': [
+            entry(result='ok')]}).status_code == 422
+        assert c.post(path, headers=auth, json={'items': [
+            entry(title='x' * 513)]}).status_code == 422
+        assert c.post(path, headers=auth, json={'items': [
+            entry()] * 21}).status_code == 422
+        assert c.post(path, headers=auth, json={'items': []}).status_code == 422
+
+        # Admin summary: totals, per-source counts, newest first.
+        with SessionLocal() as db:
+            db.add(Operator(id=1, password_hash='',
+                            activation_digest=digest(code),
+                            valid_until=int(time()) + 600))
+            db.commit()
+        assert c.get('/admin/api/playback-logs').status_code == 401
+        assert c.post('/admin/api/activate', headers=headers,
+                      json={'code': code, 'password': admin_secret}).status_code == 200
+        data = c.get('/admin/api/playback-logs').json()
+        assert data['total'] == 2 and data['success'] == 1 and data['fail'] == 1
+        by_source = {row['source_name']: row for row in data['by_source']}
+        assert by_source['fish_music'] == {
+            'source_name': 'fish_music', 'success': 1, 'fail': 0}
+        assert by_source['非常刀']['fail'] == 1
+        assert data['items'][0]['source_name'] == '非常刀'
+        assert data['items'][0]['reason'] == 'HTTP 410'
+        assert 'url' not in data['items'][0]
+
+        # Renamed settings sections + the new playback card.
+        app_js = c.get('/admin/app.js').text
+        for label in ('本地歌单', '异常接口', '操作日志', '播放日志'):
+            assert label in app_js, label
+        for label in ('本地曲库', '近 7 天接口异常', '管理操作记录'):
+            assert label not in app_js, label
+
+        # Retention: old rows and overflow are pruned on write.
+        with SessionLocal() as db:
+            db.add(PlaybackLog(
+                user_id=user['user_id'], title='旧歌', source_name='old',
+                result='success',
+                created_at=datetime.utcnow() - timedelta(days=31)))
+            for n in range(MAX_ROWS + 5):
+                db.add(PlaybackLog(user_id=user['user_id'], title=f'歌{n}',
+                                   source_name='bulk', result='fail',
+                                   reason='超时'))
+            db.commit()
+        assert c.post(path, headers=auth,
+                      json={'items': [entry(title='新歌')]}).status_code == 200
+        data = c.get('/admin/api/playback-logs').json()
+        assert data['total'] == MAX_ROWS, data['total']
+        assert data['items'][0]['title'] == '新歌'
+        assert all(row['source_name'] != 'old' for row in data['by_source'])
+
+
+if __name__ == '__main__':
+    exercise()
+    print('playback log tests OK')

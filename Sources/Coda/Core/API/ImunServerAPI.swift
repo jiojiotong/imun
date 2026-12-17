@@ -396,6 +396,18 @@ final class ImunServerAPI: ObservableObject {
         }
     }
 
+    /// Reports playback attempts (which source served/failed a song)
+    /// for the admin 播放日志. Best-effort by design: logged out,
+    /// offline, or a server error all drop the report silently, and
+    /// playback never waits on it.
+    func submitPlaybackLogs(_ entries: [PlaybackLogEntry]) async {
+        guard isLoggedIn, !entries.isEmpty else { return }
+        struct Batch: Encodable { let items: [PlaybackLogEntry] }
+        guard let body = try? JSONEncoder().encode(Batch(items: Array(entries.prefix(20)))) else { return }
+        _ = try? await send("v1/me/playback-logs", method: "POST",
+                            body: body, authenticated: true)
+    }
+
     private func decode<T: Decodable>(_ data: Data) throws -> T {
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw ImunAPIError.decoding }

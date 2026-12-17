@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel, SecretStr, Field
 from .admin_auth import admin_only
 from .config import settings
-from . import audio_sources
+from . import audio_sources, playback_logs
 from .audio_sources import ScriptError
 from .db import AudioSource, User, Favorite, db_session, engine
 from .ops import LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation
@@ -118,6 +118,11 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
     else:
         raise HTTPException(422,'未知记录类型')
     return dict(page=page,pages=pages,items=items)
+
+
+@router.get('/playback-logs')
+def playback_log_list(page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_session)):
+    return playback_logs.recent(db,page)
 
 
 @router.get('/users')

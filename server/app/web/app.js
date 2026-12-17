@@ -2,7 +2,7 @@
 const $ = id=>document.getElementById(id);
 const names={home:'服务概览',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:''};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:'',playbackSummary:''};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -38,7 +38,7 @@ function restoreUI(){
    if(typeof saved[key]==='boolean')state[key]=saved[key];
   if(['repo','paste','raw'].includes(saved.importMode))state.importMode=saved.importMode;
   if(saved.settingsOpen&&typeof saved.settingsOpen==='object')
-   for(const key of ['accounts','config','maintenance','library','errors','events'])
+   for(const key of ['accounts','config','maintenance','library','playback','errors','events'])
     if(typeof saved.settingsOpen[key]==='boolean')state.settingsOpen[key]=saved.settingsOpen[key];
  }catch(e){/* corrupted storage: start fresh */}
 }
@@ -141,7 +141,7 @@ function home(d){
   .map(e=>`${e.code}×${fmt(e.count)}`).join('、');
  return `<article class="panel platform-panel"><div class="panel-head"><h2>平台状态</h2>${button('platform','平台管理')}</div>${Object.entries(providers).map(([k,name])=>`<div class="row platform-row" data-platform="${k}"><div class="service"><span class="mark ${k}">${icon('music')}</span><div class="platform-title"><b>${esc(name)}</b><small class="platform-sub">正在查询…</small></div></div><span class="badge gray platform-badge">查询中</span></div>`).join('')}</article>
  <div class="metrics">${metric('注册用户',d.users,'已禁用 '+fmt(d.disabled)+' 人')}${metric('今日新增',d.new,'北京时间 0 点起')}${metric('收藏总量',total,'歌曲、歌单等 5 类')}${metric('今日请求',last.requests,'失败 '+fmt(last.errors)+' 次'+(breakdown?'（'+breakdown+'）':''))}</div>
- <article class="panel"><div class="between"><h2>近 7 天请求量</h2>${chip('运行中')}</div><p>只统计 App 接口（/v1），不含管理后台与探活请求；失败含未登录 401 与上游错误，构成见今日请求下方与设置页接口异常</p><div class="chart">${bars}</div><small>服务启动于 ${stamp(d.started)}</small></article>`;
+ <article class="panel"><div class="between"><h2>近 7 天请求量</h2>${chip('运行中')}</div><p>只统计 App 接口（/v1），不含管理后台与探活请求；失败含未登录 401 与上游错误，构成见今日请求下方与设置页异常接口</p><div class="chart">${bars}</div><small>服务启动于 ${stamp(d.started)}</small></article>`;
 }
 function users(){const {items,page,total}=state.people;return `<article class="panel">
  <form id="filter"><input type="search" maxlength="120" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
@@ -178,8 +178,9 @@ function settings(d){
  +row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))
  +row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')
  +d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join(''))
- +fold('library','本地曲库',state.librarySummary,'<div id="libraryPanel"></div>')
- +historyPanel('errors','近 7 天接口异常')+historyPanel('events','管理操作记录 · 近 90 天');
+ +fold('library','本地歌单',state.librarySummary,'<div id="libraryPanel"></div>')
+ +fold('playback','播放日志',state.playbackSummary,'<div id="playbackPanel"></div>')
+ +historyPanel('errors','异常接口')+historyPanel('events','操作日志');
 }
 function historyPanel(kind,title){
  return fold(kind,title,state[kind+'Summary']||'',`<div data-history="${kind}">
@@ -226,6 +227,7 @@ function toggleFold(head){
   if(panel&&!panel.dataset.loaded){panel.dataset.loaded='1';loadHistory(panel,1,'')}
  }
  if(open&&key==='library')loadLibraryOnce();
+ if(open&&key==='playback')loadPlaybackOnce();
 }
 async function refresh(){
  captureSourceForm();
@@ -240,7 +242,7 @@ async function refresh(){
    if(tab==='settings'&&state.scrollPlatform)state.settingsOpen.accounts=true;
    $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='settings'?settings(d):home(d);
    if(tab==='home')mountPlatformStatus();
-   if(tab==='settings'){mountAccounts();mountLibrary();
+   if(tab==='settings'){mountAccounts();mountLibrary();mountPlayback();
     document.querySelectorAll('[data-history]').forEach(p=>{
      if(foldOpen(p.dataset.history)){p.dataset.loaded='1';loadHistory(p,1,'')}});
     if(state.scrollPlatform){state.scrollPlatform=false;saveUI();
@@ -317,7 +319,7 @@ function mountLibrary(){
  const panel=$('libraryPanel');if(!panel)return;
  panel.innerHTML=`<strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
  <label>类型<select name="kind"><option value="song">歌曲</option><option value="playlist">歌单</option></select></label>
- <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索曲库</button></form><section></section>`;
+ <label>关键词<input name="q" maxlength="100" placeholder="歌名、歌手、专辑或歌单名"></label><button type="submit">搜索歌单</button></form><section></section>`;
  const form=panel.querySelector('form'),results=panel.querySelector('section');let task=0;
  async function load(page){
   const ticket=++task;results.textContent='正在查询…';
@@ -336,6 +338,46 @@ function mountLibrary(){
  let loaded=false;
  libraryLoader=()=>{if(!loaded){loaded=true;load(1)}};
  if(foldOpen('library'))loadLibraryOnce();
+}
+
+// Playback logs: reported by the phone after each resolve (which
+// source served the song, which failed). Loaded on first expand.
+let playbackLoader=null;
+function loadPlaybackOnce(){if(playbackLoader)playbackLoader()}
+function mountPlayback(){
+ const panel=$('playbackPanel');if(!panel)return;
+ const platformNames={wy:'网易云',tx:'QQ音乐',kg:'酷狗',kw:'酷我',mg:'咪咕',qs:'汽水'};
+ panel.innerHTML=`<div class="between playback-head"><small class="playback-note">手机播放时上报</small>${button('playbackRefresh','刷新')}</div>
+ <div class="playback-summary"></div><div class="playback-list" aria-live="polite">加载中…</div>`;
+ const summaryBox=panel.querySelector('.playback-summary');
+ const listBox=panel.querySelector('.playback-list');
+ let task=0,page=1;
+ async function load(nextPage){
+  const ticket=++task;page=nextPage;
+  listBox.textContent='加载中…';
+  try{
+   const d=await api('playback-logs?page='+page);
+   if(ticket!==task||!panel.isConnected)return;
+   state.playbackSummary=d.total?`近 ${fmt(d.total)} 条 · 成功 ${fmt(d.success)} · 失败 ${fmt(d.fail)}`:'暂无记录';
+   const sum=panel.closest('.fold')?.querySelector('.fold-summary');
+   if(sum)sum.textContent=state.playbackSummary;
+   summaryBox.innerHTML=(d.by_source||[]).map(s=>
+    `<div class="playback-source"><b>${esc(s.source_name)}</b><span class="playback-ok">成功 ${fmt(s.success)}</span><span class="playback-bad">失败 ${fmt(s.fail)}</span></div>`).join('');
+   listBox.innerHTML=(d.items.map(e=>{
+    const meta=[stamp(e.at),e.source_name,platformNames[e.platform]||e.platform,e.quality,
+      e.result==='fail'?e.reason:''].filter(Boolean).join(' · ');
+    return `<div class="row playback-row"><div><b>${esc(e.title)}</b>${e.artist?`<small>${esc(e.artist)}</small>`:''}<small class="playback-meta">${esc(meta)}</small></div>${
+      e.result==='success'?'<span class="badge green">成功</span>':'<span class="badge red">失败</span>'}</div>`;
+   }).join('')||'<div class="empty">暂无播放日志，手机播一首歌后这里会出现记录</div>')
+    +`<div class="between pager"><button ${d.page<=1?'disabled':''}>上一页</button><small>${d.page} / ${d.pages}</small><button ${d.page>=d.pages?'disabled':''}>下一页</button></div>`;
+   const [prev,next]=listBox.querySelectorAll('.pager button');
+   prev.onclick=()=>load(d.page-1);next.onclick=()=>load(d.page+1);
+  }catch(e){if(ticket===task&&panel.isConnected)listBox.textContent=e.message+'，点刷新重试'}
+ }
+ panel.querySelector('[data-action="playbackRefresh"]').onclick=()=>load(page);
+ let loaded=false;
+ playbackLoader=()=>{if(!loaded){loaded=true;load(1)}};
+ if(foldOpen('playback'))loadPlaybackOnce();
 }
 
 // QR/status polling timers for the platform account cards; cleared when
