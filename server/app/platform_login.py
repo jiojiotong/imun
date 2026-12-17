@@ -1,0 +1,134 @@
+"""Admin-only platform operations. No raw upstream exceptions in responses."""
+import asyncio
+import logging
+import math
+import re
+import time
+from importlib import import_module
+import httpx
+from fastapi import HTTPException
+
+log = logging.getLogger('imun.platform_login')
+locks = {p: asyncio.Lock() for p in ('netease', 'qishui')}
+cleanup = {}
+deadlines = {}
+retries = {}
+PENDING = {'waiting', 'scanned', 'processing'}
+STAGES = {'poll_begin', 'poll_request', 'poll_response', 'profile_request', 'profile_response',
+          'qrcode_request', 'qrcode_response', 'browser_launch', 'browser_context', 'browser_page',
+          'passport_homepage', 'sdk_init',
+          'initialize', 'ready', 'persist', 'status_route', 'cleanup', 'unknown'}
+
+
+def _forget(p):
+    task = cleanup.pop(p, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+    retries.pop(p, None)
+    deadlines.pop(p, None)
+
+
+async def _close(p, module):
+    try:
+        async with asyncio.timeout(2):
+            if p == 'qishui':
+                await module.close_account()
+            else:
+                await module.cancel_pending()
+    except Exception:
+        log.warning('platform_login provider=%s stage=cleanup status=failed', p)
+
+
+async def expire(p, module, ttl):
+    await asyncio.sleep(ttl + 2)
+    async with locks[p]:
+        if cleanup.get(p) is asyncio.current_task():
+            _forget(p)
+            await _close(p, module)
+            log.warning('platform_login provider=%s stage=cleanup status=expired', p)
+
+
+def _diagnose(p, action, module, status, started, exc=None):
+    owner = getattr(module, '_default', None) or module
+    stage = getattr(owner, 'last_stage', None)
+    stage = stage if stage in STAGES else 'unknown'
+    code = getattr(owner, 'last_error_code', None)
+    if type(code) is not int or abs(code) > 999999999:
+        code = None
+    http = getattr(owner, 'last_http', None)
+    if isinstance(exc, httpx.HTTPStatusError):
+        http = exc.response.status_code
+    if type(http) is not int or not 100 <= http <= 599:
+        http = None
+    kind = type(exc).__name__ if exc else '-'
+    message = ''
+    if exc:
+        # First line only, with anything credential-shaped scrubbed: the
+        # exception class alone (e.g. playwright 'Error') is undiagnosable.
+        message = str(exc).splitlines()[0][:300] if str(exc) else ''
+        message = re.sub(r'(?i)(cookie|token|sessionid|authorization)[^\s]*', r'\1=<redacted>', message)
+        message = re.sub(r'[A-Za-z0-9_\-]{32,}', '<redacted>', message)
+        message = re.sub(r'\?[^\s]*', '', message)
+    if status not in PENDING | {'connected','idle','unverified','verification_required','expired','failed'}:
+        status = 'unknown'
+    if action == 'start' or status not in ('idle', 'waiting') or code or exc:
+        log.warning('platform_login provider=%s action=%s stage=%s status=%s type=%s code=%s http=%s duration_ms=%d msg=%r',
+                    p, action, stage, status, kind, code, http, int((time.monotonic()-started)*1000), message)
+    return stage, code, http
+
+
+async def account(p, action):
+    if p not in locks or action not in ('start', 'check', 'logout', 'recommendations'):
+        raise HTTPException(404, '不支持的平台操作')
+    module = import_module('.account_' + p, __package__)
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(locks[p].acquire(), timeout=1.5)
+    except TimeoutError:
+        if action == 'check':
+            return dict(connected=False, status='processing', retry_after=3,
+                        expires_in=max(1, math.ceil(deadlines.get(p, started+25)-time.monotonic())))
+        raise HTTPException(409, '该平台仍在处理上一个操作，请稍后重试。') from None
+    try:
+        if action in ('start', 'logout'):
+            _forget(p)
+        try:
+            async with asyncio.timeout(20):
+                if action == 'recommendations':
+                    if p in cleanup or not (await module.check()).get('connected'):
+                        return {'connected': False, 'items': []}
+                    rows = await module.recommendations(30)
+                    return {'connected': True, 'items': rows or []}
+                result = await getattr(module, action)()
+        except Exception as exc:
+            stage, code, http = _diagnose(p, action, module, 'failed', started, exc)
+            transient = (isinstance(exc, (TimeoutError, httpx.TransportError)) or
+                         type(exc).__name__ == 'TimeoutError' or http in (408, 502, 503, 504))
+            remaining = deadlines.get(p, 0) - time.monotonic()
+            if (action == 'check' and transient and remaining > 0 and
+                    retries.get(p, 0) < 3 and stage != 'persist'):
+                retries[p] = retries.get(p, 0) + 1
+                return dict(connected=False, status='processing', retry_after=4,
+                            expires_in=math.ceil(remaining),
+                            message=f'平台响应较慢，正在重试（{retries[p]}/3）。')
+            if action in ('start', 'check'):
+                _forget(p)
+                await _close(p, module)
+            reason = '平台响应超时' if transient else '未能完成平台操作'
+            detail = '，'.join(x for x in (stage, f'HTTP {http}' if http else '',
+                                     f'平台码 {code}' if code is not None else '') if x)
+            raise HTTPException(504 if transient else 502, f'{reason}（{detail}）') from None
+        status = result.get('status', 'idle')
+        _diagnose(p, action, module, status, started)
+        if action == 'start' and result.get('qr') and status in PENDING:
+            ttl = max(1, min(600, int(result.get('expires_in', 180))))
+            deadlines[p] = time.monotonic() + ttl
+            cleanup[p] = asyncio.create_task(expire(p, module, ttl))
+        if status not in PENDING or result.get('connected'):
+            _forget(p)
+        elif p in deadlines:
+            result['expires_in'] = max(1, math.ceil(deadlines[p] - time.monotonic()))
+            retries.pop(p, None)
+        return result
+    finally:
+        locks[p].release()

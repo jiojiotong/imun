@@ -29,11 +29,11 @@ async function api(path,body){
  try{
   r=await fetch('./api/'+path,options);
   data=await r.json().catch(()=>null);
- }catch(e){throw Error((controller.signal.aborted?'请求超时':'网络连接失败')+(body===undefined?'，请重试':'，请刷新核实操作结果'))}
+ }catch(e){throw Object.assign(Error((controller.signal.aborted?'请求超时':'网络连接失败')+(body===undefined?'，请重试':'，请刷新核实操作结果')),{retryable:true})}
  finally{clearTimeout(timer)}
  if(!r.ok){
   if(r.status===401 && !$('shell').hidden){showLogin(true);$('authError').textContent='登录已过期，请重新登录。'}
-  throw Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`);
+  throw Object.assign(Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`),{retryable:[502,503,504].includes(r.status)&&!data?.detail});
  }
  if(!data)throw Error("未收到有效响应，请刷新后核实");
  return data;
@@ -216,6 +216,8 @@ setInterval(()=>{
 start();
 
 function mountLibrary(){
+ const refreshFeed=mountPersonalFeeds();
+ mountAccounts(refreshFeed);
  const panel=document.createElement('article');panel.className='panel';$('content').append(panel);
  panel.innerHTML=`<h2>本地曲库</h2><p>自动收录公开目录，按平台去重。推荐列表保留 1 天，歌单详情保留 7 天后尝试更新。</p>
  <strong></strong><form><label>来源<select name="provider"><option value="">全部平台</option><option value="netease">网易云音乐</option><option value="qishui">汽水音乐</option></select></label>
@@ -233,4 +235,76 @@ function mountLibrary(){
   }catch(e){if(ticket===task)results.textContent=e.message}
  }
  form.onsubmit=e=>{e.preventDefault();load(1)};form.onchange=e=>{if(e.target.tagName==='SELECT')load(1)};load(1);
+}
+
+function mountAccounts(refreshFeed){
+ const section=document.createElement('article');section.className='panel';
+ section.innerHTML='<h2>平台账号</h2><p>使用对应的音乐 App 扫码，在手机上确认。平台账号与推荐仅管理员可见。</p>';
+ $('content').prepend(section);
+ for(const [p,name] of Object.entries(providers)){
+  const card=document.createElement('section');section.append(card);card.dataset.provider=p;
+  card.innerHTML=`<h3>${esc(name)}</h3><p aria-live="polite">正在查询…</p><div></div><small></small>`;
+  const status=card.querySelector('p'),ops=card.querySelector('div'),msg=card.querySelector('small');
+  const labels={waiting:'等待扫码',scanned:'已扫码，请在手机确认',processing:'正在确认登录',expired:'二维码已过期',verification_required:'需要本人完成安全验证',failed:'登录未完成',unverified:'账号暂未通过校验',idle:'未登录'};
+  const active=new Set(['waiting','scanned','processing']);
+  let seq=0,until=0,errors=0;
+  function buttons(connected){
+   const b=document.createElement('button');b.type='button';b.textContent=connected?'退出平台账号':'扫码登录';
+   b.onclick=()=>run(connected?'logout':'start');ops.replaceChildren(b);
+  }
+  function later(current,delay){
+   setTimeout(()=>{if(current===seq)run('check')},delay);
+  }
+  async function run(action){
+   const current=++seq,live=()=>card.isConnected&&current===seq&&!$('shell').hidden;
+   if(!live())return;
+   if(action!=='check'){until=errors=0;msg.textContent='';status.textContent=action==='start'?'正在生成二维码…':'正在退出…'}
+   ops.querySelectorAll('button').forEach(b=>b.disabled=true);
+   try{
+    const r=await api(`accounts/${p}/${action}`,{});
+    if(!live())return;
+    errors=0;msg.textContent=r.message||'';
+    if(r.qr){
+     const image=new Image(202,202);image.alt=name+'登录二维码';image.src='data:image/png;base64,'+r.qr;
+     ops.replaceChildren(image);
+    }
+    if(!until&&active.has(r.status)&&(r.qr||r.expires_in>0))until=Date.now()+Math.min(600,Number(r.expires_in)||180)*1000;
+    status.textContent=r.connected?('已登录'+(r.nickname?' · '+r.nickname:'')):(labels[r.status]||'未登录');
+    if(!r.connected&&active.has(r.status)&&until){
+     if(Date.now()<until){later(current,Math.min(10,Math.max(2,Number(r.retry_after)||3.5))*1000);return}
+     status.textContent='未能及时确认登录，请刷新核实';
+    }else if(until&&r.status==='idle')status.textContent='本次扫码已结束';
+    until=0;buttons(r.connected);refreshFeed(p,!!r.connected);
+   }catch(e){
+    if(!live())return;
+    if(action==='check'&&until>Date.now()&&e.retryable&&++errors<=3){
+     msg.textContent='连接暂时中断，正在重试（'+errors+'/3）';later(current,4000);return
+    }
+    until=0;msg.textContent=e.message;status.textContent='登录操作未完成';buttons(false);
+   }
+  }
+  run('check');
+ }
+}
+
+function mountPersonalFeeds(){
+ const panel=document.createElement('article');panel.className='panel';
+ panel.innerHTML='<h2>账号推荐</h2><p>仅在平台账号已验证时显示。</p><div class="feed-grid"></div>';
+ $('content').prepend(panel);const grid=panel.querySelector('div'),boxes={};
+ for(const [p,name] of Object.entries(providers)){
+  const box=document.createElement('section');box.className='feed-card';box.innerHTML=`<h3>${esc(name)}</h3><p>等待账号确认</p><div></div>`;grid.append(box);boxes[p]=box;
+ }
+ return async(p,connected)=>{
+  const box=boxes[p],status=box.querySelector('p'),list=box.querySelector('div'),current=Symbol();
+  box.loadId=current;list.replaceChildren();
+  if(!connected){status.textContent='未登录或账号暂不可用';return}
+  status.textContent='正在读取…';
+  try{
+   const d=await api(`accounts/${p}/recommendations`);
+   if(!box.isConnected||box.loadId!==current)return;
+   if(!d.connected){status.textContent='账号推荐暂不可用';return}
+   status.textContent=(p==='netease'?'每日推荐歌曲':'账号发现歌单')+(d.items.length?` · ${d.items.length} 项`:' · 暂无数据');
+   list.innerHTML=d.items.map(i=>row(i.title,i.subtitle||'',chip(i.kind==='song'?'歌曲':'歌单','gray'))).join('');
+  }catch(e){if(box.loadId===current)status.textContent='账号推荐读取失败：'+e.message}
+ };
 }

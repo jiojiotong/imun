@@ -21,6 +21,18 @@ from . import catalog
 router = APIRouter(prefix='/admin/api', dependencies=[Depends(admin_only)])
 
 
+@router.post('/accounts/{provider}/{action}')
+async def platform_account(provider:str,action:str):
+    from .platform_login import account
+    return await account(provider,action)
+
+
+@router.get('/accounts/{provider}/recommendations')
+async def platform_recommendations(provider:str):
+    from .platform_login import account
+    return await account(provider, 'recommendations')
+
+
 def controls():
     flags = runtime.controls.model_dump()
     flags['registration'] = flags['registration'] and settings.register_enabled
