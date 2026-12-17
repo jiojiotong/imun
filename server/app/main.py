@@ -47,11 +47,11 @@ async def controls(request, call_next):
     client = request.client.host if request.client else 'unknown'
     key = None
     if path.startswith('/admin/api/') and request.method == 'POST':
-        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console'
+        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media')) else 'console'
     elif path.startswith('/v1/'):
         key = 'auth' if path.startswith('/v1/auth/') else 'api'
     try:
-        if key and not runtime.allowed((key,client), {'console-auth':10,'console':90,'auth':12}.get(key,runtime.controls.per_minute)):
+        if key and not runtime.allowed((key,client), {'console-auth':10,'console':90,'console-probe':600,'auth':12}.get(key,runtime.controls.per_minute)):
             reply = JSONResponse({'detail':'操作频繁，请稍后再试'},status_code=429,headers={'Retry-After':'60'})
         else:
             reply = await call_next(request)
@@ -61,7 +61,7 @@ async def controls(request, call_next):
     if path.startswith('/v1/'):
         runtime.count(request,reply.status_code)
     if path.startswith('/admin'):
-        reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; style-src 'self'; img-src 'self' data:"
+        reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; worker-src blob:; style-src 'self'; img-src 'self' data:"
         reply.headers['X-Frame-Options']='DENY'
         reply.headers['Referrer-Policy']='no-referrer'
     reply.headers['Cache-Control']='private, no-store'

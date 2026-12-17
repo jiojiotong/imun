@@ -22,6 +22,19 @@ class AudioSourceTests(unittest.TestCase):
                                 'TEST_AUDIO_DIR': root})
 
 
+class ProbeHarnessTests(unittest.TestCase):
+    def test_browser_probe_fixtures(self):
+        import shutil
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        harness = Path(__file__).resolve().parent / 'probe_harness.js'
+        result = subprocess.run([node, str(harness)], capture_output=True,
+                                text=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'probe harness OK' in result.stdout
+
+
 MARKER = 'SCRIPT_MARKER_DO_NOT_LOG'
 
 
@@ -70,6 +83,9 @@ def exercise():
                       json={'script': fake_script()}).status_code == 401
         assert c.post(base + 'audio-sources/import', headers={**headers, **alice},
                       json={'url': 'https://raw.githubusercontent.com/pdone/lx-music-source/main/a.js'}
+                      ).status_code == 401
+        assert c.post(base + 'audio-sources/repo-list', headers={**headers, **alice},
+                      json={'repo': 'https://github.com/pdone/lx-music-source'}
                       ).status_code == 401
         assert c.get('/v1/me/audio-sources', headers=alice).json() == []
 
@@ -153,8 +169,11 @@ def exercise():
             for bad_url in (
                     'http://raw.githubusercontent.com/pdone/lx-music-source/main/a.js',
                     'https://evil.example/pdone/lx-music-source/main/a.js',
-                    'https://raw.githubusercontent.com/other/lx-music-source/main/a.js',
-                    'https://raw.githubusercontent.com/pdone/other/main/a.js',
+                    'https://raw.githubusercontent.com/pdone/lx-music-source/main',
+                    'https://raw.githubusercontent.com/pdone/lx-music-source/a.js',
+                    'https://raw.githubusercontent.com/-bad/repo/main/a.js',
+                    'https://raw.githubusercontent.com/owner/re..po/main/a.js',
+                    'https://raw.githubusercontent.com/%2e%2e/repo/main/a.js',
                     good_url + '?token=secret',
                     good_url + '#frag',
                     'https://user@raw.githubusercontent.com/pdone/lx-music-source/main/a.js',
@@ -174,6 +193,11 @@ def exercise():
             assert calls == [good_url]
             assert imported['name'] == '导入源' and imported['source_url'] == good_url
             assert imported['enabled'] is True
+
+            # Any public repository's Raw address imports the same way.
+            other_url = 'https://raw.githubusercontent.com/someone/my.sources/dev/root.js'
+            other = post('audio-sources/import', {'url': other_url, 'enabled': False}).json()
+            assert calls == [good_url, other_url] and other['source_url'] == other_url
 
             def refuse(url):
                 raise ScriptError('导入地址发生重定向，已拒绝')
@@ -220,6 +244,225 @@ def exercise():
         except ScriptError as exc:
             assert exc.status == 502
 
+        # Repository browsing: address forms, filtering, imported flag, cache.
+        tree = [
+            {'type': 'blob', 'path': 'xinghai/3.2.23.js'},
+            {'type': 'blob', 'path': 'xinghai/latest.js'},
+            {'type': 'blob', 'path': 'feichangdao/latest.js'},
+            {'type': 'blob', 'path': 'source/a.js'},
+            {'type': 'blob', 'path': 'tests/helper.js'},
+            {'type': 'blob', 'path': 'archive/old.js'},
+            {'type': 'blob', 'path': '.github/workflows/x.js'},
+            {'type': 'blob', 'path': 'README.md'},
+            {'type': 'blob', 'path': 'root.js'},
+            {'type': 'tree', 'path': 'xinghai'},
+            {'type': 'blob', 'path': 'changqing/latest.js'},
+        ]
+        tree_calls = []
+        real_tree = audio_sources.fetch_repo_tree
+        audio_sources.fetch_repo_tree = (
+            lambda repo: tree_calls.append(repo) or ('main', tree))
+        audio_sources._repo_cache.clear()
+        try:
+            for address in ('https://github.com/pdone/lx-music-source',
+                            'https://github.com/pdone/lx-music-source/',
+                            'https://github.com/pdone/lx-music-source.git',
+                            'pdone/lx-music-source',
+                            'https://www.github.com/PDone/LX-Music-Source'):
+                listed = post('audio-sources/repo-list', {'repo': address}).json()
+                assert listed['repo'].lower() == 'pdone/lx-music-source'
+            # Ten-minute cache per repository: five listings, one fetch.
+            assert tree_calls == ['pdone/lx-music-source'], tree_calls
+            items = listed['items']
+            assert [i['path'] for i in items] == [
+                'changqing/latest.js', 'feichangdao/latest.js', 'xinghai/latest.js',
+                'root.js', 'source/a.js', 'xinghai/3.2.23.js'], items
+            assert [i['latest'] for i in items] == [True, True, True, False, False, False]
+            assert items[0]['name'] == 'changqing' and items[0]['version'] == ''
+            assert items[3]['name'] == 'root' and items[3]['version'] == 'root'
+            assert items[-1]['version'] == '3.2.23'
+            assert items[2]['url'] == ('https://raw.githubusercontent.com/'
+                                       'pdone/lx-music-source/main/xinghai/latest.js')
+            # The source imported above by Raw URL is marked, others are not.
+            assert [i['imported'] for i in items] == [False, False, False, False, True, False]
+
+            # Another repository lists independently and caches separately.
+            other_listed = post('audio-sources/repo-list',
+                                {'repo': 'https://github.com/SomeOne/My.Sources'}).json()
+            assert other_listed['repo'] == 'SomeOne/My.Sources'
+            assert other_listed['items'][0]['url'].startswith(
+                'https://raw.githubusercontent.com/SomeOne/My.Sources/main/')
+            post('audio-sources/repo-list', {'repo': 'someone/my.sources'})
+            post('audio-sources/repo-list', {'repo': 'pdone/lx-music-source'})
+            assert tree_calls == ['pdone/lx-music-source', 'SomeOne/My.Sources'], tree_calls
+
+            for bad_repo in ('https://evil.example/pdone/lx-music-source',
+                             'https://github.com/pdone/lx-music-source/tree/main',
+                             'https://github.com/pdone/lx-music-source?x=1',
+                             'https://github.com/onlyowner',
+                             'owner/repo/extra',
+                             '-bad/repo',
+                             'owner/re..po',
+                             'owner/..',
+                             'owner/.git',
+                             'not a repo',
+                             ''):
+                r = post('audio-sources/repo-list', {'repo': bad_repo}, expect=422)
+                assert '仓库地址无效' in r.json()['detail'], r.text
+            assert tree_calls == ['pdone/lx-music-source', 'SomeOne/My.Sources'], tree_calls
+
+            # Missing/private repository and rate limit surface clear messages,
+            # and failures are not cached.
+            def missing(repo):
+                raise ScriptError('仓库不存在或不是公开仓库', status=404)
+            audio_sources.fetch_repo_tree = missing
+            r = post('audio-sources/repo-list', {'repo': 'ghost/nope'}, expect=404)
+            assert '不存在或不是公开仓库' in r.json()['detail']
+
+            def limited(repo):
+                raise ScriptError('GitHub 接口请求太频繁（速率限制），请稍等几分钟再点「列出音源」',
+                                  status=502)
+            audio_sources.fetch_repo_tree = limited
+            r = post('audio-sources/repo-list', {'repo': 'ghost/nope'}, expect=502)
+            assert '速率限制' in r.json()['detail']
+        finally:
+            audio_sources.fetch_repo_tree = real_tree
+            audio_sources._repo_cache.clear()
+
+        # Tree fetch against a mock transport: ok, rate limit, redirect, cap.
+        real_repo_client = audio_sources._repo_http_client
+        assert real_repo_client().follow_redirects is False
+        real_repo_client().close()
+
+        def tree_with_transport(handler, repo='someone/sources'):
+            audio_sources._repo_http_client = lambda: httpx.Client(
+                transport=httpx.MockTransport(handler), follow_redirects=False)
+            try:
+                return audio_sources.fetch_repo_tree(repo)
+            finally:
+                audio_sources._repo_http_client = real_repo_client
+
+        seen = []
+
+        def ok_handler(req):
+            seen.append(str(req.url))
+            if req.url.path == '/repos/someone/sources':
+                return httpx.Response(200, json={'default_branch': 'dev'})
+            return httpx.Response(200, json={'tree': tree})
+
+        assert tree_with_transport(ok_handler) == ('dev', tree)
+        assert seen == ['https://api.github.com/repos/someone/sources',
+                        'https://api.github.com/repos/someone/sources/git/trees/dev?recursive=1'], seen
+        for handler, status, needle in (
+                (lambda req: httpx.Response(404, text='nope'), 404, '不存在或不是公开仓库'),
+                (lambda req: httpx.Response(403, text='rate'), 502, '速率限制'),
+                (lambda req: httpx.Response(429, text='rate'), 502, '速率限制'),
+                (lambda req: httpx.Response(302, headers={'Location': 'https://evil.example/'}),
+                 502, '重定向'),
+                (lambda req: httpx.Response(500, text='x'), 502, 'HTTP 500'),
+                (lambda req: httpx.Response(
+                    200, content=b'x' * (audio_sources.REPO_API_MAX_BYTES + 1)), 502, '过大')):
+            try:
+                tree_with_transport(handler)
+                raise AssertionError('tree fetch should have failed')
+            except ScriptError as exc:
+                assert exc.status == status and needle in str(exc), exc
+
+        # Probe flow: prepare stashes, failed/skipped without force stores
+        # nothing, force stores the exact prepared script, token is one-time.
+        prepared = post('audio-sources/probe',
+                        {'script': fake_script('探活源', '5.0'), 'name': '探活源'}).json()
+        assert prepared['name'] == '探活源' and prepared['script'] == fake_script('探活源', '5.0')
+        assert '探活源' not in [x['name'] for x in c.get(base + 'audio-sources').json()]
+        post('audio-sources/probe-confirm',
+             {'token': prepared['token'], 'status': 'failed', 'force': False}, expect=422)
+        post('audio-sources/probe-confirm',
+             {'token': prepared['token'], 'status': 'skipped', 'force': False}, expect=422)
+        assert '探活源' not in [x['name'] for x in c.get(base + 'audio-sources').json()]
+        forced = post('audio-sources/probe-confirm',
+                      {'token': prepared['token'], 'status': 'skipped',
+                       'force': True, 'enabled': False}).json()
+        assert forced['name'] == '探活源' and forced['enabled'] is False
+        assert forced['script'] == fake_script('探活源', '5.0')
+        post('audio-sources/probe-confirm',
+             {'token': prepared['token'], 'status': 'ok'}, expect=404)
+        post('audio-sources/probe', {'script': 'x', 'url': good_url}, expect=422)
+        post('audio-sources/probe', {}, expect=422)
+
+        # Prepare by URL fetches once; confirm ok stores with source_url.
+        audio_sources.fetch_import_script = lambda url: fake_script('地址探活源', '6.0')
+        try:
+            by_url = post('audio-sources/probe', {'url': good_url}).json()
+        finally:
+            audio_sources.fetch_import_script = real_fetch
+        assert by_url['source_url'] == good_url
+        stored = post('audio-sources/probe-confirm',
+                      {'token': by_url['token'], 'status': 'ok'}).json()
+        assert stored['name'] == '地址探活源' and stored['source_url'] == good_url
+
+        # SSRF guard: private/loopback/link-local targets never fetch.
+        for bad in ('http://127.0.0.1/admin', 'http://[::1]/x', 'http://10.0.0.8/x',
+                    'http://169.254.169.254/latest/meta-data/', 'http://192.168.1.1/x',
+                    'ftp://example.com/x', 'https://user@example.com/x',
+                    'https://example.com:8443/x'):
+            r = post('audio-sources/probe-request', {'url': bad}, expect=422)
+            assert 'secret' not in r.text
+            verdict = post('audio-sources/probe-media', {'url': bad}).json()
+            assert verdict['ok'] is False and verdict['kind'] == 'invalid', (bad, verdict)
+
+        # Proxy + media verdicts against a mock transport, public DNS faked.
+        real_resolve = audio_sources._resolve_host
+        real_probe_client = audio_sources._probe_http_client
+        audio_sources._resolve_host = lambda host: ['93.184.216.34']
+
+        def probe_handler(req):
+            path = req.url.path
+            if path == '/api':
+                return httpx.Response(200, json={'url': 'https://cdn.example/song.mp3'})
+            if path == '/redir-private':
+                return httpx.Response(302, headers={'Location': 'http://127.0.0.1/admin'})
+            if path == '/dead.mp3':
+                return httpx.Response(410, text='gone')
+            if path == '/voice.mp3':
+                return httpx.Response(206, content=b'x' * 42,
+                                      headers={'Content-Range': 'bytes 0-41/181000',
+                                               'Content-Type': 'audio/mpeg'})
+            if path == '/song.ogg':
+                return httpx.Response(206, content=b'x' * 42,
+                                      headers={'Content-Range': 'bytes 0-41/5000000',
+                                               'Content-Type': 'audio/ogg'})
+            if path == '/song.mp3':
+                return httpx.Response(206, content=b'x' * 42,
+                                      headers={'Content-Range': 'bytes 0-41/5000000',
+                                               'Content-Type': 'audio/mpeg'})
+            return httpx.Response(404, text='nope')
+
+        audio_sources._probe_http_client = lambda: httpx.Client(
+            transport=httpx.MockTransport(probe_handler), follow_redirects=False)
+        try:
+            proxied = post('audio-sources/probe-request',
+                           {'url': 'https://backend.example/api', 'method': 'GET'}).json()
+            assert proxied['status'] == 200 and 'cdn.example' in proxied['body']
+            post('audio-sources/probe-request',
+                 {'url': 'https://backend.example/redir-private'}, expect=422)
+            for path, kind, needle in (
+                    ('/dead.mp3', 'dead', 'HTTP 410'),
+                    ('/voice.mp3', 'placeholder', '占位'),
+                    ('/song.ogg', 'not_audio', '.ogg')):
+                verdict = post('audio-sources/probe-media',
+                               {'url': 'https://cdn.example' + path,
+                                'duration_ms': 269000}).json()
+                assert verdict['ok'] is False and verdict['kind'] == kind, verdict
+                assert needle in verdict['message'], verdict
+            verdict = post('audio-sources/probe-media',
+                           {'url': 'https://cdn.example/song.mp3',
+                            'duration_ms': 269000}).json()
+            assert verdict['ok'] is True and verdict['kind'] == 'playable', verdict
+        finally:
+            audio_sources._resolve_host = real_resolve
+            audio_sources._probe_http_client = real_probe_client
+
+
         # Delete returns ok, removes visibility, and ids are never reused.
         assert post(f"audio-sources/{named['id']}/delete", {}).json() == {'ok': True}
         assert named['id'] not in [s['id'] for s in c.get(base + 'audio-sources').json()]
@@ -238,8 +481,17 @@ def exercise():
         # Admin UI ships the sources section and escapes interpolated values.
         page = c.get('/admin/app.js')
         assert page.status_code == 200 and '音源管理' in page.text
-        assert 'audio-sources/import' in page.text and 'esc(s.name)' in page.text
+        assert 'audio-sources/probe' in page.text and 'esc(s.name)' in page.text
+        assert 'audio-sources/repo-list' in page.text and '列出音源' in page.text
+        assert 'https://github.com/pdone/lx-music-source' in page.text
+        assert '任意 GitHub 公开仓库' in page.text and '只支持 pdone' not in page.text
+        assert '已导入' in page.text and 'esc(item.path)' in page.text
         assert "$('srcScript').value=source.script" in page.text
+        assert 'probeAndImport' in page.text and '仍要导入' in page.text
+        assert '检测正常' in page.text and '未入库' in page.text
+        probe_page = c.get('/admin/probe.js')
+        assert probe_page.status_code == 200 and 'ImunProbe' in probe_page.text
+        assert 'PROBE_KEYWORDS' in probe_page.text and '探活没找到可测的歌' in probe_page.text
 
         check_playlists(c, alice, bob)
     print('Audio sources, import guard, audit and playlist completion OK')

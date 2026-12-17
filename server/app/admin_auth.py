@@ -92,6 +92,11 @@ def script():
     return FileResponse(ASSETS/'app.js',media_type='text/javascript')
 
 
+@router.get('/probe.js')
+def probe_script():
+    return FileResponse(ASSETS/'probe.js',media_type='text/javascript')
+
+
 @router.get('/screen.css')
 def style():
     return FileResponse(ASSETS/'screen.css',media_type='text/css')

@@ -54,4 +54,7 @@ textarea:focus{outline:3px solid #ffb7a986;border-color:#d97968}
 dialog.wide{width:min(760px,94vw)}
 .src-result{font-size:13px;color:var(--muted);margin-top:12px;overflow-wrap:anywhere}
 .src-result:empty{display:none}
-#srcCreate .actions,#srcImport .actions{margin-top:18px}
+#srcCreate .actions,#srcImport .actions,#srcRepo .actions{margin-top:18px}
+.repo-head{margin:20px 0 2px}
+.repo-older,.repo-raw{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+.repo-older summary,.repo-raw summary{cursor:pointer;font-weight:550;font-size:14px;padding:4px 0}

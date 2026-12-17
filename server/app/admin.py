@@ -323,6 +323,36 @@ class AudioSourceTest(BaseModel, extra='forbid'):
     script: str
 
 
+class AudioSourceRepoList(BaseModel, extra='forbid'):
+    repo: str = Field(max_length=512)
+
+
+class AudioSourceProbePrepare(BaseModel, extra='forbid'):
+    url: str | None = Field(default=None, max_length=2048)
+    script: str | None = None
+    name: str | None = Field(default=None, max_length=200)
+
+
+class AudioSourceProbeConfirm(BaseModel, extra='forbid'):
+    token: str = Field(max_length=128)
+    enabled: bool = Field(default=True, strict=True)
+    status: str = Field(max_length=16)
+    force: bool = Field(default=False, strict=True)
+
+
+class AudioSourceProbeRequest(BaseModel, extra='forbid'):
+    url: str = Field(max_length=4096)
+    method: str = Field(default='GET', max_length=16)
+    headers: dict = Field(default_factory=dict)
+    body: object | None = None
+    form: dict | None = None
+
+
+class AudioSourceProbeMedia(BaseModel, extra='forbid'):
+    url: str = Field(max_length=4096)
+    duration_ms: int = Field(default=0, ge=0, le=86_400_000)
+
+
 class EmptyBody(BaseModel, extra='forbid'):
     pass
 
@@ -381,6 +411,81 @@ def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_sessi
     db.commit()
     db.refresh(source)
     return audio_sources.serialize(source, admin=True)
+
+
+@router.post('/audio-sources/repo-list')
+def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db_session)):
+    # Browse any public GitHub repository the admin names; picking an entry
+    # imports through /audio-sources/import with full URL/script validation.
+    try:
+        repo = audio_sources.parse_repo_address(value.repo)
+        items = audio_sources.repo_source_list(repo)
+    except ScriptError as exc:
+        raise exc.http()
+    imported = {row for row in db.scalars(select(AudioSource.source_url)) if row}
+    for item in items:
+        item['imported'] = item['url'] in imported
+    return {'repo': repo, 'items': items}
+
+
+@router.post('/audio-sources/probe')
+def prepare_audio_source_probe(value: AudioSourceProbePrepare):
+    # Fetch + stash the exact script under a one-time token; the browser
+    # sandbox probes it, confirm stores those same bytes. Nothing is
+    # written to the database here.
+    if bool(value.url) == bool(value.script):
+        raise HTTPException(422, '请提供音源地址或脚本内容')
+    source_url = ''
+    try:
+        if value.url:
+            source_url = audio_sources.validate_import_url(value.url)
+            script = audio_sources.fetch_import_script(source_url)
+        else:
+            script = value.script
+    except ScriptError as exc:
+        raise exc.http()
+    checked = _validated(script, name=value.name)
+    token = audio_sources.create_pending_probe(
+        script, checked['name'], checked['version'], source_url)
+    return {'token': token, 'name': checked['name'], 'version': checked['version'],
+            'script': script, 'source_url': source_url}
+
+
+@router.post('/audio-sources/probe-confirm')
+def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
+                               db: Session = Depends(db_session)):
+    if value.status not in ('ok', 'failed', 'skipped'):
+        raise HTTPException(422, '探活结论无效')
+    if value.status != 'ok' and not value.force:
+        # Not stored; the token stays valid so the admin can still force.
+        raise HTTPException(422, '探活未通过，未入库')
+    pending = audio_sources.take_pending_probe(value.token)
+    if pending is None:
+        raise HTTPException(404, '探活已过期，请重新导入')
+    source = AudioSource(name=pending['name'], script=pending['script'],
+                         version=pending['version'], enabled=value.enabled,
+                         source_url=pending['source_url'])
+    db.add(source)
+    db.flush()
+    _source_event(db, '导入音源' if pending['source_url'] else '创建音源', source)
+    db.commit()
+    db.refresh(source)
+    return audio_sources.serialize(source, admin=True)
+
+
+@router.post('/audio-sources/probe-request')
+def proxy_audio_source_probe_request(value: AudioSourceProbeRequest):
+    # lx.request from the browser sandbox, forwarded behind SSRF guards.
+    try:
+        return audio_sources.probe_request(
+            value.url, value.method, value.headers, value.body, value.form)
+    except ScriptError as exc:
+        raise exc.http()
+
+
+@router.post('/audio-sources/probe-media')
+def probe_audio_source_media(value: AudioSourceProbeMedia):
+    return audio_sources.probe_media(value.url, value.duration_ms)
 
 
 @router.post('/audio-sources/test')

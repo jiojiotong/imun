@@ -3,7 +3,7 @@ const $ = id=>document.getElementById(id);
 const names={home:'服务概览',music:'平台管理',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
 const types={song:'歌曲',playlist:'歌单',radio:'电台',album:'专辑',artist:'歌手'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true};
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -39,7 +39,7 @@ async function api(path,body){
  return data;
 }
 function showLogin(initialized){
- state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;state.tab='home';
+ state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;state.tab='home';state.repoItems=null;
  if($('modal').open)$('modal').close();
  $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
  $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
@@ -167,7 +167,7 @@ $('content').onsubmit=e=>{
   if(!Object.keys(s).length)return notify('设置未更改');
   modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',savePatch(s));
  }
- if(form.id==='srcCreate'||form.id==='srcImport')submitSourceForm(form);
+ if(form.id==='srcCreate'||form.id==='srcImport'||form.id==='srcRepo')submitSourceForm(form);
 };
 $('content').onclick=async e=>{
  const el=e.target.closest('[data-action]');if(!el)return;
@@ -309,12 +309,28 @@ function mountAccounts(){
 }
 
 
+function repoListView(){
+ const items=state.repoItems;
+ if(!items)return '';
+ const importedUrls=new Set((state.sources||[]).map(s=>s.source_url).filter(Boolean));
+ const render=(item,index)=>{
+  const done=item.imported||importedUrls.has(item.url);
+  return `<div class="row"><div><b>${esc(item.name)}</b> ${item.latest?chip('最新'):chip('版本 '+item.version,'gray')}
+  <small>${esc(item.path)}</small></div>
+  <div class="actions">${done?'<button type="button" disabled>已导入</button>':button('src-repo-import','导入','primary',index)}</div></div>`;
+ };
+ const latest=items.map((item,index)=>[item,index]).filter(([item])=>item.latest);
+ const older=items.map((item,index)=>[item,index]).filter(([item])=>!item.latest);
+ if(!items.length)return '<div class="empty">仓库里没有可导入的音源。</div>';
+ return `${latest.length?`<h3 class="repo-head">最新版</h3>${latest.map(([item,index])=>render(item,index)).join('')}`:''}
+ ${older.length?`<details class="repo-older"><summary>历史版本（${fmt(older.length)} 个）</summary>${older.map(([item,index])=>render(item,index)).join('')}</details>`:''}`;
+}
 function sourcesView(){
  const items=state.sources||[];
  const list=items.map(s=>`<div class="row"><div><b>${esc(s.name)}</b> ${s.enabled?chip('已启用'):chip('已禁用','gray')}
   <small>#${s.id} · 版本 ${esc(s.version||'未标注')} · ${s.source_url?esc(s.source_url):'手动添加'} · 更新于 ${stamp(s.updated_at)}</small></div>
   <div class="actions">${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'禁用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div></div>`).join('');
- return `<article class="panel"><h2>音源列表</h2><p>启用的音源会同步到已登录的 App 并在手机上执行，服务器不执行脚本。共 ${fmt(items.length)} 个。</p>
+ return `<article class="panel"><h2>音源列表</h2><p>启用的音源会同步到已登录的 App 并在手机上执行；导入前在本页沙箱探活，服务器不执行脚本。共 ${fmt(items.length)} 个。</p>
  ${list||'<div class="empty">还没有音源，在下方粘贴脚本或导入。</div>'}</article>
  <div class="grid"><form class="panel" id="srcCreate"><h2>粘贴脚本添加</h2>
   <label>名称（可空，默认取脚本头部 @name）<input name="name" maxlength="200" placeholder="例如：某某音源"></label>
@@ -322,22 +338,76 @@ function sourcesView(){
   <label class="row"><div>添加后立即启用</div><input type="checkbox" name="enabled" checked></label>
   <p class="src-result" aria-live="polite"></p>
   <div class="actions"><button type="button" data-action="src-test">测试（静态校验）</button><button class="primary">创建音源</button></div></form>
- <form class="panel" id="srcImport"><h2>从仓库导入</h2>
-  <p>仅支持 pdone/lx-music-source 仓库的 Raw 地址，例如 https://raw.githubusercontent.com/pdone/lx-music-source/main/…/xx.js</p>
-  <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/pdone/lx-music-source/…"></label>
+ <article class="panel"><form id="srcRepo"><h2>从仓库导入</h2>
+  <p>填任意 GitHub 公开仓库地址，列出里面的音源，点「导入」先探活、通过才入库；探活失败不入库，可强制导入。</p>
+  <label>仓库地址<input name="repo" required maxlength="512" inputmode="url" value="${esc(state.repoAddress)}"></label>
+  <label class="row"><div>导入后立即启用</div><input type="checkbox" name="enabled" ${state.repoEnabled?'checked':''}></label>
+  <p class="src-result" aria-live="polite"></p>
+  <div class="actions"><button class="primary">列出音源</button></div></form>
+  <div id="repoList">${repoListView()}</div>
+  <details class="repo-raw"><summary>用 Raw 地址导入</summary>
+  <form id="srcImport">
+  <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/仓库主/仓库/分支/…/xx.js"></label>
   <label class="row"><div>导入后立即启用</div><input type="checkbox" name="enabled" checked></label>
-  <div class="actions"><button class="primary">导入音源</button></div></form></div>`;
+  <p class="src-result" aria-live="polite"></p>
+  <div class="actions"><button class="primary">导入音源</button></div></form></details></article></div>`;
+}
+
+async function probeAndImport(prepareBody,enabled,out){
+ const say=text=>{if(out)out.textContent=text};
+ say('正在抓取并探活…');
+ const prepared=await api('audio-sources/probe',prepareBody);
+ say('探活中：加载脚本、轮试几首常见歌、验证播放地址…');
+ const verdict=await window.ImunProbe.probeScript(prepared.script,{
+  proxy:req=>api('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form}),
+  media:(url,durationMs)=>api('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
+  catalog:async(keyword)=>{
+   const r=await fetch('../v1/catalog/search/songs?q='+encodeURIComponent(keyword||'晴天')+'&provider=netease&limit=5',{credentials:'same-origin',cache:'no-store'});
+   if(!r.ok)return null;
+   const items=await r.json().catch(()=>[]);
+   const hit=(Array.isArray(items)?items:[]).find(i=>String(i.title||'').includes(keyword||'晴天'))||items[0];
+   return hit?{id:hit.id,name:hit.title,singer:hit.subtitle||'',duration_ms:hit.duration_ms||0}:null;
+  },
+ });
+ if(verdict.status==='ok'){
+  await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false});
+  say('检测正常 · '+verdict.message+'，已入库');
+  notify('检测正常，音源已入库');
+  await refresh();
+  return true;
+ }
+ const label=verdict.status==='skipped'?'未检测':'检测失败';
+ say(label+' · '+verdict.message+'（未入库）');
+ modal('探活'+(verdict.status==='skipped'?'未完成':'未通过'),
+  label+'：'+verdict.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
+  async()=>{
+   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true});
+   notify('音源已强制导入');
+  },'','仍要导入');
+ return false;
 }
 async function submitSourceForm(form){
  const submit=form.querySelector('button.primary');submit.disabled=true;
  try{
+  if(form.id==='srcRepo'){
+   state.repoAddress=form.elements.repo.value.trim();
+   state.repoEnabled=form.elements.enabled.checked;
+   const out=form.querySelector('.src-result');out.textContent='正在读取仓库列表…';
+   try{
+    const r=await api('audio-sources/repo-list',{repo:state.repoAddress});
+    state.repoItems=r.items;
+    out.textContent=`共 ${fmt(r.items.length)} 个音源，点「导入」逐个添加。`;
+    $('repoList').innerHTML=repoListView();
+   }catch(err){out.textContent=err.message;notify(err.message)}
+   return;
+  }
+  const out=form.querySelector('.src-result');
   if(form.id==='srcCreate'){
    const name=form.elements.name.value.trim();
-   await api('audio-sources',{...(name?{name}:{}),script:form.elements.script.value,enabled:form.elements.enabled.checked});
+   await probeAndImport({...(name?{name}:{}),script:form.elements.script.value},form.elements.enabled.checked,out);
   }else{
-   await api('audio-sources/import',{url:form.elements.url.value.trim(),enabled:form.elements.enabled.checked});
+   await probeAndImport({url:form.elements.url.value.trim()},form.elements.enabled.checked,out);
   }
-  notify('音源已保存');await refresh();
  }catch(err){notify(err.message)}finally{if(submit.isConnected)submit.disabled=false}
 }
 async function sourceAction(action,id,el){
@@ -350,6 +420,22 @@ async function sourceAction(action,id,el){
    out.textContent=`校验通过 · ${r.name} · 版本 ${r.version||'未标注'} · ${fmt(r.bytes)} 字节（未执行脚本）`;
   }catch(err){out.textContent='校验未通过 · '+err.message}
   finally{if(el.isConnected)el.disabled=false}
+  return;
+ }
+ if(action==='src-repo-import'){
+  const item=(state.repoItems||[])[Number(id)];
+  if(!item||el.disabled)return;
+  const form=$('srcRepo');
+  state.repoEnabled=form?form.elements.enabled.checked:state.repoEnabled;
+  el.disabled=true;el.textContent='探活中…';
+  try{
+   const done=await probeAndImport({url:item.url},state.repoEnabled,null);
+   if(done)item.imported=true;
+   else if(el.isConnected){el.disabled=false;el.textContent='导入'}
+  }catch(err){
+   notify(err.message);
+   if(el.isConnected){el.disabled=false;el.textContent='导入'}
+  }
   return;
  }
  if(!source)return;

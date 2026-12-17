@@ -2,10 +2,13 @@
 
 Scripts are stored and handed to logged-in clients, which execute them in
 the iOS LX runtime. The server never executes a script, never logs script
-content, and only imports from one pinned raw.githubusercontent.com path.
+content, and only imports .js files from raw.githubusercontent.com (any
+public GitHub repository the admin picks).
 """
+import json
 import re
-from urllib.parse import unquote, urlsplit
+import time
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -13,7 +16,6 @@ from fastapi import HTTPException
 # Matches CustomSourceStore.maximumScriptSize on the client.
 MAX_SCRIPT_BYTES = 5 * 1024 * 1024
 IMPORT_HOST = "raw.githubusercontent.com"
-IMPORT_PATH_PREFIX = "/pdone/lx-music-source/"
 IMPORT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
 
@@ -75,8 +77,17 @@ def validate_script(script, name=None, fallback_name=None):
     return {"name": resolved, "version": version, "bytes": size}
 
 
+# GitHub owner/repository names: alphanumerics plus - _ . , never "..".
+_REPO_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _valid_repo_segment(segment):
+    return (bool(segment) and len(segment) <= 100 and ".." not in segment
+            and not segment.endswith(".") and bool(_REPO_SEGMENT.match(segment)))
+
+
 def validate_import_url(url):
-    """Only https://raw.githubusercontent.com/pdone/lx-music-source/**.js."""
+    """Only https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>.js."""
     if not isinstance(url, str):
         raise ScriptError("导入地址无效")
     value = url.strip()
@@ -92,7 +103,7 @@ def validate_import_url(url):
     if (parts.scheme != "https" or parts.hostname != IMPORT_HOST
             or parts.netloc != IMPORT_HOST or parts.username or parts.password
             or port is not None or parts.query or parts.fragment):
-        raise ScriptError("只允许导入 pdone/lx-music-source 的 Raw 地址")
+        raise ScriptError("只允许导入 GitHub 仓库的 Raw 地址")
     # Decode repeatedly so %2e%2e / double-encoding cannot hide traversal,
     # then validate the decoded path (the fetched URL stays the original).
     path = parts.path
@@ -101,13 +112,15 @@ def validate_import_url(url):
         if decoded == path:
             break
         path = decoded
-    segments = path.split("/")
-    if (not path.startswith(IMPORT_PATH_PREFIX) or not path.endswith(".js")
-            or len(path) <= len(IMPORT_PATH_PREFIX) + len(".js")
-            or ".." in segments or "." in segments or "" in segments[1:-1]
+    segments = path.split("/")[1:]
+    if (len(segments) < 4 or not path.endswith(".js")
+            or segments[-1] == ".js"
+            or not _valid_repo_segment(segments[0])
+            or not _valid_repo_segment(segments[1])
+            or ".." in segments or "." in segments or "" in segments
             or "\\" in path or "?" in path or "#" in path
             or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path)):
-        raise ScriptError("只允许导入 pdone/lx-music-source 仓库内的 .js 文件")
+        raise ScriptError("只允许导入 GitHub 仓库内的 .js 文件")
     return value
 
 
@@ -146,6 +159,168 @@ def fetch_import_script(url):
     return text
 
 
+# --- Repository browsing: fill in the repo address, pick a source to import ---
+# Any public GitHub repository the admin names. The listing comes from the
+# GitHub API (repo info for the default branch, then git trees); importing a
+# picked entry still goes through validate_import_url + fetch_import_script.
+
+EXAMPLE_REPO = "pdone/lx-music-source"
+EXAMPLE_REPO_URL = "https://github.com/" + EXAMPLE_REPO
+REPO_API_MAX_BYTES = 2 * 1024 * 1024
+REPO_CACHE_SECONDS = 600
+# Directories that never hold importable sources.
+REPO_SKIP_DIRS = {"tests", "archive", ".github"}
+_repo_cache = {}
+
+
+def parse_repo_address(value):
+    """Accept a github.com repo URL or owner/repo shorthand; return owner/repo."""
+    hint = "仓库地址无效，请填写 GitHub 仓库地址，如 " + EXAMPLE_REPO_URL
+    if not isinstance(value, str):
+        raise ScriptError(hint)
+    text = value.strip()
+    if (not text or len(text) > 512 or "\\" in text
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in text)):
+        raise ScriptError(hint)
+    if "://" in text:
+        try:
+            parts = urlsplit(text)
+            port = parts.port
+        except ValueError:
+            raise ScriptError(hint)
+        if (parts.scheme != "https" or parts.hostname not in ("github.com", "www.github.com")
+                or parts.username or parts.password or port is not None
+                or parts.query or parts.fragment):
+            raise ScriptError(hint)
+        path = parts.path
+    else:
+        path = "/" + text
+    segments = [seg for seg in path.split("/") if seg]
+    if len(segments) == 2 and segments[1].endswith(".git"):
+        segments[1] = segments[1][:-4]
+    if (len(segments) != 2
+            or not _valid_repo_segment(segments[0])
+            or not _valid_repo_segment(segments[1])):
+        raise ScriptError(hint)
+    return segments[0] + "/" + segments[1]
+
+
+def _repo_http_client():
+    return httpx.Client(follow_redirects=False, trust_env=False, timeout=IMPORT_TIMEOUT,
+                        headers={"Accept": "application/vnd.github+json",
+                                 "User-Agent": "imun-server audio-source import"})
+
+
+def _github_json(url):
+    """GET one api.github.com URL as JSON. Redirects are refused outright."""
+    chunks, total = [], 0
+    try:
+        with _repo_http_client() as client:
+            with client.stream("GET", url) as response:
+                if 300 <= response.status_code < 400:
+                    raise ScriptError("GitHub 接口发生重定向，已拒绝", status=502)
+                if response.status_code in (403, 429):
+                    raise ScriptError(
+                        "GitHub 接口请求太频繁（速率限制），请稍等几分钟再点「列出音源」",
+                        status=502)
+                if response.status_code == 404:
+                    raise ScriptError("仓库不存在或不是公开仓库", status=404)
+                if response.status_code != 200:
+                    raise ScriptError(
+                        f"读取仓库列表失败（HTTP {response.status_code}）", status=502)
+                for chunk in response.iter_bytes(64 * 1024):
+                    total += len(chunk)
+                    if total > REPO_API_MAX_BYTES:
+                        raise ScriptError("仓库列表过大，已拒绝", status=502)
+                    chunks.append(chunk)
+    except ScriptError:
+        raise
+    except httpx.HTTPError:
+        raise ScriptError("读取仓库列表失败，请稍后重试", status=502)
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
+    if not isinstance(data, dict):
+        raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
+    return data
+
+
+def fetch_repo_tree(repo):
+    """(default_branch, tree) for a public repo via api.github.com. Mockable."""
+    info = _github_json("https://api.github.com/repos/" + repo)
+    branch = info.get("default_branch")
+    if (not isinstance(branch, str) or not branch or len(branch) > 255
+            or "\\" in branch or branch.startswith(("/", "."))
+            or branch.endswith(("/", "."))
+            or ".." in branch.split("/")
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in branch)):
+        raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
+    data = _github_json("https://api.github.com/repos/" + repo + "/git/trees/"
+                        + quote(branch, safe="") + "?recursive=1")
+    tree = data.get("tree")
+    if not isinstance(tree, list):
+        raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
+    return branch, tree
+
+
+def repo_items_from_tree(tree, repo, branch):
+    """Filter tree entries to importable .js sources, latest first."""
+    items = []
+    for entry in tree:
+        if not isinstance(entry, dict) or entry.get("type") != "blob":
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.endswith(".js"):
+            continue
+        segments = path.split("/")
+        if ((len(segments) > 1 and segments[0] in REPO_SKIP_DIRS)
+                or any(seg in ("", ".", "..") for seg in segments)
+                or "\\" in path
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path)):
+            continue
+        filename = segments[-1]
+        if filename == ".js":
+            continue
+        latest = filename == "latest.js"
+        root = len(segments) == 1
+        url = ("https://" + IMPORT_HOST + "/" + repo + "/"
+               + "/".join(quote(seg, safe="") for seg in branch.split("/"))
+               + "/" + "/".join(quote(seg, safe="") for seg in segments))
+        # The generated URL must pass the same guard as a hand-typed import.
+        try:
+            validate_import_url(url)
+        except ScriptError:
+            continue
+        items.append({
+            "name": filename[:-3] if root else segments[0],
+            "path": path,
+            "url": url,
+            "latest": latest,
+            "version": "" if latest else filename[:-3],
+            "_tier": 0 if latest else (1 if root else 2),
+        })
+    # Latest of each source first, then root-level files, then older versions.
+    items.sort(key=lambda item: (item["_tier"], item["name"].lower(),
+                                 item["path"].lower()))
+    for item in items:
+        del item["_tier"]
+    return items
+
+
+def repo_source_list(repo):
+    """Cached listing per repo so repeated clicks stay under the rate limit."""
+    key = repo.lower()
+    now = time.monotonic()
+    cached = _repo_cache.get(key)
+    if cached is not None and now - cached["at"] < REPO_CACHE_SECONDS:
+        return [dict(item) for item in cached["items"]]
+    branch, tree = fetch_repo_tree(repo)
+    items = repo_items_from_tree(tree, repo, branch)
+    _repo_cache[key] = {"at": now, "items": items}
+    return [dict(item) for item in items]
+
+
 def serialize(source, admin=False):
     item = {
         "id": source.id,
@@ -159,3 +334,234 @@ def serialize(source, admin=False):
     if admin:
         item["created_at"] = source.created_at.isoformat() + "Z"
     return item
+
+
+# --- Import liveness probe -------------------------------------------------
+# The script itself runs only in the admin's browser sandbox. The server
+# fetches/stashes the exact script bytes under a one-time token, proxies the
+# script's lx.request calls and Range-verifies the playback address, both
+# behind SSRF guards. Nothing is stored until the probe passes (or the admin
+# explicitly forces it) and the token is confirmed.
+
+import hashlib
+import ipaddress
+import secrets
+import socket
+from urllib.parse import urlencode, urljoin
+
+PROBE_TOKEN_SECONDS = 600
+PROBE_REQUEST_MAX_BYTES = 2 * 1024 * 1024
+PROBE_MEDIA_MAX_BYTES = 64 * 1024
+PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+# Client parity (SourceHealthCheck / probeURL): below 96 kbps over the
+# track's duration, or under 300 KB with unknown duration, is a placeholder.
+PROBE_MIN_BITRATE = 96_000
+PROBE_PLACEHOLDER_FLOOR = 300_000
+_pending_probes = {}
+
+
+def create_pending_probe(script, name, version, source_url):
+    now = time.monotonic()
+    for token in [t for t, p in _pending_probes.items() if p["expires"] < now]:
+        del _pending_probes[token]
+    token = secrets.token_urlsafe(32)
+    _pending_probes[token] = {
+        "script": script, "name": name, "version": version,
+        "source_url": source_url,
+        "sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        "expires": now + PROBE_TOKEN_SECONDS,
+    }
+    return token
+
+
+def take_pending_probe(token):
+    pending = _pending_probes.pop(token, None)
+    if pending is None or pending["expires"] < time.monotonic():
+        return None
+    return pending
+
+
+def _resolve_host(host):
+    return [info[4][0] for info in socket.getaddrinfo(host, None)]
+
+
+def validate_public_url(url):
+    """http/https public addresses only; every resolved IP must be global."""
+    if not isinstance(url, str):
+        raise ScriptError("地址无效")
+    value = url.strip()
+    if (not value or len(value) > 4096 or "\\" in value
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in value)):
+        raise ScriptError("地址无效")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise ScriptError("地址无效")
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username or parts.password
+            or port not in (None, 80, 443)):
+        raise ScriptError("只允许访问公网 http/https 地址")
+    host = parts.hostname
+    try:
+        addresses = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        try:
+            addresses = _resolve_host(host)
+        except (OSError, UnicodeError):
+            raise ScriptError("地址无法解析", status=502)
+    if not addresses:
+        raise ScriptError("地址无法解析", status=502)
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise ScriptError("地址无效")
+        if not ip.is_global:
+            raise ScriptError("拒绝访问内网或保留地址")
+    return value
+
+
+_PROBE_HEADER = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_PROBE_DROP_HEADERS = {"host", "content-length", "connection", "transfer-encoding",
+                       "proxy-authorization", "proxy-connection", "te", "trailer",
+                       "upgrade", "range"}
+
+
+def _probe_headers(headers, extra=None):
+    cleaned = {}
+    if isinstance(headers, dict):
+        for name, value in list(headers.items())[:32]:
+            if (isinstance(name, str) and _PROBE_HEADER.match(name)
+                    and name.lower() not in _PROBE_DROP_HEADERS
+                    and isinstance(value, (str, int, float))):
+                text = str(value)[:2048]
+                if not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
+                    cleaned[name] = text
+    cleaned.setdefault("User-Agent", "Mozilla/5.0")
+    if extra:
+        cleaned.update(extra)
+    return cleaned
+
+
+def _probe_http_client():
+    return httpx.Client(follow_redirects=False, trust_env=False, timeout=PROBE_TIMEOUT)
+
+
+def fetch_public(url, method="GET", headers=None, body=None, max_bytes=PROBE_REQUEST_MAX_BYTES):
+    """Fetch a public URL, re-validating every redirect hop against SSRF."""
+    current = validate_public_url(url)
+    payload = body
+    for _ in range(4):
+        chunks, total = [], 0
+        try:
+            with _probe_http_client() as client:
+                with client.stream(method, current, headers=headers,
+                                   content=payload) as response:
+                    if 300 <= response.status_code < 400:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ScriptError("上游重定向无效", status=502)
+                        current = validate_public_url(urljoin(current, location))
+                        if response.status_code == 303:
+                            method, payload = "GET", None
+                        continue
+                    for chunk in response.iter_bytes(64 * 1024):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            # Media probe only needs the head; request proxy
+                            # treats an oversize body as a hard failure.
+                            if max_bytes == PROBE_MEDIA_MAX_BYTES:
+                                chunks.append(chunk[:max_bytes - (total - len(chunk))])
+                                break
+                            raise ScriptError("上游响应过大", status=502)
+                        chunks.append(chunk)
+                    return {
+                        "status": response.status_code,
+                        "headers": {k.lower(): v for k, v in response.headers.items()},
+                        "body": b"".join(chunks),
+                        "url": current,
+                    }
+        except ScriptError:
+            raise
+        except httpx.TimeoutException:
+            raise ScriptError("上游请求超时", status=502)
+        except httpx.HTTPError:
+            raise ScriptError("上游请求失败", status=502)
+    raise ScriptError("上游重定向过多", status=502)
+
+
+def probe_request(url, method, headers, body, form):
+    method = str(method or "GET").upper()
+    if method not in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"):
+        raise ScriptError("请求方法无效")
+    payload = None
+    cleaned = _probe_headers(headers)
+    if isinstance(form, dict) and form:
+        payload = urlencode({str(k): str(v) for k, v in list(form.items())[:64]}).encode()
+        cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    elif isinstance(body, str) and body:
+        payload = body.encode("utf-8")
+        if len(payload) > 256 * 1024:
+            raise ScriptError("请求体过大")
+    elif isinstance(body, (dict, list)):
+        payload = json.dumps(body).encode("utf-8")
+        cleaned.setdefault("Content-Type", "application/json")
+    result = fetch_public(url, method=method, headers=cleaned, body=payload)
+    raw = result.pop("body")
+    try:
+        result["body"] = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        import base64
+        result["body_base64"] = base64.b64encode(raw).decode()
+    keep = ("content-type", "content-length", "location", "set-cookie")
+    result["headers"] = {k: v for k, v in result["headers"].items() if k in keep}
+    return result
+
+
+def probe_media(url, duration_ms=0):
+    """Strict address verdict, mirroring the client's probeURL."""
+    try:
+        result = fetch_public(url, headers=_probe_headers(None, {"Range": "bytes=0-41"}),
+                              max_bytes=PROBE_MEDIA_MAX_BYTES)
+    except ScriptError as exc:
+        if exc.status == 502 and "超时" in str(exc):
+            return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
+        if exc.status == 502:
+            return {"ok": False, "kind": "network", "message": "网络错误"}
+        return {"ok": False, "kind": "invalid", "message": "音源没有返回有效地址"}
+    status = result["status"]
+    if not 200 <= status <= 299:
+        if status in (410, 404):
+            message = f"播放地址已失效（HTTP {status}）"
+        else:
+            message = f"后端错误（HTTP {status}）"
+        return {"ok": False, "kind": "dead", "status": status, "message": message}
+    headers = result["headers"]
+    mime = (headers.get("content-type") or "").split(";")[0].strip().lower()
+    suffix = urlsplit(result["url"]).path.rsplit(".", 1)[-1].lower() \
+        if "." in urlsplit(result["url"]).path.rsplit("/", 1)[-1] else ""
+    if suffix in ("ogg", "opus", "ogv", "webm"):
+        return {"ok": False, "kind": "not_audio", "status": status,
+                "message": f"地址是 .{suffix}，iOS 无法播放"}
+    if mime in ("audio/ogg", "audio/opus") or mime.startswith("video/"):
+        return {"ok": False, "kind": "not_audio", "status": status,
+                "message": f"地址是 {mime}，iOS 无法播放"}
+    total = None
+    content_range = headers.get("content-range") or ""
+    if status == 206 and "/" in content_range:
+        tail = content_range.rsplit("/", 1)[-1]
+        if tail.isdigit():
+            total = int(tail)
+    elif status == 200 and (headers.get("content-length") or "").isdigit():
+        total = int(headers["content-length"])
+    if total is not None:
+        if duration_ms and duration_ms > 0:
+            if total * 8 / (duration_ms / 1000) < PROBE_MIN_BITRATE:
+                return {"ok": False, "kind": "placeholder", "status": status,
+                        "message": "地址是试听/占位音频"}
+        elif total < PROBE_PLACEHOLDER_FLOOR:
+            return {"ok": False, "kind": "placeholder", "status": status,
+                    "message": "地址是试听/占位音频"}
+    return {"ok": True, "kind": "playable", "status": status,
+            "total": total, "content_type": mime, "message": "地址可播"}
