@@ -84,7 +84,6 @@ final class KugouMusicAuth: ObservableObject {
     }
 
     #if DEBUG
-    private var persistenceDisabled = false
     /// 仅供联网测试：在内存中使用给定账号，之后的任何更新都不写入钥匙串。
     func useInMemoryForTesting(_ value: [String: String]) {
         persistenceDisabled = true
