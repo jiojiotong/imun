@@ -68,14 +68,19 @@ enum QishuiError: LocalizedError {
 /// Ephemeral cookie storage belongs to this QR flow; account cookies are explicit.
 @MainActor
 final class QishuiMusicAPI: ObservableObject {
+    #if os(iOS)
+    static let shared = QishuiMusicAPI()
+    #else
     static let shared = QishuiMusicAPI(persistsSession: true)
+    #endif
     let session: URLSession
     private let persistsSession: Bool
     let now: () -> Date
+    typealias VerificationHandler = ([String: Any]) async throws -> Void
+    #if os(macOS)
     private let usesSignedPassport: Bool
     private let diagnostics: Bool
     private var diagnosticEvents: [[String: Any]] = []
-    typealias VerificationHandler = ([String: Any]) async throws -> Void
     private let verificationHandler: VerificationHandler?
     @Published private(set) var verificationWebView: WKWebView?
     private var passportSession: QishuiPassportSession?
@@ -83,6 +88,8 @@ final class QishuiMusicAPI: ObservableObject {
     private(set) var passportMSLength: Int?
     private(set) var passportBrowserInfoLength: Int?
     private(set) var passportTokenMatches: Bool?
+    #endif
+
     private let credentialKey = "qishui.session.v1"
     var playbackJobs: [PlaybackRequest: PlaybackJob] = [:]
     var preparedPlayback: [PlaybackRequest: PreparedPlayback] = [:]
@@ -94,9 +101,12 @@ final class QishuiMusicAPI: ObservableObject {
     init(configuration: URLSessionConfiguration = .ephemeral, persistsSession: Bool = false, now: @escaping () -> Date = Date.init, usesSignedPassport: Bool = true, verificationHandler: VerificationHandler? = nil, diagnostics: Bool = false) {
         self.persistsSession = persistsSession
         self.now = now
+        #if os(macOS)
         self.usesSignedPassport = usesSignedPassport
         self.diagnostics = diagnostics
         self.verificationHandler = verificationHandler
+        #endif
+
         configuration.timeoutIntervalForRequest = 20
         configuration.urlCache = nil
         // Manual cookies prevent requests made while validating another account
@@ -134,10 +144,13 @@ final class QishuiMusicAPI: ObservableObject {
         }
         resetPlaybackPreparation()
         credentials = [:]
-        searchPages = [:]; artistPages = [:]; commentPages = [:]; qrCookies = [:]
+        searchPages = [:]; artistPages = [:]; commentPages = [:]
+        #if os(macOS)
         cancelLogin()
+        #endif
     }
 
+    #if os(macOS)
     private struct QRFlow {
         var cookies: [String: String]
         var expiresAt: Date
@@ -370,15 +383,19 @@ final class QishuiMusicAPI: ObservableObject {
         }
         return .loginRejected(code: code, detail: String(detail.prefix(180)))
     }
+    #endif
 
     private static func cookieHeader(_ cookies: [String: String]) -> String {
         cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
+    #if os(macOS)
     static func loginCredentials(sessionID: String, profile: [String: Any], cookie: String? = nil) -> [String: String] {
         var result = ["sessionid": sessionID, "userid": string(profile["id"]), "nickname": string(profile["nickname"] ?? profile["name"]), "avatar": profileAvatar(profile)]
         if let cookie { result["cookie"] = Self.cookieHeader(accountCookies(cookieDictionary(cookie))) }
         return result
     }
+    #endif
+
     /// Profile payloads vary between `medium_avatar_url`, `avatar_url`,
     /// `avatar_thumb` and similar keys, as strings or `{urls, uri}` objects.
     static func profileAvatar(_ profile: [String: Any]) -> String {
@@ -1030,6 +1047,7 @@ final class QishuiMusicAPI: ObservableObject {
         try await send(host: host, path: path, query: query, payload: payload, cookie: cookie).0
     }
     func send(host: Host, path: String, query: [String: String] = [:], payload: [String: Any]? = nil, form: [String: String]? = nil, cookie: String?, validatesBusiness: Bool = true, userAgent: String? = nil, timeout: TimeInterval? = nil, protectsAccount: Bool = false) async throws -> ([String: Any], String) {
+        #if os(macOS)
         let passport = host == .pc && QishuiPassportSession.supportsPath(path)
         var parameters = query
         if passport {
@@ -1041,6 +1059,10 @@ final class QishuiMusicAPI: ObservableObject {
                 "biz_trace_id": String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
             ]) { _, current in current }
         }
+        #else
+        let parameters = query
+        #endif
+
         var components = URLComponents(string: host.rawValue + path)!
         components.queryItems = parameters.sorted { $0.key < $1.key }.map { .init(name: $0.key, value: $0.value) }
         var request = URLRequest(url: components.url!)
@@ -1054,6 +1076,7 @@ final class QishuiMusicAPI: ObservableObject {
             request.httpMethod = "POST"; request.httpBody = encoded.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         }
+        #if os(macOS)
         if passport {
             request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.5.2 Chrome/136.0.7103.59 Electron/36.4.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
             request.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
@@ -1087,6 +1110,8 @@ final class QishuiMusicAPI: ObservableObject {
             if validatesBusiness { try Self.validate(result.body) }
             return (result.body, result.cookieHeader)
         }
+        #endif
+
         if protectsAccount, let body = request.httpBody {
             request.setValue(body.md5Hex().uppercased(), forHTTPHeaderField: "X-SS-STUB")
         }
@@ -1095,7 +1120,9 @@ final class QishuiMusicAPI: ObservableObject {
         guard let http = response as? HTTPURLResponse else { throw QishuiError.invalidResponse }
         if [401, 403].contains(http.statusCode) { throw QishuiError.expiredLogin }
         guard (200..<300).contains(http.statusCode) else {
+            #if os(macOS)
             recordFailureDiagnostic(path: path, code: http.statusCode, error: QishuiError.http(http.statusCode))
+            #endif
             throw QishuiError.http(http.statusCode)
         }
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw QishuiError.invalidResponse }
@@ -1104,6 +1131,7 @@ final class QishuiMusicAPI: ObservableObject {
         let cookie = HTTPCookie.cookies(withResponseHeaderFields: headers, for: request.url!).map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         return (body, cookie)
     }
+    #if os(macOS)
     /// Only field presence, lengths and known state/code values are retained.
     /// No token, cookie value, account identity, SDK payload or signed URL.
     private func recordPassportDiagnostic(path: String, body: [String: Any], cookie: String) {
@@ -1155,6 +1183,8 @@ final class QishuiMusicAPI: ObservableObject {
             "hasSession": cookies["sessionid"] != nil || cookies["sessionid_ss"] != nil,
             "hasCSRF": cookies["passport_csrf_token"] != nil || cookies["passport_csrf_token_default"] != nil]
     }
+    #endif
+
     static func validate(_ body: [String: Any]) throws {
         for name in ["status_code", "error_code"] {
             if let code = body[name], number(code) != 0 { throw QishuiError.business(Int(number(code))) }

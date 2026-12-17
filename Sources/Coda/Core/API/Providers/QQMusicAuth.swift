@@ -7,7 +7,11 @@ import Combine
 ///      -> graph.qq.com oauth2 authorize 换 code -> musicu.fcg QQConnectLogin 换 musickey
 /// 登录后播放请求携带 qq.com 域 Cookie（p_skey / qqmusic_key），QQ 歌曲播放成功率显著提升。
 final class QQMusicAuth: ObservableObject {
+    #if os(iOS)
+    static let shared = QQMusicAuth(persistsSession: false)
+    #else
     static let shared = QQMusicAuth()
+    #endif
 
     @Published private(set) var isLoggedIn = false
     @Published private(set) var nickname = ""

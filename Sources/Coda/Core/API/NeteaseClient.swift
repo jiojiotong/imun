@@ -29,7 +29,11 @@ final class NeteaseClient: @unchecked Sendable {
             return NeteaseClient(configuration: configuration)
         }
         #endif
+        #if os(iOS)
+        return NeteaseClient(configuration: .ephemeral, persistsCookies: false)
+        #else
         return NeteaseClient()
+        #endif
     }()
 
     private static let log = Logger(subsystem: "top.anyther.imun", category: "api")

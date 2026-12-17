@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if os(macOS)
 /// Presentation state for the account section. Sheets, alerts and dialogs are
 /// hosted on the settings Form (see `MusicAccountsPresenter`): on iOS a
 /// presentation attached to a Section/row is torn down when the List re-renders.
@@ -220,6 +221,7 @@ struct AccountValidityBadge: View {
         }
     }
 }
+#endif
 
 /// An 8 pt status dot that breathes while a check runs.
 struct StatusDot: View {
@@ -295,6 +297,7 @@ private struct AccountActionLabelStyle: LabelStyle {
 }
 #endif
 
+#if os(macOS)
 /// Apply to the settings Form, not to a Section, so presentations survive List updates.
 struct MusicAccountsPresenter: ViewModifier {
     @ObservedObject var presentation: MusicAccountsPresentation
@@ -335,3 +338,4 @@ struct LoginSheet: View {
         else { PlatformLoginSheet(provider: provider, addsAccount: addingProvider != nil) }
     }
 }
+#endif

@@ -45,7 +45,11 @@ enum BodianError: LocalizedError, Equatable {
 
 @MainActor
 final class BodianMusicAPI {
+    #if os(iOS)
+    static let shared = BodianMusicAPI(persistsSession: false)
+    #else
     static let shared = BodianMusicAPI(persistsSession: true)
+    #endif
     /// Anonymous catalog access for lyric matching on other platforms, so a
     /// lyric search never acts as (or expires) the signed-in Bodian account.
     static let lyricsClient = BodianMusicAPI(deviceID: shared.deviceID)

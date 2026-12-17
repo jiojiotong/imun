@@ -17,10 +17,15 @@ final class KugouMusicAuth: ObservableObject {
     private var auth: [String: String] = [:]
 
     private init() {
+        #if os(macOS)
         if let saved = defaults.dictionary(forKey: key) as? [String: String] {
             auth = saved
             apply(saved)
         }
+        #else
+        persistenceDisabled = true
+        #endif
+
     }
 
     var exportedCredentials: [String: String] { auth }

@@ -112,6 +112,8 @@ struct ImunPersonalLists: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var lists: [ImunPersonalList] = []
+    @State private var listsLoaded = false
+    @State private var listTask: Task<Void, Never>?
     @State private var title = ""
     @State private var busy = false
     @State private var message = ""
@@ -127,21 +129,56 @@ struct ImunPersonalLists: View {
             HStack {
                 TextField("新歌单名称", text: $title)
                 Button(track == nil ? "创建" : "创建并添加") { perform(nil) }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.disabled(busy)
-            if busy { ProgressView() }
+                    .disabled(!listsLoaded || busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.disabled(busy || !listsLoaded)
+            if busy || !listsLoaded { ProgressView() }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
-            List(lists) { list in
-                Button { perform(list) } label: {
-                    Label(list.title, systemImage: track == nil ? "play.fill" : "plus")
+            List {
+                ForEach(lists) { list in
+                    Button { perform(list) } label: {
+                        Label(list.title, systemImage: track == nil ? "play.fill" : "plus")
+                    }
+                    .contextMenu {
+                        Button("删除歌单", role: .destructive) { delete(list) }
+                    }
                 }
-            }.disabled(busy)
+                .onDelete { offsets in
+                    for offset in offsets where lists.indices.contains(offset) { delete(lists[offset]) }
+                }
+            }.disabled(busy || !listsLoaded)
         }.padding().frame(minWidth: 280, minHeight: 300)
         .task(id: api.tokenRevision) {
-            lists = []
+            listTask?.cancel()
+            lists = []; listsLoaded = false; message = ""
             guard api.isLoggedIn else { dismiss(); return }
-            do { lists = try await api.personalLists() }
-            catch { message = error.localizedDescription }
+            listTask = Task { @MainActor in
+                do {
+                    let loaded = try await api.personalLists()
+                    guard !Task.isCancelled else { return }
+                    lists = loaded; listsLoaded = true
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    message = error.localizedDescription
+                    listsLoaded = false
+                }
+            }
+            await listTask?.value
+        }
+        .onDisappear { listTask?.cancel() }
+    }
+
+    private func delete(_ list: ImunPersonalList) {
+        let revision = api.tokenRevision
+        busy = true
+        message = ""
+        Task { @MainActor in
+            defer { busy = false }
+            guard revision == api.tokenRevision else { return }
+            do {
+                try await api.deleteList(list.id)
+                guard revision == api.tokenRevision else { return }
+                lists.removeAll { $0.id == list.id }
+            } catch { message = error.localizedDescription }
         }
     }
 
@@ -154,22 +191,33 @@ struct ImunPersonalLists: View {
             guard revision == api.tokenRevision else { return }
             do {
                 let list: ImunPersonalList
-                if let selected { list = selected }
-                else {
-                    list = try await api.createList(title.trimmingCharacters(in: .whitespacesAndNewlines))
-                    guard revision == api.tokenRevision else { return }
-                    title = ""
-                    lists.removeAll { $0.id == list.id }
-                    lists.insert(list, at: 0)
-                }
                 if let track {
                     guard let song = PlatformMusicAPI.shared.imunItem(for: track.id) else {
                         message = "请从 imun 目录重新打开歌曲"; return
                     }
-                    try await api.addSong(song, to: list.id)
+                    if let selected {
+                        list = selected
+                        try await api.addSong(song, to: list.id)
+                    } else {
+                        list = try await api.createList(title.trimmingCharacters(in: .whitespacesAndNewlines), with: song)
+                    }
+                    guard revision == api.tokenRevision else { return }
+                    title = ""
+                    lists.removeAll { $0.id == list.id }
+                    lists.insert(list, at: 0)
                     ToastCenter.shared.show("已添加到「\(list.title)」")
                     dismiss()
-                } else if selected != nil {
+                } else {
+                    if let selected { list = selected }
+                    else {
+                        list = try await api.createList(title.trimmingCharacters(in: .whitespacesAndNewlines))
+                        guard revision == api.tokenRevision else { return }
+                        title = ""
+                        lists.removeAll { $0.id == list.id }
+                        lists.insert(list, at: 0)
+                    }
+                }
+                if track == nil, selected != nil {
                     let songs = try await api.personalSongs(list.id)
                     guard revision == api.tokenRevision else { return }
                     guard !songs.isEmpty else { message = "歌单还是空的"; return }

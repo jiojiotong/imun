@@ -229,7 +229,11 @@ struct MainWindow: View {
             #endif
         }
         .sheet(isPresented: $showLogin) {
+            #if os(iOS)
+            ImunLoginSheet()
+            #else
             LoginSheet()
+            #endif
         }
         .modifier(FirstLaunchOnboarding())
         #if os(macOS)

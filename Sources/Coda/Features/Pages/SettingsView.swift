@@ -1,9 +1,13 @@
 import SwiftUI
 
 struct SettingsView: View {
+    #if os(macOS)
     @EnvironmentObject private var account: AccountStore
+    #endif
     @EnvironmentObject private var settings: SettingsManager
+    #if os(macOS)
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
+    #endif
     @Environment(\.openDestination) private var openDestination
     @StateObject private var storageModel = StorageSpaceModel()
     @State private var pendingStorageDeletion: StorageItem?
@@ -29,12 +33,12 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Group {
-                // imun account and platform accounts coexist: configuring the
-                // imun server must not hide Qishui/NetEase account management.
-                if ImunServerAPI.isConfigured {
-                    ImunAccountSection()
-                }
+                #if os(iOS)
+                ImunAccountSection()
+                #else
+                if ImunServerAPI.isConfigured { ImunAccountSection() }
                 MusicAccountsSection(presentation: accountsPresentation)
+                #endif
                 #if DEBUG
                 TemporarySettingsSection(showOnboarding: { showsOnboardingPreview = true })
                 #endif
@@ -105,7 +109,9 @@ struct SettingsView: View {
                 }
                 #endif
 
+                #if os(macOS)
                 if account.provider == .netease { SyncSettingsSection() }
+                #endif
 
                 AboutSections()
             }
@@ -114,7 +120,9 @@ struct SettingsView: View {
         .pageFormStyle()
         .nativeTabBarScrolling()
         // Host presentations on the Form, never on a Section: iOS dismisses them when the List re-renders.
+        #if os(macOS)
         .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
+        #endif
         .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         #if os(iOS)
         // Only while reordering custom sources: native grips, as in the play queue.

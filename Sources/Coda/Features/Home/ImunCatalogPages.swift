@@ -96,6 +96,7 @@ struct ImunCardRow: View {
                     .contextMenu {
                         Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
                             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+                            guard !favorites.isLoading else { return }
                             Task {
                                 do { try await favorites.toggle(item) }
                                 catch is CancellationError { return }
@@ -143,6 +144,7 @@ struct ImunSaveButton: View {
         let saved = favorites.contains(item)
         Button {
             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+            guard !favorites.isLoading else { return }
             saving = true
             Task {
                 defer { saving = false }
@@ -160,7 +162,8 @@ struct ImunSaveButton: View {
                 }
             }.frame(width: 44, height: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(saving)
+        .buttonStyle(.plain).disabled(saving || favorites.isLoading)
+        .opacity(favorites.isLoading ? 0.45 : 1)
         .accessibilityLabel(saved ? "取消收藏" : "收藏到 imun")
     }
 }

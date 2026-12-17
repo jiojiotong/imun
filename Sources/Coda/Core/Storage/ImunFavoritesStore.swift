@@ -63,10 +63,18 @@ final class ImunFavoritesStore: ObservableObject {
         await task.value
     }
 
+    /// A missing key is not the same as a confirmed non-favorite while the
+    /// initial snapshot is still loading. Callers must disable destructive UI
+    /// until this becomes true.
+    var isReady: Bool { loaded && refreshTask == nil }
     func contains(_ item: ImunCatalogItem) -> Bool { snapshot[item.key] != nil }
 
     func toggle(_ item: ImunCatalogItem) async throws {
         guard api.isLoggedIn else { throw ImunAPIError.unauthorized }
+        guard isReady else {
+            await refresh()
+            guard isReady else { throw ImunAPIError.server(errorMessage ?? "收藏还在加载，请稍后再试") }
+        }
         let account = api.tokenRevision
         guard writes.insert(item.key).inserted else { return }
         defer { if api.tokenRevision == account { writes.remove(item.key) } }

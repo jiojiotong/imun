@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
@@ -526,3 +527,4 @@ struct NeteaseLoginSheet: View {
         #endif
     }
 }
+#endif

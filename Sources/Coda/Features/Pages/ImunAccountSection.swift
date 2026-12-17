@@ -7,6 +7,7 @@ struct ImunAccountSection: View {
     @State private var registering = false
     @State private var busy = false
     @State private var error: String?
+    @State private var submitTask: Task<Void, Never>?
 
     var body: some View {
         Section {
@@ -27,7 +28,8 @@ struct ImunAccountSection: View {
                 Button {
                     busy = true
                     error = nil
-                    Task { await submit() }
+                    submitTask?.cancel()
+                    submitTask = Task { await submit() }
                 } label: {
                     HStack {
                         if busy { ProgressView() }
@@ -48,10 +50,15 @@ struct ImunAccountSection: View {
         } footer: {
             Text("收藏保存在你的 imun 账号中，可在其他设备上登录查看。")
         }
+        .onDisappear {
+            submitTask?.cancel()
+            if !api.isLoggedIn { api.cancelAuthentication() }
+        }
     }
 
     @MainActor private func submit() async {
-        defer { busy = false }
+        defer { busy = false; submitTask = nil }
+        guard !Task.isCancelled else { return }
         do {
             try await api.authenticate(email: email, password: password, register: registering)
             password = ""

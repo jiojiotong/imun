@@ -24,6 +24,7 @@ enum NeteaseAPI {
 
     // MARK: - Auth
 
+    #if os(macOS)
     struct QRKeyResponse: Decodable {
         let code: Int
         let unikey: String
@@ -88,6 +89,7 @@ enum NeteaseAPI {
             throw NeteaseAPIError.business(code: -1, message: String(localized: "登录失败，请重试"))
         }
     }
+    #endif
 
     /// An isolated client keeps a late logout response away from a newer login.
     static func logout(

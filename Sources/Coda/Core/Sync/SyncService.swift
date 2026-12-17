@@ -280,6 +280,7 @@ final class SyncService: ObservableObject {
         try PlayerService.shared.resume(session)
     }
 
+    #if os(macOS)
     @discardableResult
     func importLogin(_ record: SyncRecord<SyncedLogin>) async throws -> Bool {
         guard !importingLogin else { return false }
@@ -306,6 +307,7 @@ final class SyncService: ObservableObject {
         await AccountStore.shared.refreshLibrary()
         return AccountStore.shared.authenticatedAccountID == login.accountID
     }
+    #endif
 
     /// Refreshes may merge and publish domain state. Bypasses the coalescing window
     /// and waits for the shared sync task to finish.
@@ -383,6 +385,7 @@ final class SyncService: ObservableObject {
                         refreshing: request.refreshDomains.contains(domain),
                         publishing: request.publicationDomains.contains(domain), connectionID: connectionID, clock: clock)
                 case .login:
+                    #if os(macOS)
                     if request.refreshDomains.contains(domain) {
                         try await loginSync.read(repository: repository, connectionID: connectionID, clock: clock)
                         try Task.checkCancellation()
@@ -391,6 +394,10 @@ final class SyncService: ObservableObject {
                         repository: repository, connectionID: connectionID, clock: clock)
                     try Task.checkCancellation()
                     if !logins.elementsEqual(incomingLogins, by: { $0.revision == $1.revision }) { logins = incomingLogins }
+                    #else
+                    continue
+                    #endif
+
                 }
             } catch {
                 guard enabled, connectionID == self.connectionID else { return SyncRequest() }

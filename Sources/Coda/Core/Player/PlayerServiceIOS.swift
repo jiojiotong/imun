@@ -1645,11 +1645,21 @@ final class PlayerService: ObservableObject {
                 defer { group.cancelAll() }
                 return await group.next() ?? -1
             }
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                if let cacheLease { releaseAudioCacheLease(cacheLease) }
+                if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+                return .superseded
+            }
             if actualSeconds >= 0, actualSeconds < 15 {
                 if let cacheLease { releaseAudioCacheLease(cacheLease) }
                 if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
                 return .rejected
             }
+        }
+        guard generation == resolveGeneration, !Task.isCancelled else {
+            if let cacheLease { releaseAudioCacheLease(cacheLease) }
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            return .superseded
         }
         clearEngine()
         releaseCurrentPlaybackResources()

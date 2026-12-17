@@ -13,7 +13,9 @@ struct SidebarView: View {
     var onSearchSelected: () -> Void = {}
 
     @EnvironmentObject private var account: AccountStore
+    #if os(macOS)
     @ObservedObject private var accountManager = MusicAccountManager.shared
+    #endif
     @ScaledMetric(relativeTo: .headline) private var identityTextSize: CGFloat = 14
     @ScaledMetric(relativeTo: .title2) private var sectionTextSize: CGFloat = 20
     @State private var showNewPlaylist = false
@@ -24,6 +26,7 @@ struct SidebarView: View {
     @Namespace private var selectionHighlight
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    #if os(macOS)
     @ViewBuilder
     private var sections: some View {
         Group {
@@ -110,13 +113,19 @@ struct SidebarView: View {
     private var playlistTransition: AnyTransition {
         reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top))
     }
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
+                #if os(macOS)
                 if ImunServerAPI.isConfigured {
                     Label("imun", systemImage: "music.note").font(.headline)
                 } else { platformMenu }
+                #else
+                Label("imun", systemImage: "music.note").font(.headline)
+                #endif
+
                 Spacer(minLength: 0)
                 settingsButton
             }
@@ -127,6 +136,9 @@ struct SidebarView: View {
 
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 24) {
+                    #if os(macOS)
+                    if !ImunServerAPI.isConfigured { sections }
+                    #endif
                     if ImunServerAPI.isConfigured {
                         SidebarSection {
                             row(.home, title: "推荐", icon: "house.fill")
@@ -134,7 +146,7 @@ struct SidebarView: View {
                             row(.account, title: "我的", icon: "person.crop.circle")
                             row(.downloaded, title: "已下载", icon: "arrow.down.circle.fill")
                         } header: { sectionTitle("音乐") }
-                    } else { sections }
+                    }
                 }
                 // The selection highlight slides between rows (matchedGeometryEffect in SidebarRowStyle).
                 .animation(reduceMotion ? nil : AppAnimation.snappy, value: selection)
@@ -171,6 +183,7 @@ struct SidebarView: View {
         }
     }
 
+    #if os(macOS)
     /// Platforms follow accounts: switching the account switches the platform.
     /// A popover rather than a Menu, so entries can show avatars and status dots.
     private var platformMenu: some View {
@@ -367,6 +380,7 @@ struct SidebarView: View {
             }
         }
     }
+    #endif
 
     private var settingsButton: some View {
         Button {
@@ -589,6 +603,7 @@ private struct PlaylistEditAnimation<ID: Hashable>: ViewModifier {
     }
 }
 
+#if os(macOS)
 struct AccountDetailsView: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
@@ -1063,3 +1078,9 @@ private struct PopoverOnCompact: ViewModifier {
         #endif
     }
 }
+#else
+struct AccountDetailsView: View {
+    init(rankingOnly: Bool = false) {}
+    var body: some View { ImunLibraryView() }
+}
+#endif

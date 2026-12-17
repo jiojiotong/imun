@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Phone-number login on an isolated client, for adding an account without
@@ -29,3 +30,4 @@ extension NeteaseAPI {
         }
     }
 }
+#endif

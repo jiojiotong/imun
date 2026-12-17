@@ -9,9 +9,9 @@ extension ImunCatalogItem {
         let remoteID = song.lxPlatformID ?? song.qishui?.trackID ?? String(song.id)
         guard !remoteID.isEmpty, !remoteID.hasPrefix("-") else { return nil }
         var values = ["album": song.album]
-        values["album_id"] = song.qishui?.albumID
-        values["artist_id"] = song.qishui?.artists?.first?.id
-        values["artist"] = song.qishui?.artists?.first?.name
+        values["album_id"] = song.catalogAlbumID ?? song.qishui?.albumID
+        values["artist_id"] = song.catalogArtistID ?? song.qishui?.artists?.first?.id
+        values["artist"] = song.qishui?.artists?.first?.name ?? song.artists.split(separator: "/").first.map { String($0).trimmingCharacters(in: .whitespaces) }
         return .init(id: remoteID, provider: song.source.rawValue, kind: "song", title: song.name,
                      subtitle: song.artists, coverURL: song.coverURL?.absoluteString ?? "",
                      durationMS: Int((song.duration * 1000).rounded()), trackCount: 0, playCount: 0, metadata: values)
@@ -36,7 +36,8 @@ extension ImunCatalogItem {
         let album = metadata["album"] ?? ""
         let song = ProviderSong(id: songID, name: title, artists: subtitle, album: album,
             coverURL: coverURL.isEmpty ? nil : URL(string: coverURL), duration: Double(duration) / 1000,
-            source: origin, lxPlatform: origin == .qishui ? "qs" : "wy", lxPlatformID: id)
+            source: origin, qishui: nil, catalogArtistID: metadata["artist_id"], catalogAlbumID: metadata["album_id"],
+            lxPlatform: origin == .qishui ? "qs" : "wy", lxPlatformID: id)
         return Track(id: mapped, song: song, artists: [ArtistRef(id: 0, name: subtitle)],
                      album: AlbumRef(id: 0, name: album, picUrl: coverURL.isEmpty ? nil : coverURL))
     }

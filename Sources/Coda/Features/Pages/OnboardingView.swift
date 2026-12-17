@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// First-launch guide in one sheet: the disclaimer, then platform sign-in.
+/// First-launch guide in one sheet: the disclaimer, then sign-in.
 /// `steps` holds only what this user still needs (see `FirstLaunchOnboarding`).
 struct OnboardingView: View {
     enum Step: Hashable { case disclaimer, signIn }
@@ -12,10 +12,15 @@ struct OnboardingView: View {
     var onDeclineDisclaimer: (() -> Void)? = nil
     var onFinish: () -> Void
 
+    #if os(macOS)
     @ObservedObject private var account = AccountStore.shared
+    #endif
     @ObservedObject private var imun = ImunServerAPI.shared
+    #if os(macOS)
     @ObservedObject private var manager = MusicAccountManager.shared
     @State private var loginProvider: MusicProvider?
+    #endif
+
     @State private var index = 0
 
     private var current: Step { steps.indices.contains(index) ? steps[index] : .signIn }
@@ -45,6 +50,7 @@ struct OnboardingView: View {
                     .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading)).combined(with: .opacity))
                 case .signIn:
                     Group {
+                        #if os(macOS)
                         if ImunServerAPI.isConfigured {
                             // imun account and platform sign-in coexist here too:
                             // neither blocks the other, and both are skippable.
@@ -63,6 +69,17 @@ struct OnboardingView: View {
                                 Button("稍后再说", action: onFinish)
                             }
                         } else { signInPage }
+                        #else
+                        Form {
+                            Section {
+                                Text("欢迎使用 imun").font(.title2.bold())
+                                Text("公开歌单可以直接浏览。登录 imun 后，收藏和个人歌单会在你的设备间同步。")
+                            }
+                            ImunAccountSection()
+                            Button("稍后再说", action: onFinish)
+                        }
+                        #endif
+
                     }
                         .transition(.asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading)).combined(with: .opacity))
                 }
@@ -74,6 +91,7 @@ struct OnboardingView: View {
         .frame(width: 480, height: 640)
         #endif
         .interactiveDismissDisabled()
+        #if os(macOS)
         .sheet(item: $loginProvider) { provider in
             LoginSheet(addingProvider: provider)
                 .environmentObject(account)
@@ -89,6 +107,12 @@ struct OnboardingView: View {
             loginProvider = nil
             onFinish()
         }
+        #else
+        .onChange(of: imun.isLoggedIn) { loggedIn in
+            if loggedIn && current == .signIn { onFinish() }
+        }
+        #endif
+
     }
 
     private func advance() {
@@ -99,6 +123,7 @@ struct OnboardingView: View {
         }
     }
 
+    #if os(macOS)
     private var signInPage: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 24)
@@ -165,6 +190,8 @@ struct OnboardingView: View {
         Image("ImunLogo")
         #endif
     }
+    #endif
+
 }
 
 /// Presents the first-launch guide: the disclaimer until its current version is
@@ -181,9 +208,12 @@ struct FirstLaunchOnboarding: ViewModifier {
         content
             .task {
                 guard !CodaPaths.isOfflineUITest else { return }
-                // Existing users (saved accounts or an active session) skip the sign-in step.
+                #if os(macOS)
                 let signedIn = ImunServerAPI.shared.isLoggedIn
                     || account.hasAuthCookie || !MusicAccountManager.shared.accounts.isEmpty
+                #else
+                let signedIn = ImunServerAPI.shared.isLoggedIn
+                #endif
                 if !completed, signedIn {
                     completed = true
                 }

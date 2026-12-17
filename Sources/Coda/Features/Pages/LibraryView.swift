@@ -4,6 +4,7 @@ import SwiftUI
 
 struct LibraryView: View {
     @Binding var showLogin: Bool
+    #if os(macOS)
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @State private var showSettings = false
@@ -499,4 +500,7 @@ struct LibraryView: View {
         } else { Text(account.provider.name) }
     }
 
+    #else
+    var body: some View { ImunLibraryView() }
+    #endif
 }

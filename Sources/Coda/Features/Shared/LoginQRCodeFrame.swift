@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 /// The original NetEase login QR frame, shared by every account provider.
@@ -25,3 +26,4 @@ struct LoginQRCodeFrame<Overlay: View>: View {
         }
     }
 }
+#endif

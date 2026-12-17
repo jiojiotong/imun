@@ -858,9 +858,7 @@ public struct IOSMainWindow: View {
                 IOSUpdaterSheet()
             }
             .sheet(isPresented: $showLogin) {
-                LoginSheet()
-                    .environmentObject(account)
-                    .environmentObject(toasts)
+                ImunLoginSheet()
             }
             .modifier(FirstLaunchOnboarding())
             .overlay(alignment: .top) {
@@ -1132,15 +1130,13 @@ private enum NowPlayingTransitionID {
 /// the main window is already presenting its full-screen cover on iOS 18+.
 /// Keeping this state here also makes cancellation return to the same player.
 private struct NowPlayingLoginPresenter: ViewModifier {
-    @EnvironmentObject private var account: AccountStore
     @State private var showLogin = false
 
     func body(content: Content) -> some View {
         content
             .environment(\.openLogin, { showLogin = true })
             .sheet(isPresented: $showLogin) {
-                LoginSheet()
-                    .environmentObject(account)
+                ImunLoginSheet()
             }
     }
 }

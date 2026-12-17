@@ -141,7 +141,13 @@ private final class ImunRedirectPolicy: NSObject, URLSessionTaskDelegate, @unche
 @MainActor
 final class ImunServerAPI: ObservableObject {
     static let shared = ImunServerAPI()
+    // iOS has a single account authority. A missing URL must report a configuration
+    // error when connecting, never expose a provider login instead.
+    #if os(iOS)
+    nonisolated static let isConfigured = true
+    #else
     nonisolated static let isConfigured = Bundle.main.object(forInfoDictionaryKey: "IMUN_SERVER_URL") != nil
+    #endif
     private static let sessionKey = "imun.session.v1"
     private let baseURL: URL?
     private let network: URLSession
@@ -192,8 +198,15 @@ final class ImunServerAPI: ObservableObject {
         Task { await ImunFavoritesStore.shared.refresh() }
     }
 
-    func logout() {
+    /// Invalidates a pending authenticate call without changing the current
+    /// session. The request task may still finish at the transport layer, but
+    /// its response can no longer be committed.
+    func cancelAuthentication() {
         loginAttempt = UUID()
+    }
+
+    func logout() {
+        cancelAuthentication()
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
         tokenRevision = UUID()
@@ -322,6 +335,25 @@ extension ImunServerAPI {
         let (data, _) = try await send("v1/me/playlists", method: "POST",
             body: JSONEncoder().encode(["title": title]), authenticated: true)
         return try decode(data)
+    }
+    private struct PlaylistWithSongBody: Encodable {
+        let title: String
+        let song: ImunCatalogItem
+    }
+    func createList(_ title: String, with song: ImunCatalogItem) async throws -> ImunPersonalList {
+        let body = try JSONEncoder().encode(PlaylistWithSongBody(title: title, song: song))
+        let (data, _) = try await send("v1/me/playlists/with-song", method: "POST",
+            body: body, authenticated: true)
+        return try decode(data)
+    }
+    func deleteList(_ id: Int) async throws {
+        _ = try await send("v1/me/playlists/\(id)", method: "DELETE", authenticated: true)
+    }
+    func deleteSong(_ song: ImunCatalogItem, from id: Int) async throws {
+        _ = try await send("v1/me/playlists/\(id)/songs",
+                           query: [URLQueryItem(name: "provider", value: song.provider),
+                                   URLQueryItem(name: "remote_id", value: song.id)],
+                           method: "DELETE", authenticated: true)
     }
     func addSong(_ item: ImunCatalogItem, to id: Int) async throws {
         _ = try await send("v1/me/playlists/\(id)/songs", method: "POST",

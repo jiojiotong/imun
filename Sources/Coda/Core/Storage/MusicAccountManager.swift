@@ -90,7 +90,9 @@ final class MusicAccountManager: ObservableObject {
 
     private let key = "music.savedAccounts.v1"
     private init() {
+        #if os(macOS)
         if let data = ProviderCredentialDefaults.shared.data(forKey: key), let saved = try? JSONDecoder().decode([MusicAccount].self, from: data) { accounts = saved }
+        #endif
     }
     var currentID: String? {
         let account = AccountStore.shared

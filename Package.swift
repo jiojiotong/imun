@@ -54,6 +54,8 @@ let package = Package(
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],
+            // The verification assets remain available to the macOS-only
+            // platform login code; iOS has no reachable platform login entry.
             resources: [.copy("Features/Home/QishuiModeIcons"), .copy("Core/API/QishuiVerificationAssets")],
             swiftSettings: [
                 .swiftLanguageMode(.v5),

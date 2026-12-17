@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 struct SyncedLoginButtons: View {
@@ -47,3 +48,4 @@ struct SyncedLoginButtons: View {
         }
     }
 }
+#endif

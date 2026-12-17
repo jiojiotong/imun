@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 
@@ -490,3 +491,4 @@ struct PlatformLoginSheet: View {
         #endif
     }
 }
+#endif

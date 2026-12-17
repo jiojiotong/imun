@@ -122,6 +122,10 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let kugouAlbumId: String?
     let kugouQualityHashes: [String: String]?
     let qishui: QishuiTrackReference?
+    /// Public catalog references preserved when the server-only client
+    /// reconstructs a Track for playback and cloud favorites.
+    let catalogArtistID: String?
+    let catalogAlbumID: String?
     var bodian: BodianTrackReference? = nil
     /// LX-only platform code and song ID (e.g. "kw" / "MUSIC_228908") for
     /// tracks found through custom-source search. Platforms without a
@@ -156,7 +160,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
-    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, bodian: BodianTrackReference? = nil, lxPlatform: String? = nil, lxPlatformID: String? = nil, fee: Int = 0) {
+    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, catalogArtistID: String? = nil, catalogAlbumID: String? = nil, bodian: BodianTrackReference? = nil, lxPlatform: String? = nil, lxPlatformID: String? = nil, fee: Int = 0) {
         self.id = id
         self.name = name
         self.artists = artists
@@ -174,6 +178,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         self.kugouAlbumId = kugouAlbumId
         self.kugouQualityHashes = kugouQualityHashes
         self.qishui = qishui
+        self.catalogArtistID = catalogArtistID
+        self.catalogAlbumID = catalogAlbumID
         self.bodian = bodian
         self.lxPlatform = lxPlatform
         self.lxPlatformID = lxPlatformID
@@ -183,6 +189,10 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
 
     init?(json: [String: Any]) {
         qishui = nil
+        let rawArtists = (json["artists"] as? [[String: Any]]) ?? (json["ar"] as? [[String: Any]]) ?? []
+        let rawAlbum = (json["album"] as? [String: Any]) ?? (json["al"] as? [String: Any]) ?? [:]
+        catalogArtistID = rawArtists.first?["id"].map { String(describing: $0) }
+        catalogAlbumID = rawAlbum["id"].map { String(describing: $0) }
         kugouCloud = nil
         lxPlatform = nil
         lxPlatformID = nil
@@ -218,7 +228,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         fee = json["fee"] as? Int ?? 0
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, bodian, lxPlatform, lxPlatformID, fee }
+    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, catalogArtistID, catalogAlbumID, bodian, lxPlatform, lxPlatformID, fee }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -239,6 +249,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         kugouAlbumId = try c.decodeIfPresent(String.self, forKey: .kugouAlbumId)
         kugouQualityHashes = try c.decodeIfPresent([String: String].self, forKey: .kugouQualityHashes)
         qishui = try c.decodeIfPresent(QishuiTrackReference.self, forKey: .qishui)
+        catalogArtistID = try c.decodeIfPresent(String.self, forKey: .catalogArtistID)
+        catalogAlbumID = try c.decodeIfPresent(String.self, forKey: .catalogAlbumID)
         bodian = try c.decodeIfPresent(BodianTrackReference.self, forKey: .bodian)
         lxPlatform = try c.decodeIfPresent(String.self, forKey: .lxPlatform)
         lxPlatformID = try c.decodeIfPresent(String.self, forKey: .lxPlatformID)
@@ -265,6 +277,8 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         try c.encodeIfPresent(kugouAlbumId, forKey: .kugouAlbumId)
         try c.encodeIfPresent(kugouQualityHashes, forKey: .kugouQualityHashes)
         try c.encodeIfPresent(qishui, forKey: .qishui)
+        try c.encodeIfPresent(catalogArtistID, forKey: .catalogArtistID)
+        try c.encodeIfPresent(catalogAlbumID, forKey: .catalogAlbumID)
         try c.encodeIfPresent(bodian, forKey: .bodian)
         try c.encodeIfPresent(kugouCloud, forKey: .kugouCloud)
         try c.encodeIfPresent(lxPlatform, forKey: .lxPlatform)

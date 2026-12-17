@@ -1,3 +1,4 @@
+#if os(macOS)
 import CryptoKit
 import Foundation
 import Security
@@ -654,3 +655,4 @@ final class QishuiVerificationBridge: NSObject, WKScriptMessageHandlerWithReply 
         return ["status": http.statusCode, "body": String(decoding: data, as: UTF8.self), "headers": headers, "url": (http.url ?? url).absoluteString]
     }
 }
+#endif
