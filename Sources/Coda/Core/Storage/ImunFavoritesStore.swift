@@ -71,9 +71,11 @@ final class ImunFavoritesStore: ObservableObject {
 
     func toggle(_ item: ImunCatalogItem) async throws {
         guard api.isLoggedIn else { throw ImunAPIError.unauthorized }
-        guard isReady else {
+        if !isReady {
             await refresh()
-            guard isReady else { throw ImunAPIError.server(errorMessage ?? "收藏还在加载，请稍后再试") }
+            if !isReady {
+                throw ImunAPIError.server(errorMessage ?? "收藏还在加载，请稍后再试")
+            }
         }
         let account = api.tokenRevision
         guard writes.insert(item.key).inserted else { return }
