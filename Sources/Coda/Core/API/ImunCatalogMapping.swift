@@ -68,7 +68,7 @@ extension ImunCatalogItem {
             // when the carrier provider differs (a Kuwo hit rides the
             // bodian carrier). Unknown codes (e.g. Migu) have no
             // provider to store under.
-            guard let mapped = provider(forLXCode: lx),
+            guard let mapped = Self.provider(forLXCode: lx),
                   let lxID = cleaned(song.lxPlatformID) else { return nil }
             provider = mapped
             // Normalize Kuwo's MUSIC_ prefix so re-saving a replayed
