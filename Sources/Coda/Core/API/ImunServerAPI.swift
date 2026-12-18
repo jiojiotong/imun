@@ -20,7 +20,15 @@ struct ImunCatalogItem: Codable, Hashable, Identifiable, Sendable {
     let metadata: [String: String]
 
     var key: String { "\(provider)/\(kind)/\(id)" }
-    var platformName: String { provider == "qishui" ? "汽水音乐" : "网易云" }
+    var platformName: String {
+        switch provider {
+        case "qishui": return "汽水音乐"
+        case "qq": return "QQ音乐"
+        case "kugou": return "酷狗音乐"
+        case "bodian": return "波点音乐"
+        default: return "网易云"
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, provider, kind, title, subtitle, metadata

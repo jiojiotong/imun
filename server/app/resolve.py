@@ -9,14 +9,24 @@ carried-platform race (delayed briefly when the carried race can win
 on its own, so its search calls do not contend with playback);
 whichever confirms first cancels the other. A confirmed address is
 cached 30 minutes, served without re-probing while freshly verified
-(the prefetch-to-tap window) and re-probed after that. Concurrent
-resolves of the same song at the same tier -- prefetch, cache-fill
+(the prefetch-to-tap window) and re-probed after that; an
+unconfirmed (probe-timeout) winner is cached for 180s at once and
+re-probed in the background, evicted if that probe fails, so a
+prefetch win is still a hit at the tap instead of a fresh race.
+Cache identity carries a coarse duration bucket, but lookups also
+try the no-duration-bucket alias (resolved entries are stored under
+both keys, files are alias-migrated), so the same recording queued
+with slightly different duration metadata does not miss a warm
+cache. An explicit quality reuses a cached address at or below
+that tier, never above it.
+Concurrent resolves of the same song at the same tier -- prefetch, cache-fill
 and the tap itself -- merge into one race (inflight dedupe); every
 caller that is a play still writes its own playback log.
 """
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -38,6 +48,7 @@ from .ops import runtime
 from .security import current_user
 
 router = APIRouter()
+log = logging.getLogger("imun.resolve")
 
 AUTO_ORDER = ["flac", "flac24bit", "320k", "128k"]
 TOKEN_ORDER = ["128k", "320k", "flac", "flac24bit"]
@@ -49,6 +60,9 @@ TOTAL_BUDGET = 9.0
 LOAD_DEADLINE = 1.5                        # only for sources with no declared capabilities
 CANDIDATE_TIMEOUT = 5.0                    # server upstreams are slower than phone-local
 PROBE_TIMEOUT = 1.0
+BACKGROUND_PROBE_TIMEOUT = 2.0  # prefetch has no listener waiting: a slow
+                                # CDN probe must not turn a playable
+                                # address into an unconfirmed fallback
 FALLBACK_GRACE = 1.2   # unconfirmed address wins if nothing confirms within this
 IDENTITY_TIMEOUT = 5.0                     # no carried ID at all
 IDENTITY_FALLBACK_TIMEOUT = 3.0            # carried platform may still win
@@ -64,6 +78,8 @@ PREFETCH_QUEUE_LIMIT = 20   # queued+running prefetch tasks, hard bound
 LOOKUP_TIMEOUT = 0.8        # file-cache lookup off the event loop, capped
 UPGRADE_RETRY_SECONDS = 1800  # auto+128k file-cache upgrade re-race spell
 RESOLVED_FRESH_SECONDS = 180  # verified this recently: serve, no re-probe
+UNCONFIRMED_CACHE_TTL = 180   # unconfirmed winner: short-lived until the
+                              # background re-probe confirms or evicts it
 IDENTITY_KEYWORD_SOFT_CAP = 2.0  # first keyword never eats the whole budget
 IDENTITY_PHASE_DELAY = 0.7   # carried race gets a head start over searching
 SEARCHER_STAGGER = 0.5       # second searcher per platform launches late
@@ -418,7 +434,7 @@ def _artist_key(artists):
     return "+".join(sorted(parts))
 
 
-def _identity_key(req):
+def _identity_key(req, include_duration=True):
     """Cache identity for one recording, platform-independent.
 
     The carried platform ID used to be part of the key, so the same
@@ -437,7 +453,7 @@ def _identity_key(req):
         carried = _carried_ids(req)
         identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
         base = f"{core}|{_version_tag(req.title)}|{identity}"
-    if req.duration_ms:
+    if include_duration and req.duration_ms:
         base += f"|d{round(req.duration_ms / 15000)}"
     return base
 
@@ -596,7 +612,9 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
         remaining = max(0.1, deadline_at - time.monotonic())
         url = await _unwrap_endpoint(url, min(1.0, remaining))
         remaining = max(0.1, deadline_at - time.monotonic())
-        verdict = await _probe(url, req.duration_ms, min(PROBE_TIMEOUT, remaining))
+        verdict = await _probe(url, req.duration_ms, min(
+            BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT,
+            remaining))
         ms = int((time.monotonic() - started) * 1000)
         if verdict.get("ok"):
             return ("live", url, "", ms)
@@ -1271,48 +1289,29 @@ async def _resolve_track_inner(req, user_id, background=False,
         if confirmed and candidate.source["id"] is not None:
             _last_winner = candidate.source["id"]
             _schedule_health_flush()
-            entry = {
-                "url": url, "source": candidate.source,
-                "platform": candidate.platform, "quality": candidate.token,
-                "expires": time.monotonic() + CACHE_TTL,
-                "verified_at": time.monotonic(),
-            }
             # Store ONLY under the won tier. The old dual-key store
             # also filed the entry under the requested quality, so
             # an auto (or explicit flac) resolve that only managed
             # 128k poisoned that key: later auto/flac requests were
             # served the cached 128k and never re-raced for better.
             # Auto still reuses a won flac/320k via _resolved_probe_keys,
-            # and an explicit tier reuses exactly its own won tier.
-            key = _cache_key(req, quality=candidate.token)
-            if len(_resolved_cache) >= CACHE_LIMIT \
-                    and key not in _resolved_cache:
-                _resolved_cache.pop(next(iter(_resolved_cache)), None)
-            _resolved_cache[key] = entry
+            # and an explicit tier reuses a won tier at or below it.
+            # _store_resolved also files the no-duration-bucket alias
+            # key (same won tier), never the requested quality.
+            _store_resolved(req, candidate, url, confirmed=True)
         if not confirmed and not cached \
                 and candidate.source["id"] is not None:
-            # The probe timed out, so this address was not cached
-            # and the next tap would re-race the whole field --
+            # The probe timed out, so this address used to go
+            # uncached and the next tap re-raced the whole field --
             # production prefetch winners often land here (slow
-            # CDN probe, playable address). Re-probe in the
-            # background with a longer budget; if it confirms,
-            # cache it so the tap is a hit. Playback never waits.
-            async def confirm_later():
-                verdict = await _probe(url, req.duration_ms, 4.0)
-                if not verdict.get("ok"):
-                    return
-                key = _cache_key(req, quality=candidate.token)
-                if len(_resolved_cache) >= CACHE_LIMIT \
-                        and key not in _resolved_cache:
-                    _resolved_cache.pop(next(iter(_resolved_cache)), None)
-                _resolved_cache[key] = {
-                    "url": url, "source": candidate.source,
-                    "platform": candidate.platform,
-                    "quality": candidate.token,
-                    "expires": time.monotonic() + CACHE_TTL,
-                    "verified_at": time.monotonic(),
-                }
-            asyncio.create_task(confirm_later())
+            # CDN probe, playable address). Cache it at once with
+            # a short TTL so the tap is a hit, and re-probe in the
+            # background with a longer budget: confirmation
+            # upgrades it to the full TTL, failure evicts it.
+            # Playback never waits for either.
+            entry = _store_resolved(req, candidate, url, confirmed=False)
+            asyncio.create_task(
+                _confirm_unconfirmed(req, candidate, url, entry))
         winner_attempt = candidate.attempt(
             "success", "缓存命中" if cached else ("" if confirmed else "验活未确认"), ms)
         resolve_ms = elapsed_ms()
@@ -1328,33 +1327,56 @@ async def _resolve_track_inner(req, user_id, background=False,
 
     # File cache first: a heard song streams from local disk (or the
     # NAS archive, pulled back to local in the background) with no
-    # source race at all. The current and legacy digests and the
-    # resolved-address cache are checked concurrently: serially, a
+    # source race at all. The file digests and the resolved-address
+    # cache are checked concurrently with each other: serially, a
     # slow NAS lookup (capped, but still) plus a re-probe sat in
     # front of every tap that prefetch had already warmed.
     digest = _song_digest(req)
+    no_duration = _song_digest(req, include_duration=False)
     legacy = _legacy_song_digest(req)
 
     async def file_hit():
-        if legacy == digest:
-            return await _lookup_file(digest, req.quality)
-        hit, legacy_hit = await asyncio.gather(
-            _lookup_file(digest, req.quality),
-            _lookup_file(legacy, req.quality))
-        if hit is None and legacy_hit is not None:
-            # Files cached before the identity normalization carry
-            # the legacy digest; serve and alias-migrate so the
-            # archive is not orphaned by the new key.
-            song_cache.schedule_alias(legacy_hit[0], digest)
-            return legacy_hit
-        return hit
+        # Primary (duration-bucketed) identity first, then the
+        # no-duration-bucket alias, then the legacy digest: the
+        # same recording queued with duration metadata in another
+        # 15s bucket (or none) used to miss a file already on
+        # disk and re-race every source. A hit under any digest
+        # is alias-migrated to the primary and no-duration
+        # digests, so later variants hit directly.
+        # Sequential, not gathered: _lookup_file slots are capped
+        # (a hung NAS mount must not pile up threads), and three
+        # parallel lookups per resolve would starve concurrent
+        # taps/prefetches into false misses. The primary hit --
+        # the common case -- costs exactly one lookup; fallback
+        # digests are only consulted on a miss, where a source
+        # race follows anyway if they miss too.
+        for item in dict.fromkeys((digest, no_duration, legacy)):
+            hit = await _lookup_file(item, req.quality)
+            if hit is None:
+                continue
+            if item != digest and not await asyncio.get_running_loop(
+            ).run_in_executor(EXECUTOR, _file_duration_matches,
+                              hit[0], req):
+                # Fallback identity ignores the duration bucket, so
+                # a genuinely different take (far-off duration in
+                # the file's sidecar) must not be served for this
+                # request; bucket-boundary jitter still hits.
+                continue
+            for target in (digest, no_duration):
+                if item != target:
+                    try:
+                        song_cache.schedule_alias(hit[0], target)
+                    except Exception:
+                        pass  # aliasing never fails playback
+            return hit
+        return None
 
     file_task = asyncio.create_task(file_hit())
     # An upgrade race must reach the sources (and the file download
     # in finish); a resolved-cache hit would end it without
     # upgrading the cached file.
     resolved_task = None if upgrade else asyncio.create_task(
-        _resolved_cache_hit(req))
+        _resolved_cache_hit(req, background=background))
     hit = await file_task
     if hit is not None:
         info, _where = hit
@@ -1517,14 +1539,96 @@ async def _resolve_track_inner(req, user_id, background=False,
                  "attempts": attempts, "resolve_ms": elapsed_ms()}
 
 
-def _cache_key(req, quality=None):
-    return f"{_identity_key(req)}|{quality or req.quality}"
+def _cache_key(req, quality=None, include_duration=True):
+    return (f"{_identity_key(req, include_duration=include_duration)}"
+            f"|{quality or req.quality}")
 
 
-def _song_digest(req):
+def _song_digest(req, include_duration=True):
     """File-cache identity: same song regardless of requested tier
-    or of which platform's ID the queue item happens to carry."""
-    return song_cache.request_digest(_identity_key(req))
+    or of which platform's ID the queue item happens to carry.
+    include_duration=False is the alias identity used for fallback
+    lookup when duration metadata lands in another bucket."""
+    return song_cache.request_digest(
+        _identity_key(req, include_duration=include_duration))
+
+
+def _store_resolved(req, candidate, url, confirmed):
+    """File a resolved address under the won tier, primary
+    (duration-bucketed) key plus the no-duration-bucket alias key
+    pointing at the same entry, so a later request whose duration
+    metadata buckets differently still hits. Unconfirmed entries
+    get the short TTL until _confirm_unconfirmed settles them."""
+    now = time.monotonic()
+    entry = {
+        "url": url, "source": candidate.source,
+        "platform": candidate.platform, "quality": candidate.token,
+        "expires": now + (CACHE_TTL if confirmed
+                          else UNCONFIRMED_CACHE_TTL),
+        "verified_at": now if confirmed else 0.0,
+        "confirmed": confirmed,
+        "duration_ms": req.duration_ms,
+    }
+    keys = list(dict.fromkeys((
+        _cache_key(req, quality=candidate.token),
+        _cache_key(req, quality=candidate.token,
+                   include_duration=False))))
+    for key in keys:
+        if key not in _resolved_cache:
+            while len(_resolved_cache) >= CACHE_LIMIT:
+                _resolved_cache.pop(next(iter(_resolved_cache)), None)
+        _resolved_cache[key] = entry
+    return entry
+
+
+def _evict_resolved(entry):
+    """Drop every key (primary + alias) pointing at this entry."""
+    for key, cached in list(_resolved_cache.items()):
+        if cached is entry:
+            _resolved_cache.pop(key, None)
+
+
+async def _confirm_unconfirmed(req, candidate, url, entry):
+    """Background re-probe of an unconfirmed winner already cached
+    with the short TTL: success upgrades it in place to the full
+    TTL, failure evicts it so the next tap re-races instead of
+    being served a dead address for the rest of the short TTL."""
+    try:
+        verdict = await _probe(url, req.duration_ms, 4.0)
+    except Exception:
+        verdict = {"ok": False}
+    if not verdict.get("ok"):
+        _evict_resolved(entry)
+        return
+    keys = (_cache_key(req, quality=candidate.token),
+            _cache_key(req, quality=candidate.token,
+                       include_duration=False))
+    current = [_resolved_cache.get(key) for key in keys]
+    if any(item is entry for item in current):
+        now = time.monotonic()
+        entry["confirmed"] = True
+        entry["expires"] = now + CACHE_TTL
+        entry["verified_at"] = now
+    elif all(item is None for item in current):
+        # Evicted meanwhile (e.g. expired) but the address is
+        # verified now; file it fresh. A different entry in place
+        # is newer and is never clobbered.
+        _store_resolved(req, candidate, url, confirmed=True)
+
+
+def _file_duration_matches(info, req):
+    """Sidecar duration vs request, for fallback-digest file hits.
+    Unknown on either side matches (nothing to check against);
+    a far-off duration is a different take, not bucket jitter."""
+    if not req.duration_ms:
+        return True
+    try:
+        sidecar = Path(info["path"]).with_suffix(".json")
+        duration = int(json.loads(
+            sidecar.read_text(encoding="utf-8")).get("duration_ms") or 0)
+    except Exception:
+        return True
+    return not duration or abs(duration - req.duration_ms) <= 15000
 
 
 def _legacy_song_digest(req):
@@ -1541,47 +1645,79 @@ def _legacy_song_digest(req):
 def _resolved_entry_acceptable(req, entry):
     """May this cached entry serve the request? Auto never takes a
     cached 128k (a fresh race may do better); an explicit tier
-    takes only its own tier, never a lower fallback filed under
-    its key by an older dual-key store."""
+    takes its own tier or below (client parity: the race itself
+    falls downward), never a higher tier than the user asked for.
+    The entry's own quality decides, so a low tier filed under a
+    higher key by an older dual-key store is served truthfully at
+    its real tier, not as the key's tier."""
     if req.quality == "auto":
         return entry.get("quality") in ("flac", "flac24bit", "320k")
-    return entry.get("quality") == req.quality
+    quality = entry.get("quality")
+    return (quality in TOKEN_ORDER
+            and TOKEN_ORDER.index(quality)
+            <= TOKEN_ORDER.index(req.quality))
 
 
 def _resolved_probe_keys(req):
     """Resolved-cache keys that may serve this request, best first.
     Entries are stored only under the won tier; the legacy "auto"
     key is still probed but _resolved_entry_acceptable refuses a
-    low tier filed there."""
+    low tier filed there. An explicit tier probes at-or-below
+    (client parity): a prefetch that only managed 320k still
+    serves a flac tap instead of re-racing, and a cached flac is
+    never served to a 320k request. Each tier probes the primary
+    (duration-bucketed) key then the no-duration-bucket alias."""
     if req.quality == "auto":
         tiers = ["auto", "flac", "flac24bit", "320k"]
     else:
-        # Explicit tier means at-or-below (client parity): never
-        # serve a higher tier than the user asked for.
-        tiers = [req.quality]
-    return [_cache_key(req, quality=tier) for tier in tiers]
+        tiers = list(reversed(
+            TOKEN_ORDER[:TOKEN_ORDER.index(req.quality) + 1]))
+    keys = []
+    for tier in tiers:
+        keys.append(_cache_key(req, quality=tier))
+        keys.append(_cache_key(req, quality=tier,
+                               include_duration=False))
+    return list(dict.fromkeys(keys))
 
 
-async def _resolved_cache_hit(req):
+async def _resolved_cache_hit(req, background=False):
     """(candidate, url) from the resolved-address cache, or None.
     Freshly verified entries serve without a re-probe; older ones
-    are probed and dropped when dead. An auto request may reuse a
-    cached flac/320k address; a cached 128k is not served for auto,
-    a fresh race may do better."""
+    are probed and dropped when dead. An unconfirmed entry (short
+    TTL, background re-probe in flight) serves as-is: the phone
+    may well play what the server probe could not confirm, and
+    the re-probe evicts it if it is actually dead. An auto request
+    may reuse a cached flac/320k address; a cached 128k is not
+    served for auto, a fresh race may do better."""
+    primary_prefix = _identity_key(req) + "|"
     for key in _resolved_probe_keys(req):
         cached = _resolved_cache.get(key)
         if not cached or cached["expires"] <= time.monotonic():
             continue
+        if not key.startswith(primary_prefix):
+            # No-duration alias hit: bucket-boundary jitter is
+            # fine, a far-off duration is a different take that
+            # happens to share title/artist -- skip it (without
+            # evicting; its own bucket may still ask for it).
+            cached_duration = cached.get("duration_ms") or 0
+            if cached_duration and req.duration_ms and abs(
+                    cached_duration - req.duration_ms) > 15000:
+                continue
         if not _resolved_entry_acceptable(req, cached):
             _resolved_cache.pop(key, None)  # low-tier poison, drop it
             continue
+        if not cached.get("confirmed", True):
+            candidate = _Candidate(cached["source"], cached["platform"],
+                                   cached["quality"], {})
+            return candidate, cached["url"]
         fresh = (time.monotonic() - cached.get("verified_at", -1e18)
                  < RESOLVED_FRESH_SECONDS)
         if not fresh:
             verdict = await _probe(
-                cached["url"], req.duration_ms, PROBE_TIMEOUT)
+                cached["url"], req.duration_ms,
+                BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT)
             if not verdict.get("ok"):
-                _resolved_cache.pop(key, None)
+                _evict_resolved(cached)  # primary + alias keys
                 continue
             cached["verified_at"] = time.monotonic()
         candidate = _Candidate(cached["source"], cached["platform"],
@@ -1591,16 +1727,37 @@ async def _resolved_cache_hit(req):
 
 
 async def _already_cached(req):
-    hit = await _lookup_file(_song_digest(req), req.quality)
-    if hit is not None:
+    # Same digests the playback file lookup tries (primary,
+    # no-duration alias, legacy), so prefetch does not re-race a
+    # song whose file is already on disk under a variant identity.
+    # Sequential for the same lookup-slot reason as file_hit.
+    primary = _song_digest(req)
+    for digest in dict.fromkeys((
+            primary,
+            _song_digest(req, include_duration=False),
+            _legacy_song_digest(req))):
+        hit = await _lookup_file(digest, req.quality)
+        if hit is None:
+            continue
+        if digest != primary and not await asyncio.get_running_loop(
+        ).run_in_executor(EXECUTOR, _file_duration_matches, hit[0], req):
+            continue  # different take under a fallback identity
         # Auto with only a 128k file still wants an upgrade race.
         if not (req.quality == "auto" and hit[0]["quality"] == "128k"):
             return True
-    return any(
-        (cached := _resolved_cache.get(key))
-        and cached["expires"] > time.monotonic()
-        and _resolved_entry_acceptable(req, cached)
-        for key in _resolved_probe_keys(req))
+    primary_prefix = _identity_key(req) + "|"
+    for key in _resolved_probe_keys(req):
+        cached = _resolved_cache.get(key)
+        if not cached or cached["expires"] <= time.monotonic() \
+                or not _resolved_entry_acceptable(req, cached):
+            continue
+        if not key.startswith(primary_prefix):
+            cached_duration = cached.get("duration_ms") or 0
+            if cached_duration and req.duration_ms and abs(
+                    cached_duration - req.duration_ms) > 15000:
+                continue  # alias entry is a different take
+        return True
+    return False
 
 
 async def _prefetch_one(req, user_id):
@@ -1669,5 +1826,12 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
             _prefetch_inflight.add(digest)
             asyncio.create_task(_prefetch_one(req, user.id))
             queued += 1
+    # One line per warm request: whether the client's prefetch
+    # reached the server at all, and why items were not queued,
+    # used to be invisible when a switch landed cold.
+    log.info("prefetch accepted=%d queued=%d cached=%d inflight=%d "
+             "dropped=%d titles=%s", len(requests), queued, cached,
+             inflight, dropped,
+             "、".join(req.title[:64] for req in requests))
     return {"accepted": len(requests), "queued": queued,
             "cached": cached, "inflight": inflight, "dropped": dropped}

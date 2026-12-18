@@ -21,10 +21,24 @@ def _term(s: str) -> str:
 class QishuiCatalog(CatalogProvider):
     name = 'qishui'
 
+    # Mode feeds are stateful upstream sessions, not anonymous one-shot
+    # requests: every page must carry the session's request count and the
+    # media already served, or the upstream hands back the same opening
+    # batch forever (熟悉模式重复, 2026-12-18). One session per mode id,
+    # kept for the process lifetime; `seen` is a ring of served song ids
+    # (id -> duration_ms) so repeats are filtered even when the upstream
+    # ignores played_media.
+    _FEED_TARGET = 30        # fresh songs to assemble per client request
+    _FEED_MAX_PAGES = 4      # upstream pages per request while topping up
+    _FEED_SEEN_LIMIT = 300   # seen-ring capacity per mode
+    _FEED_PLAYED_LIMIT = 20  # played_media entries sent per page
+
     def __init__(self):
         self._songs: OrderedDict[str, tuple[float, CatalogItem, str]] = OrderedDict()
         self._seeded = 0.0
         self._lock = asyncio.Lock()
+        self._feed_sessions: dict[str, dict] = {}
+        self._feed_locks: dict[str, asyncio.Lock] = {}
 
     async def _read(self, url: str, **options) -> dict:
         async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, trust_env=False,
@@ -131,7 +145,9 @@ class QishuiCatalog(CatalogProvider):
                     await asyncio.gather(*(detail(p.id) for p in lists),
                                          return_exceptions=True)
                     feeds = await asyncio.gather(
-                        self.feed(mode={'id': 'default', 'scene': ''}),
+                        # Corpus seeding must not advance (or mark seen in)
+                        # the listener's default-mode session.
+                        self.feed(mode={'id': 'default', 'scene': ''}, session=False),
                         self.radios(), return_exceptions=True)
                     now = time.monotonic()
                     for feed in feeds:
@@ -195,24 +211,102 @@ class QishuiCatalog(CatalogProvider):
                     result[key] = {'id':key,'title':title,'scene':sid}
         return list(result.values())
 
-    async def feed(self, *, radio=None, mode=None) -> list[CatalogItem]:
-        params = self._params
-        if radio:
-            path = 'radio/tracks'
-            payload = {'radio_id':radio, 'cursor':'', 'flow_type':2, 'trigger_info':'', 'played_media':[]}
-        else:
-            path = 'song-tab'
-            payload = {'is_first_request':True, 'played_media':[]}
-            if mode['scene']:
-                payload['feed_preference'] = {'scene_mode_id':int(mode['scene'])}
-            elif mode['id'] in ('familiar','fresh'):
-                payload['feed_preference'] = {'preference_mode':mode['id']}
-        data = await self._read('https://api.qishui.com/luna/pc/feed/'+path, params=params, json=payload)
+    async def _feed_page(self, path: str, payload: dict) -> list[CatalogItem]:
+        data = await self._read('https://api.qishui.com/luna/pc/feed/' + path,
+                                params=self._params, json=payload)
         songs = {}
         for row in as_list(data.get('items')):
             song = qishui_song(track_entity(as_dict(row)))
             if song:
                 songs.setdefault(song.id, song)
-        if not songs:
-            raise UpstreamProviderError(self.name, 'Public feed unavailable')
         return list(songs.values())
+
+    @staticmethod
+    def _mode_preference(mode) -> dict:
+        if mode['scene']:
+            return {'feed_preference': {'scene_mode_id': int(mode['scene'])}}
+        if mode['id'] in ('familiar', 'fresh'):
+            return {'feed_preference': {'preference_mode': mode['id']}}
+        return {}
+
+    async def feed(self, *, radio=None, mode=None, session: bool = True) -> list[CatalogItem]:
+        if radio:
+            songs = await self._feed_page('radio/tracks', {
+                'radio_id': radio, 'cursor': '', 'flow_type': 2,
+                'trigger_info': '', 'played_media': []})
+            if not songs:
+                raise UpstreamProviderError(self.name, 'Public feed unavailable')
+            return songs
+        if not session:
+            # Anonymous one-shot page (search-corpus seeding only): never
+            # touches the listener session below.
+            songs = await self._feed_page('song-tab', {
+                'is_first_request': True, 'played_media': [],
+                **self._mode_preference(mode)})
+            if not songs:
+                raise UpstreamProviderError(self.name, 'Public feed unavailable')
+            return songs
+        return await self._mode_feed(mode)
+
+    async def _mode_feed(self, mode) -> list[CatalogItem]:
+        # Serialize per mode: two overlapping requests filtering against
+        # the same seen ring would both serve the same fresh batch.
+        lock = self._feed_locks.setdefault(mode['id'], asyncio.Lock())
+        async with lock:
+            state = self._feed_sessions.get(mode['id'])
+            if state is None:
+                state = {'request_count': 0, 'started_at': int(time.time()),
+                         'seen': OrderedDict()}
+                self._feed_sessions[mode['id']] = state
+            seen: OrderedDict[str, int] = state['seen']
+            collected: list[CatalogItem] = []
+            collected_ids: set[str] = set()
+            for _ in range(self._FEED_MAX_PAGES):
+                if len(collected) >= self._FEED_TARGET:
+                    break
+                first = state['request_count'] == 0
+                state['request_count'] += 1
+                # Most recently served first, like the client's own feed
+                # history; served songs are reported fully played so the
+                # upstream moves past them.
+                played = [{'media_id': sid, 'type': 'track',
+                           'duration': max(1, mills // 1000),
+                           'played_mills': mills}
+                          for sid, mills in list(seen.items())[-self._FEED_PLAYED_LIMIT:][::-1]]
+                payload = {'is_first_request': first,
+                           'is_did_first_request': first,
+                           'did_first_use_time': state['started_at'],
+                           'feed_counts': {'mix_session_count': state['request_count']},
+                           'played_media': played,
+                           **self._mode_preference(mode)}
+                try:
+                    page = await self._feed_page('song-tab', payload)
+                except UpstreamProviderError:
+                    # A later page failing must not 502 away fresh songs
+                    # already assembled (and already marked seen).
+                    if collected:
+                        break
+                    raise
+                if not page:
+                    if collected:
+                        break
+                    raise UpstreamProviderError(self.name, 'Public feed unavailable')
+                for song in page:
+                    if len(collected) >= self._FEED_TARGET:
+                        # Surplus fresh songs stay unseen on purpose: the
+                        # next request can still serve them instead of
+                        # burning them into the ring unheard.
+                        break
+                    if song.id in seen or song.id in collected_ids:
+                        continue
+                    collected.append(song)
+                    collected_ids.add(song.id)
+                    seen[song.id] = song.duration_ms or 30000
+                    while len(seen) > self._FEED_SEEN_LIMIT:
+                        seen.popitem(last=False)
+                # A page of pure repeats is not the end: the session
+                # count and played_media just advanced, so the next page
+                # is a different draw. Keep paging until the target is
+                # met or the page budget runs out; returning fewer (even
+                # zero) fresh songs beats replaying the same batch.
+            return collected

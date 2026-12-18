@@ -234,7 +234,12 @@ struct TrackRow: View {
         .contextMenu { contextMenuItems }
         #if os(iOS)
         .sheet(item: $addToPlaylistTrack) { selectedTrack in
-            AddToPlaylistSheet(track: selectedTrack)
+            // In imun mode the personal lists live on the imun server;
+            // the platform sheet would write to a provider account the
+            // user may not even have signed into (NowPlaying already
+            // branches the same way).
+            if ImunServerAPI.isConfigured { ImunPersonalLists(track: selectedTrack) }
+            else { AddToPlaylistSheet(track: selectedTrack) }
         }
         #endif
         .onChange(of: track.id) { _ in
@@ -481,13 +486,19 @@ struct TrackRow: View {
             Task { await account.toggleLike(trackID: track.id) }
         }
         }
-        if account.provider.supports(.playlistTrackAddition) {
+        if ImunServerAPI.isConfigured || account.provider.supports(.playlistTrackAddition) {
         Button("收藏到歌单…") {
-            #if os(macOS)
-            AddToPlaylistPresenter.shared.track = track
-            #else
-            addToPlaylistTrack = track
-            #endif
+            // Signed out, the imun sheet can only ask for a login;
+            // say so directly instead, like NowPlaying.
+            if ImunServerAPI.isConfigured, !ImunServerAPI.shared.isLoggedIn {
+                ToastCenter.shared.show("请先登录 imun")
+            } else {
+                #if os(macOS)
+                AddToPlaylistPresenter.shared.track = track
+                #else
+                addToPlaylistTrack = track
+                #endif
+            }
         }
         }
         if let onDeleteFromCloud {
@@ -923,7 +934,8 @@ struct AddToPlaylistPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content.sheet(item: $presenter.track) { track in
-            AddToPlaylistSheet(track: track)
+            if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
+            else { AddToPlaylistSheet(track: track) }
         }
     }
 }

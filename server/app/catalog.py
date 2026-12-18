@@ -208,4 +208,16 @@ async def mode_feed(mode_id: str):
     mode = next((m for m in await modes() if m['id'] == mode_id), None)
     if not mode:
         raise HTTPException(404, '此模式已下线')
-    return await _cached(('qishui', 'mode', mode_id), 120, lambda: public_feeds().feed(mode=mode))
+    # No shared cache here: a mode feed is a stateful session (request
+    # count + seen ring in the provider), so every request must draw the
+    # next fresh batch. The old 120s cache handed the identical batch to
+    # the first tap and every queue refill inside the window, which the
+    # client then replayed shuffled (熟悉模式重复, 2026-12-18).
+    try:
+        async with asyncio.timeout(25):
+            async with _permits:
+                return await public_feeds().feed(mode=mode)
+    except (TimeoutError, UpstreamProviderError) as exc:
+        raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, '目录数据无效') from exc

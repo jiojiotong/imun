@@ -67,6 +67,38 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(c.get(own, headers=b).json(), [song])
         self.assertEqual(c.get(path, headers=a).json(), [playlist])
 
+        # QQ/KuGou/Bodian songs save under their own provider (with
+        # playback handles in metadata) and replay unchanged; an
+        # unknown provider is still rejected.
+        extra = [
+            dict(song, id="0039MnYb0qxYhV", provider="qq",
+                 metadata={"qq_mid": "0039MnYb0qxYhV", "qq_media_mid": "media1"}),
+            dict(song, id="a" * 32, provider="kugou",
+                 metadata={"kugou_hash": "a" * 32, "kugou_album_audio_id": "42"}),
+            dict(song, id="228908", provider="bodian",
+                 metadata={"bodian_music_id": "228908"}),
+        ]
+        created = c.post(f"{path}/with-song", headers=a,
+                         json={"title": "跨平台", "song": extra[0]})
+        self.assertEqual(created.status_code, 200)
+        mixed = f"{path}/{created.json()['id']}/songs"
+        for item in extra[1:]:
+            self.assertEqual(c.post(mixed, headers=a, json=item).json(), item)
+        # Re-adding is idempotent, and replay returns every provider.
+        self.assertEqual(c.post(mixed, headers=a, json=extra[0]).json(), extra[0])
+        self.assertEqual(c.get(mixed, headers=a).json(), extra)
+        self.assertEqual(
+            c.post(mixed, headers=a, json=dict(song, provider="migu")).status_code, 422)
+
+        # Titles cap at 512 characters on both create routes.
+        self.assertEqual(
+            c.post(path, headers=a, json={"title": "x" * 512}).status_code, 200)
+        self.assertEqual(
+            c.post(path, headers=a, json={"title": "x" * 513}).status_code, 422)
+        self.assertEqual(
+            c.post(f"{path}/with-song", headers=a,
+                   json={"title": "x" * 513, "song": song}).status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()

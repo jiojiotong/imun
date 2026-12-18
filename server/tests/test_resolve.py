@@ -556,11 +556,32 @@ def exercise():
             platform_id='1', quality='flac')
         low = {'quality': '128k'}
         assert not resolve_module._resolved_entry_acceptable(auto_req, low)
-        assert not resolve_module._resolved_entry_acceptable(flac_req, low)
+        # Explicit tier is at-or-below: a cached 320k/128k serves a
+        # flac tap, a cached flac never serves a 320k request.
+        assert resolve_module._resolved_entry_acceptable(flac_req, low)
+        assert resolve_module._resolved_entry_acceptable(
+            flac_req, {'quality': '320k'})
         assert resolve_module._resolved_entry_acceptable(
             auto_req, {'quality': '320k'})
         assert resolve_module._resolved_entry_acceptable(
             flac_req, {'quality': 'flac'})
+        req_320 = resolve_module.ResolveRequest(
+            title='档位歌', artists=['甲'], platform='wy',
+            platform_id='1', quality='320k')
+        assert not resolve_module._resolved_entry_acceptable(
+            req_320, {'quality': 'flac'})
+        flac_keys = resolve_module._resolved_probe_keys(flac_req)
+        assert resolve_module._cache_key(flac_req, quality='320k') \
+            in flac_keys
+        assert resolve_module._cache_key(flac_req, quality='128k') \
+            in flac_keys
+        assert resolve_module._cache_key(flac_req, quality='flac24bit') \
+            not in flac_keys
+        keys_320 = resolve_module._resolved_probe_keys(req_320)
+        assert resolve_module._cache_key(req_320, quality='128k') \
+            in keys_320
+        assert resolve_module._cache_key(req_320, quality='flac') \
+            not in keys_320
 
         # --- identity pick gate + search health + busy exemption
         real_pool = resolve_module.pool
@@ -700,6 +721,13 @@ def exercise():
             resolve_module.pool = real_pool
         assert status == 200 and body['url'].endswith('fb.flac'), body
         assert elapsed < 2.0, elapsed
+        # The unconfirmed winner is in the resolved cache at once
+        # (short TTL), not only after a background confirmation.
+        fb_req = resolve_module.ResolveRequest(
+            title='回落歌', artists=['甲'], platform='wy',
+            platform_id='fb1')
+        assert resolve_module._cache_key(fb_req, quality='128k') \
+            in resolve_module._resolved_cache
 
         # --- lookup off the event loop with a timeout cap
         real_lookup = song_cache.lookup
@@ -804,6 +832,157 @@ def exercise():
             assert outcome is not None and probe_calls['n'] == 1, outcome
         finally:
             resolve_module._probe = real_probe
+
+        # --- unconfirmed winner: short-TTL cache, confirm or evict
+        unc_req = resolve_module.ResolveRequest(
+            title='未确认歌', artists=['甲'], duration_ms=269000,
+            platform='wy', platform_id='unc1', quality='flac')
+        unc_candidate = resolve_module._Candidate(
+            {'id': 9301, 'name': 'unc-src'}, 'wy', '320k', {})
+        unc_entry = resolve_module._store_resolved(
+            unc_req, unc_candidate, 'https://cdn.example/unc.flac',
+            confirmed=False)
+        assert unc_entry['confirmed'] is False
+        assert 0 < unc_entry['expires'] - time.monotonic() <= 180
+        unc_primary = resolve_module._cache_key(unc_req, quality='320k')
+        unc_alias = resolve_module._cache_key(
+            unc_req, quality='320k', include_duration=False)
+        assert unc_alias != unc_primary
+        assert resolve_module._resolved_cache[unc_primary] is unc_entry
+        assert resolve_module._resolved_cache[unc_alias] is unc_entry
+        # Served at once (at-or-below the flac request), and via
+        # the no-duration alias for a differently-bucketed duration.
+        hit = _asyncio.run(resolve_module._resolved_cache_hit(unc_req))
+        assert hit is not None and hit[0].token == '320k', hit
+        # Bucket-boundary jitter (262s vs 269s, different 15s
+        # buckets) hits via the alias; a far-off duration is a
+        # different take and must not.
+        variant_req = resolve_module.ResolveRequest(
+            title='未确认歌', artists=['甲'], duration_ms=262000,
+            platform='wy', platform_id='unc1', quality='flac')
+        hit = _asyncio.run(
+            resolve_module._resolved_cache_hit(variant_req))
+        assert hit is not None \
+            and hit[1].endswith('unc.flac'), hit
+        far_req = resolve_module.ResolveRequest(
+            title='未确认歌', artists=['甲'], duration_ms=200000,
+            platform='wy', platform_id='unc1', quality='flac')
+        assert _asyncio.run(
+            resolve_module._resolved_cache_hit(far_req)) is None
+        real_probe = resolve_module._probe
+        try:
+            async def dead_probe(url, duration_ms, timeout):
+                return {'ok': False, 'kind': 'dead'}
+            resolve_module._probe = dead_probe
+            _asyncio.run(resolve_module._confirm_unconfirmed(
+                unc_req, unc_candidate,
+                'https://cdn.example/unc.flac', unc_entry))
+            # Failure evicts primary and alias keys alike.
+            assert unc_primary not in resolve_module._resolved_cache
+            assert unc_alias not in resolve_module._resolved_cache
+
+            unc_entry = resolve_module._store_resolved(
+                unc_req, unc_candidate, 'https://cdn.example/unc.flac',
+                confirmed=False)
+
+            async def live_probe(url, duration_ms, timeout):
+                return {'ok': True}
+            resolve_module._probe = live_probe
+            _asyncio.run(resolve_module._confirm_unconfirmed(
+                unc_req, unc_candidate,
+                'https://cdn.example/unc.flac', unc_entry))
+            # Confirmation upgrades to the full TTL in place.
+            assert unc_entry['confirmed'] is True
+            assert unc_entry['expires'] - time.monotonic() > \
+                resolve_module.CACHE_TTL - 60
+            assert unc_entry['verified_at'] > 0
+        finally:
+            resolve_module._probe = real_probe
+            resolve_module._evict_resolved(unc_entry)
+
+        # --- background (prefetch) probe timeout is 2s, not 1s
+        probe_timeouts = []
+
+        async def capture_probe(url, duration_ms, timeout):
+            probe_timeouts.append(timeout)
+            return {'ok': True}
+
+        async def url_call(source, platform, action, info,
+                           timeout=None, background=False):
+            return {'url': 'https://cdn.example/probe.flac'}
+        resolve_module._probe = capture_probe
+        resolve_module.pool = SimpleNamespace(call=url_call)
+        try:
+            for background in (False, True):
+                outcome = _asyncio.run(resolve_module._run_candidate(
+                    unc_candidate, unc_req, time.monotonic() + 9,
+                    background=background))
+                assert outcome[0] == 'live', outcome
+        finally:
+            resolve_module._probe = real_probe
+            resolve_module.pool = real_pool
+        assert probe_timeouts == [
+            resolve_module.PROBE_TIMEOUT,
+            resolve_module.BACKGROUND_PROBE_TIMEOUT], probe_timeouts
+        assert resolve_module.BACKGROUND_PROBE_TIMEOUT == 2.0
+
+        # --- file cache: no-duration-bucket fallback + alias
+        alias_song = {'title': '别名歌', 'artists': ['甲'],
+                      'duration_ms': 269000, 'platform': 'wy',
+                      'platform_id': 'alias1', 'quality': 'flac'}
+        alias_req = resolve_module.ResolveRequest(**alias_song)
+        alias_primary = resolve_module._song_digest(alias_req)
+        alias_no_duration = resolve_module._song_digest(
+            alias_req, include_duration=False)
+        assert alias_primary != alias_no_duration
+        cache_dir = root / 'cache'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / f'wy_alias1_flac_{alias_no_duration}.flac') \
+            .write_bytes(b'fLaC' + b'\x00' * 1000)
+        (cache_dir / f'wy_alias1_flac_{alias_no_duration}.json') \
+            .write_text('{"duration_ms": 269000}', encoding='utf-8')
+        song_cache._invalidate_index()
+        # Prefetch already-cached check sees the alias file too.
+        assert _asyncio.run(
+            resolve_module._already_cached(alias_req)) is True
+        response, _ = resolve(alias_song)
+        assert response.status_code == 200, response.text
+        assert response.json()['source_name'] == '缓存', response.text
+        assert response.json()['quality'] == 'flac', response.text
+        # The fallback hit alias-migrates to the primary digest.
+        deadline = time.monotonic() + 5
+        while not (cache_dir
+                   / f'wy_alias1_flac_{alias_primary}.flac').is_file():
+            assert time.monotonic() < deadline, 'alias not created'
+            time.sleep(0.05)
+        # Bucket-boundary jitter hits the same file; a far-off
+        # duration (different take, sidecar says 269s) does not.
+        response, _ = resolve({**alias_song, 'duration_ms': 262000})
+        assert response.json()['source_name'] == '缓存', response.text
+        response, _ = resolve({**alias_song, 'duration_ms': 200000})
+        assert response.json()['source_name'] != '缓存', response.text
+
+        # --- prefetch endpoint logs its outcome counts
+        import logging as _logging
+        log_records = []
+        log_handler = _logging.Handler()
+        log_handler.emit = lambda record: log_records.append(
+            record.getMessage())
+        resolve_module.log.addHandler(log_handler)
+        old_log_level = resolve_module.log.level
+        resolve_module.log.setLevel(_logging.INFO)
+        try:
+            response = client.post('/v1/me/prefetch', headers=auth,
+                                   json={'items': [alias_song]})
+            assert response.status_code == 202, response.text
+            assert response.json()['cached'] == 1, response.text
+        finally:
+            resolve_module.log.removeHandler(log_handler)
+            resolve_module.log.setLevel(old_log_level)
+        assert any('prefetch accepted=1' in record
+                   and 'cached=1' in record
+                   and '别名歌' in record
+                   for record in log_records), log_records
 
         # Identity picks persist across a restart (deploy).
         resolve_module._flush_identity_cache()

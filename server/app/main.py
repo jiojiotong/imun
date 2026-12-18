@@ -213,6 +213,14 @@ class PlaylistResponse(BaseModel):
 
 
 class SongCreate(CatalogItem):
+    # Personal playlists accept songs from every provider the client
+    # can carry, not just the two server catalogs: a QQ/KuGou/Bodian
+    # track long-pressed in the app saves under its own provider, with
+    # its playback handles in metadata. CatalogItem (and favorites)
+    # stay netease/qishui-only. Playlist song reads must therefore
+    # validate against SongCreate too, or replaying such a list would
+    # fail response validation on the stored provider.
+    provider: Literal["netease", "qishui", "qq", "kugou", "bodian"]
     kind: Literal["song"]
     id: str = Field(min_length=1, max_length=256)
 
@@ -261,13 +269,13 @@ def owned_playlist(playlist_id: int, user: User = Depends(current_user), db: Ses
     return playlist
 
 
-@app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[CatalogItem])
+@app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
 def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     query = select(PlaylistSong.payload).where(PlaylistSong.playlist_id == playlist.id).order_by(PlaylistSong.id)
-    return [CatalogItem.model_validate_json(payload) for payload in db.scalars(query)]
+    return [SongCreate.model_validate_json(payload) for payload in db.scalars(query)]
 
 
-@app.post("/v1/me/playlists/{playlist_id}/songs", response_model=CatalogItem)
+@app.post("/v1/me/playlists/{playlist_id}/songs", response_model=SongCreate)
 def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     key = dict(playlist_id=playlist.id, provider=value.provider, remote_id=value.id)
     db.add(PlaylistSong(**key, payload=value.model_dump_json()))
@@ -278,7 +286,7 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
         existing = db.scalar(select(PlaylistSong).filter_by(**key))
         if existing is None:
             raise
-        return CatalogItem.model_validate_json(existing.payload)
+        return SongCreate.model_validate_json(existing.payload)
     return value
 
 

@@ -115,14 +115,44 @@ struct ImunPersonalLists: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var lists: [ImunPersonalList] = []
+    /// At least one successful load for the current account. Only
+    /// gates the empty-state text: creating (and acting on a list
+    /// already shown) must not wait on the list load, so a failed or
+    /// slow load can no longer lock the sheet into retry-or-close.
     @State private var listsLoaded = false
-    /// A failed first load used to leave listsLoaded false forever:
-    /// spinner spinning, create/list disabled, no way out but closing.
+    @State private var isLoadingLists = false
     @State private var loadFailed = false
     @State private var listTask: Task<Void, Never>?
+    @State private var loadGeneration = 0
+    @State private var listsRevision: UUID?
+    /// Lists created in this sheet that a load snapshot may not
+    /// contain yet, and lists deleted here that a snapshot taken
+    /// before the delete may still contain. Merging a load result
+    /// honors both instead of overwriting the mutation.
+    @State private var pendingCreatedIDs: Set<Int> = []
+    @State private var deletedListIDs: Set<Int> = []
     @State private var title = ""
     @State private var busy = false
     @State private var message = ""
+
+    /// The server caps playlist titles at 512 characters
+    /// (PlaylistCreate/PlaylistWithSongCreate); count unicode
+    /// scalars like the server's length check, not graphemes.
+    private static func limitedTitle(_ value: String) -> String {
+        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(512))))
+    }
+
+    private var trimmedTitle: String {
+        Self.limitedTitle(title.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Whether this track can actually be saved into a list. When it
+    /// cannot, creating degrades to an empty list (with a warning)
+    /// instead of refusing to create at all.
+    private var trackCanBeSaved: Bool {
+        guard let track else { return true }
+        return PlatformMusicAPI.shared.imunItem(for: track.id) != nil
+    }
 
     var body: some View {
         VStack {
@@ -131,16 +161,30 @@ struct ImunPersonalLists: View {
                 Spacer()
                 Button("关闭") { dismiss() }
             }
-            if let track { Text(track.name).lineLimit(1) }
+            if let track {
+                Text(track.name).lineLimit(1)
+                if !trackCanBeSaved {
+                    Text("当前歌曲来源无法识别，新建歌单将创建空歌单，这首歌不会加入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 TextField("新歌单名称", text: $title)
-                Button(track == nil ? "创建" : "创建并添加") { perform(nil) }
-                    .disabled(!listsLoaded || busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.disabled(busy || !listsLoaded)
-            if busy || (!listsLoaded && !loadFailed) { ProgressView() }
+                    .onChange(of: title) { value in
+                        if value.unicodeScalars.count > 512 { title = Self.limitedTitle(value) }
+                    }
+                Button(track == nil ? "创建" : (trackCanBeSaved ? "创建并添加" : "创建空歌单")) { perform(nil) }
+                    .disabled(busy || !api.isLoggedIn || trimmedTitle.isEmpty)
+            }.disabled(busy)
+            if busy || isLoadingLists { ProgressView() }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
             if loadFailed {
-                Button("重试") { loadLists() }.disabled(busy)
+                Text("歌单列表加载失败，仍可新建歌单。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("重试加载歌单") { loadLists() }.disabled(isLoadingLists)
+            } else if listsLoaded && lists.isEmpty && !isLoadingLists {
+                Text("还没有歌单，输入名称即可创建。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             List {
                 ForEach(lists) { list in
@@ -154,7 +198,7 @@ struct ImunPersonalLists: View {
                 .onDelete { offsets in
                     for offset in offsets where lists.indices.contains(offset) { delete(lists[offset]) }
                 }
-            }.disabled(busy || !listsLoaded)
+            }.disabled(busy)
         }.padding().frame(minWidth: 280, minHeight: 300)
         // Presented as a sheet from the library and the player; toasts
         // raised here must render above the sheet, not on the root.
@@ -168,81 +212,148 @@ struct ImunPersonalLists: View {
 
     private func loadLists() {
         listTask?.cancel()
-        lists = []; listsLoaded = false; loadFailed = false; message = ""
-        guard api.isLoggedIn else { dismiss(); return }
+        loadGeneration += 1
+        let generation = loadGeneration
         let revision = api.tokenRevision
+        if listsRevision != revision {
+            // A different account's lists must never show or be acted on.
+            lists = []; listsLoaded = false
+            pendingCreatedIDs = []; deletedListIDs = []
+            listsRevision = revision
+        }
+        loadFailed = false
+        guard api.isLoggedIn else {
+            isLoadingLists = false
+            message = "请先登录 imun 账号"
+            return
+        }
+        isLoadingLists = true
         listTask = Task { @MainActor in
+            defer { if generation == loadGeneration { isLoadingLists = false } }
             do {
                 let loaded = try await api.personalLists()
                 guard !Task.isCancelled, revision == api.tokenRevision else { return }
-                lists = loaded; listsLoaded = true
+                let loadedIDs = Set(loaded.map(\.id))
+                let visible = loaded.filter { !deletedListIDs.contains($0.id) }
+                let localOnly = lists.filter {
+                    pendingCreatedIDs.contains($0.id) && !loadedIDs.contains($0.id)
+                }
+                lists = localOnly + visible
+                pendingCreatedIDs.subtract(loadedIDs)
+                deletedListIDs.formIntersection(loadedIDs)
+                listsLoaded = true
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled, revision == api.tokenRevision else { return }
+                // Keep whatever lists are already shown (including any
+                // just created here); only the load is marked failed.
                 message = error.localizedDescription
-                listsLoaded = false
                 loadFailed = true
             }
         }
     }
 
+    /// Inline message plus toast: the sheet may dismiss right after,
+    /// and a toast alone is easy to miss while it stays open.
+    private func report(_ text: String) {
+        message = text
+        ToastCenter.shared.show(text)
+    }
+
+    private func upsert(_ list: ImunPersonalList) {
+        lists.removeAll { $0.id == list.id }
+        lists.insert(list, at: 0)
+    }
+
     private func delete(_ list: ImunPersonalList) {
+        guard !busy else { return }
+        guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
         let revision = api.tokenRevision
         busy = true
         message = ""
         Task { @MainActor in
             defer { busy = false }
-            guard revision == api.tokenRevision else { return }
             do {
                 try await api.deleteList(list.id)
                 guard revision == api.tokenRevision else { return }
+                deletedListIDs.insert(list.id)
+                pendingCreatedIDs.remove(list.id)
                 lists.removeAll { $0.id == list.id }
-            } catch { message = error.localizedDescription }
+                report("已删除歌单「\(list.title)」")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                report(error.localizedDescription)
+            }
         }
     }
 
     private func perform(_ selected: ImunPersonalList?) {
+        guard !busy else { return }
+        guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
         let revision = api.tokenRevision
         busy = true
         message = ""
         Task { @MainActor in
             defer { busy = false }
-            guard revision == api.tokenRevision else { return }
             do {
-                let list: ImunPersonalList
                 if let track {
-                    guard let song = PlatformMusicAPI.shared.imunItem(for: track.id) else {
-                        message = "请从 imun 目录重新打开歌曲"; return
-                    }
+                    let song = PlatformMusicAPI.shared.imunItem(for: track.id)
                     if let selected {
-                        list = selected
-                        try await api.addSong(song, to: list.id)
+                        guard let song else {
+                            report("当前歌曲来源无法识别，无法加入已有歌单；新建歌单将创建空歌单")
+                            return
+                        }
+                        try await api.addSong(song, to: selected.id)
+                        guard revision == api.tokenRevision else { return }
+                        upsert(selected)
+                        report("已添加到「\(selected.title)」")
+                        dismiss()
                     } else {
-                        list = try await api.createList(title.trimmingCharacters(in: .whitespacesAndNewlines), with: song)
-                    }
-                    guard revision == api.tokenRevision else { return }
-                    title = ""
-                    lists.removeAll { $0.id == list.id }
-                    lists.insert(list, at: 0)
-                    ToastCenter.shared.show("已添加到「\(list.title)」")
-                    dismiss()
-                } else {
-                    if let selected { list = selected }
-                    else {
-                        list = try await api.createList(title.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let name = trimmedTitle
+                        guard !name.isEmpty else { report("请输入歌单名称"); return }
+                        let list: ImunPersonalList
+                        let feedback: String
+                        if let song {
+                            list = try await api.createList(name, with: song)
+                            feedback = "已创建歌单「\(list.title)」并添加歌曲"
+                        } else {
+                            // Degrade to an empty list rather than
+                            // refusing the create the user asked for.
+                            list = try await api.createList(name)
+                            feedback = "已创建空歌单「\(list.title)」，当前歌曲来源无法识别，未能加入"
+                        }
                         guard revision == api.tokenRevision else { return }
                         title = ""
-                        lists.removeAll { $0.id == list.id }
-                        lists.insert(list, at: 0)
+                        pendingCreatedIDs.insert(list.id)
+                        upsert(list)
+                        report(feedback)
+                        dismiss()
                     }
-                }
-                if track == nil, selected != nil {
-                    let songs = try await api.personalSongs(list.id)
+                } else if let selected {
+                    let songs = try await api.personalSongs(selected.id)
                     guard revision == api.tokenRevision else { return }
-                    guard !songs.isEmpty else { message = "歌单还是空的"; return }
+                    guard !songs.isEmpty else { report("歌单还是空的"); return }
                     ImunSongQueue(songs).play()
                     dismiss()
+                } else {
+                    let name = trimmedTitle
+                    guard !name.isEmpty else { report("请输入歌单名称"); return }
+                    let list = try await api.createList(name)
+                    guard revision == api.tokenRevision else { return }
+                    title = ""
+                    pendingCreatedIDs.insert(list.id)
+                    upsert(list)
+                    report("已创建歌单「\(list.title)」")
                 }
-            } catch { message = error.localizedDescription }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                report(error.localizedDescription)
+            }
         }
     }
 }

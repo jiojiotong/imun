@@ -1941,7 +1941,15 @@ final class PlayerService: ObservableObject {
     }
 
     private func releaseCurrentPlaybackResources() {
-        sourceWarmTask?.cancel()
+        // The next-track warm request is deliberately NOT cancelled
+        // on a track switch: cancelling it here killed the prefetch
+        // POST before the server queued it, so the song being
+        // skipped to (the very one just warmed) landed cold. Drop
+        // only the reference -- the detached task still delivers
+        // the warm, its completion guard sees the reset attempt
+        // signature and leaves the new warm task's state alone,
+        // and a fresh warm for the new queue can start at once.
+        // Account changes still cancel it (resetForMusicAccountChange).
         sourceWarmTask = nil
         let cacheLease = audioCacheLease
         audioCacheLease = nil
