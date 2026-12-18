@@ -569,8 +569,22 @@ def take_pending_probe(token):
     return pending
 
 
+_dns_cache = {}
+_DNS_CACHE_SECONDS = 120.0
+
+
 def _resolve_host(host):
-    return [info[4][0] for info in socket.getaddrinfo(host, None)]
+    # Cached: validate_public_url runs per lx.request and per redirect
+    # hop; uncached getaddrinfo added visible latency to every fetch.
+    now = time.monotonic()
+    cached = _dns_cache.get(host)
+    if cached and cached[0] > now:
+        return list(cached[1])
+    addresses = [info[4][0] for info in socket.getaddrinfo(host, None)]
+    if len(_dns_cache) >= 512:
+        _dns_cache.clear()
+    _dns_cache[host] = (now + _DNS_CACHE_SECONDS, addresses)
+    return list(addresses)
 
 
 def validate_public_url(url):
@@ -635,9 +649,20 @@ def _probe_headers(headers, extra=None):
     return cleaned
 
 
+_shared_probe_client = None
+
+
 def _probe_http_client(timeout=None):
-    return httpx.Client(follow_redirects=False, trust_env=False,
-                        timeout=timeout or PROBE_TIMEOUT)
+    # One keep-alive client for all lx.request/probe fetches: a fresh
+    # client per fetch paid TCP+TLS to the same upstreams every time.
+    # Per-request timeouts are passed to stream() by fetch_public.
+    global _shared_probe_client
+    if _shared_probe_client is None:
+        _shared_probe_client = httpx.Client(
+            follow_redirects=False, trust_env=False, timeout=PROBE_TIMEOUT,
+            limits=httpx.Limits(max_connections=64,
+                                max_keepalive_connections=32))
+    return _shared_probe_client
 
 
 def fetch_public(url, method="GET", headers=None, body=None,
@@ -654,9 +679,11 @@ def fetch_public(url, method="GET", headers=None, body=None,
     for _ in range(4):
         chunks, total = [], 0
         try:
-            with _probe_http_client(timeout) as client:
+            client = _probe_http_client(timeout)
+            if True:
                 with client.stream(method, current, headers=headers,
-                                   content=payload) as response:
+                                   content=payload,
+                                   timeout=timeout or PROBE_TIMEOUT) as response:
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("location")
                         if not location:

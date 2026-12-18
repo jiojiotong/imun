@@ -264,13 +264,13 @@ def exercise():
         response, _ = resolve({**kg_song, 'quality': '128k'})
         assert response.json()['quality'] == '128k', response.text
 
-        # Identity fallback: carried wy is dead, the prefetched tx search
-        # (1.2s, concurrent with the 1.6s phase-one tier) supplies the ID.
+        # Identity fallback: carried wy is dead/slow (6s fetch, cut at
+        # the 5s phase-one cap), the delayed tx search supplies the ID.
         response, elapsed = resolve({**song, 'platform_id': 'bad'})
         assert response.status_code == 200, response.text
         body = response.json()
         assert body['platform'] == 'tx' and body['url'].endswith('tx.flac'), body
-        assert elapsed < 2.6, elapsed
+        assert elapsed < 6.5, elapsed
 
         # All fail: 404, attempts carry sanitized reasons (no URLs).
         response, _ = resolve({'title': '失败歌', 'artists': ['乙'],
@@ -308,13 +308,13 @@ def exercise():
         assert response.json()['attempts'][-1]['reason'] == '缓存命中'
         assert elapsed < 1.0, elapsed
 
-        # Synchronous hang: tier deadline cuts it, ping finds the worker
+        # Synchronous hang: phase-one cap cuts it, ping finds the worker
         # stuck, it is restarted and serves the next resolve.
         hang_song = {'title': '挂起歌', 'artists': ['戊'],
                      'platform': 'qs', 'platform_id': 'hang'}
         response, elapsed = resolve(hang_song)
         assert response.status_code == 404, response.text
-        assert elapsed < 5.0, elapsed
+        assert elapsed < 7.0, elapsed
         deadline = time.monotonic() + 8
         while resolve_module.pool.peek(ids['hang']) is not None:
             assert time.monotonic() < deadline, 'stuck worker not restarted'

@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from . import audio_sources, playback_logs
 from .lx_runtime import pool as lx_pool
-from .resolve import router as resolve_routes
+from .resolve import router as resolve_routes, warm_sources
 from .db import AudioSource, Favorite, Playlist, PlaylistSong, User, db_session, init_db
 from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
 from .security import current_user, hash_password, issue_token, verify_password
@@ -32,6 +32,7 @@ async def lifespan(app: FastAPI):
     runtime.boot()
     reload_exports()
     worker = asyncio.create_task(runtime.persist_metrics())
+    asyncio.create_task(warm_sources())
     try:
         yield
     finally:

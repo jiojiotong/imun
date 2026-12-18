@@ -31,12 +31,12 @@ router = APIRouter()
 
 AUTO_ORDER = ["flac", "flac24bit", "320k", "128k"]
 TOKEN_ORDER = ["128k", "320k", "flac", "flac24bit"]
-TIER_DEADLINES = [1.6, 0.8, 1.4, 1.0]      # by rank, client tierDeadline
+TIER_DEADLINES = [2.2, 1.0, 1.8, 1.2]      # grace before next tier starts; pending candidates stay alive
 WAVE_DELAY = 0.6
 FIRST_WAVE = 4
-TOTAL_BUDGET = 9.0
+TOTAL_BUDGET = 12.0
 LOAD_DEADLINE = 1.5                        # client loadDeadline
-CANDIDATE_TIMEOUT = 4.0                    # client candidateTimeout
+CANDIDATE_TIMEOUT = 8.0                    # server upstreams are slower than phone-local
 IDENTITY_TIMEOUT = 5.0                     # no carried ID at all
 IDENTITY_FALLBACK_TIMEOUT = 3.0            # carried platform may still win
 CACHE_TTL = 30 * 60
@@ -340,74 +340,94 @@ async def _run_candidate(candidate, req, deadline_at):
                 int((time.monotonic() - started) * 1000))
 
 
-async def _race_tier(candidates, req, rank, budget_end):
-    """First confirmed address wins; hanging candidates are cut at the
-    tier deadline and recorded as timeouts."""
-    deadline = min(TIER_DEADLINES[min(rank, len(TIER_DEADLINES) - 1)],
-                   max(0.0, budget_end - time.monotonic()))
-    if deadline <= 0 or not candidates:
-        return None, []
-    deadline_at = time.monotonic() + deadline
-    tasks = {asyncio.create_task(_run_candidate(c, req, deadline_at)): c
-             for c in candidates}
-    failures = []
-    fallback = None
-    won = False
-    tier_started = time.monotonic()
-    try:
-        pending = set(tasks)
-        while pending:
-            remaining = deadline_at - time.monotonic()
-            if remaining <= 0:
-                break
-            done, pending = await asyncio.wait(
-                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-            if not done:
-                break
-            for task in done:
-                candidate = tasks[task]
-                kind, url, reason, ms = task.result()
-                if kind == "live":
-                    won = True
-                    return (candidate, url, True, ms), failures
-                if kind == "unreachable":
-                    if fallback is None:
-                        fallback = (candidate, url, False, ms)
-                else:
-                    failures.append(candidate.attempt("fail", reason, ms))
-    finally:
-        for task, candidate in tasks.items():
-            if not task.done():
-                # Hanging at the tier deadline is a timeout failure;
-                # a loser cancelled by the winner is not evidence.
-                if candidate.started and not won:
-                    failures.append(candidate.attempt(
-                        "fail", "超时未响应",
-                        int((time.monotonic() - tier_started) * 1000)))
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    return fallback, failures
+async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None):
+    """Race tiers in rank order; returns (candidate,url,confirmed,ms)|None.
 
-
-async def _race_buckets(buckets, req, budget_end, attempts):
-    """Race tiers in rank order; returns (candidate,url,confirmed,ms)|None."""
+    A tier deadline is only a grace period before the next tier starts:
+    pending candidates stay alive across tiers and the first confirmed
+    address overall wins. Server-side upstreams answer slower than
+    phone-local ones (fish_music measured 1.8s for a track the phone
+    resolved in <0.3s), so cancelling at the client tier deadline
+    killed every source before it could answer."""
     fallback = None
     failed_sources = set()
-    for rank in sorted(buckets):
-        if time.monotonic() >= budget_end:
+    if wait_cap is not None:
+        # Phase one must not starve the identity phase: stragglers past
+        # the cap are abandoned even though the budget remains.
+        budget_end = min(budget_end, time.monotonic() + wait_cap)
+    pending = {}          # task -> candidate
+    outcome = None
+
+    def collect(done):
+        nonlocal fallback, outcome
+        for task in done:
+            candidate = pending.pop(task)
+            if task.cancelled():
+                continue
+            kind, url, reason, ms = task.result()
+            if kind == "live":
+                if outcome is None:
+                    outcome = (candidate, url, True, ms)
+            elif kind == "unreachable":
+                if fallback is None:
+                    fallback = (candidate, url, False, ms)
+            else:
+                attempts.append(candidate.attempt("fail", reason, ms))
+                failed_sources.add(candidate.source["id"])
+
+    ranks = sorted(buckets)
+    for index, rank in enumerate(ranks):
+        if outcome is not None or time.monotonic() >= budget_end:
             break
-        outcome, failures = await _race_tier(buckets[rank], req, rank, budget_end)
-        attempts.extend(failures)
-        failed_sources.update(f["source_id"] for f in failures)
-        if outcome is not None:
-            if outcome[2]:
-                _record_health(outcome[0].source["id"], True)
-                failed_sources.discard(outcome[0].source["id"])
-                for source_id in failed_sources:
-                    _record_health(source_id, False)
-                return outcome
-            if fallback is None:
-                fallback = outcome
+        for candidate in buckets[rank]:
+            task = asyncio.create_task(
+                _run_candidate(candidate, req, budget_end))
+            pending[task] = candidate
+        # Grace for this tier before starting the next; the last tier
+        # waits out the remaining budget below.
+        grace = TIER_DEADLINES[min(rank, len(TIER_DEADLINES) - 1)]
+        grace_end = min(budget_end, time.monotonic() + grace)
+        while pending and outcome is None:
+            remaining = grace_end - time.monotonic()
+            if remaining <= 0:
+                break
+            if index == len(ranks) - 1:
+                remaining = max(0.0, budget_end - time.monotonic())
+                if remaining <= 0:
+                    break
+            done, _ = await asyncio.wait(
+                set(pending), timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            collect(done)
+    # All tiers launched: keep waiting for stragglers until budget end.
+    while pending and outcome is None:
+        remaining = budget_end - time.monotonic()
+        if remaining <= 0:
+            break
+        done, _ = await asyncio.wait(
+            set(pending), timeout=remaining,
+            return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            break
+        collect(done)
+    won = outcome is not None
+    for task, candidate in list(pending.items()):
+        if candidate.started and not won:
+            attempts.append(candidate.attempt(
+                "fail", "超时未响应",
+                int(max(0.0, budget_end - time.monotonic()) * 1000)))
+            failed_sources.add(candidate.source["id"])
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    if outcome is not None:
+        _record_health(outcome[0].source["id"], True)
+        failed_sources.discard(outcome[0].source["id"])
+        for source_id in failed_sources:
+            _record_health(source_id, False)
+        return outcome
     if fallback is not None:
         failed_sources.add(fallback[0].source["id"])
     for source_id in failed_sources:
@@ -551,6 +571,21 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
     return None
 
 
+async def warm_sources():
+    """Pre-spawn enabled source workers at startup (best effort)."""
+    try:
+        sources = await asyncio.get_running_loop().run_in_executor(
+            EXECUTOR, _load_sources)
+    except Exception:
+        return
+    async def warm(source):
+        try:
+            await pool.worker_for(source)
+        except Exception:
+            pass
+    await asyncio.gather(*(warm(s) for s in sources), return_exceptions=True)
+
+
 # --- endpoint ------------------------------------------------------------------
 
 def _load_sources():
@@ -690,13 +725,19 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     else:
         search_platforms = ["wy", "tx", "kg", "kw"]
         identity_timeout = IDENTITY_TIMEOUT
-    identity_task = asyncio.create_task(_search_identity(
-        req, sources, capabilities, search_platforms, identity_timeout))
+    async def delayed_identity():
+        # Carried-platform race first: identity search shares the same
+        # workers/upstreams and starved phase one when prefetched.
+        if carried:
+            await asyncio.sleep(1.0)
+        return await _search_identity(
+            req, sources, capabilities, search_platforms, identity_timeout)
+    identity_task = asyncio.create_task(delayed_identity())
 
     outcome = None
     if carried:
         buckets = _build_buckets(req, sources, capabilities, carried)
-        outcome = await _race_buckets(buckets, req, budget_end, attempts)
+        outcome = await _race_buckets(buckets, req, budget_end, attempts, wait_cap=5.0)
         if outcome is not None and outcome[2]:
             identity_task.cancel()
             return await finish(outcome)

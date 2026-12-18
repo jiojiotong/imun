@@ -31,7 +31,7 @@ from . import audio_sources
 WORKER_PATH = Path(__file__).resolve().with_name("lx_worker.mjs")
 INIT_TIMEOUT = 12.0          # client LXScriptRuntime.initTimeout parity
 CALL_TIMEOUT = 15.0          # client callTimeout parity
-IDLE_SECONDS = 300.0
+IDLE_SECONDS = 1800.0
 PING_GRACE = 1.5             # pong deadline after a cancelled call
 MAX_WORKERS = 32
 MAX_PENDING_CALLS = 32
