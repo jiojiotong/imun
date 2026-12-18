@@ -92,6 +92,114 @@ def serialize(row: PlaybackLog) -> dict:
     }
 
 
+# A source is only called dead on a run of evidence, never on one bad
+# song: at least this many attempts with no success at all, this many
+# failures in a row most recently, or a near-zero success rate over a
+# larger sample. Anything thinner is "insufficient", not a verdict.
+DEAD_MIN_ATTEMPTS = 10
+DEAD_CONSECUTIVE_FAILS = 10
+DEAD_RATE_ATTEMPTS = 20
+DEAD_RATE_MAX = 0.10
+POOR_MIN_ATTEMPTS = 10
+POOR_RATE_MAX = 0.50
+
+
+def source_health(db: Session) -> list[dict]:
+    """Per-source success/fail/average-latency over the retained logs.
+
+    Grouped by managed id when the report carries one (a renamed
+    source stays one entry, named by its most recent report), else by
+    name. The table is pruned to MAX_ROWS on write, so reading the
+    newest MAX_ROWS rows is the whole retained window and stays
+    bounded even on a legacy database that was never pruned.
+    ``suggest_disable`` is only ever set for managed sources: an
+    unmanaged name (cache hits, "全部音源") has nothing to disable.
+    """
+    rows = db.execute(
+        select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
+               PlaybackLog.result, PlaybackLog.duration_ms,
+               PlaybackLog.created_at)
+        .order_by(PlaybackLog.id.desc()).limit(MAX_ROWS)).all()
+    groups: dict = {}
+    for managed_id, name, result, duration_ms, created_at in rows:
+        key = ("id", managed_id) if managed_id is not None else ("name", name)
+        group = groups.get(key)
+        if group is None:
+            # Rows arrive newest first: the first sighting is the
+            # latest name and the latest attempt for this source.
+            group = groups[key] = {
+                "source_name": name,
+                "source_managed_id": managed_id,
+                "total": 0, "success": 0, "fail": 0,
+                "_ms_total": 0, "_ms_count": 0,
+                "_ok_ms_total": 0, "_ok_ms_count": 0,
+                "consecutive_fails": 0, "_streak_open": True,
+                "last_at": created_at, "last_success_at": None,
+            }
+        group["total"] += 1
+        ok = result == "success"
+        group["success" if ok else "fail"] += 1
+        if group["_streak_open"]:
+            if ok:
+                group["_streak_open"] = False
+            else:
+                group["consecutive_fails"] += 1
+        if ok and group["last_success_at"] is None:
+            group["last_success_at"] = created_at
+        if duration_ms is not None:
+            group["_ms_total"] += duration_ms
+            group["_ms_count"] += 1
+            if ok:
+                group["_ok_ms_total"] += duration_ms
+                group["_ok_ms_count"] += 1
+
+    def epoch(value):
+        return int(value.replace(tzinfo=timezone.utc).timestamp()) if value else 0
+
+    health = []
+    for group in groups.values():
+        total, success = group["total"], group["success"]
+        rate = success / total if total else 0.0
+        reason = ""
+        if total >= DEAD_MIN_ATTEMPTS and success == 0:
+            reason = f"近 {total} 次全部失败，从未成功"
+        elif group["consecutive_fails"] >= DEAD_CONSECUTIVE_FAILS:
+            reason = f"最近 {group['consecutive_fails']} 次连续失败"
+        elif total >= DEAD_RATE_ATTEMPTS and rate < DEAD_RATE_MAX:
+            reason = f"近 {total} 次成功率仅 {rate:.0%}"
+        if reason:
+            level = "dead"
+        elif total >= POOR_MIN_ATTEMPTS and rate < POOR_RATE_MAX:
+            level = "poor"
+        elif total < POOR_MIN_ATTEMPTS:
+            level = "insufficient"
+        else:
+            level = "ok"
+        health.append({
+            "source_name": group["source_name"],
+            "source_managed_id": group["source_managed_id"],
+            "total": total,
+            "success": success,
+            "fail": group["fail"],
+            "success_rate": round(rate, 4),
+            "avg_ms": round(group["_ms_total"] / group["_ms_count"])
+                      if group["_ms_count"] else None,
+            "success_avg_ms": round(group["_ok_ms_total"] / group["_ok_ms_count"])
+                              if group["_ok_ms_count"] else None,
+            "consecutive_fails": group["consecutive_fails"],
+            "last_at": epoch(group["last_at"]),
+            "last_success_at": epoch(group["last_success_at"]),
+            "level": level,
+            "suggest_disable": bool(reason)
+                               and group["source_managed_id"] is not None,
+            "suggest_reason": reason,
+        })
+    # Dead first (the ones needing a decision), then by sample size.
+    health.sort(key=lambda h: (h["level"] != "dead", -h["total"],
+                               h["source_name"]))
+    return health
+
+
 def recent(db: Session, page: int, size: int = 20) -> dict:
     total = db.scalar(select(func.count(PlaybackLog.id))) or 0
     pages = max(1, (total + size - 1) // size)
@@ -124,5 +232,6 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
         "success": success,
         "fail": total - success,
         "by_source": by_source,
+        "source_health": source_health(db),
         "items": [serialize(row) for row in rows],
     }

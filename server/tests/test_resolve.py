@@ -269,7 +269,10 @@ def exercise():
         # Identity fallback runs concurrently with the carried race:
         # carried wy is dead/slow (6s fetch), the tx search (1.2s)
         # supplies the ID and wins without waiting out phase one.
-        response, elapsed = resolve({**song, 'platform_id': 'bad'})
+        # (Different duration bucket so the earlier race's cache entry
+        # for the same title/artist does not short-circuit this.)
+        response, elapsed = resolve(
+            {**song, 'platform_id': 'bad', 'duration_ms': 200000})
         assert response.status_code == 200, response.text
         body = response.json()
         assert body['platform'] == 'tx' and body['url'].endswith('tx.flac'), body
@@ -333,6 +336,129 @@ def exercise():
         assert response.status_code == 200, response.text
         assert response.json()['source_name'] == 'fast', response.text
 
+        # --- source health: persistence + consecutive-failure demotion
+        for _ in range(5):
+            resolve_module._record_health(999001, False)
+        assert resolve_module._is_demoted(999001)
+        resolve_module._last_winner = 4242
+        resolve_module._flush_health()
+        resolve_module._health.clear()
+        resolve_module._health_loaded = False
+        resolve_module._last_winner = None
+        resolve_module._load_health()
+        assert resolve_module._health[999001]['streak'] == 5
+        assert resolve_module._is_demoted(999001), 'demotion must survive restart'
+        assert resolve_module._last_winner == 4242
+        # Probation: no fresh failure for a spell earns a retry.
+        resolve_module._health[999001]['last_fail'] = time.time() - 7200
+        assert not resolve_module._is_demoted(999001)
+        resolve_module._record_health(999001, True)
+        assert resolve_module._health[999001]['streak'] == 0
+        resolve_module._last_winner = ids['fast']
+
+        # Demoted sources launch in the second wave only; the two
+        # best candidates always launch at once.
+        req = resolve_module.ResolveRequest(
+            title='波次歌', artists=['甲'], platform='wy', platform_id='1')
+        fake_sources = [{'id': i, 'name': f's{i}', 'script': '',
+                         'version': '', 'capabilities': {}}
+                        for i in range(1, 7)]
+        fake_caps = {i: {'wy': {'actions': ['musicUrl'],
+                                'qualitys': ['flac']}} for i in range(1, 7)}
+        for _ in range(5):
+            resolve_module._record_health(6, False)
+        bucket = resolve_module._build_buckets(
+            req, fake_sources, fake_caps, {'wy': '1'})[0]
+        delays = {c.source['id']: c.delay for c in bucket}
+        assert delays[6] >= resolve_module.WAVE_DELAY, delays
+        assert sum(1 for d in delays.values() if d == 0) == 4, delays
+        for i in range(1, 6):
+            for _ in range(5):
+                resolve_module._record_health(i, False)
+        bucket = resolve_module._build_buckets(
+            req, fake_sources, fake_caps, {'wy': '1'})[0]
+        delays = sorted(c.delay for c in bucket)
+        assert delays[:2] == [0.0, 0.0] and delays[2] >= resolve_module.WAVE_DELAY, delays
+        for i in list(range(1, 7)) + [999001]:
+            resolve_module._health.pop(i, None)
+        resolve_module._flush_health()
+
+        # --- cache identity normalization
+        def digest_of(**kw):
+            base = {'title': '晴天', 'artists': ['周杰伦'],
+                    'duration_ms': 269000, 'platform': 'wy',
+                    'platform_id': '12345'}
+            return resolve_module._song_digest(
+                resolve_module.ResolveRequest(**{**base, **kw}))
+        plain = digest_of()
+        # Same recording via another platform's ID: same identity.
+        assert digest_of(platform='tx', platform_id='abc',
+                         qq_mid='abc') == plain
+        # Traditional cataloguing, bracket noise, duration jitter.
+        assert digest_of(artists=['周杰倫']) == plain
+        assert digest_of(title='晴天【官方MV】') == plain
+        assert digest_of(duration_ms=271000) == plain
+        # Different take / different song: different identity.
+        assert digest_of(title='晴天 (Live)') != plain
+        assert digest_of(duration_ms=200000) != plain
+        # Artist billing order/format does not matter.
+        duet = digest_of(artists=['周杰伦/费玉清'])
+        assert digest_of(artists=['费玉清', '周杰伦']) == duet
+
+        # --- prefetch: background resolve fills the cache, no log
+        prefetch_song = {'title': '预取歌', 'artists': ['庚'],
+                         'platform': 'wy', 'platform_id': 'count'}
+        assert client.post('/v1/me/prefetch',
+                           json={'items': [prefetch_song]}).status_code == 401
+        assert client.post('/v1/me/prefetch', headers=auth,
+                           json={'items': [{'title': ''}]}).status_code == 422
+        assert client.post('/v1/me/prefetch', headers=auth, json={
+            'items': [prefetch_song] * 11}).status_code == 422
+        before = counters['count']
+        response = client.post('/v1/me/prefetch', headers=auth,
+                               json={'items': [prefetch_song]})
+        assert response.status_code == 202, response.text
+        assert response.json() == {'accepted': 1, 'queued': 1,
+                                   'cached': 0, 'inflight': 0}, response.text
+        prefetch_req = resolve_module.ResolveRequest(**prefetch_song)
+        deadline = time.monotonic() + 10
+        while resolve_module._cache_key(prefetch_req) \
+                not in resolve_module._resolved_cache:
+            assert time.monotonic() < deadline, 'prefetch did not fill cache'
+            time.sleep(0.05)
+        assert counters['count'] == before + 1
+        # Playback is now a cache hit; explicit flac reuses the
+        # auto-prefetched address too (dual-key store).
+        response, elapsed = resolve(prefetch_song)
+        assert response.status_code == 200, response.text
+        assert response.json()['attempts'][-1]['reason'] == '缓存命中'
+        assert counters['count'] == before + 1
+        response, _ = resolve({**prefetch_song, 'quality': 'flac'})
+        assert response.json()['attempts'][-1]['reason'] == '缓存命中'
+        assert counters['count'] == before + 1
+        # Already cached: reported, not re-queued (bare-list shape).
+        response = client.post('/v1/me/prefetch', headers=auth,
+                               json=[prefetch_song])
+        assert response.status_code == 202, response.text
+        assert response.json()['cached'] == 1
+        assert response.json()['queued'] == 0
+
+        # lx runtime: background calls yield to foreground; a broken
+        # script's load failure is negatively cached.
+        import asyncio as _asyncio
+        from app import lx_runtime
+        worker = lx_runtime._Worker(
+            {'id': 999002, 'name': 'x', 'script': '', 'version': ''})
+        worker._fg_calls = lx_runtime.BACKGROUND_YIELD_AT
+        try:
+            _asyncio.run(worker.call('wy', 'musicUrl', {}, background=True))
+            raise AssertionError('background call should yield')
+        except lx_runtime.LXError as exc:
+            assert '繁忙' in str(exc)
+        assert any('boom' in msg for _h, _u, msg
+                   in lx_runtime.pool._load_failures.values()), \
+            lx_runtime.pool._load_failures
+
         # Rate limit seam.
         original_runtime = resolve_module.runtime
         resolve_module.runtime = SimpleNamespace(allowed=lambda key, limit: False)
@@ -347,6 +473,11 @@ def exercise():
         assert rows, 'no playback logs recorded'
         assert any(r.result == 'success' and r.source_name == 'fast' for r in rows)
         assert any(r.result == 'fail' for r in rows)
+        # Only the two real plays (cache hits) logged for 预取歌;
+        # the prefetch race itself wrote no playback log.
+        assert all(r.reason == '缓存命中' for r in rows
+                   if r.title == '预取歌'), \
+            [(r.result, r.reason) for r in rows if r.title == '预取歌']
         assert all('://' not in (r.reason or '') for r in rows)
 
 

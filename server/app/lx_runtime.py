@@ -35,6 +35,8 @@ IDLE_SECONDS = 1800.0
 PING_GRACE = 1.5             # pong deadline after a cancelled call
 MAX_WORKERS = 32
 MAX_PENDING_CALLS = 32
+LOAD_FAILURE_TTL = 60.0      # broken script is not respawned every resolve
+BACKGROUND_YIELD_AT = 4      # prefetch calls fail fast past this many fg calls
 # probe_request/probe_media are blocking httpx; a dedicated pool keeps
 # abandoned (cancelled-race) fetches from starving the default executor.
 EXECUTOR = ThreadPoolExecutor(max_workers=48, thread_name_prefix="lx-net")
@@ -127,6 +129,8 @@ class _Worker:
         self.request_calls = {}      # reqId -> owning call id
         self.pongs = {}              # ping id -> Future
         self.last_used = time.monotonic()
+        self._fg_calls = 0
+        self._checking_alive = False
         self._reader = None
         self._stderr_drain = None
         self._write_lock = asyncio.Lock()
@@ -343,12 +347,21 @@ class _Worker:
             pass
 
     # -- calls ---------------------------------------------------------------
-    async def call(self, platform, action, info, timeout=CALL_TIMEOUT):
+    async def call(self, platform, action, info, timeout=CALL_TIMEOUT,
+                   background=False):
         if self.dead:
             raise LXError("音源脚本进程已退出")
+        if background and self._fg_calls >= BACKGROUND_YIELD_AT:
+            # Prefetch yields to playback: fail fast here so the
+            # prefetch race moves to other sources instead of
+            # queueing behind (and slowing) foreground calls on
+            # this worker's upstream.
+            raise LXError("音源繁忙")
         if len(self.calls) >= MAX_PENDING_CALLS:
             raise LXError("音源繁忙")
         self.last_used = time.monotonic()
+        if not background:
+            self._fg_calls += 1
         call_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.calls[call_id] = future
@@ -364,6 +377,8 @@ class _Worker:
             raise
         finally:
             self.calls.pop(call_id, None)
+            if not background:
+                self._fg_calls -= 1
             self.last_used = time.monotonic()
 
     async def _cancel_call(self, call_id):
@@ -381,8 +396,9 @@ class _Worker:
         asyncio.create_task(self._check_alive())
 
     async def _check_alive(self):
-        if self.dead:
+        if self.dead or self._checking_alive:
             return
+        self._checking_alive = True
         ping_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pongs[ping_id] = future
@@ -395,6 +411,7 @@ class _Worker:
             pool._forget(self)
         finally:
             self.pongs.pop(ping_id, None)
+            self._checking_alive = False
 
 
 class LXPool:
@@ -403,6 +420,7 @@ class LXPool:
     def __init__(self):
         self._workers = {}
         self._starting = {}
+        self._load_failures = {}   # id -> (script_hash, until, message)
         self._lock = asyncio.Lock()
         self._reaper = None
 
@@ -416,6 +434,15 @@ class LXPool:
         source_id = source["id"]
         script_hash = hashlib.sha256(source["script"].encode("utf-8")).hexdigest()
         async with self._lock:
+            failed = self._load_failures.get(source_id)
+            if failed and failed[0] == script_hash \
+                    and failed[1] > time.monotonic() \
+                    and source_id not in self._workers:
+                # Same broken script failed to load moments ago:
+                # fail this candidate at once instead of paying a
+                # Node spawn + init timeout on every resolve. A
+                # script edit (hash change) retries immediately.
+                raise LXError(failed[2])
             worker = self._workers.get(source_id)
             if worker is not None and (worker.dead or worker.script_hash != script_hash):
                 self._forget(worker)
@@ -446,6 +473,13 @@ class LXPool:
     async def _start(self, worker):
         try:
             await worker.start()
+            self._load_failures.pop(worker.source_id, None)
+        except LXError as exc:
+            self._load_failures[worker.source_id] = (
+                worker.script_hash,
+                time.monotonic() + LOAD_FAILURE_TTL, str(exc))
+            self._forget(worker)
+            raise
         except BaseException:
             self._forget(worker)
             raise
@@ -458,9 +492,11 @@ class LXPool:
             return None
         return worker
 
-    async def call(self, source, platform, action, info, timeout=CALL_TIMEOUT):
+    async def call(self, source, platform, action, info, timeout=CALL_TIMEOUT,
+                   background=False):
         worker = await self.worker_for(source)
-        return await worker.call(platform, action, info, timeout=timeout)
+        return await worker.call(platform, action, info, timeout=timeout,
+                                 background=background)
 
     def _ensure_reaper(self):
         if self._reaper is None or self._reaper.done():

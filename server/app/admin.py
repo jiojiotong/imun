@@ -1,5 +1,7 @@
 """Operator routes. The normal App access token never grants admin access."""
 import os
+import re
+import threading
 from .ops import ProbeRecord
 from pydantic import ValidationError
 from datetime import date, datetime, timedelta, timezone
@@ -123,7 +125,99 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
 
 @router.get('/playback-logs')
 def playback_log_list(page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_session)):
-    return playback_logs.recent(db,page)
+    data = playback_logs.recent(db,page)
+    # Annotate health rows with the source's current library state: a
+    # dead verdict only becomes a "建议停用" action while the source
+    # still exists and is enabled. Already-disabled/deleted sources
+    # keep their level for display but suggest nothing.
+    ids = {h['source_managed_id'] for h in data['source_health']
+           if h['source_managed_id'] is not None}
+    library = {row.id: row for row in db.scalars(
+        select(AudioSource).where(AudioSource.id.in_(ids)))} if ids else {}
+    for health in data['source_health']:
+        row = library.get(health['source_managed_id'])
+        health['in_library'] = row is not None
+        health['enabled'] = bool(row.enabled) if row is not None else None
+        health['current_name'] = row.name if row is not None else ''
+        if not health['enabled']:
+            health['suggest_disable'] = False
+    return data
+
+
+# --- song file cache usage (local disk + NAS archive) ---
+# Read-only accounting for the maintenance card. The filename shape is
+# song_cache's own (platform_id_quality_digest.ext); only those files
+# count as cached songs, .part downloads are reported separately and
+# sidecar .json files are not songs. Directories are never created
+# here: mkdir on an unmounted NAS path would silently invent a local
+# folder and report a healthy-looking empty archive.
+
+_SONG_CACHE_FILE = re.compile(
+    r'^(wy|qs|tx|kg|kw|mg)_[A-Za-z0-9_-]{1,80}_'
+    r'(flac24bit|flac|320k|128k)_[0-9a-f]{16}\.'
+    r'(flac|mp3|m4a|aac|wav|ape|wma)$')
+_SONG_CACHE_TTL = 60
+_song_cache_usage_lock = threading.Lock()
+_song_cache_usage_cache = {'key': None, 'at': 0.0, 'value': None}
+
+
+def _scan_song_cache_dir(path):
+    usage = {'configured': bool(path and path.strip()), 'available': False,
+             'files': None, 'bytes': None,
+             'partial_files': 0, 'partial_bytes': 0}
+    if not usage['configured']:
+        return usage
+    files = total = partial_files = partial_bytes = 0
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                if _SONG_CACHE_FILE.match(entry.name):
+                    files += 1
+                    total += size
+                elif entry.name.endswith('.part'):
+                    partial_files += 1
+                    partial_bytes += size
+    except OSError:
+        # Missing/unmounted/unreadable: numbers unknown, not zero.
+        return usage
+    usage.update(available=True, files=files, bytes=total,
+                 partial_files=partial_files, partial_bytes=partial_bytes)
+    return usage
+
+
+def song_cache_usage(refresh=False):
+    key = (settings.song_cache_dir, settings.song_cache_nas_dir,
+           settings.song_cache_max_bytes)
+    with _song_cache_usage_lock:
+        cached = _song_cache_usage_cache
+        if (not refresh and cached['key'] == key and cached['value'] is not None
+                and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
+            return cached['value']
+    # Scanning the NAS walks a slow relay; it runs outside the lock
+    # (and, as a sync route, in the threadpool) so a hung mount can
+    # never stall the rest of the console. The 60s cache above keeps
+    # repeat views off the NAS entirely.
+    local = _scan_song_cache_dir(settings.song_cache_dir)
+    cap = settings.song_cache_max_bytes
+    local['cap_bytes'] = cap
+    local['used_percent'] = (round(100 * local['bytes'] / cap, 1)
+                             if cap > 0 and local['bytes'] is not None else None)
+    value = {'local': local, 'nas': _scan_song_cache_dir(settings.song_cache_nas_dir),
+             'at': int(time.time())}
+    with _song_cache_usage_lock:
+        _song_cache_usage_cache.update(key=key, at=time.monotonic(), value=value)
+    return value
+
+
+@router.get('/song-cache')
+def song_cache(refresh:bool=False):
+    return song_cache_usage(refresh=refresh)
 
 
 @router.get('/users')

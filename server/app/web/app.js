@@ -2,7 +2,7 @@
 const $ = id=>document.getElementById(id);
 const names={home:'服务概览',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},ownedProbeRun:null,scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:'',playbackSummary:''};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},ownedProbeRun:null,scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:'',playbackSummary:'',songCacheSummary:''};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -51,6 +51,27 @@ if(['#music','#platform','#platform-accounts'].includes(location.hash)){
 }
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number(n||0).toLocaleString('zh-CN');
+const fmtBytes=n=>{
+ if(n==null||!Number.isFinite(Number(n)))return '—';
+ let v=Number(n);const units=['B','KB','MB','GB','TB'];
+ let u=0;while(v>=1024&&u<units.length-1){v/=1024;u++}
+ return (u===0?fmt(v):v.toFixed(v>=100?0:v>=10?1:2))+' '+units[u];
+};
+const fmtMs=ms=>ms==null?'—':ms<1000?fmt(ms)+' 毫秒':(ms/1000).toFixed(1)+' 秒';
+// The console CSP is style-src 'self', which blocks style attributes
+// in markup (verified in a real browser: grids silently collapsed).
+// Per-element styles therefore ride in data-css and are applied via
+// CSSOM, which CSP does not block. One observer covers every render
+// path (refresh, async panels, modal) with no call-site bookkeeping.
+const applyCss=root=>{
+ if(root.nodeType!==1)return;
+ if(root.dataset?.css){root.style.cssText=root.dataset.css;delete root.dataset.css}
+ root.querySelectorAll?.('[data-css]').forEach(el=>{
+  el.style.cssText=el.dataset.css;delete el.dataset.css});
+};
+new MutationObserver(mutations=>{
+ for(const m of mutations)for(const node of m.addedNodes)applyCss(node);
+}).observe(document.body,{childList:true,subtree:true});
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const icon=key=>`<svg aria-hidden="true"><use href="#${key}"/></svg>`;
 const chip=(s,cls='')=>`<span class="chip ${cls}">${esc(s)}</span>`;
@@ -176,9 +197,10 @@ function settings(d){
  +fold('config','服务设置',s.registration?'开放注册':'关闭注册',`<form id="config">
  <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
  ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>`)
- +fold('maintenance','维护',`缓存 ${fmt(d.cache_size)}/${fmt(d.cache_limit)} 条 · 备份 ${fmt(d.backups.length)} 份`,
+ +fold('maintenance','维护',state.songCacheSummary||`缓存 ${fmt(d.cache_size)}/${fmt(d.cache_limit)} 条 · 备份 ${fmt(d.backups.length)} 份`,
   row('管理员密码','修改后其他设备将退出登录',button('password','修改'))
  +row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))
+ +'<div id="songCachePanel"></div>'
  +row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')
  +d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join(''))
  +fold('library','本地歌单',state.librarySummary,'<div id="libraryPanel"></div>')
@@ -245,7 +267,7 @@ async function refresh(){
    if(tab==='settings'&&state.scrollPlatform)state.settingsOpen.accounts=true;
    $('content').innerHTML=tab==='users'?users():tab==='sources'?sourcesView():tab==='settings'?settings(d):home(d);
    if(tab==='home')mountPlatformStatus();
-   if(tab==='settings'){mountAccounts();mountLibrary();mountPlayback();
+   if(tab==='settings'){mountAccounts();mountLibrary();mountPlayback();mountSongCache();
     document.querySelectorAll('[data-history]').forEach(p=>{
      if(foldOpen(p.dataset.history)){p.dataset.loaded='1';loadHistory(p,1,'')}});
     if(state.scrollPlatform){state.scrollPlatform=false;saveUI();
@@ -343,6 +365,56 @@ function mountLibrary(){
  if(foldOpen('library'))loadLibraryOnce();
 }
 
+// Song cache usage: local disk + NAS archive file counts and sizes.
+// Loaded in the background when settings render (the server caches
+// the NAS scan for 60s) so the maintenance summary can show counts
+// while collapsed; the refresh button forces a rescan.
+function mountSongCache(){
+ const panel=$('songCachePanel');if(!panel)return;
+ let task=0;
+ const tier=(title,u,sub,bar)=>{
+  const value=!u.configured?'未配置':!u.available?'—':`${fmt(u.files)} 首 · ${fmtBytes(u.bytes)}`;
+  return `<div data-css="padding:11px 0;border-bottom:1px solid #eeeeec">
+   <div data-css="display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:12px">
+    <b data-css="font-size:14px;white-space:nowrap">${title}</b>
+    <span data-css="font-size:14px;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">${value}</span></div>
+   ${bar||''}<small data-css="display:block;margin-top:5px;font-variant-numeric:tabular-nums">${sub}</small></div>`;
+ };
+ async function load(force){
+  const ticket=++task;
+  panel.innerHTML=`<div data-css="padding:13px 0 2px">
+   <div class="between"><b data-css="font-size:14px">歌曲缓存占用</b>${button('songCacheRefresh','刷新')}</div>
+   <div class="song-cache-body" aria-live="polite"><small data-css="display:block;padding:10px 0">正在统计…</small></div></div>`;
+  panel.querySelector('[data-action="songCacheRefresh"]').onclick=()=>load(true);
+  const body=panel.querySelector('.song-cache-body');
+  try{
+   const d=await api('song-cache'+(force?'?refresh=1':''));
+   if(ticket!==task||!panel.isConnected)return;
+   const {local,nas}=d;
+   const partial=u=>u.partial_files?` · 临时文件 ${fmt(u.partial_files)} 个`:'';
+   const pct=local.used_percent;
+   const bar=local.available&&pct!=null
+    ?`<div data-css="height:6px;border-radius:3px;background:#f0f0ee;margin-top:9px;overflow:hidden"><div data-css="height:100%;width:${Math.min(100,Math.max(0,pct))}%;border-radius:3px;background:${pct>=95?'#c93125':pct>=80?'#d9930d':'#15855c'}"></div></div>`:'';
+   const localSub=!local.configured?'未配置本地缓存目录'
+    :!local.available?'本地缓存目录不可达，占用未知'
+    :`上限 ${fmtBytes(local.cap_bytes)}${pct!=null?' · 已用 '+pct.toFixed(1)+'%':''}${partial(local)}`;
+   const nasSub=!nas.configured?'未配置 NAS 归档目录'
+    :!nas.available?'NAS 目录不可达（未挂载或无权限），占用未知，不是 0 首'
+    :`NAS 归档，不自动清理${partial(nas)}`;
+   body.innerHTML=tier('本地缓存',local,localSub,bar)+tier('NAS 归档',nas,nasSub)
+    +`<small data-css="display:block;padding-top:9px">仅统计 imun 缓存的歌曲文件 · 统计于 ${stamp(d.at)}</small>`;
+   state.songCacheSummary='歌曲缓存 本地 '+(local.available?fmt(local.files)+' 首':'不可达')
+    +(nas.configured?' · NAS '+(nas.available?fmt(nas.files)+' 首':'不可达'):'');
+   const sum=panel.closest('.fold')?.querySelector('.fold-summary');
+   if(sum)sum.textContent=state.songCacheSummary;
+  }catch(e){
+   if(ticket===task&&panel.isConnected)
+    body.innerHTML=`<small data-css="display:block;padding:10px 0">${esc(e.message)}，点刷新重试</small>`;
+  }
+ }
+ load(false);
+}
+
 // Playback logs: reported by the phone after each resolve (which
 // source served the song, which failed). Loaded on first expand.
 let playbackLoader=null;
@@ -350,7 +422,7 @@ function loadPlaybackOnce(){if(playbackLoader)playbackLoader()}
 function mountPlayback(){
  const panel=$('playbackPanel');if(!panel)return;
  const platformNames={wy:'网易云',tx:'QQ音乐',kg:'酷狗',kw:'酷我',mg:'咪咕',qs:'汽水'};
- panel.innerHTML=`<div class="between playback-head"><small class="playback-note">手机播放时上报</small>${button('playbackRefresh','刷新')}</div>
+ panel.innerHTML=`<div class="between playback-head"><small class="playback-note">源健康 · 成功率与平均耗时</small>${button('playbackRefresh','刷新')}</div>
  <div class="playback-summary"></div><div class="playback-list" aria-live="polite">加载中…</div>`;
  const summaryBox=panel.querySelector('.playback-summary');
  const listBox=panel.querySelector('.playback-list');
@@ -364,8 +436,45 @@ function mountPlayback(){
    state.playbackSummary=d.total?`近 ${fmt(d.total)} 条 · 成功 ${fmt(d.success)} · 失败 ${fmt(d.fail)}`:'暂无记录';
    const sum=panel.closest('.fold')?.querySelector('.fold-summary');
    if(sum)sum.textContent=state.playbackSummary;
-   summaryBox.innerHTML=(d.by_source||[]).map(s=>
-    `<div class="playback-source"><b>${esc(s.source_name)}</b><span class="playback-ok">成功 ${fmt(s.success)}</span><span class="playback-bad">失败 ${fmt(s.fail)}</span></div>`).join('');
+   // Source health: success/fail/rate/average latency per source,
+   // dead sources first with a disable suggestion. The four stat
+   // columns share one grid template so numbers line up across rows
+   // even at phone width; the name row ellipsizes instead.
+   const health=d.source_health||(d.by_source||[]).map(s=>({...s,total:s.success+s.fail,
+    success_rate:s.success+s.fail?s.success/(s.success+s.fail):0,
+    avg_ms:s.success_p50_ms,success_avg_ms:s.success_p50_ms,level:'insufficient'}));
+   const levelBadge=s=>{
+    if(s.suggest_disable)return '<span class="badge red">建议停用</span>';
+    if(s.level==='dead'&&s.enabled===false)return '<span class="badge gray">已停用</span>';
+    if(s.level==='dead')return '<span class="badge red">疑似失效</span>';
+    if(s.level==='poor')return '<span class="badge amber">成功率低</span>';
+    if(s.level==='insufficient')return '<span class="badge gray">样本少</span>';
+    return '<span class="badge green">正常</span>';
+   };
+   const stat=(label,value,cls='')=>`<div data-css="min-width:0"><small data-css="display:block;font-size:11.5px;line-height:1.35">${label}</small><span class="${cls}" data-css="display:block;font-size:14px;font-weight:600;line-height:1.4;white-space:nowrap;font-variant-numeric:tabular-nums">${value}</span></div>`;
+   summaryBox.innerHTML=health.map(s=>{
+    const avg=s.success_avg_ms??s.avg_ms;
+    const renamed=s.current_name&&s.current_name!==s.source_name;
+    const dead=s.suggest_disable
+     ?`<div data-css="display:flex;align-items:center;gap:10px;margin-top:9px;padding:10px 12px;border-radius:10px;background:#fdecea">
+        <small data-css="flex:1;min-width:0;color:#a52a20">${esc(s.suggest_reason)}，建议停用此源</small>
+        <button type="button" data-disable-source="${s.source_managed_id}" data-source-name="${esc(s.current_name||s.source_name)}" data-css="flex:none;min-height:38px;padding:7px 13px;border-radius:10px;font-size:13.5px">停用此源</button></div>`:'';
+    return `<div data-css="padding:11px 0;border-bottom:1px solid #eeeeec">
+     <div data-css="display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px">
+      <b data-css="font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.source_name)}${renamed?`<small data-css="font-weight:400">（现名 ${esc(s.current_name)}）</small>`:''}</b>
+      ${levelBadge(s)}</div>
+     <div data-css="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:7px">
+      ${stat('成功',fmt(s.success),'playback-ok')}${stat('失败',fmt(s.fail),'playback-bad')}
+      ${stat('成功率',s.total?Math.round(s.success_rate*100)+'%':'—')}
+      ${stat('平均耗时',fmtMs(avg))}</div>${dead}</div>`;
+   }).join('');
+   summaryBox.querySelectorAll('[data-disable-source]').forEach(btn=>{
+    btn.onclick=()=>{
+     const id=btn.dataset.disableSource,name=btn.dataset.sourceName;
+     modal('停用音源',`确定停用「${name}」吗？停用后 App 下次同步将不再使用此源，可在音源管理里重新启用。`,
+      async()=>{await api(`audio-sources/${id}/state`,{enabled:false});return `已停用音源「${name}」`},'','停用');
+    };
+   });
    listBox.innerHTML=(d.items.map(e=>{
     const meta=[stamp(e.at),e.source_name,platformNames[e.platform]||e.platform,e.quality,
       e.result==='fail'?e.reason:''].filter(Boolean).join(' · ');
@@ -618,7 +727,7 @@ function repoProbeBarView(){
  if(run?.running){
   const pct=run.total?Math.round(run.done/run.total*100):0;
   return `<div class="src-probe-bar"><div class="src-probe-info"><small>${run.stop?'正在停止…':'探活中'} ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
-  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div></div>
+  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span data-css="width:${pct}%"></span></div></div>
   <button type="button" data-action="src-probe-all" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
  }
  const summary=run?`正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`
@@ -635,7 +744,7 @@ function ownedProbeBarView(){
  if(run?.running){
   const pct=run.total?Math.round(run.done/run.total*100):0;
   return `<div class="src-probe-bar"><div class="src-probe-info"><small>${run.stop?'正在停止…':'探活中'} ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
-  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div></div>
+  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span data-css="width:${pct}%"></span></div></div>
   <button type="button" data-action="src-probe-owned" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
  }
  const summary=run?`上次探活：正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`

@@ -11,16 +11,21 @@ confirmed address is cached 30 minutes and re-probed before reuse.
 import asyncio
 import hashlib
 import json
+import os
 import re
+import threading
 import time
+import unicodedata
+from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 
 from . import audio_sources, playback_logs, song_cache
+from .config import settings
 from .db import AudioSource, SessionLocal
 from .lx_runtime import EXECUTOR, LXError, LXTimeout, pool
 from .ops import runtime
@@ -44,13 +49,27 @@ IDENTITY_FALLBACK_TIMEOUT = 3.0            # carried platform may still win
 CACHE_TTL = 30 * 60
 CACHE_LIMIT = 500
 HEALTH_CAP = 20
+DEMOTE_STREAK = 5            # consecutive failures before second-wave demotion
+DEMOTE_PROBATION_SECONDS = 1800  # demoted source retries first wave after this
+DEMOTE_PENALTY = 50
+PREFETCH_LIMIT = 10
+PREFETCH_CONCURRENCY = 2
 
-# In-memory, per-process (single uvicorn worker): health counts, the
-# last winner, resolved-address cache, identity cache.
-_health = {}
+# Per-process (single uvicorn worker): resolved-address cache and
+# identity cache. Source health + last winner also live in memory but
+# are persisted to the song-cache dir (a mounted volume) so a restart
+# does not re-learn that a source is dead from scratch: production
+# logs showed sources with 84/74/28 failures and zero successes still
+# racing in the first wave after every deploy.
+_health = {}                 # id -> {s, f, streak, last_fail, last_ok}
+_health_loaded = False
+_health_lock = threading.Lock()
+_health_timer = None
 _last_winner = None
 _resolved_cache = {}
 _identity_cache = {}
+_prefetch_inflight = set()
+_prefetch_semaphore = None
 
 
 class ResolveRequest(BaseModel):
@@ -78,8 +97,40 @@ class ResolveRequest(BaseModel):
 
 # --- small pure helpers (client parity) ------------------------------------
 
+# Frequent traditional->simplified characters in song/artist names, so
+# the same track catalogued in traditional on one platform and
+# simplified on another shares one cache identity.
+_T2S = str.maketrans({
+    "愛": "爱", "夢": "梦", "風": "风", "雲": "云", "樂": "乐", "倫": "伦", "傑": "杰", "華": "华",
+    "國": "国", "時": "时", "間": "间", "這": "这", "裡": "里", "麼": "么", "們": "们", "個": "个",
+    "為": "为", "與": "与", "對": "对", "來": "来", "還": "还", "過": "过", "說": "说", "聽": "听",
+    "見": "见", "長": "长", "門": "门", "開": "开", "關": "关", "無": "无", "萬": "万", "億": "亿",
+    "點": "点", "線": "线", "紅": "红", "綠": "绿", "藍": "蓝", "黃": "黄", "銀": "银", "鐵": "铁",
+    "飛": "飞", "鳥": "鸟", "魚": "鱼", "馬": "马", "龍": "龙", "鳳": "凤", "靈": "灵", "淚": "泪",
+    "傷": "伤", "離": "离", "別": "别", "憶": "忆", "懷": "怀", "戀": "恋", "歡": "欢", "慶": "庆",
+    "節": "节", "禮": "礼", "藝": "艺", "術": "术", "聲": "声", "響": "响", "錄": "录", "專": "专",
+    "輯": "辑", "單": "单", "雙": "双", "齊": "齐", "劉": "刘", "張": "张", "陳": "陈", "楊": "杨",
+    "吳": "吴", "鄭": "郑", "孫": "孙", "趙": "赵", "錢": "钱", "馮": "冯", "鄧": "邓", "韓": "韩",
+    "蕭": "萧", "葉": "叶", "蘇": "苏", "蔣": "蒋", "賈": "贾", "閻": "阎", "餘": "余", "鍾": "钟",
+    "譚": "谭", "鄒": "邹", "陸": "陆", "顧": "顾", "湯": "汤", "賀": "贺", "賴": "赖", "龔": "龚",
+    "龐": "庞", "蘭": "兰", "顏": "颜", "嚴": "严", "溫": "温", "蘆": "芦", "魯": "鲁", "韋": "韦",
+    "畢": "毕", "聶": "聂", "叢": "丛", "後": "后", "裏": "里", "髮": "发", "發": "发", "乾": "干",
+    "幹": "干", "於": "于", "臺": "台", "灣": "湾", "廣": "广", "東": "东", "車": "车", "進": "进",
+    "遠": "远", "運": "运", "邊": "边", "連": "连", "達": "达", "選": "选", "遺": "遗", "鄰": "邻",
+    "釋": "释", "鐘": "钟", "鏡": "镜", "鑰": "钥", "閃": "闪", "閉": "闭", "問": "问", "闖": "闯",
+    "閣": "阁", "閱": "阅", "隊": "队", "階": "阶", "際": "际", "隨": "随", "隱": "隐", "雖": "虽",
+    "雜": "杂", "雞": "鸡", "難": "难", "電": "电", "霧": "雾", "靜": "静", "頁": "页", "頂": "顶",
+    "順": "顺", "須": "须", "預": "预", "領": "领", "頭": "头", "飯": "饭", "飲": "饮", "館": "馆",
+    "騎": "骑", "驚": "惊", "驗": "验", "體": "体", "鬥": "斗", "鬧": "闹", "鮮": "鲜", "鴻": "鸿",
+    "鶴": "鹤", "鷹": "鹰", "麗": "丽", "麥": "麦", "齒": "齿", "齡": "龄", "龜": "龟",
+})
+
+
 def _normalized(text):
-    return re.sub(r"[\s\W_]+", "", (text or "").lower(), flags=re.UNICODE)
+    # NFKC folds full/half width and compatibility forms; t2s folds
+    # traditional cataloguing; punctuation/space never distinguishes.
+    folded = unicodedata.normalize("NFKC", text or "").casefold()
+    return re.sub(r"[\s\W_]+", "", folded.translate(_T2S), flags=re.UNICODE)
 
 
 def _title_core_raw(raw):
@@ -129,18 +180,123 @@ def _rank(quality, token, tokens):
     return tokens.index(token)
 
 
+def _health_path():
+    # The song-cache dir is the mounted volume that survives deploys;
+    # the health file rides along (prune/sync only touch audio names).
+    return Path(settings.song_cache_dir) / "source-health.json"
+
+
+def _load_health():
+    """Restore persisted health + last winner once, lazily. Any
+    failure leaves in-memory state alone and retries on next use."""
+    global _health_loaded, _last_winner
+    if _health_loaded:
+        return
+    with _health_lock:
+        if _health_loaded:
+            return
+        try:
+            raw = _health_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            _health_loaded = True
+            return
+        except OSError:
+            return
+        try:
+            data = json.loads(raw)
+            for key, entry in (data.get("sources") or {}).items():
+                _health[int(key)] = {
+                    "s": int(entry.get("s") or 0),
+                    "f": int(entry.get("f") or 0),
+                    "streak": int(entry.get("streak") or 0),
+                    "last_fail": float(entry.get("last_fail") or 0),
+                    "last_ok": float(entry.get("last_ok") or 0),
+                }
+            winner = data.get("last_winner")
+            if isinstance(winner, int):
+                _last_winner = winner
+        except (ValueError, TypeError, AttributeError):
+            pass  # corrupt file: start fresh, next flush overwrites
+        _health_loaded = True
+
+
+def _flush_health():
+    """Atomically persist health (tmp + replace). Best effort."""
+    with _health_lock:
+        cutoff = time.time() - 30 * 86400
+        payload = {
+            "version": 1,
+            "last_winner": _last_winner,
+            "sources": {
+                str(source_id): entry
+                for source_id, entry in _health.items()
+                if max(entry["last_fail"], entry["last_ok"]) >= cutoff
+            },
+        }
+        path = _health_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def _schedule_health_flush():
+    global _health_timer
+    with _health_lock:
+        if _health_timer is not None and _health_timer.is_alive():
+            return
+        _health_timer = threading.Timer(2.0, _flush_health)
+        _health_timer.daemon = True
+        _health_timer.start()
+
+
+def _health_entry(source_id):
+    _load_health()
+    return _health.get(source_id)
+
+
+def _is_demoted(source_id, now=None):
+    """Consecutive-failure demotion: after DEMOTE_STREAK straight
+    failures the source only launches in the second wave. It still
+    races (and a win resets the streak), and after a probation spell
+    with no fresh failure it earns a first-wave retry, so a source
+    that comes back is not buried forever."""
+    entry = _health_entry(source_id)
+    if not entry or entry["streak"] < DEMOTE_STREAK:
+        return False
+    return (now or time.time()) - entry["last_fail"] < DEMOTE_PROBATION_SECONDS
+
+
 def _health_score(source_id):
-    successes, failures = _health.get(source_id, (0, 0))
-    return min(successes, HEALTH_CAP) * 2 - min(failures, HEALTH_CAP)
+    entry = _health_entry(source_id)
+    if not entry:
+        return 0
+    score = (min(entry["s"], HEALTH_CAP) * 2
+             - min(entry["f"], HEALTH_CAP))
+    if _is_demoted(source_id):
+        score -= DEMOTE_PENALTY
+    return score
 
 
 def _record_health(source_id, success):
-    successes, failures = _health.get(source_id, (0, 0))
-    if success:
-        successes = min(successes + 1, HEALTH_CAP)
-    else:
-        failures = min(failures + 1, HEALTH_CAP)
-    _health[source_id] = (successes, failures)
+    if source_id is None:
+        return
+    _load_health()
+    with _health_lock:
+        entry = _health.setdefault(source_id, {
+            "s": 0, "f": 0, "streak": 0, "last_fail": 0.0, "last_ok": 0.0})
+        if success:
+            entry["s"] = min(entry["s"] + 1, HEALTH_CAP)
+            entry["streak"] = 0
+            entry["last_ok"] = time.time()
+        else:
+            entry["f"] = min(entry["f"] + 1, HEALTH_CAP)
+            entry["streak"] += 1
+            entry["last_fail"] = time.time()
+    _schedule_health_flush()
 
 
 def _interval(duration_ms):
@@ -188,6 +344,65 @@ def _carried_ids(req):
     if req.kugou_hash:
         carried.setdefault("kg", req.kugou_hash)
     return {p: i for p, i in carried.items() if i.strip()}
+
+
+_VERSION_MARKERS = (
+    ("live", ("live", "现场", "演唱会")),
+    ("remix", ("remix", "混音", "dj版")),
+    ("acoustic", ("acoustic", "不插电")),
+    ("demo", ("demo", "试听版")),
+    ("instrumental", ("instrumental", "伴奏", "纯音乐", "off vocal")),
+    ("cover", ("翻唱", "cover")),
+    ("rerecord", ("重录", "re-record", "rerecord")),
+    ("sped", ("sped up", "nightcore", "加速版")),
+    ("slowed", ("slowed", "降速版")),
+)
+
+
+def _version_tag(title):
+    """Recording-version markers that must not share a cache entry
+    with the studio cut (a Live take served for the album track is a
+    wrong-song hit, worse than a miss)."""
+    folded = unicodedata.normalize("NFKC", title or "").casefold()
+    return "+".join(tag for tag, markers in _VERSION_MARKERS
+                    if any(marker in folded for marker in markers))
+
+
+def _artist_key(artists):
+    """Order/format-insensitive artist identity: ['A/B'], ['B','A']
+    and ['A、 B'] are the same billing."""
+    parts = set()
+    for artist in artists or []:
+        for part in re.split(r"[/、,&]|feat\.?|ft\.?|featuring",
+                             artist or "", flags=re.I):
+            normalized = _normalized(part)
+            if normalized:
+                parts.add(normalized)
+    return "+".join(sorted(parts))
+
+
+def _identity_key(req):
+    """Cache identity for one recording, platform-independent.
+
+    The carried platform ID used to be part of the key, so the same
+    song queued once as a wy track and once as a tx track missed
+    both caches and downloaded twice. Title core + version tag +
+    full artist billing + a coarse duration bucket identifies the
+    recording across platforms; carried IDs only disambiguate when
+    no artist is known. Duration buckets are 15s wide: cross-platform
+    metadata for one recording agrees within a couple of seconds,
+    while a different take usually differs by more."""
+    core = _normalized(_title_core_raw(req.title))
+    artists = _artist_key(req.artists)
+    if artists:
+        base = f"{core}|{_version_tag(req.title)}|{artists}"
+    else:
+        carried = _carried_ids(req)
+        identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
+        base = f"{core}|{_version_tag(req.title)}|{identity}"
+    if req.duration_ms:
+        base += f"|d{round(req.duration_ms / 15000)}"
+    return base
 
 
 # --- candidate race ----------------------------------------------------------
@@ -250,7 +465,17 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
             + (1000 if c.source["id"] == _last_winner else 0)))
         launch = TIER_LAUNCH_DELAYS[min(rank, len(TIER_LAUNCH_DELAYS) - 1)]
         for index, candidate in enumerate(bucket):
-            first_wave = index < FIRST_WAVE or candidate.source["id"] == _last_winner
+            # Demoted (consecutive-failure) sources launch only in
+            # the second wave: they no longer burn upstream calls in
+            # the first wave of every resolve, but still race if the
+            # healthy wave has not won by WAVE_DELAY. The two best
+            # candidates always launch at once so a bucket where
+            # everything is demoted is not delayed wholesale.
+            first_wave = (
+                candidate.source["id"] == _last_winner
+                or index < 2
+                or (index < FIRST_WAVE
+                    and not _is_demoted(candidate.source["id"])))
             candidate.delay = launch + (0.0 if first_wave else WAVE_DELAY)
     return buckets
 
@@ -317,7 +542,7 @@ async def _unwrap_endpoint(url, timeout):
         return url
 
 
-async def _run_candidate(candidate, req, deadline_at):
+async def _run_candidate(candidate, req, deadline_at, background=False):
     """(kind, url, reason, duration_ms); kind live|unreachable|dead."""
     started = time.monotonic()
     try:
@@ -328,7 +553,8 @@ async def _run_candidate(candidate, req, deadline_at):
         reply = await pool.call(
             candidate.source, candidate.platform, "musicUrl",
             {"type": candidate.token, "musicInfo": candidate.info},
-            timeout=min(CANDIDATE_TIMEOUT, remaining))
+            timeout=min(CANDIDATE_TIMEOUT, remaining),
+            background=background)
         url = reply.get("url") or ""
         remaining = max(0.1, deadline_at - time.monotonic())
         url = await _unwrap_endpoint(url, min(1.0, remaining))
@@ -355,7 +581,8 @@ async def _run_candidate(candidate, req, deadline_at):
                 int((time.monotonic() - started) * 1000))
 
 
-async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None):
+async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
+                        background=False):
     """Race every tier concurrently; first verified address wins.
 
     Tiers only stagger their launch (250ms apart) so a slow flac
@@ -374,7 +601,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None):
     for rank in sorted(buckets):
         for candidate in buckets[rank]:
             task = asyncio.create_task(
-                _run_candidate(candidate, req, budget_end))
+                _run_candidate(candidate, req, budget_end, background))
             pending[task] = candidate
 
     def best_live():
@@ -479,13 +706,13 @@ def _hit_duration_ms(hit):
     return 0
 
 
-async def _search_identity(req, sources, capabilities, platforms, timeout):
+async def _search_identity(req, sources, capabilities, platforms, timeout,
+                           background=False):
     """Concurrent search across sources declaring search on tx/kg/kw
     (+wy when the track carries no ID at all). Exact title core plus
     artist first, exact title core second; never a fuzzy pick."""
-    cache_key = (f"{_normalized(req.title)}‖"
-                 f"{_normalized(req.artists[0]) if req.artists else ''}"
-                 f"|{','.join(platforms)}")
+    cache_key = (f"{_normalized(_title_core_raw(req.title))}‖"
+                 f"{_artist_key(req.artists)}|{','.join(platforms)}")
     cached = _identity_cache.get(cache_key)
     if cached and cached[0] > time.monotonic():
         return cached[1]
@@ -523,7 +750,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
                 reply = await pool.call(
                     source, platform, action,
                     {"keyword": keyword, "page": 1, "limit": 20},
-                    timeout=remaining)
+                    timeout=remaining, background=background)
             except LXError as exc:
                 # Some scripts declare search but only answer musicSearch.
                 if action == "search" and re.search(
@@ -532,7 +759,8 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
                         reply = await pool.call(
                             source, platform, "musicSearch",
                             {"keyword": keyword, "page": 1, "limit": 20},
-                            timeout=max(0.1, deadline_at - time.monotonic()))
+                            timeout=max(0.1, deadline_at - time.monotonic()),
+                            background=background)
                     except LXError:
                         return []
                 else:
@@ -629,6 +857,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
 
 async def warm_sources():
     """Pre-spawn enabled source workers at startup (best effort)."""
+    _load_health()
     try:
         sources = await asyncio.get_running_loop().run_in_executor(
             EXECUTOR, _load_sources)
@@ -685,9 +914,22 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
 
 @router.post("/v1/me/resolve")
 async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
-    global _last_winner
     if not runtime.allowed(("resolve", user.id), 60):
         raise HTTPException(429, "操作频繁，请稍后再试")
+    status, body = await _resolve_track(req, user.id)
+    if status != 200:
+        return JSONResponse(body, status_code=status)
+    return body
+
+
+async def _resolve_track(req, user_id, log=True, background=False):
+    """(status, body) resolve pipeline shared by playback and
+    prefetch. Prefetch runs with log=False (it is not a play, so it
+    must not pollute playback statistics) and background=True (its
+    source calls yield to foreground playback on busy workers), but
+    still records source health and fills both caches."""
+    global _last_winner
+    _load_health()
     started = time.monotonic()
     budget_end = started + TOTAL_BUDGET
     attempts = []
@@ -708,23 +950,30 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
                 req.duration_ms, candidate.source["name"])
         if confirmed and candidate.source["id"] is not None:
             _last_winner = candidate.source["id"]
-            key = _cache_key(req)
-            if len(_resolved_cache) >= CACHE_LIMIT:
-                _resolved_cache.pop(next(iter(_resolved_cache)), None)
-            _resolved_cache[key] = {
+            _schedule_health_flush()
+            entry = {
                 "url": url, "source": candidate.source,
                 "platform": candidate.platform, "quality": candidate.token,
                 "expires": time.monotonic() + CACHE_TTL,
             }
+            # Store under both the requested quality and the won
+            # tier, so an auto resolve also serves a later explicit
+            # flac request (and vice versa) instead of re-racing.
+            for key in {_cache_key(req),
+                        _cache_key(req, quality=candidate.token)}:
+                if len(_resolved_cache) >= CACHE_LIMIT:
+                    _resolved_cache.pop(next(iter(_resolved_cache)), None)
+                _resolved_cache[key] = entry
         winner_attempt = candidate.attempt(
             "success", "缓存命中" if cached else ("" if confirmed else "验活未确认"), ms)
         resolve_ms = elapsed_ms()
-        try:
-            await asyncio.get_running_loop().run_in_executor(
-                EXECUTOR, _record_logs, user.id, req, attempts,
-                winner_attempt, resolve_ms)
-        except Exception:
-            pass  # logging never fails playback
+        if log:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    EXECUTOR, _record_logs, user_id, req, attempts,
+                    winner_attempt, resolve_ms)
+            except Exception:
+                pass  # logging never fails playback
         return {
             "url": url,
             "source_name": candidate.source["name"],
@@ -738,39 +987,55 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     # File cache first: a heard song streams from local disk (or the
     # NAS archive, pulled back to local in the background) with no
     # source race at all.
-    hit = song_cache.lookup(_song_digest(req), req.quality)
+    digest = _song_digest(req)
+    hit = song_cache.lookup(digest, req.quality)
+    if hit is None:
+        # Files cached before the identity normalization carry the
+        # legacy digest; serve them and alias-migrate in the
+        # background so the archive is not orphaned by the new key.
+        legacy = _legacy_song_digest(req)
+        if legacy != digest:
+            hit = song_cache.lookup(legacy, req.quality)
+            if hit is not None:
+                song_cache.schedule_alias(hit[0], digest)
     if hit is not None:
         info, _where = hit
         candidate = _Candidate(
             {"id": None, "name": "缓存"}, info["platform"],
             info["quality"], {"songmid": info["song_id"]})
-        return await finish(
+        return 200, await finish(
             (candidate, song_cache.stream_url(info["filename"]),
              True, elapsed_ms()), cached=True)
 
     # 30-minute resolved cache, re-probed before reuse (client parity).
-    cached = _resolved_cache.get(_cache_key(req))
-    if cached and cached["expires"] > time.monotonic():
+    # An auto request may reuse a cached flac/320k address; a cached
+    # 128k is not served for auto, a fresh race may do better.
+    probe_keys = _resolved_probe_keys(req)
+    for key in probe_keys:
+        cached = _resolved_cache.get(key)
+        if not cached or cached["expires"] <= time.monotonic():
+            continue
         verdict = await _probe(cached["url"], req.duration_ms, PROBE_TIMEOUT)
         if verdict.get("ok"):
             candidate = _Candidate(cached["source"], cached["platform"],
                                    cached["quality"], {})
-            return await finish((candidate, cached["url"], True, elapsed_ms()),
-                                cached=True)
-        _resolved_cache.pop(_cache_key(req), None)
+            return 200, await finish(
+                (candidate, cached["url"], True, elapsed_ms()), cached=True)
+        _resolved_cache.pop(key, None)
 
     loop = asyncio.get_running_loop()
     sources = await loop.run_in_executor(EXECUTOR, _load_sources)
     if not sources:
         resolve_ms = elapsed_ms()
-        try:
-            await loop.run_in_executor(
-                EXECUTOR, _record_logs, user.id, req, attempts, None, resolve_ms)
-        except Exception:
-            pass
-        return JSONResponse(
-            {"detail": "没有可用的音源", "attempts": attempts,
-             "resolve_ms": resolve_ms}, status_code=404)
+        if log:
+            try:
+                await loop.run_in_executor(
+                    EXECUTOR, _record_logs, user_id, req, attempts, None,
+                    resolve_ms)
+            except Exception:
+                pass
+        return 404, {"detail": "没有可用的音源", "attempts": attempts,
+                     "resolve_ms": resolve_ms}
 
     # Warm every worker in parallel; race with the subset ready inside
     # the load deadline, stragglers keep loading for the next resolve.
@@ -813,17 +1078,20 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
         if not carried:
             return None
         buckets = _build_buckets(req, sources, capabilities, carried)
-        return await _race_buckets(buckets, req, budget_end, attempts)
+        return await _race_buckets(buckets, req, budget_end, attempts,
+                                   background=background)
 
     async def identity_phase():
         pick = await _search_identity(
-            req, sources, capabilities, search_platforms, identity_timeout)
+            req, sources, capabilities, search_platforms, identity_timeout,
+            background=background)
         if pick is None or time.monotonic() >= budget_end:
             return None
         buckets = _build_buckets(
             req, sources, capabilities, {pick["platform"]: pick["id"]},
             extra_by_platform={pick["platform"]: pick["extra"]})
-        return await _race_buckets(buckets, req, budget_end, attempts)
+        return await _race_buckets(buckets, req, budget_end, attempts,
+                                   background=background)
 
     # Both phases race concurrently from t=0: a qs track with no
     # qs-capable source no longer waits out a carried phase before the
@@ -861,31 +1129,118 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     if outcome is None:
         outcome = outcomes.get("carried") or outcomes.get("identity")
     if outcome is not None:
-        return await finish(outcome)
+        return 200, await finish(outcome)
 
     resolve_ms = elapsed_ms()
-    try:
-        await loop.run_in_executor(
-            EXECUTOR, _record_logs, user.id, req, attempts, None, resolve_ms)
-    except Exception:
-        pass
-    return JSONResponse(
-        {"detail": "全部音源都没有返回可播地址", "attempts": attempts,
-         "resolve_ms": resolve_ms}, status_code=404)
+    if log:
+        try:
+            await loop.run_in_executor(
+                EXECUTOR, _record_logs, user_id, req, attempts, None,
+                resolve_ms)
+        except Exception:
+            pass
+    return 404, {"detail": "全部音源都没有返回可播地址",
+                 "attempts": attempts, "resolve_ms": resolve_ms}
 
 
-def _cache_key(req):
-    carried = _carried_ids(req)
-    identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
-    return (f"{_normalized(req.title)}‖"
-            f"{_normalized(req.artists[0]) if req.artists else ''}"
-            f"|{identity}|{req.quality}")
+def _cache_key(req, quality=None):
+    return f"{_identity_key(req)}|{quality or req.quality}"
 
 
 def _song_digest(req):
-    """File-cache identity: same song regardless of requested tier."""
+    """File-cache identity: same song regardless of requested tier
+    or of which platform's ID the queue item happens to carry."""
+    return song_cache.request_digest(_identity_key(req))
+
+
+def _legacy_song_digest(req):
+    """Pre-normalization digest, for serving/migrating old files."""
     carried = _carried_ids(req)
     identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
     return song_cache.request_digest(
         f"{_normalized(req.title)}‖"
         f"{_normalized(req.artists[0]) if req.artists else ''}|{identity}")
+
+
+# --- prefetch ------------------------------------------------------------------
+
+def _resolved_probe_keys(req):
+    """Resolved-cache keys that may serve this request, best first.
+    Auto reuses flac/320k but not a cached 128k (a fresh race may
+    do better); an explicit tier reuses only its own tier, which
+    the dual-key store fills from auto resolves that won it."""
+    if req.quality == "auto":
+        tiers = ["auto", "flac", "flac24bit", "320k"]
+    else:
+        # Explicit tier means at-or-below (client parity): never
+        # serve a higher tier than the user asked for.
+        tiers = [req.quality]
+    return [_cache_key(req, quality=tier) for tier in tiers]
+
+
+def _already_cached(req):
+    if song_cache.lookup(_song_digest(req), req.quality) is not None:
+        return True
+    return any(
+        (cached := _resolved_cache.get(key))
+        and cached["expires"] > time.monotonic()
+        for key in _resolved_probe_keys(req))
+
+
+async def _prefetch_one(req, user_id):
+    global _prefetch_semaphore
+    if _prefetch_semaphore is None:
+        _prefetch_semaphore = asyncio.Semaphore(PREFETCH_CONCURRENCY)
+    digest = _song_digest(req)
+    try:
+        async with _prefetch_semaphore:
+            if _already_cached(req):
+                return
+            await _resolve_track(req, user_id, log=False, background=True)
+    except Exception:
+        pass  # prefetch is best-effort; playback re-resolves on demand
+    finally:
+        _prefetch_inflight.discard(digest)
+
+
+@router.post("/v1/me/prefetch", status_code=202)
+async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
+    """Queue background resolves (next-track warm-up): each item runs
+    the full resolve pipeline off the request path, filling the
+    resolved-address cache and the whole-song file cache, so the
+    eventual play is a cache hit. Accepts {"items": [track, ...]},
+    a bare list, or a single track object; each track has the
+    /v1/me/resolve shape. Already-cached and already-queued items
+    are reported, not re-raced. Never blocks on a source."""
+    if isinstance(payload, dict) and "items" in payload:
+        items = payload["items"]
+    elif isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = [payload]
+    else:
+        items = None
+    if not isinstance(items, list) or not items \
+            or len(items) > PREFETCH_LIMIT:
+        raise HTTPException(422, "预取列表无效")
+    try:
+        requests = [ResolveRequest(**item) if isinstance(item, dict)
+                    else ResolveRequest.model_validate(item)
+                    for item in items]
+    except ValidationError:
+        raise HTTPException(422, "预取列表无效")
+    if not runtime.allowed(("prefetch", user.id), 30):
+        raise HTTPException(429, "操作频繁，请稍后再试")
+    queued = cached = inflight = 0
+    for req in requests:
+        digest = _song_digest(req)
+        if digest in _prefetch_inflight:
+            inflight += 1
+        elif _already_cached(req):
+            cached += 1
+        else:
+            _prefetch_inflight.add(digest)
+            asyncio.create_task(_prefetch_one(req, user.id))
+            queued += 1
+    return {"accepted": len(requests), "queued": queued,
+            "cached": cached, "inflight": inflight}

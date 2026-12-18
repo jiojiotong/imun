@@ -48,6 +48,15 @@ _FILENAME = re.compile(
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="song-cache")
 _inflight = set()
 _lock = threading.Lock()
+# Directory index: digest -> [info]. lookup() used to listdir both
+# the local dir and the NAS relay mount on every resolve; with a
+# growing archive that scan sits on the playback path. The index is
+# rebuilt at most every _INDEX_TTL seconds and invalidated by every
+# local mutation (download/prune/pull-back/alias); a listed file is
+# still stat-verified before it is served, so a stale entry degrades
+# to a miss, never to a wrong hit.
+_INDEX_TTL = 30.0
+_index = {}                  # dir str -> (expires_monotonic, {digest: [info]})
 
 
 def _local_dir():
@@ -113,6 +122,49 @@ def _pick(candidates, quality):
     return None
 
 
+def _index_for(directory):
+    key = str(directory)
+    now = time.monotonic()
+    with _lock:
+        cached = _index.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+    by_digest = {}
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        names = []
+    for name in names:
+        info = _parse(name)
+        if info:
+            by_digest.setdefault(info["digest"], []).append(
+                {**info, "path": directory / name})
+    with _lock:
+        _index[key] = (now + _INDEX_TTL, by_digest)
+    return by_digest
+
+
+def _invalidate_index(directory=None):
+    with _lock:
+        if directory is None:
+            _index.clear()
+        else:
+            _index.pop(str(directory), None)
+
+
+def _indexed_pick(directory, digest, quality):
+    candidates = []
+    for info in _index_for(directory).get(digest, []):
+        try:
+            size = info["path"].stat().st_size
+        except OSError:
+            _invalidate_index(directory)  # stale entry; rescan next time
+            continue
+        if size > 0:
+            candidates.append({**info, "size": size})
+    return _pick(candidates, quality)
+
+
 def lookup(digest, quality):
     """(info, where) for a cached song, local before NAS, else None.
 
@@ -120,7 +172,7 @@ def lookup(digest, quality):
     streams from the NAS path meanwhile."""
     local = _local_dir()
     if _ready(local):
-        hit = _pick(_scan(local, digest), quality)
+        hit = _indexed_pick(local, digest, quality)
         if hit:
             try:
                 os.utime(hit["path"])  # LRU touch
@@ -129,7 +181,7 @@ def lookup(digest, quality):
             return hit, "local"
     nas = _nas_dir()
     if nas is not None and _ready(nas):
-        hit = _pick(_scan(nas, digest), quality)
+        hit = _indexed_pick(nas, digest, quality)
         if hit:
             _schedule(_pull_back, hit["filename"])
             return hit, "nas"
@@ -299,6 +351,7 @@ def _download(meta):
                 json.dumps(sidecar, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
+        _invalidate_index(local)
         _prune_local(keep=filename)
         _sync_to_nas(filename)
     finally:
@@ -320,6 +373,7 @@ def _sync_to_nas(filename):
         part = nas / f"{filename}.part"
         shutil.copyfile(source, part)
         os.replace(part, target)
+        _invalidate_index(nas)
         sidecar = source.with_suffix(".json")
         if sidecar.is_file():
             shutil.copyfile(sidecar, nas / sidecar.name)
@@ -341,6 +395,7 @@ def _pull_back(filename):
             part.unlink(missing_ok=True)
             return
         os.replace(part, target)
+        _invalidate_index(local)
         _prune_local(keep=filename)
     except OSError:
         pass
@@ -379,6 +434,45 @@ def _prune_local(keep=""):
                 continue
     except OSError:
         pass
+    _invalidate_index(local)
+
+
+def schedule_alias(info, new_digest):
+    """Migrate a cached file to a new identity digest (hardlink
+    where possible, copy otherwise) in both local and NAS dirs, so
+    identity-key changes do not orphan the archive."""
+    if not info or info.get("digest") == new_digest:
+        return False
+    return _schedule(_alias, {**info, "digest": new_digest,
+                              "from_digest": info["digest"]})
+
+
+def _alias(meta):
+    filename = (f"{meta['platform']}_{meta['song_id']}_{meta['quality']}_"
+                f"{meta['digest']}.{meta['ext']}")
+    for directory in (_local_dir(), _nas_dir()):
+        if directory is None or not _ready(directory):
+            continue
+        source, target = directory / meta["filename"], directory / filename
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                continue
+            if not source.is_file() or source.stat().st_size == 0:
+                continue
+            try:
+                os.link(source, target)
+            except OSError:
+                part = directory / f"{filename}.part"
+                shutil.copyfile(source, part)
+                os.replace(part, target)
+            sidecar = source.with_suffix(".json")
+            if sidecar.is_file():
+                shutil.copyfile(
+                    sidecar, target.with_suffix(".json"))
+            _invalidate_index(directory)
+        except OSError:
+            continue
+    _sync_to_nas(filename)
 
 
 def sync_missing_to_nas():

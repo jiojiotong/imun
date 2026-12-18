@@ -49,7 +49,7 @@ def exercise():
     import httpx
     from fastapi.testclient import TestClient
 
-    from app import audio_sources, song_cache
+    from app import audio_sources, resolve as resolve_module, song_cache
     from app.config import settings
     from app.db import AudioSource, SessionLocal
     from app.main import app
@@ -142,6 +142,29 @@ def exercise():
         assert response.json()['source_name'] == '缓存', response.text
         wait_for(lambda: cached_file.is_file(), 'NAS pull-back')
         assert cached_file.read_bytes() == AUDIO
+
+        # Legacy identity: a file cached under the pre-normalization
+        # digest is still served and alias-migrated to the new one.
+        legacy_song = {'title': '旧缓存歌', 'artists': ['乙'],
+                       'duration_ms': 20000, 'platform': 'wy',
+                       'platform_id': 'songLegacy'}
+        legacy_req = resolve_module.ResolveRequest(**legacy_song)
+        legacy_digest = resolve_module._legacy_song_digest(legacy_req)
+        new_digest = resolve_module._song_digest(legacy_req)
+        assert legacy_digest != new_digest
+        legacy_file = local / f'wy_songLegacy_flac_{legacy_digest}.flac'
+        legacy_file.write_bytes(AUDIO)
+        song_cache._invalidate_index()  # as after a restart
+        response = client.post('/v1/me/resolve', json=legacy_song,
+                               headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json()['source_name'] == '缓存', response.text
+        assert downloads['count'] == 1
+        alias_file = local / f'wy_songLegacy_flac_{new_digest}.flac'
+        wait_for(lambda: alias_file.is_file(), 'legacy alias migration')
+        assert alias_file.read_bytes() == AUDIO
+        wait_for(lambda: (nas / alias_file.name).is_file(),
+                 'legacy alias NAS sync')
 
         # LRU: cap below two songs, oldest local file is pruned,
         # the NAS archive keeps both.

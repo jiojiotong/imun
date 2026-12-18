@@ -559,6 +559,17 @@ final class ImunServerAPI: ObservableObject {
         return try decode(data)
     }
 
+    /// Fire-and-forget server prefetch for the next queue track:
+    /// the server resolves and caches it so the switch is instant.
+    /// Failures are silent by design.
+    func prefetchOnServer(_ query: UnblockQuery, quality: AudioQuality?) async {
+        guard isLoggedIn,
+              let body = try? JSONEncoder().encode(ImunResolveRequest(query: query, quality: quality))
+        else { return }
+        _ = try? await send("v1/me/prefetch", method: "POST", body: body,
+                            authenticated: true, timeout: 15)
+    }
+
     private func decode<T: Decodable>(_ data: Data) throws -> T {
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw ImunAPIError.decoding }
