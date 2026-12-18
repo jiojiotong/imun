@@ -2,7 +2,7 @@
 const $ = id=>document.getElementById(id);
 const names={home:'服务概览',sources:'音源管理',users:'用户管理',settings:'系统设置'};
 const providers={netease:'网易云音乐',qishui:'汽水音乐'};
-const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:'',playbackSummary:''};
+const state={tab:'home',initialized:false,data:null,people:null,sources:null,page:1,query:'',task:0,repoAddress:'https://github.com/pdone/lx-music-source',repoItems:null,repoEnabled:true,createEnabled:true,importEnabled:true,repoOlderOpen:false,repoRawOpen:false,importMode:'repo',repoProbeLogs:{},repoProbeRun:null,sourceProbeLogs:{},ownedProbeRun:null,scrollPlatform:false,settingsOpen:{},accountStatus:{},librarySummary:'',playbackSummary:''};
 // UI state that survives a page reload (tab, repo list, probe verdicts,
 // expand/checkbox choices). Metadata only: probe tokens and script bodies
 // are never persisted; a restored verdict re-probes before importing.
@@ -12,10 +12,11 @@ function saveUI(){
   const logs={};
   for(const [url,log] of Object.entries(state.repoProbeLogs))
    if(log.status!=='probing')logs[url]={status:log.status,message:log.message,at:log.at,durationMs:log.durationMs||0,capabilities:log.capabilities||null};
-  const run=state.repoProbeRun;
+  const run=state.repoProbeRun,ownedRun=state.ownedProbeRun;
   sessionStorage.setItem(UI_KEY,JSON.stringify({tab:state.tab,repoAddress:state.repoAddress,
    repoItems:state.repoItems,repoProbeLogs:logs,
    repoProbeRun:run&&!run.running?{total:run.total,done:run.done,ok:run.ok,failed:run.failed,skipped:run.skipped,stopped:!!run.stopped,running:false}:null,
+   ownedProbeRun:ownedRun&&!ownedRun.running?{total:ownedRun.total,done:ownedRun.done,ok:ownedRun.ok,failed:ownedRun.failed,skipped:ownedRun.skipped,stopped:!!ownedRun.stopped,running:false}:null,
    sourceProbeLogs:Object.fromEntries(Object.entries(state.sourceProbeLogs).filter(([,log])=>log.status!=='probing')),
    repoEnabled:state.repoEnabled,createEnabled:state.createEnabled,importEnabled:state.importEnabled,
    repoOlderOpen:state.repoOlderOpen,repoRawOpen:state.repoRawOpen,importMode:state.importMode,settingsOpen:state.settingsOpen}));
@@ -33,6 +34,7 @@ function restoreUI(){
   if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems;
   if(saved.repoProbeLogs&&typeof saved.repoProbeLogs==='object')state.repoProbeLogs=saved.repoProbeLogs;
   if(saved.repoProbeRun&&typeof saved.repoProbeRun==='object')state.repoProbeRun=saved.repoProbeRun;
+  if(saved.ownedProbeRun&&typeof saved.ownedProbeRun==='object')state.ownedProbeRun=saved.ownedProbeRun;
   if(saved.sourceProbeLogs&&typeof saved.sourceProbeLogs==='object')state.sourceProbeLogs=saved.sourceProbeLogs;
   for(const key of ['repoEnabled','createEnabled','importEnabled','repoOlderOpen','repoRawOpen'])
    if(typeof saved[key]==='boolean')state[key]=saved[key];
@@ -89,7 +91,8 @@ function showLogin(initialized,clearUI=false){
  clearAccountTimers();
  state.initialized=initialized;state.task++;state.people=state.data=state.sources=null;state.query='';state.page=1;
  if(state.repoProbeRun){state.repoProbeRun.stop=true;state.repoProbeRun.controller?.abort()}
- if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.sourceProbeLogs={};state.settingsOpen={};
+ if(state.ownedProbeRun){state.ownedProbeRun.stop=true;state.ownedProbeRun.controller?.abort()}
+ if(clearUI){state.tab='home';state.repoItems=null;state.repoProbeLogs={};state.repoProbeRun=null;state.ownedProbeRun=null;state.sourceProbeLogs={};state.settingsOpen={};
   try{sessionStorage.removeItem(UI_KEY)}catch(e){}}
  // A plain reload while signed out keeps the saved tab/repo state so it
  // is still there after signing back in; logout/expiry clears it.
@@ -626,6 +629,28 @@ function repoProbeBarView(){
 function updateRepoProbeBar(){
  const bar=$('repoProbeBar');if(bar)bar.innerHTML=repoProbeBarView();
 }
+function ownedProbeBarView(){
+ const run=state.ownedProbeRun;
+ const total=(state.sources||[]).length;
+ if(run?.running){
+  const pct=run.total?Math.round(run.done/run.total*100):0;
+  return `<div class="src-probe-bar"><div class="src-probe-info"><small>${run.stop?'正在停止…':'探活中'} ${fmt(run.done)}/${fmt(run.total)} · 正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}</small>
+  <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span style="width:${pct}%"></span></div></div>
+  <button type="button" data-action="src-probe-owned" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
+ }
+ const summary=run?`上次探活：正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`
+  :total?`共 ${fmt(total)} 个音源`:'';
+ return `<div class="src-probe-bar"><small>${summary}</small>
+ <button type="button" data-action="src-probe-owned" class="primary" ${total?'':'disabled'}>一键探活</button></div>`;
+}
+function updateOwnedProbeBar(){
+ const bar=$('ownedProbeBar');if(bar)bar.innerHTML=ownedProbeBarView();
+}
+function updateOwnedRow(id){
+ const rowEl=document.querySelector(`[data-source-id="${id}"]`);
+ const source=(state.sources||[]).find(s=>s.id===id);
+ if(rowEl&&source)rowEl.outerHTML=sourceItemView(source);
+}
 function updateRepoRow(index){
  const rowEl=document.querySelector(`[data-repo-index="${index}"]`);
  const item=(state.repoItems||[])[index];
@@ -655,7 +680,7 @@ function sourceItemView(s){
  const log=state.sourceProbeLogs[s.id];
  const meta=[s.version?'v'+s.version:'',sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
   .filter(Boolean).join(' · ');
- return `<div class="src-item src-owned${s.enabled?'':' is-off'}">
+ return `<div class="src-item src-owned${s.enabled?'':' is-off'}" data-source-id="${s.id}">
   <div class="src-main">
    <div class="src-title"><span class="src-dot" aria-hidden="true"></span><b>${esc(s.name)}</b>
     <span class="src-state">${s.enabled?'已启用':'已停用'}</span>${capabilityChip(s.capabilities)}</div>
@@ -673,7 +698,8 @@ function sourcesView(){
  const switchRow=(checked)=>`<label class="src-switch"><span>导入后立即启用</span><input type="checkbox" name="enabled" ${checked?'checked':''}></label>`;
  return `<article class="panel src-panel">
   <div class="panel-head"><h2>已导入音源</h2>${items.length?`<small>${fmt(items.length)} 个 · ${fmt(enabled)} 个启用</small>`:''}</div>
-  ${items.length?`<div class="src-list">${items.map(sourceItemView).join('')}</div>`
+  ${items.length?`<div id="ownedProbeBar">${ownedProbeBarView()}</div>
+  <div class="src-list">${items.map(sourceItemView).join('')}</div>`
    :'<div class="empty">还没有音源，在下方添加。</div>'}
  </article>
  <article class="panel src-panel">
@@ -907,23 +933,64 @@ async function submitSourceForm(form){
   notify(err.message);
  }finally{if(submit.isConnected)submit.disabled=false}
 }
-async function reprobeSource(source,el){
- if(state.sourceProbeLogs[source.id]?.status==='probing')return;
+async function probeOwnedSource(source,signal){
+ if(state.sourceProbeLogs[source.id]?.status==='probing')
+  return state.sourceProbeLogs[source.id];
  state.sourceProbeLogs[source.id]={status:'probing',message:'',at:Date.now()};
- el.disabled=true;el.textContent='探活中…';
+ updateOwnedRow(source.id);
  const started=Date.now();
+ let log;
  try{
-  const prepared=await api(`audio-sources/${source.id}/reprobe`,{});
+  const prepared=await api(`audio-sources/${source.id}/reprobe`,{},signal);
   const info={name:prepared.name,description:prepared.description||'',version:prepared.version,author:prepared.author||'',homepage:prepared.homepage||'',rawScript:prepared.script};
-  const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps(),info);
-  await api('audio-sources/probe-confirm',{token:prepared.token,enabled:source.enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
-  state.sourceProbeLogs[source.id]={status:verdict.status,message:verdict.message,at:Date.now(),durationMs:Date.now()-started,capabilities:verdict.capabilities||null};
-  notify(verdict.status==='ok'?`「${source.name}」重新探活正常，能力标签已更新`:`「${source.name}」重新探活${verdict.status==='skipped'?'未检测':'失败'}：${verdict.message}`);
+  const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps(signal),info,{signal});
+  await api('audio-sources/probe-confirm',{token:prepared.token,enabled:source.enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null},signal);
+  // Write the verdict back locally too, so the capability chip updates
+  // in place without waiting for the end-of-batch refresh.
+  if(verdict.capabilities)source.capabilities=verdict.capabilities;
+  log={status:verdict.status,message:verdict.message,at:Date.now(),durationMs:Date.now()-started,capabilities:verdict.capabilities||null};
  }catch(err){
-  state.sourceProbeLogs[source.id]={status:'failed',message:err.message,at:Date.now(),durationMs:Date.now()-started,capabilities:null};
-  notify(err.message);
+  log=err.aborted||signal?.aborted
+   ? {status:'skipped',message:'已停止探活，未能确认',at:Date.now(),durationMs:Date.now()-started,capabilities:null}
+   : {status:'failed',message:err.message,at:Date.now(),durationMs:Date.now()-started,capabilities:null};
  }
+ state.sourceProbeLogs[source.id]=log;
+ updateOwnedRow(source.id);
  saveUI();
+ return log;
+}
+async function reprobeSource(source,el){
+ if(state.ownedProbeRun?.running)return notify('一键探活进行中，先停止再单独探活');
+ el.disabled=true;el.textContent='探活中…';
+ const log=await probeOwnedSource(source);
+ notify(log.status==='ok'?`「${source.name}」重新探活正常，能力标签已更新`:`「${source.name}」重新探活${log.status==='skipped'?'未检测':'失败'}：${log.message}`);
+ await refresh();
+}
+async function probeAllOwnedSources(){
+ if(state.ownedProbeRun?.running){
+  const run=state.ownedProbeRun;
+  run.stop=true;
+  run.controller?.abort();
+  updateOwnedProbeBar();
+  return;
+ }
+ if(state.repoProbeRun?.running)return notify('未导入音源探活进行中，先停止再探活已导入音源');
+ const queue=[...(state.sources||[])];
+ if(!queue.length)return notify('没有已导入的音源可探活');
+ const run={total:queue.length,done:0,ok:0,failed:0,skipped:0,stop:false,running:true,stopped:false,controller:new AbortController()};
+ state.ownedProbeRun=run;
+ updateOwnedProbeBar();
+ // Same shape as the not-yet-imported batch: concurrency 2 with a
+ // stagger, so probes do not hammer the same upstream backends.
+ const summary=await window.ImunProbe.runBatch(queue,
+  source=>probeOwnedSource(source,run.controller.signal),
+  {concurrency:2,startDelayMs:400,shouldStop:()=>run.stop,onProgress:progress=>{
+   Object.assign(run,progress);updateOwnedProbeBar();saveUI();
+  }});
+ Object.assign(run,summary,{running:false,stopped:summary.stopped||run.stop});
+ updateOwnedProbeBar();
+ saveUI();
+ notify(`已导入音源探活${summary.stopped?'已停止':'完成'}：正常 ${summary.ok} · 失败 ${summary.failed} · 未检测 ${summary.skipped}，能力标签已更新`);
  await refresh();
 }
 async function sourceAction(action,id,el){
@@ -955,7 +1022,12 @@ async function sourceAction(action,id,el){
   return;
  }
  if(action==='src-probe-all'){
+  if(state.ownedProbeRun?.running)return notify('已导入音源探活进行中，先停止再探活未导入音源');
   await probeAllRepoItems();
+  return;
+ }
+ if(action==='src-probe-owned'){
+  await probeAllOwnedSources();
   return;
  }
  if(action==='src-repo-import'){
