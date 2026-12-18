@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
-from . import audio_sources, playback_logs
+from . import audio_sources, playback_logs, song_cache
 from .db import AudioSource, SessionLocal
 from .lx_runtime import EXECUTOR, LXError, LXTimeout, pool
 from .ops import runtime
@@ -697,7 +697,16 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
 
     async def finish(outcome, cached=False):
         candidate, url, confirmed, ms = outcome
-        if confirmed:
+        if not cached:
+            # Whole-song file cache in the background (local disk,
+            # then NAS sync); this play keeps the upstream address.
+            song_cache.schedule_download(
+                url, _song_digest(req), candidate.platform,
+                str(candidate.info.get("songmid") or
+                    candidate.info.get("id") or "song"),
+                candidate.token, req.title, "、".join(req.artists),
+                req.duration_ms, candidate.source["name"])
+        if confirmed and candidate.source["id"] is not None:
             _last_winner = candidate.source["id"]
             key = _cache_key(req)
             if len(_resolved_cache) >= CACHE_LIMIT:
@@ -725,6 +734,19 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
             "resolve_ms": resolve_ms,
             "attempts": attempts + [winner_attempt],
         }
+
+    # File cache first: a heard song streams from local disk (or the
+    # NAS archive, pulled back to local in the background) with no
+    # source race at all.
+    hit = song_cache.lookup(_song_digest(req), req.quality)
+    if hit is not None:
+        info, _where = hit
+        candidate = _Candidate(
+            {"id": None, "name": "缓存"}, info["platform"],
+            info["quality"], {"songmid": info["song_id"]})
+        return await finish(
+            (candidate, song_cache.stream_url(info["filename"]),
+             True, elapsed_ms()), cached=True)
 
     # 30-minute resolved cache, re-probed before reuse (client parity).
     cached = _resolved_cache.get(_cache_key(req))
@@ -858,3 +880,12 @@ def _cache_key(req):
     return (f"{_normalized(req.title)}‖"
             f"{_normalized(req.artists[0]) if req.artists else ''}"
             f"|{identity}|{req.quality}")
+
+
+def _song_digest(req):
+    """File-cache identity: same song regardless of requested tier."""
+    carried = _carried_ids(req)
+    identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
+    return song_cache.request_digest(
+        f"{_normalized(req.title)}‖"
+        f"{_normalized(req.artists[0]) if req.artists else ''}|{identity}")

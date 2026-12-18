@@ -13,6 +13,14 @@ class Settings(BaseSettings):
     register_enabled: bool = True
     max_favorites_per_user: int = Field(default=10000, ge=1)
     catalog_max_limit: int = Field(default=100, ge=1, le=100)
+    # Song file cache: local disk first, NAS archive behind it. The
+    # container mounts host /opt/imun/cache and /mnt/nas-music at
+    # these same paths; env SONG_CACHE_DIR / SONG_CACHE_NAS_DIR /
+    # SONG_CACHE_MAX_BYTES / PUBLIC_BASE_URL override.
+    song_cache_dir: str = '/opt/imun/cache'
+    song_cache_nas_dir: str = '/mnt/nas-music/imun-cache'
+    song_cache_max_bytes: int = Field(default=20 * 1024 ** 3, ge=0)
+    public_base_url: str = 'https://api.anyther.top/imun'
 
     @property
     def database_is_sqlite(self) -> bool:

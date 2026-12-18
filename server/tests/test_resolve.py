@@ -22,7 +22,9 @@ class ResolveTests(unittest.TestCase):
                 env={**os.environ,
                      'DATABASE_URL': 'sqlite:///' + root + '/ops.db',
                      'JWT_SECRET': secrets.token_urlsafe(44),
-                     'TEST_RESOLVE_DIR': root})
+                     'TEST_RESOLVE_DIR': root,
+                     'SONG_CACHE_DIR': root + '/cache',
+                     'SONG_CACHE_NAS_DIR': root + '/nas'})
 
 
 FAST = """
@@ -264,13 +266,14 @@ def exercise():
         response, _ = resolve({**kg_song, 'quality': '128k'})
         assert response.json()['quality'] == '128k', response.text
 
-        # Identity fallback: carried wy is dead/slow (6s fetch, cut at
-        # the 5s phase-one cap), the delayed tx search supplies the ID.
+        # Identity fallback runs concurrently with the carried race:
+        # carried wy is dead/slow (6s fetch), the tx search (1.2s)
+        # supplies the ID and wins without waiting out phase one.
         response, elapsed = resolve({**song, 'platform_id': 'bad'})
         assert response.status_code == 200, response.text
         body = response.json()
         assert body['platform'] == 'tx' and body['url'].endswith('tx.flac'), body
-        assert elapsed < 6.5, elapsed
+        assert elapsed < 3.0, elapsed
 
         # All fail: 404, attempts carry sanitized reasons (no URLs).
         response, _ = resolve({'title': '失败歌', 'artists': ['乙'],
@@ -308,7 +311,7 @@ def exercise():
         assert response.json()['attempts'][-1]['reason'] == '缓存命中'
         assert elapsed < 1.0, elapsed
 
-        # Synchronous hang: phase-one cap cuts it, ping finds the worker
+        # Synchronous hang: candidate timeout cuts it, ping finds the worker
         # stuck, it is restarted and serves the next resolve.
         hang_song = {'title': '挂起歌', 'artists': ['戊'],
                      'platform': 'qs', 'platform_id': 'hang'}

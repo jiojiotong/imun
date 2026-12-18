@@ -21,6 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import audio_sources, playback_logs
 from .lx_runtime import pool as lx_pool
 from .resolve import router as resolve_routes, warm_sources
+from . import song_cache
+from .song_cache import router as song_cache_routes
 from .db import AudioSource, Favorite, Playlist, PlaylistSong, User, db_session, init_db
 from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
 from .security import current_user, hash_password, issue_token, verify_password
@@ -33,6 +35,8 @@ async def lifespan(app: FastAPI):
     reload_exports()
     worker = asyncio.create_task(runtime.persist_metrics())
     asyncio.create_task(warm_sources())
+    asyncio.get_running_loop().run_in_executor(
+        None, song_cache.sync_missing_to_nas)
     try:
         yield
     finally:
@@ -48,6 +52,7 @@ app.include_router(router)
 app.include_router(auth_routes)
 app.include_router(admin_routes)
 app.include_router(resolve_routes)
+app.include_router(song_cache_routes)
 
 @app.middleware('http')
 async def controls(request, call_next):
@@ -60,6 +65,8 @@ async def controls(request, call_next):
         # events; sharing the 90/min console bucket starved them into
         # 429s that silently dropped the SMS code (2026-12-18).
         key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media','/verify_shot','/verify_input','/verify_cancel')) else 'console'
+    elif path.startswith('/v1/me/cache/'):
+        key = None  # signed stream URL; Range requests must not 429
     elif path.startswith('/v1/'):
         key = 'auth' if path.startswith('/v1/auth/') else 'api'
     try:
