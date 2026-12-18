@@ -1,3 +1,4 @@
+// imun server API: catalog, account, and server-side source resolution.
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
