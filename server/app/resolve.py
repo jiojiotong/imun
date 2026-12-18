@@ -1,13 +1,12 @@
 """POST /v1/me/resolve: server-side playback resolution.
 
-Mirrors the client's CustomUnblockSource race so a track resolves the
-same way whether the phone or the server asks: quality tiers
-flac > flac24bit > 320k > 128k, per-tier deadlines, a 0.6s second
-wave, health-ordered sources, the first probe-verified address wins
-and cancels the rest, and a cross-platform identity search (tx/kg/kw)
-prefetched alongside phase one for when the carried platform produces
-nothing. Total budget 9s; a confirmed address is cached 30 minutes
-and re-probed before reuse.
+Quality tiers flac > flac24bit > 320k > 128k launch staggered by
+250ms (not gated on each other), health-ordered sources race, and the
+first probe-verified address wins after at most a 300ms grace for a
+higher tier already in flight. The carried-platform race and the
+cross-platform identity search (tx/kg/kw) plus its alternate race run
+fully concurrently; whichever confirms first cancels the other. A
+confirmed address is cached 30 minutes and re-probed before reuse.
 """
 import asyncio
 import hashlib
@@ -31,12 +30,15 @@ router = APIRouter()
 
 AUTO_ORDER = ["flac", "flac24bit", "320k", "128k"]
 TOKEN_ORDER = ["128k", "320k", "flac", "flac24bit"]
-TIER_DEADLINES = [2.2, 1.0, 1.8, 1.2]      # grace before next tier starts; pending candidates stay alive
-WAVE_DELAY = 0.6
+TIER_LAUNCH_DELAYS = [0.0, 0.4, 0.8, 1.2]  # stagger only; tiers never gate each other
+HIGHER_TIER_GRACE = 0.3                    # max wait for a higher tier after a live hit
+WAVE_DELAY = 1.6                  # second wave only if first wave has not won by then
 FIRST_WAVE = 4
-TOTAL_BUDGET = 12.0
-LOAD_DEADLINE = 1.5                        # client loadDeadline
-CANDIDATE_TIMEOUT = 8.0                    # server upstreams are slower than phone-local
+TOTAL_BUDGET = 9.0
+LOAD_DEADLINE = 1.5                        # only for sources with no declared capabilities
+CANDIDATE_TIMEOUT = 5.0                    # server upstreams are slower than phone-local
+PROBE_TIMEOUT = 1.5
+FALLBACK_GRACE = 2.0   # unconfirmed address wins if nothing confirms within this
 IDENTITY_TIMEOUT = 5.0                     # no carried ID at all
 IDENTITY_FALLBACK_TIMEOUT = 3.0            # carried platform may still win
 CACHE_TTL = 30 * 60
@@ -191,15 +193,16 @@ def _carried_ids(req):
 # --- candidate race ----------------------------------------------------------
 
 class _Candidate:
-    __slots__ = ("source", "platform", "token", "info", "delay", "started")
+    __slots__ = ("source", "platform", "token", "info", "delay", "started", "rank")
 
-    def __init__(self, source, platform, token, info):
+    def __init__(self, source, platform, token, info, rank=0):
         self.source = source
         self.platform = platform
         self.token = token
         self.info = info
         self.delay = 0.0
         self.started = False
+        self.rank = rank
 
     def attempt(self, result, reason, duration_ms):
         return {
@@ -211,6 +214,18 @@ class _Candidate:
             "reason": reason,
             "duration_ms": duration_ms,
         }
+
+
+def _cancel_background(tasks):
+    """Cancel tasks without awaiting them: pool.call cancellation waits
+    out a worker ping grace (~1.5s), which must not sit on the
+    playback path once a winner is known."""
+    tasks = [t for t in tasks if not t.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        asyncio.ensure_future(
+            asyncio.gather(*tasks, return_exceptions=True))
 
 
 def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
@@ -228,15 +243,15 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
                 rank = _rank(req.quality, token, tokens)
                 buckets.setdefault(rank, []).append(_Candidate(
                     source, platform, token,
-                    _music_info(req, platform, song_id, extra)))
+                    _music_info(req, platform, song_id, extra), rank))
     for rank, bucket in buckets.items():
         bucket.sort(key=lambda c: -(
             _health_score(c.source["id"])
             + (1000 if c.source["id"] == _last_winner else 0)))
-        deadline = TIER_DEADLINES[min(rank, len(TIER_DEADLINES) - 1)]
+        launch = TIER_LAUNCH_DELAYS[min(rank, len(TIER_LAUNCH_DELAYS) - 1)]
         for index, candidate in enumerate(bucket):
             first_wave = index < FIRST_WAVE or candidate.source["id"] == _last_winner
-            candidate.delay = 0.0 if first_wave else min(WAVE_DELAY, deadline / 3)
+            candidate.delay = launch + (0.0 if first_wave else WAVE_DELAY)
     return buckets
 
 
@@ -316,9 +331,9 @@ async def _run_candidate(candidate, req, deadline_at):
             timeout=min(CANDIDATE_TIMEOUT, remaining))
         url = reply.get("url") or ""
         remaining = max(0.1, deadline_at - time.monotonic())
-        url = await _unwrap_endpoint(url, min(3.0, remaining))
+        url = await _unwrap_endpoint(url, min(1.0, remaining))
         remaining = max(0.1, deadline_at - time.monotonic())
-        verdict = await _probe(url, req.duration_ms, remaining)
+        verdict = await _probe(url, req.duration_ms, min(PROBE_TIMEOUT, remaining))
         ms = int((time.monotonic() - started) * 1000)
         if verdict.get("ok"):
             return ("live", url, "", ms)
@@ -341,77 +356,74 @@ async def _run_candidate(candidate, req, deadline_at):
 
 
 async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None):
-    """Race tiers in rank order; returns (candidate,url,confirmed,ms)|None.
+    """Race every tier concurrently; first verified address wins.
 
-    A tier deadline is only a grace period before the next tier starts:
-    pending candidates stay alive across tiers and the first confirmed
-    address overall wins. Server-side upstreams answer slower than
-    phone-local ones (fish_music measured 1.8s for a track the phone
-    resolved in <0.3s), so cancelling at the client tier deadline
-    killed every source before it could answer."""
+    Tiers only stagger their launch (250ms apart) so a slow flac
+    upstream cannot hold 320k/128k hostage, and a live hit waits at
+    most HIGHER_TIER_GRACE for a higher tier already in flight before
+    winning. Cancelling the race (the sibling phase won) cancels all
+    candidates without recording health or timeout attempts."""
     fallback = None
     failed_sources = set()
     if wait_cap is not None:
-        # Phase one must not starve the identity phase: stragglers past
-        # the cap are abandoned even though the budget remains.
         budget_end = min(budget_end, time.monotonic() + wait_cap)
     pending = {}          # task -> candidate
-    outcome = None
-
-    def collect(done):
-        nonlocal fallback, outcome
-        for task in done:
-            candidate = pending.pop(task)
-            if task.cancelled():
-                continue
-            kind, url, reason, ms = task.result()
-            if kind == "live":
-                if outcome is None:
-                    outcome = (candidate, url, True, ms)
-            elif kind == "unreachable":
-                if fallback is None:
-                    fallback = (candidate, url, False, ms)
-            else:
-                attempts.append(candidate.attempt("fail", reason, ms))
-                failed_sources.add(candidate.source["id"])
-
-    ranks = sorted(buckets)
-    for index, rank in enumerate(ranks):
-        if outcome is not None or time.monotonic() >= budget_end:
-            break
+    live = []             # (rank, finished_at, outcome)
+    grace_end = None
+    fallback_at = None
+    for rank in sorted(buckets):
         for candidate in buckets[rank]:
             task = asyncio.create_task(
                 _run_candidate(candidate, req, budget_end))
             pending[task] = candidate
-        # Grace for this tier before starting the next; the last tier
-        # waits out the remaining budget below.
-        grace = TIER_DEADLINES[min(rank, len(TIER_DEADLINES) - 1)]
-        grace_end = min(budget_end, time.monotonic() + grace)
-        while pending and outcome is None:
-            remaining = grace_end - time.monotonic()
+
+    def best_live():
+        return min(live, key=lambda item: (item[0], item[1]))[2] if live else None
+
+    try:
+        while pending:
+            now = time.monotonic()
+            if live:
+                best_rank = min(item[0] for item in live)
+                if not any(c.rank < best_rank for c in pending.values()):
+                    break
+                if grace_end is None:
+                    grace_end = now + HIGHER_TIER_GRACE
+                wait_until = min(budget_end, grace_end)
+            elif fallback is not None:
+                # An unconfirmed (probe-timeout) address is probably
+                # playable on the phone; do not wait out every slow
+                # candidate hoping for a confirmed one.
+                wait_until = min(budget_end, fallback_at + FALLBACK_GRACE)
+            else:
+                wait_until = budget_end
+            remaining = wait_until - now
             if remaining <= 0:
                 break
-            if index == len(ranks) - 1:
-                remaining = max(0.0, budget_end - time.monotonic())
-                if remaining <= 0:
-                    break
             done, _ = await asyncio.wait(
                 set(pending), timeout=remaining,
                 return_when=asyncio.FIRST_COMPLETED)
             if not done:
                 break
-            collect(done)
-    # All tiers launched: keep waiting for stragglers until budget end.
-    while pending and outcome is None:
-        remaining = budget_end - time.monotonic()
-        if remaining <= 0:
-            break
-        done, _ = await asyncio.wait(
-            set(pending), timeout=remaining,
-            return_when=asyncio.FIRST_COMPLETED)
-        if not done:
-            break
-        collect(done)
+            for task in done:
+                candidate = pending.pop(task)
+                if task.cancelled():
+                    continue
+                kind, url, reason, ms = task.result()
+                if kind == "live":
+                    live.append((candidate.rank, time.monotonic(),
+                                 (candidate, url, True, ms)))
+                elif kind == "unreachable":
+                    if fallback is None:
+                        fallback = (candidate, url, False, ms)
+                        fallback_at = time.monotonic()
+                else:
+                    attempts.append(candidate.attempt("fail", reason, ms))
+                    failed_sources.add(candidate.source["id"])
+    except asyncio.CancelledError:
+        _cancel_background(pending)
+        raise
+    outcome = best_live()
     won = outcome is not None
     for task, candidate in list(pending.items()):
         if candidate.started and not won:
@@ -419,9 +431,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None):
                 "fail", "超时未响应",
                 int(max(0.0, budget_end - time.monotonic()) * 1000)))
             failed_sources.add(candidate.source["id"])
-        task.cancel()
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+    _cancel_background(pending)
     if outcome is not None:
         _record_health(outcome[0].source["id"], True)
         failed_sources.discard(outcome[0].source["id"])
@@ -490,7 +500,18 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
     if not searchers:
         return None
     searchers.sort(key=lambda item: -_health_score(item[0]["id"]))
-    semaphore = asyncio.Semaphore(24)
+    # Cap searchers per platform: flooding every worker with search
+    # calls starves the carried race sharing the same upstreams.
+    capped = []
+    per_platform = {}
+    for item in searchers:
+        count = per_platform.get(item[1], 0)
+        if count >= 2:
+            continue
+        per_platform[item[1]] = count + 1
+        capped.append(item)
+    searchers = capped
+    semaphore = asyncio.Semaphore(12)
     deadline_at = time.monotonic() + timeout
 
     async def one(source, platform, action, keyword):
@@ -543,25 +564,60 @@ async def _search_identity(req, sources, capabilities, platforms, timeout):
 
     want_title = _normalized(_title_core_raw(req.title))
     platform_pref = {p: i for i, p in enumerate(["tx", "kg", "kw", "wy", "mg", "qs"])}
+
+    def sort_key(hit):
+        artist_ok = _artist_matches(req.artists, hit["singer"])
+        duration_gap = (abs(hit["duration_ms"] - req.duration_ms)
+                        if hit["duration_ms"] and req.duration_ms else 10 ** 9)
+        return (0 if artist_ok else 1, platform_pref.get(hit["platform"], 9),
+                duration_gap)
+
+    def confident(hit):
+        """Exact title + artist, duration not wildly off: safe to stop
+        searching instead of waiting for the slowest searcher."""
+        if not _artist_matches(req.artists, hit["singer"]):
+            return False
+        if hit["duration_ms"] and req.duration_ms:
+            return abs(hit["duration_ms"] - req.duration_ms) <= 15000
+        return True
+
     for keyword in _identity_keywords(req):
         if time.monotonic() >= deadline_at:
             break
-        batches = await asyncio.gather(
-            *(one(s, p, a, keyword) for s, p, a in searchers),
-            return_exceptions=True)
-        hits = [hit for batch in batches if isinstance(batch, list) for hit in batch]
-        exact = [h for h in hits
-                 if _normalized(_title_core_raw(h["name"])) == want_title]
+        tasks = {asyncio.create_task(one(s_, p_, a_, keyword))
+                 for s_, p_, a_ in searchers}
+        hits = []
+        exact = []
+        grace_end = None
+        try:
+            while tasks:
+                wait_until = deadline_at
+                if grace_end is not None:
+                    wait_until = min(wait_until, grace_end)
+                remaining = wait_until - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, tasks = await asyncio.wait(
+                    tasks, timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    break
+                for task in done:
+                    if task.cancelled() or task.exception() is not None:
+                        continue
+                    hits.extend(task.result())
+                exact = [h for h in hits
+                         if _normalized(_title_core_raw(h["name"])) == want_title]
+                if any(confident(h) for h in exact):
+                    break
+                if exact and grace_end is None:
+                    # Exact title but unconfirmed artist/duration: give
+                    # stragglers a short grace, not the full timeout.
+                    grace_end = time.monotonic() + HIGHER_TIER_GRACE
+        finally:
+            _cancel_background(tasks)
         if not exact:
             continue
-
-        def sort_key(hit):
-            artist_ok = _artist_matches(req.artists, hit["singer"])
-            duration_gap = (abs(hit["duration_ms"] - req.duration_ms)
-                            if hit["duration_ms"] and req.duration_ms else 10 ** 9)
-            return (0 if artist_ok else 1, platform_pref.get(hit["platform"], 9),
-                    duration_gap)
-
         exact.sort(key=sort_key)
         pick = exact[0]
         if len(_identity_cache) >= CACHE_LIMIT:
@@ -673,7 +729,7 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     # 30-minute resolved cache, re-probed before reuse (client parity).
     cached = _resolved_cache.get(_cache_key(req))
     if cached and cached["expires"] > time.monotonic():
-        verdict = await _probe(cached["url"], req.duration_ms, 2.5)
+        verdict = await _probe(cached["url"], req.duration_ms, PROBE_TIMEOUT)
         if verdict.get("ok"):
             candidate = _Candidate(cached["source"], cached["platform"],
                                    cached["quality"], {})
@@ -703,8 +759,14 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
             pass  # load failure surfaces as that source's attempt
 
     warm_tasks = [asyncio.create_task(warm(s)) for s in sources]
-    await asyncio.wait(warm_tasks, timeout=min(
-        LOAD_DEADLINE, max(0.0, budget_end - time.monotonic())))
+    # Only sources with no declared capabilities need a loaded worker
+    # before buckets can be built; the rest load on first call while
+    # ready sources already race, so waiting would just add latency.
+    unknown = [t for t, s_ in zip(warm_tasks, sources)
+               if not s_["capabilities"] and pool.peek(s_["id"]) is None]
+    if unknown:
+        await asyncio.wait(unknown, timeout=min(
+            LOAD_DEADLINE, max(0.0, budget_end - time.monotonic())))
     capabilities = {}
     for source in sources:
         worker = pool.peek(source["id"])
@@ -718,49 +780,64 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
             capabilities[source["id"]] = {}
 
     carried = _carried_ids(req)
-    # Identity search prefetched concurrently with phase one.
     if carried:
         search_platforms = [p for p in ("tx", "kg", "kw") if p not in carried]
         identity_timeout = IDENTITY_FALLBACK_TIMEOUT
     else:
         search_platforms = ["wy", "tx", "kg", "kw"]
         identity_timeout = IDENTITY_TIMEOUT
-    async def delayed_identity():
-        # Carried-platform race first: identity search shares the same
-        # workers/upstreams and starved phase one when prefetched.
-        if carried:
-            await asyncio.sleep(1.0)
-        return await _search_identity(
-            req, sources, capabilities, search_platforms, identity_timeout)
-    identity_task = asyncio.create_task(delayed_identity())
 
-    outcome = None
-    if carried:
+    async def carried_phase():
+        if not carried:
+            return None
         buckets = _build_buckets(req, sources, capabilities, carried)
-        outcome = await _race_buckets(buckets, req, budget_end, attempts, wait_cap=5.0)
-        if outcome is not None and outcome[2]:
-            identity_task.cancel()
-            return await finish(outcome)
+        return await _race_buckets(buckets, req, budget_end, attempts)
 
-    # Phase two: the prefetched alternate-platform identity.
-    pick = None
-    remaining = budget_end - time.monotonic()
-    if remaining > 0:
-        try:
-            pick = await asyncio.wait_for(
-                asyncio.shield(identity_task), remaining)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            identity_task.cancel()
-            pick = None
-    else:
-        identity_task.cancel()
-    if pick is not None and time.monotonic() < budget_end:
+    async def identity_phase():
+        pick = await _search_identity(
+            req, sources, capabilities, search_platforms, identity_timeout)
+        if pick is None or time.monotonic() >= budget_end:
+            return None
         buckets = _build_buckets(
             req, sources, capabilities, {pick["platform"]: pick["id"]},
             extra_by_platform={pick["platform"]: pick["extra"]})
-        alternate = await _race_buckets(buckets, req, budget_end, attempts)
-        if alternate is not None and (alternate[2] or outcome is None):
-            outcome = alternate
+        return await _race_buckets(buckets, req, budget_end, attempts)
+
+    # Both phases race concurrently from t=0: a qs track with no
+    # qs-capable source no longer waits out a carried phase before the
+    # identity search even starts, and a slow carried race cannot
+    # block a fast alternate. First confirmed outcome cancels the
+    # sibling phase.
+    phase_tasks = {asyncio.create_task(carried_phase()): "carried",
+                   asyncio.create_task(identity_phase()): "identity"}
+    outcomes = {}
+    pending = set(phase_tasks)
+    while pending:
+        remaining = budget_end - time.monotonic()
+        if remaining <= 0:
+            break
+        done, pending = await asyncio.wait(
+            pending, timeout=remaining,
+            return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            break
+        for task in done:
+            if task.cancelled() or task.exception() is not None:
+                outcomes[phase_tasks[task]] = None
+            else:
+                outcomes[phase_tasks[task]] = task.result()
+        confirmed = [o for o in outcomes.values() if o is not None and o[2]]
+        if confirmed:
+            break
+    _cancel_background(pending)
+    outcome = None
+    for name in ("carried", "identity"):
+        candidate_outcome = outcomes.get(name)
+        if candidate_outcome is not None and candidate_outcome[2]:
+            outcome = candidate_outcome
+            break
+    if outcome is None:
+        outcome = outcomes.get("carried") or outcomes.get("identity")
     if outcome is not None:
         return await finish(outcome)
 
