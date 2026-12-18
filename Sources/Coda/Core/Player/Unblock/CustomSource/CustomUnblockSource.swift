@@ -65,7 +65,7 @@ struct CustomUnblockSource: UnblockSource {
     /// stream, so the next resolve races it in the first wave.
     static let lastWinnerDefaultsKey = "imun.lastWinningSourceID"
     /// UserDefaults key for per-source success/failure counts (see
-    /// `SourceHealth`), used to race proven sources first and sink
+    /// `SourceHealthStore`), used to race proven sources first and sink
     /// chronic failures into the second wave.
     static let sourceHealthDefaultsKey = "imun.sourceHealth"
     /// Cap on each stored health count. Capping both sides means a
@@ -1115,9 +1115,12 @@ struct CustomUnblockSource: UnblockSource {
     /// syncs, so IDs stay meaningful; counts for sources that are
     /// gone simply never match a candidate. Same lock pattern as
     /// `LastWinner`; a corrupt stored value reads as no history.
-    private static let sourceHealth = SourceHealth()
+    private static let sourceHealth = SourceHealthStore()
 
-    private final class SourceHealth: @unchecked Sendable {
+    // Named Store, not SourceHealth: that name is the probe-verdict
+    // enum in SourceHealthCheck.swift, and a nested type would shadow
+    // it for the probe code below (build 50225764523).
+    private final class SourceHealthStore: @unchecked Sendable {
         private struct Counts: Codable {
             var successes = 0
             var failures = 0
