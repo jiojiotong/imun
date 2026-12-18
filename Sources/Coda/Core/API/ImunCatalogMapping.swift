@@ -1,3 +1,4 @@
+// Catalog item <-> playable track mapping for the imun server catalog.
 import Foundation
 
 extension ImunCatalogItem {
