@@ -1242,6 +1242,7 @@ final class PlayerService: ObservableObject {
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
             startPlaying(activeQueue[idx])
+            prefetchQishuiContinuationIfNeeded()
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
         case .endOfQueue:
@@ -1256,9 +1257,18 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool) {
-        pause()
-        qishuiFeedDrained = true
+    /// Near the tail of an endless scene queue, fetch the next batch in
+    /// the background so next/auto-advance never waits or hits an end.
+    private func prefetchQishuiContinuationIfNeeded() {
+        guard let feed = source.qishuiFeed, feed.isScene, !isLoadingQishuiFeed,
+              pendingQishuiScene == nil, playNextList.isEmpty,
+              activeQueue.count - currentIndex <= 4 else { return }
+        loadMoreQishui(feed, userInitiated: false, background: true)
+    }
+
+    private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool, background: Bool = false) {
+        if !background { pause() }
+        qishuiFeedDrained = !background
         isLoadingQishuiFeed = true
         qishuiContinuation.record(currentTrack, position: progress)
         let excluded = PlaybackAdvancePlan.qishuiExclusions(
@@ -1278,11 +1288,13 @@ final class PlayerService: ObservableObject {
                     case .shuffled: self.shuffledQueue.append(contentsOf: tracks)
                     case .autoMix: self.autoMixQueue.append(contentsOf: tracks)
                     }
-                    self.advanceToNext(userInitiated: userInitiated)
+                    if !background { self.advanceToNext(userInitiated: userInitiated) }
                     return
                 }
+                if background { return }
                 message = String(localized: "汽水暂时没有新的推荐歌曲")
             case .failure(let error):
+                if background { return }
                 message = error.localizedDescription
             }
             self.persistState()

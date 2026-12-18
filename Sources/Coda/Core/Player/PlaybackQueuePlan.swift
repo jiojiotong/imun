@@ -231,7 +231,7 @@ enum PlaybackAdvancePlan {
         guard queueCount > 0 else { return .idle }
         let index = currentIndex + 1
         if index < queueCount { return .queue(index: index) }
-        if let qishuiFeed, qishuiFeed.hasMore {
+        if let qishuiFeed, qishuiFeed.hasMore || qishuiFeed.isScene {
             return isLoadingQishuiFeed ? .waitForQishui : .loadMoreQishui(qishuiFeed)
         }
         // A Qishui stream never wraps back to songs it already recommended.

@@ -25,6 +25,10 @@ struct QishuiFeedState: Codable, Hashable {
 
     let kind: Kind
     let startedAt: Int64
+
+    /// Listening scenes (熟悉/新鲜/默认推荐) are endless streams: the
+    /// upstream has_more flag must never end them.
+    var isScene: Bool { if case .scene = kind { return true }; return false }
     var requestCount = 0
     var cursor = ""
     var hasMore = true
@@ -158,7 +162,7 @@ extension QishuiMusicAPI {
             payload["trigger_info"] = radio.triggerInfo
         }
         let body = try await signedPCPost(path: path, payload: payload)
-        next.hasMore = body["has_more"].map(Self.boolean) ?? true
+        next.hasMore = next.isScene ? true : (body["has_more"].map(Self.boolean) ?? true)
         next.cursor = Self.string(body["next_cursor"] ?? body["cursor"])
         return .init(songs: try Self.feedSongs(body), state: next)
     }
@@ -168,12 +172,18 @@ extension QishuiMusicAPI {
     func continueFeed(_ state: QishuiFeedState, excluding ids: Set<String>,
                       played: [QishuiPlayedMedia]) async throws -> QishuiFeedPage {
         var next = state
-        for _ in 0..<3 where next.hasMore {
-            try Task.checkCancellation()
-            let page = try await feedPage(next, played: played)
-            next = page.state
-            let fresh = page.songs.filter { $0.qishui.map { !ids.contains($0.trackID) } ?? false }
-            if !fresh.isEmpty { return .init(songs: fresh, state: next) }
+        // Scenes never run out: if a session only repeats known songs,
+        // start a fresh session once instead of reporting an empty queue.
+        for session in 0..<2 {
+            for _ in 0..<3 where next.hasMore || next.isScene {
+                try Task.checkCancellation()
+                let page = try await feedPage(next, played: played)
+                next = page.state
+                let fresh = page.songs.filter { $0.qishui.map { !ids.contains($0.trackID) } ?? false }
+                if !fresh.isEmpty { return .init(songs: fresh, state: next) }
+            }
+            guard next.isScene, session == 0 else { break }
+            next = feedState(next.kind)
         }
         return .init(songs: [], state: next)
     }

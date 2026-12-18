@@ -39,7 +39,7 @@ struct PlaybackAdvancePlanTests {
         let more = feed(hasMore: true)
         #expect(nextStep(at: 2, repeatMode: .all, qishui: more) == .loadMoreQishui(more))
         #expect(nextStep(at: 2, qishui: more, loading: true) == .waitForQishui)
-        #expect(nextStep(at: 2, repeatMode: .all, qishui: feed(hasMore: false)) == .endOfQueue)
+        #expect(nextStep(at: 2, repeatMode: .all, qishui: feed(hasMore: false)) == .loadMoreQishui(feed(hasMore: false)))
         #expect(nextStep(at: 0, qishui: more) == .queue(index: 1))
     }
 
