@@ -1,8 +1,10 @@
 """LX audio-source script validation and restricted import.
 
 Scripts are stored and handed to logged-in clients, which execute them in
-the iOS LX runtime. The server never executes a script and never logs
-script content. Imports come from raw.githubusercontent.com (any public
+the iOS LX runtime; the server also executes them in isolated Node
+workers for /v1/me/resolve (see lx_runtime.py), forwarding their
+lx.request calls through probe_request below. Script content is never
+logged. Imports come from raw.githubusercontent.com (any public
 GitHub repository the admin picks) or from an https script direct link on
 any public host, fetched behind the SSRF guard below.
 """
@@ -715,6 +717,10 @@ def probe_request(url, method, headers, body, form, form_data=None,
     elif isinstance(form_data, str) and form_data:
         payload = form_data.encode("utf-8")
         cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    elif isinstance(body, (bytes, bytearray)) and body:
+        payload = bytes(body)
+        if len(payload) > 256 * 1024:
+            raise ScriptError("请求体过大")
     elif isinstance(body, str) and body:
         payload = body.encode("utf-8")
         if len(payload) > 256 * 1024:

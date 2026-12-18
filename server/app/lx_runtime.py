@@ -1,0 +1,491 @@
+"""Server-side LX runtime: one Node worker process per audio source.
+
+Each enabled source script runs in its own `lx_worker.mjs` child process
+(vm-isolated, empty env, cwd /tmp, heap-capped, Node permission model
+where supported). The script's lx.request calls come back here and are
+forwarded through audio_sources.probe_request, so every fetch passes
+the same SSRF guard as the admin probe; the worker itself never opens
+a socket through the LX API.
+
+Workers are warm: spawned on first use, kept across resolves, restarted
+when the stored script changes, reaped after an idle spell, and
+restarted when a cancelled call leaves the process unresponsive (a
+script stuck in a synchronous loop cannot answer ping).
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import sys
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from . import audio_sources
+
+WORKER_PATH = Path(__file__).resolve().with_name("lx_worker.mjs")
+INIT_TIMEOUT = 12.0          # client LXScriptRuntime.initTimeout parity
+CALL_TIMEOUT = 15.0          # client callTimeout parity
+IDLE_SECONDS = 300.0
+PING_GRACE = 1.5             # pong deadline after a cancelled call
+MAX_WORKERS = 32
+MAX_PENDING_CALLS = 32
+# probe_request/probe_media are blocking httpx; a dedicated pool keeps
+# abandoned (cancelled-race) fetches from starving the default executor.
+EXECUTOR = ThreadPoolExecutor(max_workers=48, thread_name_prefix="lx-net")
+
+
+def _debug(message):
+    if os.environ.get("IMUN_LX_DEBUG"):
+        print(f"[lx] {message}", file=sys.stderr, flush=True)
+
+
+class LXError(Exception):
+    """Script/worker failure with a client-safe, URL-free message."""
+
+
+class LXTimeout(LXError):
+    pass
+
+
+class LXUnavailable(LXError):
+    """Node or the worker file is missing on this host."""
+
+
+def _node_binary():
+    return os.environ.get("IMUN_NODE") or shutil.which("node") or "/usr/bin/node"
+
+
+_permission_flags = None
+_permission_lock = threading.Lock()
+
+
+def _node_permission_flags(node):
+    """Permission-model flags this Node accepts, probed once.
+
+    Node >= 23 takes --permission, 20-22 --experimental-permission,
+    18 (Debian bookworm's apt nodejs) neither. The model denies fs and
+    child-process access to the worker; it does not restrict network,
+    which is why lx.request is still parent-forwarded.
+    """
+    global _permission_flags
+    with _permission_lock:
+        if _permission_flags is not None:
+            return _permission_flags
+        flags = _probe_permission_flags(node)
+        _permission_flags = flags
+        return flags
+
+
+def _probe_permission_flags(node):
+    for flag in ("--permission", "--experimental-permission"):
+        try:
+            probe = subprocess.run(
+                [node, flag, f"--allow-fs-read={WORKER_PATH}", "-e", ""],
+                env={}, cwd="/tmp", timeout=5,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if probe.returncode == 0:
+            return [flag, f"--allow-fs-read={WORKER_PATH}"]
+    return []
+
+
+def script_info(name, version, script):
+    """currentScriptInfo, shaped like the client's CustomSource.info."""
+    header = audio_sources.parse_header(script)
+    return {
+        "name": name,
+        "description": header.get("description", ""),
+        "version": version or header.get("version", ""),
+        "author": header.get("author", ""),
+        "homepage": header.get("homepage", ""),
+        # Scripts parse their own header config out of rawScript.
+        "rawScript": script,
+    }
+
+
+class _Worker:
+    def __init__(self, source):
+        self.source_id = source["id"]
+        self.name = source["name"]
+        self.version = source.get("version") or ""
+        self.script = source["script"]
+        self.script_hash = hashlib.sha256(self.script.encode("utf-8")).hexdigest()
+        self.proc = None
+        self.capabilities = None     # inited sources, once loaded
+        self.load_error = None
+        self.ready = asyncio.Event()
+        self.dead = False
+        self.calls = {}              # call id -> Future
+        self.requests = {}           # reqId -> Task (lx.request forwards)
+        self.request_calls = {}      # reqId -> owning call id
+        self.pongs = {}              # ping id -> Future
+        self.last_used = time.monotonic()
+        self._reader = None
+        self._stderr_drain = None
+        self._write_lock = asyncio.Lock()
+
+    # -- lifecycle ---------------------------------------------------------
+    async def start(self):
+        node = _node_binary()
+        if not WORKER_PATH.is_file() or not (shutil.which(node) or Path(node).is_file()):
+            raise LXUnavailable("音源运行环境不可用（缺少 Node）")
+        flags = await asyncio.get_running_loop().run_in_executor(
+            EXECUTOR, _node_permission_flags, node)
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                node, "--max-old-space-size=128", *flags, str(WORKER_PATH),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env={}, cwd="/tmp", limit=16 * 1024 * 1024)
+        except OSError as exc:
+            raise LXUnavailable("音源运行环境不可用（Node 启动失败）") from exc
+        if self.dead:
+            # Killed (shutdown/hash change) while spawning: do not leak.
+            self.proc.kill()
+            await self.proc.wait()
+            self.proc = None
+            raise LXError("音源脚本进程已退出")
+        _debug(f"spawn source={self.source_id} pid={self.proc.pid}")
+        self._reader = asyncio.create_task(self._read_loop())
+        self._stderr_drain = asyncio.create_task(self._drain_stderr())
+        await self._send({"type": "load", "script": self.script,
+                          "info": script_info(self.name, self.version, self.script)})
+        try:
+            await asyncio.wait_for(self.ready.wait(), INIT_TIMEOUT)
+        except asyncio.CancelledError:
+            await asyncio.shield(self.kill())
+            raise
+        except asyncio.TimeoutError:
+            await self.kill()
+            raise LXTimeout("脚本未在限定时间内完成初始化")
+        if self.load_error:
+            error = self.load_error
+            await self.kill()
+            raise LXError(error)
+        if self.dead:
+            raise LXError("音源脚本进程已退出")
+        return self
+
+    async def kill(self):
+        _debug(f"kill source={self.source_id} "
+               f"pid={self.proc.pid if self.proc else None} dead={self.dead}")
+        if self.dead:
+            return
+        self.dead = True
+        for future in list(self.calls.values()) + list(self.pongs.values()):
+            if not future.done():
+                future.set_exception(LXError("音源脚本进程已退出"))
+        self.calls.clear()
+        self.pongs.clear()
+        for task in list(self.requests.values()):
+            task.cancel()
+        self.requests.clear()
+        self.request_calls.clear()
+        if not self.ready.is_set():
+            self.load_error = self.load_error or "音源脚本进程已退出"
+            self.ready.set()
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.stdin.close()
+            except (OSError, RuntimeError):
+                pass
+            try:
+                # A healthy worker exits on stdin close at once; a stuck
+                # one gets SIGKILL after a short grace. Shielded so a
+                # cancelled kill (loop shutdown) still reaps the process.
+                await asyncio.wait_for(asyncio.shield(proc.wait()), 0.5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), 2.0)
+                except asyncio.TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                proc.kill()
+                raise
+        for task in (self._reader, self._stderr_drain):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+
+    # -- wire --------------------------------------------------------------
+    async def _send(self, message):
+        if self.dead or self.proc is None or self.proc.stdin is None:
+            raise LXError("音源脚本进程已退出")
+        line = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            try:
+                self.proc.stdin.write(line)
+                await self.proc.stdin.drain()
+            except (OSError, RuntimeError) as exc:
+                raise LXError("音源脚本进程已退出") from exc
+
+    async def _drain_stderr(self):
+        # Discard: script stderr must never reach logs or clients.
+        try:
+            while await self.proc.stderr.read(65536):
+                pass
+        except (asyncio.CancelledError, OSError, ValueError):
+            pass
+
+    async def _read_loop(self):
+        try:
+            while True:
+                line = await self.proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                kind = message.get("type")
+                if kind == "inited":
+                    self.capabilities = audio_sources.sanitize_capabilities(
+                        message.get("sources")) or {}
+                    self.ready.set()
+                elif kind == "error":
+                    if not self.ready.is_set():
+                        self.load_error = str(message.get("error") or "脚本错误")[:300]
+                        self.ready.set()
+                elif kind == "reply":
+                    future = self.calls.pop(message.get("id"), None)
+                    if future is not None and not future.done():
+                        if message.get("ok"):
+                            future.set_result(message)
+                        else:
+                            future.set_exception(
+                                LXError(str(message.get("error") or "音源没有返回有效地址")[:300]))
+                elif kind == "request":
+                    req_id = str(message.get("reqId") or "")
+                    if req_id and req_id not in self.requests:
+                        self.request_calls[req_id] = message.get("callId")
+                        self.requests[req_id] = asyncio.create_task(
+                            self._forward_request(message))
+                elif kind == "cancelRequest":
+                    task = self.requests.pop(str(message.get("reqId") or ""), None)
+                    self.request_calls.pop(str(message.get("reqId") or ""), None)
+                    if task is not None:
+                        task.cancel()
+                elif kind == "pong":
+                    future = self.pongs.pop(message.get("id"), None)
+                    if future is not None and not future.done():
+                        future.set_result(True)
+                # updateAlert / scriptError: noted nowhere, by design.
+        except (asyncio.CancelledError, OSError, ValueError):
+            pass
+        finally:
+            if not self.dead:
+                asyncio.create_task(self.kill())
+
+    async def _forward_request(self, message):
+        req_id = str(message.get("reqId") or "")
+        try:
+            body = message.get("body")
+            if isinstance(body, (dict, list)) and len(
+                    json.dumps(body)) > 256 * 1024:
+                raise audio_sources.ScriptError("请求体过大")
+            if message.get("bodyBase64"):
+                try:
+                    body = base64.b64decode(str(message["bodyBase64"]), validate=True)
+                except ValueError:
+                    raise audio_sources.ScriptError("请求体无效")
+                if len(body) > 256 * 1024:
+                    raise audio_sources.ScriptError("请求体过大")
+            result = await asyncio.get_running_loop().run_in_executor(
+                EXECUTOR, lambda: audio_sources.probe_request(
+                    message.get("url"), message.get("method"), message.get("headers"),
+                    body, message.get("form"), message.get("formData"),
+                    bool(message.get("binary")), message.get("timeout") or 0))
+            response = {
+                "statusCode": result["status"],
+                "statusMessage": result.get("statusMessage") or "",
+                "headers": result.get("headers") or {},
+                "url": result.get("url") or "",
+            }
+            if result.get("body_base64") is not None:
+                response["bodyBase64"] = result["body_base64"]
+            else:
+                text = result.get("body") or ""
+                # Client host parity: a JSON body reaches the script parsed.
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                response["body"] = parsed if isinstance(parsed, (dict, list)) else text
+            await self._send({"type": "response", "reqId": req_id, "response": response})
+        except asyncio.CancelledError:
+            # Race loser: the fetch thread runs on, its result is dropped.
+            raise
+        except audio_sources.ScriptError as exc:
+            await self._send_quiet({"type": "response", "reqId": req_id,
+                                    "error": str(exc)[:300]})
+        except Exception:
+            await self._send_quiet({"type": "response", "reqId": req_id,
+                                    "error": "上游请求失败"})
+        finally:
+            self.requests.pop(req_id, None)
+            self.request_calls.pop(req_id, None)
+
+    async def _send_quiet(self, message):
+        try:
+            await self._send(message)
+        except LXError:
+            pass
+
+    # -- calls ---------------------------------------------------------------
+    async def call(self, platform, action, info, timeout=CALL_TIMEOUT):
+        if self.dead:
+            raise LXError("音源脚本进程已退出")
+        if len(self.calls) >= MAX_PENDING_CALLS:
+            raise LXError("音源繁忙")
+        self.last_used = time.monotonic()
+        call_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.calls[call_id] = future
+        try:
+            await self._send({"type": "call", "id": call_id, "source": platform,
+                              "action": action, "info": info})
+            return await asyncio.wait_for(asyncio.shield(future), timeout)
+        except asyncio.TimeoutError:
+            await self._cancel_call(call_id)
+            raise LXTimeout("音源请求超时")
+        except asyncio.CancelledError:
+            await self._cancel_call(call_id)
+            raise
+        finally:
+            self.calls.pop(call_id, None)
+            self.last_used = time.monotonic()
+
+    async def _cancel_call(self, call_id):
+        """Abandon a call: drop its lx.request forwards, tell the worker,
+        and restart the worker if it cannot answer ping afterwards."""
+        for req_id, owner in list(self.request_calls.items()):
+            if owner == call_id:
+                task = self.requests.pop(req_id, None)
+                self.request_calls.pop(req_id, None)
+                if task is not None:
+                    task.cancel()
+        if self.dead:
+            return
+        await self._send_quiet({"type": "cancel", "id": call_id})
+        asyncio.create_task(self._check_alive())
+
+    async def _check_alive(self):
+        if self.dead:
+            return
+        ping_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.pongs[ping_id] = future
+        try:
+            await self._send({"type": "ping", "id": ping_id})
+            await asyncio.wait_for(future, PING_GRACE)
+        except Exception:
+            # Stuck (synchronous loop) or gone: restart on next use.
+            await self.kill()
+            pool._forget(self)
+        finally:
+            self.pongs.pop(ping_id, None)
+
+
+class LXPool:
+    """Warm worker per source id; script-hash change restarts it."""
+
+    def __init__(self):
+        self._workers = {}
+        self._starting = {}
+        self._lock = asyncio.Lock()
+        self._reaper = None
+
+    def _forget(self, worker):
+        if self._workers.get(worker.source_id) is worker:
+            del self._workers[worker.source_id]
+
+    async def worker_for(self, source, wait=True):
+        """Ready worker for a source dict, or None when wait=False and
+        it is still starting (the start continues in the background)."""
+        source_id = source["id"]
+        script_hash = hashlib.sha256(source["script"].encode("utf-8")).hexdigest()
+        async with self._lock:
+            worker = self._workers.get(source_id)
+            if worker is not None and (worker.dead or worker.script_hash != script_hash):
+                self._forget(worker)
+                asyncio.create_task(worker.kill())
+                worker = None
+            if worker is None:
+                if len(self._workers) >= MAX_WORKERS:
+                    raise LXError("音源数量过多")
+                worker = _Worker(source)
+                self._workers[source_id] = worker
+                starting = asyncio.create_task(self._start(worker))
+                # A background start nobody waits on must not surface as
+                # an unretrieved exception; awaiters still see the error.
+                starting.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception())
+                self._starting[source_id] = starting
+            starting = self._starting.get(source_id)
+        self._ensure_reaper()
+        if starting is not None and not starting.done():
+            if not wait:
+                return None
+            await asyncio.shield(starting)  # raises LXError on load failure
+        if worker.dead:
+            raise LXError(worker.load_error or "音源脚本进程已退出")
+        worker.last_used = time.monotonic()
+        return worker
+
+    async def _start(self, worker):
+        try:
+            await worker.start()
+        except BaseException:
+            self._forget(worker)
+            raise
+        finally:
+            self._starting.pop(worker.source_id, None)
+
+    def peek(self, source_id):
+        worker = self._workers.get(source_id)
+        if worker is None or worker.dead or worker.capabilities is None:
+            return None
+        return worker
+
+    async def call(self, source, platform, action, info, timeout=CALL_TIMEOUT):
+        worker = await self.worker_for(source)
+        return await worker.call(platform, action, info, timeout=timeout)
+
+    def _ensure_reaper(self):
+        if self._reaper is None or self._reaper.done():
+            self._reaper = asyncio.create_task(self._reap_loop())
+
+    async def _reap_loop(self):
+        while True:
+            await asyncio.sleep(30)
+            now = time.monotonic()
+            for worker in list(self._workers.values()):
+                if (not worker.dead and not worker.calls
+                        and now - worker.last_used > IDLE_SECONDS):
+                    self._forget(worker)
+                    asyncio.create_task(worker.kill())
+
+    async def shutdown(self):
+        if self._reaper is not None:
+            self._reaper.cancel()
+            self._reaper = None
+        for task in list(self._starting.values()):
+            task.cancel()
+        workers = list(self._workers.values())
+        self._workers.clear()
+        self._starting.clear()
+        await asyncio.gather(*(w.kill() for w in workers), return_exceptions=True)
+
+
+pool = LXPool()

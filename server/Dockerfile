@@ -4,8 +4,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     QISHUI_CHROMIUM=/usr/bin/chromium
 WORKDIR /app
 # Chromium drives the Qishui Passport signer for platform QR login.
+# Node.js runs the LX source workers (app/lx_worker.mjs, one process per
+# source): apt's nodejs is 18 on bookworm / 20+ on trixie bases; the
+# worker only needs >= 18 APIs and uses the permission model when the
+# installed Node supports it.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-noto-cjk \
+ && apt-get install -y --no-install-recommends chromium fonts-noto-cjk nodejs \
  && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt

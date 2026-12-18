@@ -21,7 +21,7 @@ struct QueuePrefetchSource {
     let byteCount: Int64
     let fileExtension: String?
     /// Which source the bytes came from, for the cache record: a
-    /// custom-source stream is stored as `.unblock("自定义音源")`, so a
+    /// server-resolved stream is stored as `.unblock("自定义音源")`, so a
     /// cache hit restores the unblock routing instead of looking like an
     /// official file. Defaults to `.netease`, the previous behaviour.
     let source: AudioCacheSource
@@ -215,8 +215,9 @@ final class QueuePrefetcher {
         return CachingAudioResourceLoader.resourceContentType(for: value) == nil ? nil : value
     }
 
-    /// Resolve every network prefetch through the independent music source.
-    /// Platform APIs only provide the catalog track and playlist metadata.
+    /// Resolve every network prefetch on the imun server, the same
+    /// path playback takes. Platform APIs only provide the catalog
+    /// track and playlist metadata.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         let wanted = AudioQuality(rawValue: quality) ?? .exhigh
         let resolution = await UnblockResolver.resolveMusicSource(
@@ -228,30 +229,6 @@ final class QueuePrefetcher {
             byteCount: 0,
             fileExtension: nil,
             source: .unblock(stream.id.displayName))
-    }
-
-    /// A gray or source-only track, resolved through the imported custom
-    /// sources. Called directly — not through `UnblockResolver` — so a
-    /// prefetch miss is never remembered in `UnblockFailureMemory` (a
-    /// remembered miss would make the real playback attempt skip the
-    /// custom source for ten minutes), and a remembered miss never blocks
-    /// the prefetch either. Failures return nil, so one unavailable song
-    /// only consumes its slot in the window. The cache entry is marked
-    /// `.unblock("自定义音源")`, mirroring what playback writes for an
-    /// unblocked stream, so a cache hit restores the unblock routing.
-    /// `byteCount` is 0 up front: the size is only known once the file is
-    /// downloaded, and the window check after the download uses the real
-    /// size. The `quality` argument is the cache-key quality playback
-    /// will ask for; the tier choice itself comes from the user's
-    /// source-quality preference inside `CustomUnblockSource.resolve`,
-    /// which ignores the quality it is passed.
-    private static func resolveCustomSongURL(track: Track, quality: String) async -> QueuePrefetchSource? {
-        guard let stream = try? await CustomUnblockSource().resolve(
-            UnblockQuery(track: track),
-            quality: AudioQuality(rawValue: quality) ?? .exhigh
-        ) else { return nil }
-        return .init(url: stream.url, servedQuality: stream.quality?.rawValue, byteCount: 0, fileExtension: nil,
-                     source: .unblock(AudioSourceID.custom.displayName))
     }
 
     /// Track metadata and artwork a cached song shows offline, like a download.

@@ -436,10 +436,6 @@ final class PlayerService: ObservableObject {
             _ = TemporaryFileCleaner.purgeStale()
             try? await ImageCache.shared.enforceDiskLimit()
         }
-        // Warm imported JS source runtimes while the player is idle. The store
-        // deduplicates loads, so the first tap no longer pays the JavaScript
-        // context initialization cost.
-        Task { await CustomSourceStore.shared.loadEnabled() }
         // The cache keeps its default limit until something writes to it, and
         // trims to that on every release; a cache-only session must not lose
         // songs on the way.
@@ -787,7 +783,7 @@ final class PlayerService: ObservableObject {
             guard !Task.isCancelled, generation == resolveGeneration,
                   currentTrack?.id == track.id, scope == offlineAccountScope else { return }
             guard let resolved = resolution.source else {
-                ToastCenter.shared.show("当前音乐源暂不支持此音质，继续原音质播放")
+                ToastCenter.shared.show("服务器暂不支持此音质，继续原音质播放")
                 return
             }
             url = resolved.url
@@ -1475,12 +1471,10 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration else { return }
         if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
         guard generation == resolveGeneration else { return }
-        let reason: String?
-        if let emptyTitle = CustomUnblockSource.takeEmptyIdentitySearchTitle(), emptyTitle == track.name {
-            reason = "音乐源里没找到这首歌"
-        } else {
-            reason = nil
-        }
+        // The server resolve is the only resolution there is; its
+        // failure reason (not found, logged out, timeout) is the
+        // one the toast names.
+        let reason = CustomUnblockSource.takeLastFailureReason(forTitle: track.name)
         handleUnplayable(track, reason: reason)
     }
 

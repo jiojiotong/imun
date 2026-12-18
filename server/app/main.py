@@ -19,6 +19,8 @@ from .config import settings
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from . import audio_sources, playback_logs
+from .lx_runtime import pool as lx_pool
+from .resolve import router as resolve_routes
 from .db import AudioSource, Favorite, Playlist, PlaylistSong, User, db_session, init_db
 from .schemas import CatalogItem, Credentials, FavoriteCreate, FavoriteResponse, TokenResponse
 from .security import current_user, hash_password, issue_token, verify_password
@@ -37,12 +39,14 @@ async def lifespan(app: FastAPI):
         with suppress(asyncio.CancelledError):
             await worker
         runtime.flush()
+        await lx_pool.shutdown()
 
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.include_router(router)
 app.include_router(auth_routes)
 app.include_router(admin_routes)
+app.include_router(resolve_routes)
 
 @app.middleware('http')
 async def controls(request, call_next):

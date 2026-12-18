@@ -1,0 +1,532 @@
+// LX Music custom-source worker: one Node process per source script.
+//
+// The script runs in a vm context. `lx`, the timers and `console` are
+// defined *inside* the context by the bootstrap below (same pattern as
+// the iOS LXHostPreload), so no host-realm function or object is ever
+// reachable from script code: the only bridge is a closure-captured
+// host function exchanging JSON strings, deleted from the global before
+// the script runs. That closes the usual vm escapes
+// (lx.request.constructor, response.constructor, prepareStackTrace);
+// the parent additionally spawns this process with an empty env,
+// cwd /tmp, a heap cap and, where the Node version supports it, the
+// permission model (no fs/child-process access).
+//
+// All network access goes through lx.request, forwarded to the parent
+// (lx_runtime.py) over stdout JSON lines; the parent performs the fetch
+// behind the SSRF guard in audio_sources.probe_request and answers on
+// stdin. Protocol (one JSON object per line):
+//   in : load{script,info} | call{id,source,action,info} | cancel{id}
+//        | response{reqId,error,response} | ping{id}
+//   out: inited{sources} | error{error} | reply{id,ok,url|results|error}
+//        | request{reqId,callId,url,method,timeout,headers,body,form,
+//                  formData,binary,bodyBase64?} | cancelRequest{reqId}
+//        | pong{id} | updateAlert{log,updateUrl} | scriptError{error}
+// A script exception never crashes the process; a script stuck in a
+// synchronous loop blocks the event loop, which the parent detects via
+// ping and fixes by restarting this process.
+import vm from 'node:vm'
+import crypto from 'node:crypto'
+import readline from 'node:readline'
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+// Which call (or 'load') the currently executing script code belongs to,
+// so cancel can abandon exactly that call's in-flight lx.requests.
+const als = new AsyncLocalStorage()
+const dispatchKey = crypto.randomBytes(16).toString('hex')
+
+let sendFailed = false
+const send = (obj) => {
+  if (sendFailed) return
+  try {
+    process.stdout.write(JSON.stringify(obj) + '\n')
+  } catch {
+    sendFailed = true
+  }
+}
+process.stdout.on('error', () => process.exit(0))
+
+const errText = (err) => String((err && err.message) || err || 'failed').slice(0, 300)
+process.on('uncaughtException', (err) => send({ type: 'scriptError', error: errText(err) }))
+process.on('unhandledRejection', (err) => send({ type: 'scriptError', error: errText(err) }))
+
+// --- host side of the bridge (JSON strings in, strings out) ----------------
+const hostTimers = new Map()
+let dispatch = null // context-realm __lx_dispatch__, set at load
+
+const bridge = (action, payload) => {
+  switch (action) {
+    case 'forward': {
+      const msg = JSON.parse(payload)
+      if (['inited', 'updateAlert', 'reply', 'cancelRequest'].includes(msg.type)) send(msg)
+      return ''
+    }
+    case 'request': {
+      const msg = JSON.parse(payload)
+      msg.callId = als.getStore() || null
+      send(msg)
+      return msg.callId || ''
+    }
+    case 'timer': {
+      const { id, delay, repeat } = JSON.parse(payload)
+      const fire = () => {
+        if (!repeat) hostTimers.delete(id)
+        if (dispatch) dispatch(dispatchKey, 'timer', String(id))
+      }
+      const handle = repeat ? setInterval(fire, delay) : setTimeout(fire, delay)
+      if (handle.unref) handle.unref()
+      hostTimers.set(id, handle)
+      return ''
+    }
+    case 'clearTimer': {
+      const handle = hostTimers.get(Number(payload))
+      if (handle) { clearTimeout(handle); clearInterval(handle); hostTimers.delete(Number(payload)) }
+      return ''
+    }
+    case 'md5':
+      return crypto.createHash('md5').update(payload, 'utf8').digest('hex')
+    case 'randomBytes': {
+      const n = Math.floor(Number(payload))
+      if (!(n >= 0) || n > 1024 * 1024) throw new Error('Invalid size')
+      return crypto.randomBytes(n).toString('base64')
+    }
+    case 'aes': {
+      const { data, key, iv, cbc } = JSON.parse(payload)
+      const keyBuf = Buffer.from(key, 'base64')
+      if (![16, 24, 32].includes(keyBuf.length)) throw new Error('aesEncrypt failed')
+      const algorithm = 'aes-' + keyBuf.length * 8 + '-' + (cbc ? 'cbc' : 'ecb')
+      const ivBuf = cbc ? (iv ? Buffer.from(iv, 'base64') : Buffer.alloc(16)) : null
+      const cipher = crypto.createCipheriv(algorithm, keyBuf, ivBuf)
+      cipher.setAutoPadding(cbc) // client parity: CBC pads, ECB does not
+      return Buffer.concat([cipher.update(Buffer.from(data, 'base64')), cipher.final()])
+        .toString('base64')
+    }
+    case 'rsa': {
+      const { data, key } = JSON.parse(payload)
+      const pem = key.includes('BEGIN')
+        ? key
+        : '-----BEGIN PUBLIC KEY-----\n' + key.replace(/\s+/g, '') + '\n-----END PUBLIC KEY-----'
+      const keyObject = crypto.createPublicKey(pem)
+      const blockSize = Math.ceil(keyObject.asymmetricKeyDetails.modulusLength / 8)
+      const input = Buffer.from(data, 'base64')
+      const padded = Buffer.alloc(blockSize) // raw RSA, left-padded like LX
+      input.copy(padded, Math.max(0, blockSize - input.length),
+                 Math.max(0, input.length - blockSize))
+      return crypto.publicEncrypt(
+        { key: keyObject, padding: crypto.constants.RSA_NO_PADDING }, padded)
+        .toString('base64')
+    }
+    default:
+      throw new Error('Unknown bridge action')
+  }
+}
+
+// --- in-context bootstrap: defines lx/timers/console in the script realm ---
+// No template literals or ${} in here: this is embedded as a raw string.
+const BOOTSTRAP = String.raw`
+'use strict'
+globalThis.__lx_setup__ = (key, infoJson) => {
+  delete globalThis.__lx_setup__
+  const bridge = globalThis.__lx_bridge__
+  delete globalThis.__lx_bridge__
+  // A script-set prepareStackTrace receives host CallSite objects when a
+  // host frame is on the stack: lock it off before any script code runs.
+  try {
+    Object.defineProperty(Error, 'prepareStackTrace',
+      { value: undefined, writable: false, configurable: false })
+  } catch (e) {}
+  const hostCall = (action, payload) => {
+    try { return bridge(action, payload) }
+    catch (err) { throw new Error(String((err && err.message) || err).slice(0, 300)) }
+  }
+  const forward = (obj) => hostCall('forward', JSON.stringify(obj))
+  const MAX_TEXT = 4 * 1024 * 1024
+  const checked = (text) => {
+    if (typeof text === 'string' && text.length > MAX_TEXT) throw new Error('Input too long')
+    return text
+  }
+  const utf8Encode = (text) => {
+    const bytes = []
+    for (let i = 0; i < text.length; i++) {
+      let code = text.charCodeAt(i)
+      if (code >= 0xd800 && code < 0xdc00 && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next < 0xe000) {
+          code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00)
+          i++
+        }
+      }
+      if (code < 0x80) bytes.push(code)
+      else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63))
+      else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63))
+      else bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63))
+    }
+    return bytes
+  }
+  const utf8Decode = (bytes) => {
+    let out = ''
+    for (let i = 0; i < bytes.length;) {
+      const b = bytes[i]
+      let code
+      if (b < 0x80) { code = b; i += 1 }
+      else if (b >= 0xf0) { code = ((b & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63); i += 4 }
+      else if (b >= 0xe0) { code = ((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63); i += 3 }
+      else if (b >= 0xc0) { code = ((b & 31) << 6) | (bytes[i + 1] & 63); i += 2 }
+      else { code = 0xfffd; i += 1 }
+      out += String.fromCodePoint(code)
+    }
+    return out
+  }
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const b64Encode = (bytes) => {
+    let out = ''
+    for (let i = 0; i < bytes.length; i += 3) {
+      const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0)
+      out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63]
+      out += i + 1 < bytes.length ? B64[(n >> 6) & 63] : '='
+      out += i + 2 < bytes.length ? B64[n & 63] : '='
+    }
+    return out
+  }
+  const b64Decode = (text) => {
+    const clean = String(text).replace(/[^A-Za-z0-9+/_-]/g, '').replace(/-/g, '+').replace(/_/g, '/')
+    const bytes = []
+    let buffer = 0
+    let bits = 0
+    for (const ch of clean) {
+      buffer = (buffer << 6) | B64.indexOf(ch)
+      bits += 6
+      if (bits >= 8) { bits -= 8; bytes.push((buffer >> bits) & 0xff) }
+    }
+    return new Uint8Array(bytes)
+  }
+  const toBytes = (data) => {
+    if (typeof data === 'string') return utf8Encode(data)
+    if (Array.isArray(data) || ArrayBuffer.isView(data)) return Array.from(data)
+    if (data instanceof ArrayBuffer) return Array.from(new Uint8Array(data))
+    throw new Error('Unsupported data type: ' + typeof data)
+  }
+
+  const timers = new Map()
+  let timerSeq = 1
+  const armTimer = (callback, delay, repeat, args) => {
+    if (typeof callback !== 'function') throw new Error('callback required a function')
+    if (timers.size >= 1000) throw new Error('Too many timers')
+    const id = timerSeq++
+    const ms = Math.min(Math.max(repeat ? 10 : 0, Number(delay) || 0), 600000)
+    timers.set(id, { callback, args, repeat })
+    hostCall('timer', JSON.stringify({ id, delay: ms, repeat }))
+    return id
+  }
+  const clearTimer = (id) => {
+    if (timers.delete(id)) hostCall('clearTimer', String(id))
+  }
+  const fireTimer = (id) => {
+    const timer = timers.get(id)
+    if (!timer) return
+    if (!timer.repeat) timers.delete(id)
+    timer.callback.apply(null, timer.args)
+  }
+
+  const pendingRequests = new Map()
+  const cancelledCalls = new Set()
+  let requestSeq = 1
+  const request = (url, options, callback) => {
+    if (typeof options === 'function') { callback = options; options = {} }
+    if (typeof callback !== 'function') throw new Error('callback required a function')
+    const failSoon = (message) => {
+      armTimer(() => callback(new Error(message), null, null), 0, false, [])
+      return () => {}
+    }
+    if (pendingRequests.size >= 64) return failSoon('Too many pending requests')
+    const opts = options || {}
+    const headers = {}
+    if (opts.headers && typeof opts.headers === 'object') {
+      for (const name of Object.keys(opts.headers).slice(0, 32)) {
+        const value = opts.headers[name]
+        if (typeof value === 'string' || typeof value === 'number') {
+          headers[String(name).slice(0, 64)] = String(value).slice(0, 2048)
+        }
+      }
+    }
+    const message = {
+      type: 'request',
+      reqId: String(requestSeq++),
+      url: String(url).slice(0, 4096),
+      method: String(opts.method || 'get').toUpperCase().slice(0, 16),
+      timeout: typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0,
+      headers,
+      body: null,
+      form: opts.form && typeof opts.form === 'object' ? opts.form : null,
+      formData: opts.formData && (typeof opts.formData === 'object' || typeof opts.formData === 'string') ? opts.formData : null,
+      binary: opts.binary === true,
+    }
+    const body = opts.body
+    if (body !== undefined && body !== null) {
+      if (typeof body === 'string' || (typeof body === 'object' && !ArrayBuffer.isView(body) && !(body instanceof ArrayBuffer))) {
+        message.body = body
+      } else {
+        const bytes = toBytes(body)
+        if (bytes.length > 256 * 1024) return failSoon('Request body too large')
+        message.bodyBase64 = b64Encode(bytes)
+      }
+    }
+    // The host stamps the owning call id (AsyncLocalStorage) and returns
+    // it, so cancel can abandon exactly this call's requests.
+    const callId = hostCall('request', JSON.stringify(message))
+    if (callId && cancelledCalls.has(callId)) return failSoon('cancelled')
+    pendingRequests.set(message.reqId, { callback, callId })
+    return () => {
+      if (pendingRequests.delete(message.reqId)) {
+        forward({ type: 'cancelRequest', reqId: message.reqId })
+      }
+    }
+  }
+  const handleResponse = (data) => {
+    const pending = pendingRequests.get(data.reqId)
+    if (!pending || !pendingRequests.delete(data.reqId)) return
+    if (data.error) return pending.callback(new Error(String(data.error).slice(0, 300)), null, null)
+    const response = data.response || {}
+    if (response.bodyBase64 != null) {
+      response.body = b64Decode(response.bodyBase64)
+      delete response.bodyBase64
+    }
+    pending.callback(null, response, response.body)
+  }
+  const handleCancel = (id) => {
+    cancelledCalls.add(id)
+    if (cancelledCalls.size > 4096) cancelledCalls.clear()
+    for (const entry of Array.from(pendingRequests)) {
+      if (entry[1].callId !== id) continue
+      pendingRequests.delete(entry[0])
+      try { entry[1].callback(new Error('cancelled'), null, null) } catch (e) {}
+    }
+  }
+
+  const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' }
+  const PLATFORMS = ['kw', 'kg', 'tx', 'wy', 'mg', 'qs']
+  let requestHandler = null
+  let isInited = false
+  let isAlerted = false
+  const handleInited = (info) => {
+    const sources = {}
+    const declared = (info && info.sources) || {}
+    for (const platform of PLATFORMS) {
+      const source = declared[platform]
+      if (!source || source.type !== 'music') continue
+      sources[platform] = {
+        name: typeof source.name === 'string' ? source.name.slice(0, 200) : '',
+        actions: Array.isArray(source.actions) ? source.actions.filter(a => typeof a === 'string').slice(0, 16) : [],
+        qualitys: Array.isArray(source.qualitys) ? source.qualitys.filter(q => typeof q === 'string').slice(0, 16) : [],
+      }
+    }
+    forward({ type: 'inited', sources })
+  }
+  const handleCall = (data) => {
+    const id = data.id
+    const fail = (err) => {
+      if (!cancelledCalls.has(id)) {
+        forward({ type: 'reply', id, ok: false, error: String((err && err.message) || err || 'failed').slice(0, 300) })
+      }
+    }
+    if (!requestHandler) return fail('The script did not register a request handler')
+    let result
+    try {
+      result = requestHandler.call(globalThis.lx, { source: data.source, action: data.action, info: data.info })
+    } catch (err) { return fail(err) }
+    Promise.resolve(result).then((value) => {
+      if (cancelledCalls.has(id)) return
+      if (data.action === 'musicUrl') {
+        if (typeof value !== 'string' || value.length > 4096 || !/^https?:/i.test(value)) {
+          return fail('Invalid music URL')
+        }
+        return forward({ type: 'reply', id, ok: true, url: value })
+      }
+      if (data.action === 'search' || data.action === 'musicSearch') {
+        if (!Array.isArray(value)) return fail('Invalid search results')
+        const results = value.slice(0, 100)
+        let size = 0
+        try { size = JSON.stringify(results).length } catch (e) { return fail('Invalid search results') }
+        if (size > 2 * 1024 * 1024) return fail('Search results too large')
+        return forward({ type: 'reply', id, ok: true, results })
+      }
+      return fail('Unsupported action')
+    }).catch(fail)
+  }
+
+  const utils = {
+    crypto: {
+      md5(text) {
+        if (typeof text !== 'string') throw new Error('param required a string')
+        return hostCall('md5', checked(text))
+      },
+      randomBytes(size) {
+        return b64Decode(hostCall('randomBytes', String(size)))
+      },
+      aesEncrypt(buffer, mode, keyBytes, iv) {
+        const result = hostCall('aes', JSON.stringify({
+          data: b64Encode(toBytes(buffer)),
+          key: b64Encode(toBytes(keyBytes)),
+          iv: iv == null ? '' : b64Encode(toBytes(iv)),
+          cbc: String(mode).toLowerCase().includes('cbc'),
+        }))
+        return b64Decode(result)
+      },
+      rsaEncrypt(buffer, publicKey) {
+        if (typeof publicKey !== 'string') throw new Error('Invalid RSA key')
+        const result = hostCall('rsa', JSON.stringify({
+          data: b64Encode(toBytes(buffer)), key: publicKey,
+        }))
+        return b64Decode(result)
+      },
+    },
+    buffer: {
+      from(input, encoding) {
+        if (typeof input === 'string') {
+          switch (encoding) {
+            case 'base64': return b64Decode(input)
+            case 'hex': return new Uint8Array((input.match(/.{1,2}/g) || []).map(b => parseInt(b, 16)))
+            case 'binary':
+            case 'latin1': return new Uint8Array(Array.from(input, ch => ch.charCodeAt(0) & 0xff))
+            default: return new Uint8Array(utf8Encode(input))
+          }
+        }
+        return new Uint8Array(toBytes(input))
+      },
+      bufToString(buf, format) {
+        const bytes = toBytes(buf)
+        switch (format) {
+          case 'hex': return bytes.map(b => b.toString(16).padStart(2, '0')).join('')
+          case 'base64': return b64Encode(bytes)
+          case 'binary':
+          case 'latin1': return bytes.map(b => String.fromCharCode(b)).join('')
+          default: return utf8Decode(bytes)
+        }
+      },
+    },
+  }
+
+  const lx = {
+    EVENT_NAMES,
+    request,
+    send(eventName, data) {
+      return new Promise((resolve, reject) => {
+        switch (eventName) {
+          case EVENT_NAMES.inited:
+            if (isInited) return reject(new Error('Script is inited'))
+            isInited = true
+            handleInited(data)
+            return resolve()
+          case EVENT_NAMES.updateAlert:
+            if (isAlerted) return reject(new Error('The update alert can only be called once.'))
+            isAlerted = true
+            if (!data || typeof data.log !== 'string') return reject(new Error('log is required.'))
+            forward({
+              type: 'updateAlert',
+              log: data.log.slice(0, 1024),
+              updateUrl: typeof data.updateUrl === 'string' && /^https?:\/\//i.test(data.updateUrl) ? data.updateUrl.slice(0, 1024) : null,
+            })
+            return resolve()
+          default:
+            return reject(new Error('The event is not supported: ' + eventName))
+        }
+      })
+    },
+    on(eventName, handler) {
+      if (eventName !== EVENT_NAMES.request) {
+        return Promise.reject(new Error('The event is not supported: ' + eventName))
+      }
+      requestHandler = handler
+      return Promise.resolve()
+    },
+    utils,
+    currentScriptInfo: JSON.parse(infoJson),
+    version: '2.0.0',
+    env: 'mobile',
+  }
+  const deepFreeze = (value) => {
+    if (value == null || (typeof value !== 'object' && typeof value !== 'function') || Object.isFrozen(value)) return
+    Object.freeze(value)
+    for (const child of Object.values(value)) deepFreeze(child)
+  }
+  deepFreeze(lx)
+  Object.defineProperty(globalThis, 'lx',
+    { value: lx, writable: false, configurable: false, enumerable: true })
+  const noop = () => {}
+  globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop }
+  globalThis.setTimeout = (cb, delay, ...args) => armTimer(cb, delay, false, args)
+  globalThis.clearTimeout = clearTimer
+  globalThis.setInterval = (cb, delay, ...args) => armTimer(cb, delay, true, args)
+  globalThis.clearInterval = clearTimer
+
+  Object.defineProperty(globalThis, '__lx_dispatch__', {
+    enumerable: false, configurable: false, writable: false,
+    value: (callerKey, action, payload) => {
+      if (callerKey !== key) return
+      if (action === 'timer') return fireTimer(Number(payload))
+      if (action === 'cancel') return handleCancel(payload)
+      const data = JSON.parse(payload)
+      if (action === 'response') return handleResponse(data)
+      if (action === 'call') return handleCall(data)
+    },
+  })
+}
+`
+
+let loaded = false
+const load = ({ script, info }) => {
+  if (loaded) return send({ type: 'error', error: 'Script already loaded' })
+  loaded = true
+  if (typeof script !== 'string' || !script) {
+    return send({ type: 'error', error: 'Empty script' })
+  }
+  // Null-prototype sandbox: globalThis.constructor must not lead anywhere.
+  const sandbox = Object.create(null)
+  sandbox.__lx_bridge__ = bridge
+  const context = vm.createContext(sandbox, {
+    name: 'imun-lx-source',
+    // Obfuscated sources eval themselves; wasm stays off.
+    codeGeneration: { strings: true, wasm: false },
+  })
+  try {
+    vm.runInContext(BOOTSTRAP, context)
+    sandbox.__lx_setup__(dispatchKey, JSON.stringify(info || {}))
+    delete sandbox.__lx_bridge__
+    delete sandbox.__lx_setup__
+    dispatch = sandbox.__lx_dispatch__
+    // Synchronous init is capped; async init (lx.request then inited) is
+    // bounded by the parent's 12s init timeout.
+    new vm.Script(script, { filename: 'lx-source.js' })
+      .runInContext(context, { timeout: 10000 })
+  } catch (err) {
+    send({ type: 'error', error: errText(err) })
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line || line.length > 16 * 1024 * 1024) return
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  try {
+    switch (msg.type) {
+      case 'load': return als.run('load', () => load(msg))
+      case 'call': {
+        if (!dispatch) {
+          return send({ type: 'reply', id: msg.id, ok: false, error: 'Script not loaded' })
+        }
+        return als.run(msg.id, () => dispatch(dispatchKey, 'call', JSON.stringify(msg)))
+      }
+      case 'cancel':
+        if (dispatch) dispatch(dispatchKey, 'cancel', String(msg.id))
+        return
+      case 'response':
+        if (dispatch) dispatch(dispatchKey, 'response', JSON.stringify(msg))
+        return
+      case 'ping': return send({ type: 'pong', id: msg.id })
+      default: return
+    }
+  } catch (err) {
+    send({ type: 'scriptError', error: errText(err) })
+  }
+})
+rl.on('close', () => process.exit(0))

@@ -2,10 +2,11 @@ import Foundation
 import os.log
 
 /// Finds a full-length stream for a track its own platform will not play:
-/// the user's imported sources first, then the other platforms
-/// (signed-in ones first), with
-/// Qishui last. Lookups run in parallel, but the earliest source in that
-/// order that succeeds always wins, so the result does not depend on timing.
+/// the imun server's managed sources first, then the other platforms
+/// (signed-in ones first), with Qishui last. Lookups run in parallel,
+/// but the earliest source in that order that succeeds always wins, so
+/// the result does not depend on timing. Playback itself goes through
+/// `resolveMusicSource` — the server only, no local fallback.
 enum UnblockResolver {
     enum Purpose {
         case playback
@@ -22,12 +23,12 @@ enum UnblockResolver {
         let attemptedSources: Set<AudioSourceID>
     }
 
-    static let sourceTimeout: TimeInterval = 8
-    /// The music-source-only path races quality tiers with their own
-    /// deadlines and may add a cross-platform identity fallback, so
-    /// its cap sits above the per-source race timeout. Typical
-    /// resolves finish far earlier; this only bounds the worst case
-    /// where every backend hangs.
+    /// Above the server resolve's own 10-second cap, so a server
+    /// answer near its budget is not cut off by the race around it.
+    static let sourceTimeout: TimeInterval = 12
+    /// The server-only playback path: the server races inside its
+    /// 9-second budget and the client request caps at 10, so 12
+    /// bounds the whole attempt with room for the round trip.
     static let musicSourceTimeout: TimeInterval = 12
     static let totalTimeout: TimeInterval = 15
     /// Qishui runs after the others and needs time to fetch and decrypt.
@@ -69,9 +70,11 @@ enum UnblockResolver {
                           attemptedSources: attempted)
     }
 
-    /// Resolves network audio through the imported music-source scripts only.
-    /// Platform APIs provide catalog data and playlist metadata; they never
-    /// become a playback fallback through this entry point.
+    /// Resolves network audio on the imun server only: its managed
+    /// sources race there, and a failure is a failure. Platform APIs
+    /// provide catalog data and playlist metadata; they never become
+    /// a playback fallback through this entry point, and no source
+    /// script is stored or run on-device.
     static func resolveMusicSource(
         _ track: Track,
         quality: AudioQuality,
@@ -79,8 +82,16 @@ enum UnblockResolver {
         purpose: Purpose = .playback
     ) async -> Resolution {
         let source = CustomUnblockSource()
-        guard !excluded.contains(source.id), !Task.isCancelled,
-              await source.isAvailable() else {
+        guard !excluded.contains(source.id), !Task.isCancelled else {
+            return Resolution(source: nil, attemptedSources: [])
+        }
+        guard await source.isAvailable() else {
+            // No session: the server cannot resolve, and there is no
+            // local fallback to try instead. Name it for the toast.
+            if purpose == .playback {
+                CustomUnblockSource.recordFailure(
+                    title: track.name, reason: "请先登录 imun 账号")
+            }
             return Resolution(source: nil, attemptedSources: [])
         }
         let attempted: Set<AudioSourceID> = [source.id]
@@ -106,7 +117,7 @@ enum UnblockResolver {
         return AudioQualityOption.unified(options)
     }
 
-    /// Imported sources first; then platforms with a saved account
+    /// The server source first; then platforms with a saved account
     /// before anonymous ones.
     private static func order(_ sources: [any UnblockSource]) async -> [any UnblockSource] {
         var signedIn: [any UnblockSource] = []

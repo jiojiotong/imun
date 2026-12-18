@@ -12,8 +12,8 @@ enum ImunModeSort {
 
 /// One listening-mode tile on the imun home page. The modes are a local,
 /// static list: no account, no server. A mode is a bag of search keywords
-/// plus an ordering rule; the queue itself always comes from the custom
-/// sources (see `AggregatedSearchService`).
+/// plus an ordering rule; the queue itself comes from catalog search,
+/// and playback resolves on the server.
 struct ImunMode: Identifiable, Hashable {
     let id: String
     let title: String

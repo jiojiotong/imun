@@ -1,7 +1,8 @@
 import Foundation
 
-/// Where a gray track's replacement audio can come from: the user's imported
-/// custom sources, or one of the app's own platforms other than the track's own.
+/// Where a gray track's replacement audio can come from: the imun
+/// server's managed sources (`.custom`, its historical name), or one
+/// of the app's own platforms other than the track's own.
 enum AudioSourceID: String, CaseIterable, Hashable, Sendable {
     case custom
     case netease
@@ -32,12 +33,16 @@ enum AudioSourceID: String, CaseIterable, Hashable, Sendable {
 
     var displayName: String {
         switch self {
+        // The cache-record name for a server-resolved stream; kept
+        // verbatim so entries written by older builds still map
+        // back to this source. Not shown as a source list anywhere:
+        // the client has no sources of its own.
         case .custom: return "自定义音源"
         default: return platform?.name ?? rawValue
         }
     }
 
-    /// Imported sources: no account, tried before the platforms.
+    /// The server source: tried before the platforms.
     var isImported: Bool { platform == nil }
 }
 
@@ -78,10 +83,10 @@ struct UnblockQuery: Sendable, Hashable {
     var qqMediaMid: String? = nil
     var kugouHash: String? = nil
     var kugouAlbumAudioID: String? = nil
-    /// The LX platform and song ID the track came from custom-source search
-    /// with (e.g. "kw" / "MUSIC_228908"). `CustomUnblockSource.musicInfo`
-    /// asks the script for an address with these, so no official lookup is
-    /// needed to play a search result.
+    /// The LX platform and song ID the track carries from the server
+    /// catalog (e.g. "kw" / "MUSIC_228908"). The resolve request
+    /// sends these to the server, so its sources can be asked for
+    /// the address directly with no identity search.
     var lxPlatform: String? = nil
     var lxPlatformID: String? = nil
 

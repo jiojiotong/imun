@@ -65,41 +65,236 @@ struct ImunFavorite: Decodable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// One platform's declared capability, probed by the server when the
-/// source was imported: `{"actions":["musicUrl","search"],
-/// "qualitys":["128k","flac"]}`. Missing fields decode as empty so a
-/// partial probe never fails the whole source list.
-struct ImunAudioSourceCapability: Decodable, Sendable {
-    let actions: [String]
-    let qualitys: [String]
+/// LX quality tokens on the wire for `POST v1/me/resolve`, mapped to
+/// and from the player's `AudioQuality` tiers. A manual quality
+/// switch names the tier it wants, and the server picks the closest
+/// token its sources declare. `nil` quality is the automatic
+/// (lossless-first) order, sent as `"auto"`.
+enum ImunResolveQuality {
+    static func token(for quality: AudioQuality?) -> String {
+        switch quality {
+        case nil: return "auto"
+        case .standard: return "128k"
+        case .higher, .exhigh: return "320k"
+        case .lossless: return "flac"
+        case .hires, .jyeffect, .sky, .jymaster: return "flac24bit"
+        }
+    }
 
-    enum CodingKeys: String, CodingKey { case actions, qualitys }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        actions = try container.decodeIfPresent([String].self, forKey: .actions) ?? []
-        qualitys = try container.decodeIfPresent([String].self, forKey: .qualitys) ?? []
+    /// The tier a served token reads as in the player; an unknown or
+    /// `"auto"` token has no tier to show.
+    static func audioQuality(forToken token: String?) -> AudioQuality? {
+        switch token {
+        case "128k": return .standard
+        case "320k": return .exhigh
+        case "flac": return .lossless
+        case "flac24bit": return .hires
+        default: return nil
+        }
     }
 }
 
-/// One server-managed LX audio source. The server only returns enabled
-/// sources, ordered by `id`; the script runs on-device in the existing
-/// LX runtime and is never executed or proxied by the server.
-/// `capabilities` is the server-probed declaration per platform, or
-/// nil when the script has not been probed; it only seeds the
-/// settings-page labels until the script loads on-device.
-struct ImunAudioSource: Decodable, Identifiable, Sendable {
-    let id: Int
-    let name: String
-    let version: String
-    let script: String
-    let enabled: Bool
-    let sourceURL: String
-    let updatedAt: String
-    let capabilities: [String: ImunAudioSourceCapability]?
+/// One `POST v1/me/resolve` body: the song identity plus every
+/// platform handle the track already carries, so the server can ask
+/// its managed sources directly instead of searching. Optional
+/// handles encode as explicit `null`, matching the contract.
+struct ImunResolveRequest: Encodable, Equatable, Sendable {
+    let title: String
+    let artists: [String]
+    let album: String
+    let durationMS: Int
+    /// LX platform code (wy/qs/tx/kg/kw/mg), or nil when the track
+    /// carries no platform the server can be asked on.
+    let platform: String?
+    let platformID: String?
+    let qqMid: String?
+    let qqMediaMid: String?
+    let kugouHash: String?
+    let kugouAlbumAudioID: String?
+    /// `"auto"`, or one LX token for a manual quality switch.
+    let quality: String
+
+    init(query: UnblockQuery, quality: AudioQuality?) {
+        title = query.title
+        // Clamped to the server's request limits: a 422 would only
+        // waste the round trip on a request that cannot succeed.
+        artists = Array(query.artists.filter { !$0.isEmpty }.prefix(16))
+        album = query.album
+        durationMS = min(max(0, query.durationMS), 3_600_000)
+        let carried = Self.carriedPlatform(for: query)
+        platform = carried.platform
+        platformID = carried.id
+        qqMid = Self.nonEmpty(query.qqMid)
+        qqMediaMid = Self.nonEmpty(query.qqMediaMid)
+        kugouHash = Self.nonEmpty(query.kugouHash)
+        kugouAlbumAudioID = Self.nonEmpty(query.kugouAlbumAudioID)
+        self.quality = ImunResolveQuality.token(for: quality)
+    }
+
+    /// The platform + song ID to ask on: the LX identity the track
+    /// carries from catalog/search first (that is the ID the scripts
+    /// take), else the track's own platform with whichever of its
+    /// handles doubles as the song ID (QQ mid, KuGou hash). NetEase
+    /// and Qishui catalog tracks carry their ID as the LX identity,
+    /// so a bare origin there sends no ID and the server searches by
+    /// title/artists instead.
+    static func carriedPlatform(for query: UnblockQuery) -> (platform: String?, id: String?) {
+        let known = ["wy", "qs", "tx", "kg", "kw", "mg"]
+        if let lx = query.lxPlatform, known.contains(lx),
+           let id = nonEmpty(query.lxPlatformID) {
+            return (lx, id)
+        }
+        switch query.origin {
+        case .netease: return ("wy", nil)
+        case .qq: return ("tx", nonEmpty(query.qqMid))
+        case .kugou: return ("kg", nonEmpty(query.kugouHash))
+        case .qishui: return ("qs", nil)
+        case .bodian: return ("kw", nil)
+        }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, name, version, script, enabled, capabilities
-        case sourceURL = "source_url", updatedAt = "updated_at"
+        case title, artists, album, platform, quality
+        case durationMS = "duration_ms"
+        case platformID = "platform_id"
+        case qqMid = "qq_mid"
+        case qqMediaMid = "qq_media_mid"
+        case kugouHash = "kugou_hash"
+        case kugouAlbumAudioID = "kugou_album_audio_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(title, forKey: .title)
+        try container.encode(artists, forKey: .artists)
+        try container.encode(album, forKey: .album)
+        try container.encode(durationMS, forKey: .durationMS)
+        // The contract spells absent handles as null, not omitted.
+        try container.encode(platform, forKey: .platform)
+        try container.encode(platformID, forKey: .platformID)
+        try container.encode(qqMid, forKey: .qqMid)
+        try container.encode(qqMediaMid, forKey: .qqMediaMid)
+        try container.encode(kugouHash, forKey: .kugouHash)
+        try container.encode(kugouAlbumAudioID, forKey: .kugouAlbumAudioID)
+        try container.encode(quality, forKey: .quality)
+    }
+}
+
+/// Lenient field reads for the resolve response: only `url` decides
+/// whether the answer is usable, so a field arriving in an unexpected
+/// shape (an ID as a number, a missing attempt reason) must not fail
+/// the whole decode and throw away a playable address.
+private enum ImunFlexibleDecode {
+    static func string<K: CodingKey>(_ container: KeyedDecodingContainer<K>, _ key: K) -> String? {
+        if let value = try? container.decodeIfPresent(String.self, forKey: key),
+           !value.isEmpty {
+            return value
+        }
+        if let value = try? container.decodeIfPresent(Int.self, forKey: key) {
+            return String(value)
+        }
+        return nil
+    }
+
+    static func int<K: CodingKey>(_ container: KeyedDecodingContainer<K>, _ key: K) -> Int? {
+        if let value = try? container.decodeIfPresent(Int.self, forKey: key) {
+            return value
+        }
+        if let value = try? container.decodeIfPresent(Double.self, forKey: key),
+           value.isFinite {
+            return Int(value.rounded())
+        }
+        if let value = try? container.decodeIfPresent(String.self, forKey: key) {
+            return Int(value)
+        }
+        return nil
+    }
+}
+
+/// One source attempt inside a server resolve, as the server reports
+/// it. Diagnostic only on the client: the server has already written
+/// the playback log for the whole resolve.
+struct ImunResolveAttempt: Decodable, Equatable, Sendable {
+    let sourceName: String?
+    let sourceID: String?
+    let platform: String?
+    let quality: String?
+    let result: String?
+    let reason: String?
+    let durationMS: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case platform, quality, result, reason
+        case sourceName = "source_name"
+        case sourceID = "source_id"
+        case durationMS = "duration_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceName = ImunFlexibleDecode.string(container, .sourceName)
+        sourceID = ImunFlexibleDecode.string(container, .sourceID)
+        platform = ImunFlexibleDecode.string(container, .platform)
+        quality = ImunFlexibleDecode.string(container, .quality)
+        result = ImunFlexibleDecode.string(container, .result)
+        reason = ImunFlexibleDecode.string(container, .reason)
+        durationMS = ImunFlexibleDecode.int(container, .durationMS)
+    }
+}
+
+/// A successful `POST v1/me/resolve` answer: one playable address,
+/// the source that served it, and the attempts behind it.
+struct ImunResolveResult: Decodable, Equatable, Sendable {
+    let url: String
+    let sourceName: String?
+    let sourceID: String?
+    let platform: String?
+    let quality: String?
+    let resolveMS: Int?
+    let attempts: [ImunResolveAttempt]
+
+    enum CodingKeys: String, CodingKey {
+        case url, platform, quality, attempts
+        case sourceName = "source_name"
+        case sourceID = "source_id"
+        case resolveMS = "resolve_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let address = ImunFlexibleDecode.string(container, .url) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .url, in: container,
+                debugDescription: "resolve response has no url")
+        }
+        url = address
+        sourceName = ImunFlexibleDecode.string(container, .sourceName)
+        sourceID = ImunFlexibleDecode.string(container, .sourceID)
+        platform = ImunFlexibleDecode.string(container, .platform)
+        quality = ImunFlexibleDecode.string(container, .quality)
+        resolveMS = ImunFlexibleDecode.int(container, .resolveMS)
+        attempts = (try? container.decodeIfPresent(
+            [ImunResolveAttempt].self, forKey: .attempts)) ?? []
+    }
+
+    /// The stream to hand the player, or nil when the address is not
+    /// an http(s) URL — the caller then reports the failure instead
+    /// of handing AVFoundation something it cannot load.
+    var stream: UnblockStream? {
+        guard let address = URL(string: url),
+              let scheme = address.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              address.host != nil else { return nil }
+        let served = ImunResolveQuality.audioQuality(forToken: quality)
+        return UnblockStream(
+            url: address, quality: served, bitrate: nil,
+            title: served.map { AudioQualityOption.unifiedTitle(quality: $0) })
     }
 }
 
@@ -205,8 +400,6 @@ final class ImunServerAPI: ObservableObject {
         catalogCache[key] = (Date(), value)
         return value
     }
-    private var audioSourceSyncTask: Task<Void, Never>?
-    private var audioSourceSyncRevision: UUID?
     var email: String? { loginState?.email }
     var userID: Int? { loginState?.userID }
     var isLoggedIn: Bool { loginState != nil }
@@ -249,9 +442,6 @@ final class ImunServerAPI: ObservableObject {
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
         Task { await ImunFavoritesStore.shared.refresh() }
-        // A failed source sync must not fail the login; syncAudioSources
-        // swallows fetch errors and keeps the local copies.
-        Task { await syncAudioSources() }
     }
 
     /// Invalidates a pending authenticate call without changing the current
@@ -267,10 +457,6 @@ final class ImunServerAPI: ObservableObject {
         loginState = nil
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
-        // Server-managed sources belong to the account. The 401 and
-        // expired-session paths in `send` funnel through here, so
-        // they clear managed sources too.
-        CustomSourceStore.shared.clearManagedSources()
         AccountStore.shared.imunSessionChanged()
     }
 
@@ -347,84 +533,29 @@ final class ImunServerAPI: ObservableObject {
         _ = try await send("v1/me/favorites/\(id)", method: "DELETE", authenticated: true)
     }
 
-    /// The account's enabled server-managed audio sources, in server
-    /// order. A successful empty array means the server has no enabled
-    /// sources; any failure throws instead, so callers can tell "none"
-    /// apart from "unknown" and must not clear local copies on error.
-    func audioSources() async throws -> [ImunAudioSource] {
-        let (data, _) = try await send("v1/me/audio-sources", authenticated: true)
-        let items: [ImunAudioSource] = try decode(data)
-        // Validate the whole list before returning any of it: syncing a
-        // partially valid list would delete the sources it dropped.
-        var seen = Set<Int>()
-        for item in items {
-            guard item.id > 0, seen.insert(item.id).inserted,
-                  !item.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  item.script.utf8.count <= CustomSourceStore.maximumScriptSize
-            else { throw ImunAPIError.decoding }
-        }
-        // The contract returns enabled sources only; a disabled row is
-        // treated as absent, so sync removes its local copy.
-        return items.filter(\.enabled)
-    }
+    /// Seconds a server resolve may take before the client gives
+    /// up. A cache hit answers in well under a second; a miss runs
+    /// the server's own source race inside its 9-second budget, so
+    /// the cap sits just above that and still bounds a hung server.
+    nonisolated static let serverResolveTimeout: TimeInterval = 10
 
-    /// Fetches the server-managed sources and reconciles the local
-    /// store; a successful fetch is also what clears any leftover
-    /// local imports (backed up first, in the store). Fetch failures
-    /// leave every source untouched (a 401 has
-    /// already logged out inside `send`, clearing managed sources);
-    /// with no session at all, managed sources are cleared because
-    /// they belong to an account. Concurrent calls for the same
-    /// session share one fetch, and a result fetched for a session
-    /// that has since been replaced is never committed.
-    func syncAudioSources() async {
-        guard isLoggedIn else {
-            CustomSourceStore.shared.clearManagedSources()
-            return
-        }
-        let revision = tokenRevision
-        if let task = audioSourceSyncTask, audioSourceSyncRevision == revision {
-            await task.value
-            return
-        }
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let items = try await self.audioSources()
-                guard self.isLoggedIn, self.tokenRevision == revision else { return }
-                CustomSourceStore.shared.syncManagedSources(items.map {
-                    CustomSourceStore.ManagedSource(
-                        managedID: $0.id, name: $0.name, version: $0.version,
-                        script: $0.script,
-                        sourceURL: $0.sourceURL.isEmpty ? nil : $0.sourceURL,
-                        capabilities: $0.capabilities?.mapValues {
-                            CustomSourceStore.ManagedCapability(actions: $0.actions, qualitys: $0.qualitys)
-                        })
-                })
-            } catch {
-                // Network, server, or payload failure: keep the local
-                // managed sources exactly as they are.
-            }
-        }
-        audioSourceSyncTask = task
-        audioSourceSyncRevision = revision
-        await task.value
-        if audioSourceSyncRevision == revision {
-            audioSourceSyncTask = nil
-            audioSourceSyncRevision = nil
-        }
-    }
-
-    /// Reports playback attempts (which source served/failed a song)
-    /// for the admin 播放日志. Best-effort by design: logged out,
-    /// offline, or a server error all drop the report silently, and
-    /// playback never waits on it.
-    func submitPlaybackLogs(_ entries: [PlaybackLogEntry]) async {
-        guard isLoggedIn, !entries.isEmpty else { return }
-        struct Batch: Encodable { let items: [PlaybackLogEntry] }
-        guard let body = try? JSONEncoder().encode(Batch(items: Array(entries.prefix(20)))) else { return }
-        _ = try? await send("v1/me/playback-logs", method: "POST",
-                            body: body, authenticated: true)
+    /// Asks the server to resolve one song through the account's
+    /// managed sources (`POST v1/me/resolve`) — the only playback
+    /// resolution the client has; no script is stored or run
+    /// on-device. `quality` nil is the automatic order; a manual
+    /// quality switch passes its tier. Every failure throws: no
+    /// session is `unauthorized`, a 404 (every source failed
+    /// server-side) carries the server's detail, and transport
+    /// errors pass through. Cancelling the calling task (a skip)
+    /// cancels the request. The server writes the playback log for
+    /// its own resolve, so the client reports nothing.
+    func resolveOnServer(_ query: UnblockQuery, quality: AudioQuality?) async throws -> ImunResolveResult {
+        guard isLoggedIn else { throw ImunAPIError.unauthorized }
+        let body = try JSONEncoder().encode(ImunResolveRequest(query: query, quality: quality))
+        let (data, _) = try await send("v1/me/resolve", method: "POST", body: body,
+                                       authenticated: true,
+                                       timeout: Self.serverResolveTimeout)
+        return try decode(data)
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -433,7 +564,8 @@ final class ImunServerAPI: ObservableObject {
     }
 
     private func send(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
-                      body: Data? = nil, authenticated: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                      body: Data? = nil, authenticated: Bool = false,
+                      timeout: TimeInterval = 28) async throws -> (Data, HTTPURLResponse) {
         guard let baseURL, var parts = URLComponents(url: baseURL.appendingPathComponent(path),
                                                        resolvingAgainstBaseURL: false) else { throw ImunAPIError.invalidServerURL }
         if !query.isEmpty {
@@ -442,7 +574,7 @@ final class ImunServerAPI: ObservableObject {
         }
         guard let url = parts.url else { throw ImunAPIError.invalidServerURL }
         let revision = tokenRevision
-        var request = URLRequest(url: url, timeoutInterval: 28)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Accept")

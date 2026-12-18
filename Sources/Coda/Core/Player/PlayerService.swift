@@ -460,10 +460,6 @@ final class PlayerService: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         progressTimer = timer
 
-        // Warm imported JS source runtimes while the player is idle, so the
-        // first custom-source resolve can start platform requests immediately.
-        Task { await CustomSourceStore.shared.loadEnabled() }
-
         // Match the iPad sampler without increasing AutoMix planning work.
         lyricsClockSampling = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -894,7 +890,7 @@ final class PlayerService: ObservableObject {
             guard !Task.isCancelled, generation == resolveGeneration,
                   currentTrack?.id == track.id, scope == offlineAccountScope else { return }
             guard let resolved = resolution.source else {
-                ToastCenter.shared.show("当前音乐源暂不支持此音质，继续原音质播放")
+                ToastCenter.shared.show("服务器暂不支持此音质，继续原音质播放")
                 return
             }
             url = resolved.url

@@ -127,11 +127,10 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let catalogArtistID: String?
     let catalogAlbumID: String?
     var bodian: BodianTrackReference? = nil
-    /// LX-only platform code and song ID (e.g. "kw" / "MUSIC_228908") for
-    /// tracks found through custom-source search. Platforms without a
-    /// provider of their own in the app (Kuwo, Migu, Qishui search results)
-    /// carry their ID here so `CustomUnblockSource.musicInfo` can ask the
-    /// script for an address without any official lookup.
+    /// LX-only platform code and song ID (e.g. "kw" / "MUSIC_228908")
+    /// from the server catalog. Platforms without a provider of their
+    /// own in the app (Kuwo, Migu, Qishui) carry their ID here so the
+    /// server resolve can ask its sources for an address directly.
     let lxPlatform: String?
     let lxPlatformID: String?
     let kugouCloud: KugouCloudReference?

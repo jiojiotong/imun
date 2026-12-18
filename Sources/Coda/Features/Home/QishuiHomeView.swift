@@ -32,7 +32,9 @@ final class QishuiScenePlayer: ObservableObject {
         task?.cancel()
         requestID = UUID()
         let request = requestID
-        guard CustomSourceStore.shared.hasEnabledSources else {
+        // Playback resolves on the server for the signed-in
+        // account; without a session there is nothing to play with.
+        guard ImunServerAPI.shared.isLoggedIn else {
             showsNoSourceAlert = true
             return
         }
@@ -106,19 +108,19 @@ struct QishuiHomeView: View {
         .task(id: account.offlineScope) {
             await scenePlayer.load(loggedIn: account.isLoggedIn, force: true)
         }
-        .alert("还没有音源", isPresented: $scenePlayer.showsNoSourceAlert) {
+        .alert("还没有登录", isPresented: $scenePlayer.showsNoSourceAlert) {
             Button("去设置") {
                 openDestination(.sidebar(.settings))
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("imun 的歌都来自音乐源。音源由服务器统一管理，在设置里登录 imun 账号后自动同步；服务器暂无音源时，在管理后台导入。")
+            Text("imun 的歌由服务器解析播放，音源只在服务器上管理。在设置里登录 imun 账号后即可播放；服务器暂无音源时，在管理后台导入。")
         }
     }
 
     /// These are the server-provided listening scenes from the same feed
     /// endpoint used by the Douyin/Qishui client. Their songs are catalog
-    /// data; playback still resolves through the independent music sources.
+    /// data; playback resolves through the imun server.
     private var listeningModes: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
             if scenePlayer.loadingScenes && scenePlayer.scenes.isEmpty {

@@ -326,7 +326,7 @@ final class DownloadManager: ObservableObject {
         }
         guard !tracks.isEmpty else { return false }
         guard tracks.allSatisfy({ $0.platformSong?.lxPlatform == nil }) else {
-            errorMessage = String(localized: "自定义音源歌曲不支持离线下载")
+            errorMessage = String(localized: "该歌曲不支持离线下载")
             return false
         }
         if let name {
