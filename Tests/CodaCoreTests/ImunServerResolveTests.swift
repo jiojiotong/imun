@@ -45,6 +45,16 @@ struct ImunServerResolveTests {
         #expect(json["quality"] as? String == "flac")
     }
 
+    @Test func prefetchPurposeEncodesOnlyWhenAsked() throws {
+        let query = UnblockQuery(origin: .qishui, title: "歌", artists: ["歌手"],
+                                 album: "", durationMS: 1000)
+        let playback = try body(ImunResolveRequest(query: query, quality: .lossless))
+        #expect(playback["purpose"] == nil)
+        let fill = try body(ImunResolveRequest(query: query, quality: .lossless,
+                                               purpose: "prefetch"))
+        #expect(fill["purpose"] as? String == "prefetch")
+    }
+
     @Test func requestFallsBackToOriginPlatform() throws {
         // No LX identity: the origin names the platform, and only the
         // QQ mid / KuGou hash double as its song ID.

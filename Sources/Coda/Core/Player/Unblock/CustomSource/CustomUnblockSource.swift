@@ -53,7 +53,10 @@ struct CustomUnblockSource: UnblockSource {
         case .playback:
             return try await serverStream(query, quality: quality, failurePurpose: .playback)
         case .prefetch:
-            return try await serverStream(query, quality: quality, failurePurpose: nil)
+            // Cache-fill, not a play: the server merges this with
+            // any concurrent resolve of the song and logs nothing.
+            return try await serverStream(query, quality: quality,
+                                          failurePurpose: nil, purpose: "prefetch")
         }
     }
 
@@ -76,9 +79,11 @@ struct CustomUnblockSource: UnblockSource {
     /// throws — a skip cancels the request and must not be read as
     /// a failure of the next song.
     private func serverStream(_ query: UnblockQuery, quality: AudioQuality?,
-                              failurePurpose: UnblockResolver.Purpose?) async throws -> UnblockStream? {
+                              failurePurpose: UnblockResolver.Purpose?,
+                              purpose: String? = nil) async throws -> UnblockStream? {
         do {
-            let result = try await ImunServerAPI.shared.resolveOnServer(query, quality: quality)
+            let result = try await ImunServerAPI.shared.resolveOnServer(
+                query, quality: quality, purpose: purpose)
             guard let stream = result.stream else {
                 if let failurePurpose {
                     Self.lastFailure.record(title: query.title, reason: "服务器返回的播放地址无效",

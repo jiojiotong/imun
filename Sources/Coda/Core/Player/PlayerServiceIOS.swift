@@ -342,13 +342,12 @@ final class PlayerService: ObservableObject {
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
     private var sourceWarmTask: Task<Void, Never>?
-    /// The last next-track warm-up attempt (current→next pair, when,
-    /// and whether the server accepted it). The 30 Hz clock calls
-    /// the warm-up check every tick inside the warm window; this
-    /// state is what keeps that from re-prefetching every tick,
-    /// while still letting a failed attempt retry after a cooldown
-    /// and a long pause re-warm before the cached address expires.
-    private var warmAttempt: (currentID: Int, nextID: Int, at: Date, succeeded: Bool)?
+    /// The last next-tracks warm-up attempt (current track, the next
+    /// two track IDs, when, and whether the server accepted it).
+    /// This state keeps repeat checks from re-prefetching, while
+    /// still letting a failed attempt retry after a cooldown and a
+    /// long pause re-warm before the cached addresses expire.
+    private var warmAttempt: (currentID: Int, nextIDs: [Int], at: Date, succeeded: Bool)?
     /// The queue cache-fill window opens once per current track;
     /// the warm-up check above is the one that may repeat.
     private var queuePrefetchWindowTrackID: Int?
@@ -945,23 +944,28 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        // Warm the next track 90s from the end, however long the
-        // song is. The old half-way trigger (`min(duration * 0.5,
-        // duration - 90)`) warmed a ten-minute song at five
-        // minutes, and the warmed address (240s local cache, and
-        // the server's resolved cache alike) had expired long
-        // before the track ended. 90s still leaves the server's
-        // background resolve (single-digit seconds) ample room,
-        // and `warmNextSourceIfNeeded` gates repeats/retries, so
-        // calling it every tick inside the window is cheap. The
-        // queue cache-fill window opens at the same point.
-        if isPlaying, duration.isFinite, duration > 30,
-           seconds >= max(5, duration - 90) {
-            warmNextSourceIfNeeded()
-            if currentTrack?.id != queuePrefetchWindowTrackID {
-                queuePrefetchWindowTrackID = currentTrack?.id
-                scheduleUpdatePrefetch()
+        // Server warm-up of the next two tracks fires as soon as
+        // the current song is playing (see scheduleUpdatePrefetch);
+        // the clock only re-checks when the last attempt is stale
+        // (failed 30s ago, or succeeded 10 minutes ago and the
+        // warmed addresses may expire during a long song/pause).
+        // The old trigger waited until 90s from the end, so an
+        // early skip or tap on "next" always paid a cold resolve.
+        if let attempt = warmAttempt {
+            let age = Date().timeIntervalSince(attempt.at)
+            if (!attempt.succeeded && age >= 30)
+                || (attempt.succeeded && age >= 600) {
+                warmNextSourceIfNeeded()
             }
+        } else {
+            warmNextSourceIfNeeded()
+        }
+        // The queue cache-fill window still opens 90s from the end.
+        if isPlaying, duration.isFinite, duration > 30,
+           seconds >= max(5, duration - 90),
+           currentTrack?.id != queuePrefetchWindowTrackID {
+            queuePrefetchWindowTrackID = currentTrack?.id
+            scheduleUpdatePrefetch()
         }
         if isPlaying,
            duration.isFinite, duration > 1,
@@ -2067,58 +2071,70 @@ final class PlayerService: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.prefetchUpdateScheduled = false
+            // Current song started / queue changed: warm the next
+            // two on the server right away, independent of the
+            // local cache-fill gates in updatePrefetch.
+            self.warmNextSourceIfNeeded()
             self.updatePrefetch()
         }
     }
 
-    /// Warms the next track on the server (`POST v1/me/prefetch`):
-    /// the server resolves and caches it in the background without
-    /// writing a playback log, so the switch is a cache hit. This
-    /// used to run a full playback resolve for the next song,
-    /// which logged a play that never happened. The quality is
-    /// the playback preference, so the cached entry is keyed at
-    /// the tier the switch will actually ask for.
+    /// Warms the next two tracks on the server
+    /// (`POST v1/me/prefetch`, one batch): the server resolves and
+    /// caches them in the background without writing playback
+    /// logs, so a switch -- automatic or an early manual skip --
+    /// is a cache hit, and a tap while the warm race is still
+    /// running joins that race server-side instead of starting a
+    /// second one. The quality is the playback preference, so the
+    /// cached entries are keyed at the tier the switch will ask
+    /// for. Two tracks, not one: skipping twice in a row used to
+    /// land on a cold song every second skip.
     ///
-    /// Called every clock tick inside the warm window; the gates
-    /// below make repeats cheap and failures retryable: one
-    /// in-flight attempt at a time, a failed attempt retries after
-    /// 30s (the old one-shot flag never retried, so one dropped
-    /// request meant a cold switch), and a successful warm is
-    /// repeated after 10 minutes so a long pause cannot leave an
-    /// expired address behind. A changed next track (queue edit)
-    /// is a new pair and warms immediately.
+    /// Fires as soon as the current song is playing (not near its
+    /// end); the gates below make repeats cheap and failures
+    /// retryable: one in-flight attempt at a time, a failed
+    /// attempt retries after 30s, and a successful warm repeats
+    /// after 10 minutes so a long pause cannot leave expired
+    /// addresses behind. A changed queue is a new signature and
+    /// warms immediately.
     private func warmNextSourceIfNeeded() {
         guard sourceWarmTask == nil,
-              let next = upNextTrackPreview,
               let current = currentTrack,
               isPlaying,
               !isBuffering,
               networkState.connected,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        var seen: Set<Int> = [current.id]
+        let next = nextCandidates().map(\.track)
+            .filter { seen.insert($0.id).inserted }
+            .prefix(2)
+        guard !next.isEmpty else { return }
+        let nextIDs = next.map(\.id)
         if let attempt = warmAttempt,
-           attempt.currentID == current.id, attempt.nextID == next.id {
+           attempt.currentID == current.id, attempt.nextIDs == nextIDs {
             let age = Date().timeIntervalSince(attempt.at)
             if attempt.succeeded, age < 600 { return }
             if !attempt.succeeded, age < 30 { return }
         }
         let quality = SettingsManager.shared.preferredPlaybackQuality
-        // Record the attempt up front so the next tick does not
+        let queries = next.map { UnblockQuery(track: $0) }
+        // Record the attempt up front so the next check does not
         // start a second one while this is in flight; the outcome
         // overwrites it on completion.
         let attemptAt = Date()
-        warmAttempt = (current.id, next.id, attemptAt, false)
+        warmAttempt = (current.id, nextIDs, attemptAt, false)
         sourceWarmTask = Task { [weak self] in
             let accepted = await ImunServerAPI.shared.prefetchOnServer(
-                UnblockQuery(track: next), quality: quality)
+                queries, quality: quality)
             guard let self else { return }
             // Only this attempt owns the state: a skip meanwhile
             // reset it (and may have started a new warm task,
             // whose reference this late completion must not clear).
             guard self.warmAttempt?.currentID == current.id,
-                  self.warmAttempt?.nextID == next.id,
+                  self.warmAttempt?.nextIDs == nextIDs,
                   self.warmAttempt?.at == attemptAt else { return }
             self.sourceWarmTask = nil
-            self.warmAttempt = (current.id, next.id, Date(), accepted)
+            self.warmAttempt = (current.id, nextIDs, Date(), accepted)
         }
     }
 

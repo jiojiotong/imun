@@ -730,6 +730,90 @@ def exercise():
         finally:
             resolve_module._prefetch_inflight.difference_update(fakes)
 
+        # --- inflight dedupe: prefetch leader + tap follower, one race
+        dedupe_calls = {'n': 0}
+
+        async def counting_call(source, platform, action, info,
+                                timeout=None, background=False):
+            if action == 'musicUrl':
+                dedupe_calls['n'] += 1
+                await _asyncio.sleep(0.4)
+                return {'url': 'https://cdn.example/dedupe.flac'}
+            return {'results': []}
+
+        resolve_module.pool = SimpleNamespace(
+            call=counting_call, peek=lambda sid: None,
+            worker_for=fake_warm)
+        try:
+            dedupe_req = resolve_module.ResolveRequest(
+                title='合并歌', artists=['甲'], platform='wy',
+                platform_id='dedupe1', quality='flac')
+
+            async def dedupe_pair():
+                return await _asyncio.gather(
+                    resolve_module._resolve_track(
+                        dedupe_req, any_log.user_id, log=False,
+                        background=True),
+                    resolve_module._resolve_track(
+                        dedupe_req, any_log.user_id, log=True))
+            (s1, b1), (s2, b2) = _asyncio.run(dedupe_pair())
+        finally:
+            resolve_module.pool = real_pool
+        assert s1 == s2 == 200 and b1['url'] == b2['url'], (b1, b2)
+        # One race between both callers, not one per caller: the
+        # three wy flac candidates (fast/slow/broken) plus fast's
+        # 320k, whose 150ms stagger lands before the 400ms win.
+        assert dedupe_calls['n'] == 4, dedupe_calls
+        with SessionLocal() as db:
+            dedupe_logs = [r for r in db.query(PlaybackLog).all()
+                           if r.title == '合并歌']
+        # The tap logged its play; the prefetch leader logged none.
+        assert len(dedupe_logs) == 1, dedupe_logs
+        assert dedupe_logs[0].result == 'success'
+
+        # purpose=prefetch resolve: same pipeline, no playback log.
+        response, _ = resolve({'title': '填充歌', 'artists': ['甲'],
+                               'platform': 'wy', 'platform_id': 'count',
+                               'purpose': 'prefetch'})
+        assert response.status_code == 200, response.text
+        with SessionLocal() as db:
+            assert not [r for r in db.query(PlaybackLog).all()
+                        if r.title == '填充歌']
+
+        # Fresh resolved-cache entry: served without a re-probe.
+        probe_calls = {'n': 0}
+        real_probe = resolve_module._probe
+
+        async def counting_probe(url, duration_ms, timeout):
+            probe_calls['n'] += 1
+            return {'ok': True}
+        resolve_module._probe = counting_probe
+        try:
+            fresh_req = resolve_module.ResolveRequest(
+                title='合并歌', artists=['甲'], platform='wy',
+                platform_id='dedupe1', quality='flac')
+            outcome = _asyncio.run(
+                resolve_module._resolved_cache_hit(fresh_req))
+            assert outcome is not None and probe_calls['n'] == 0, outcome
+            key = resolve_module._cache_key(fresh_req, quality='flac')
+            resolve_module._resolved_cache[key]['verified_at'] = (
+                time.monotonic()
+                - resolve_module.RESOLVED_FRESH_SECONDS - 1)
+            outcome = _asyncio.run(
+                resolve_module._resolved_cache_hit(fresh_req))
+            assert outcome is not None and probe_calls['n'] == 1, outcome
+        finally:
+            resolve_module._probe = real_probe
+
+        # Identity picks persist across a restart (deploy).
+        resolve_module._flush_identity_cache()
+        saved_identity = dict(resolve_module._identity_cache)
+        assert saved_identity, 'identity cache should hold the tx pick'
+        resolve_module._identity_cache.clear()
+        resolve_module._identity_loaded = False
+        resolve_module._load_identity_cache()
+        assert resolve_module._identity_cache.keys() == saved_identity.keys()
+
         # Rate limit seam.
         original_runtime = resolve_module.runtime
         resolve_module.runtime = SimpleNamespace(allowed=lambda key, limit: False)

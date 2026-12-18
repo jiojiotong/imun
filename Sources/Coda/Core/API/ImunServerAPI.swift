@@ -114,8 +114,14 @@ struct ImunResolveRequest: Encodable, Equatable, Sendable {
     let kugouAlbumAudioID: String?
     /// `"auto"`, or one LX token for a manual quality switch.
     let quality: String
+    /// `"prefetch"` when a cache-fill download asks for the address:
+    /// the server runs the same race (merged with any concurrent
+    /// playback resolve of the song) but writes no playback log.
+    /// Nil for playback, so the field is omitted.
+    let purpose: String?
 
-    init(query: UnblockQuery, quality: AudioQuality?) {
+    init(query: UnblockQuery, quality: AudioQuality?, purpose: String? = nil) {
+        self.purpose = purpose
         title = query.title
         // Clamped to the server's request limits: a 422 would only
         // waste the round trip on a request that cannot succeed.
@@ -161,7 +167,7 @@ struct ImunResolveRequest: Encodable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case title, artists, album, platform, quality
+        case title, artists, album, platform, quality, purpose
         case durationMS = "duration_ms"
         case platformID = "platform_id"
         case qqMid = "qq_mid"
@@ -184,6 +190,7 @@ struct ImunResolveRequest: Encodable, Equatable, Sendable {
         try container.encode(kugouHash, forKey: .kugouHash)
         try container.encode(kugouAlbumAudioID, forKey: .kugouAlbumAudioID)
         try container.encode(quality, forKey: .quality)
+        try container.encodeIfPresent(purpose, forKey: .purpose)
     }
 }
 
@@ -555,27 +562,33 @@ final class ImunServerAPI: ObservableObject {
     /// errors pass through. Cancelling the calling task (a skip)
     /// cancels the request. The server writes the playback log for
     /// its own resolve, so the client reports nothing.
-    func resolveOnServer(_ query: UnblockQuery, quality: AudioQuality?) async throws -> ImunResolveResult {
+    func resolveOnServer(_ query: UnblockQuery, quality: AudioQuality?,
+                         purpose: String? = nil) async throws -> ImunResolveResult {
         guard isLoggedIn else { throw ImunAPIError.unauthorized }
-        let body = try JSONEncoder().encode(ImunResolveRequest(query: query, quality: quality))
+        let body = try JSONEncoder().encode(
+            ImunResolveRequest(query: query, quality: quality, purpose: purpose))
         let (data, _) = try await send("v1/me/resolve", method: "POST", body: body,
                                        authenticated: true,
                                        timeout: Self.serverResolveTimeout)
         return try decode(data)
     }
 
-    /// Server prefetch for the next queue track: the server
-    /// resolves and caches it in the background (202, no playback
-    /// log — it is not a play) so the switch is a cache hit.
+    /// Server prefetch for the next queue tracks: the server
+    /// resolves and caches them in the background (202, no playback
+    /// log — they are not plays) so the switch is a cache hit.
     /// Failures are silent to the user, but the result is returned
     /// so the caller can retry a failed warm-up instead of
     /// treating one dropped request as warmed. `true` means the
-    /// server accepted/queued it; the background resolve itself
-    /// can still fail, in which case playback re-resolves.
+    /// server accepted/queued them; the background resolves
+    /// themselves can still fail, in which case playback
+    /// re-resolves (joining the same race if it is still running).
     @discardableResult
-    func prefetchOnServer(_ query: UnblockQuery, quality: AudioQuality?) async -> Bool {
-        guard isLoggedIn,
-              let body = try? JSONEncoder().encode(ImunResolveRequest(query: query, quality: quality))
+    func prefetchOnServer(_ queries: [UnblockQuery], quality: AudioQuality?) async -> Bool {
+        struct Batch: Encodable { let items: [ImunResolveRequest] }
+        guard isLoggedIn, !queries.isEmpty,
+              let body = try? JSONEncoder().encode(Batch(items: queries.map {
+                  ImunResolveRequest(query: $0, quality: quality)
+              }))
         else { return false }
         do {
             _ = try await send("v1/me/prefetch", method: "POST", body: body,
