@@ -195,7 +195,10 @@ enum AggregatedSearchService {
         var merged: [String: SourcedTrack] = [:]
         var order: [String] = []
         for track in tracks {
-            let key = "\(normalized(track.title))‖\(normalized(track.artist))"
+            // Platform in the key: the same recording on wy and tx are
+            // different playback chances; merging them away randomly
+            // killed the cross-platform fallback.
+            let key = "\(track.platform)‖\(normalized(track.title))‖\(normalized(track.artist))"
             if let existing = merged[key] {
                 if !existing.sourceName.contains(track.sourceName) {
                     merged[key] = SourcedTrack(title: existing.title, artist: existing.artist,

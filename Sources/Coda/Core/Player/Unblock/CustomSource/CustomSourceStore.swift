@@ -623,6 +623,9 @@ final class CustomSourceStore: ObservableObject {
         sources = next
         save()
         Task { await UnblockFailureMemory.shared.removeAll() }
+        // Prewarm changed/new scripts now; otherwise the first tap
+        // after login pays cold init for every synced source.
+        Task { await loadEnabled() }
     }
 
     /// Writes local sources about to be removed by a sync to

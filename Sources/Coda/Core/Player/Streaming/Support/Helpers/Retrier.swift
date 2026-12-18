@@ -47,7 +47,10 @@ final class Retrier {
     // MARK: - Private
 
     private func internalRetry() {
-        cancel()
+        // Do not call cancel() here: it resets interval to 1s, so the
+        // backoff never grew and a dead URL retried every second forever.
+        timeoutTimer.removeHandler()
+        timeoutTimer.suspend()
         timeoutTimer.schedule(interval: interval, repeats: false)
         timeoutTimer.add { [weak self] in
             self?.callback?()

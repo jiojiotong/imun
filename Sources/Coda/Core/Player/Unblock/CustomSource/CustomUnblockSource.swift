@@ -138,16 +138,17 @@ struct CustomUnblockSource: UnblockSource {
         /// Wave start delay inside the tier race (see `waveDelay`).
         var delay: TimeInterval = 0
 
-        func attempt(reason: String = "") -> PlaybackLogReporter.Attempt {
+        func attempt(reason: String = "", durationMS: Int? = nil) -> PlaybackLogReporter.Attempt {
             .init(sourceName: sourceName, sourceManagedID: managedID,
-                  platform: platform, quality: token, reason: reason)
+                  platform: platform, quality: token, reason: reason,
+                  durationMS: durationMS)
         }
     }
 
     private enum CandidateResult: Sendable {
-        case live(UnblockStream, Candidate)
-        case unreachable(UnblockStream, Candidate)
-        case dead(Candidate, String)
+        case live(UnblockStream, Candidate, Int)
+        case unreachable(UnblockStream, Candidate, Int)
+        case dead(Candidate, String, Int)
         /// Cancelled race branch: not evidence about the source.
         case cancelled
         /// The tier deadline elapsed with candidates still hanging.
@@ -158,7 +159,8 @@ struct CustomUnblockSource: UnblockSource {
         let stream: UnblockStream
         let confirmed: Bool
         let winner: Candidate
-        let failures: [(Candidate, String)]
+        let failures: [(Candidate, String, Int)]
+        var winnerMS: Int? = nil
     }
 
     /// Loads every enabled script in parallel, but only waits
@@ -234,11 +236,12 @@ struct CustomUnblockSource: UnblockSource {
         return try await resolveIdentity(for: query)
     }
 
-    private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date, rank: Int = 0) async -> (TierOutcome?, [(Candidate, String)]) {
+    private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date, rank: Int = 0) async -> (TierOutcome?, [(Candidate, String, Int)]) {
         guard !candidates.isEmpty else { return (nil, []) }
         return await withTaskGroup(of: CandidateResult.self, returning: (TierOutcome?, [(Candidate, String)]).self) { group in
             for candidate in candidates {
                 group.addTask {
+                    let attemptStart = Date()
                     do {
                         if candidate.delay > 0 {
                             try await Task.sleep(nanoseconds: UInt64(candidate.delay * 1_000_000_000))
@@ -248,11 +251,11 @@ struct CustomUnblockSource: UnblockSource {
                         }
                         let address = try await Self.resolveAudioUrl(raw)
                         switch try await Self.checkedStream(address, durationMS: durationMS) {
-                        case .live(let stream): return .live(stream, candidate)
-                        case .unreachable(let stream): return .unreachable(stream, candidate)
+                        case .live(let stream): return .live(stream, candidate, Int(Date().timeIntervalSince(attemptStart) * 1000))
+                        case .unreachable(let stream): return .unreachable(stream, candidate, Int(Date().timeIntervalSince(attemptStart) * 1000))
                         case .dead(let reason):
                             Self.failedCache.record(candidate.failedKey)
-                            return .dead(candidate, reason)
+                            return .dead(candidate, reason, Int(Date().timeIntervalSince(attemptStart) * 1000))
                         }
                     } catch is CancellationError {
                         return .cancelled
@@ -262,7 +265,7 @@ struct CustomUnblockSource: UnblockSource {
                         return .cancelled
                     } catch {
                         Self.failedCache.record(candidate.failedKey)
-                        return .dead(candidate, PlaybackLogReporter.reason(for: error))
+                        return .dead(candidate, PlaybackLogReporter.reason(for: error), Int(Date().timeIntervalSince(attemptStart) * 1000))
                     }
                 }
             }
@@ -274,19 +277,19 @@ struct CustomUnblockSource: UnblockSource {
                 return .deadline
             }
             var fallback: (UnblockStream, Candidate)?
-            var failures: [(Candidate, String)] = []
+            var failures: [(Candidate, String, Int)] = []
             var pending = candidates.count
             for await result in group {
                 switch result {
-                case .live(let stream, let candidate):
+                case .live(let stream, let candidate, let ms):
                     group.cancelAll()
-                    let outcome = TierOutcome(stream: stream, confirmed: true, winner: candidate, failures: failures)
+                    let outcome = TierOutcome(stream: stream, confirmed: true, winner: candidate, failures: failures, winnerMS: ms)
                     return (outcome, failures)
-                case .unreachable(let stream, let candidate):
+                case .unreachable(let stream, let candidate, let ms):
                     if fallback == nil { fallback = (stream, candidate) }
                     pending -= 1
-                case .dead(let candidate, let reason):
-                    failures.append((candidate, reason))
+                case .dead(let candidate, let reason, let ms):
+                    failures.append((candidate, reason, ms))
                     pending -= 1
                 case .cancelled:
                     pending -= 1
@@ -344,12 +347,14 @@ struct CustomUnblockSource: UnblockSource {
         var failures: [PlaybackLogReporter.Attempt] = []
         // Playback-log reporting is fire-and-forget and never blocks
         // or fails playback; prefetch/quality-menu resolves skip it.
-        func reportOutcome(winner: Candidate?) {
+        func reportOutcome(winner: Candidate?, winnerMS: Int? = nil) {
             guard report else { return }
             var entries = PlaybackLogReporter.entries(
                 title: query.title,
                 artist: query.artists.joined(separator: "、"),
-                winner: winner?.attempt(), failures: failures)
+                winner: winner?.attempt(durationMS: winnerMS), failures: failures)
+            let resolveMS = Int(Date().timeIntervalSince(resolveStart) * 1000)
+            for index in entries.indices { entries[index].resolveMS = resolveMS }
             if entries.isEmpty {
                 entries = [PlaybackLogEntry(
                     title: query.title,
@@ -369,7 +374,7 @@ struct CustomUnblockSource: UnblockSource {
                         sourceName: outcome.winner.sourceName, managedID: outcome.winner.managedID))
                 }
             }
-            reportOutcome(winner: outcome.winner)
+            reportOutcome(winner: outcome.winner, winnerMS: outcome.winnerMS)
             return outcome.stream
         }
         // Phase one: the platform the track carries. Server-catalog
@@ -446,6 +451,17 @@ struct CustomUnblockSource: UnblockSource {
                 }
             }
         }
+        // Wave delay is per tier, not per global source order: when the
+        // first sources do not declare FLAC, the whole FLAC tier used to
+        // wait out the second-wave delay before its first request.
+        for rank in buckets.indices {
+            for index in buckets[rank].indices {
+                buckets[rank][index].delay = min(
+                    waveDelay(sourceOrder: index,
+                              isLastWinner: buckets[rank][index].sourceID == lastWinnerID),
+                    tierDeadline(rank: rank) / 3)
+            }
+        }
         return buckets
     }
 
@@ -459,12 +475,12 @@ struct CustomUnblockSource: UnblockSource {
             guard !candidates.isEmpty else { continue }
             try Task.checkCancellation()
             let (outcome, tierFailures) = await Self.resolveTier(candidates, durationMS: durationMS, start: start, rank: rank)
-            failures += tierFailures.map { $0.0.attempt(reason: $0.1) }
+            failures += tierFailures.map { $0.0.attempt(reason: $0.1, durationMS: $0.2) }
             if let outcome {
                 if outcome.confirmed { return outcome }
                 if fallback == nil { fallback = outcome }
             }
-            if Date().timeIntervalSince(start) > Self.resolveTimeBudget, let fallback {
+            if Date().timeIntervalSince(start) > Self.resolveTimeBudget {
                 return fallback
             }
         }
@@ -1070,6 +1086,9 @@ struct CustomUnblockSource: UnblockSource {
         do {
             var get = URLRequest(url: url, timeoutInterval: 5)
             get.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            // Cap the body: an API endpoint that serves audio directly
+            // must not download the whole FLAC just to read its type.
+            get.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
             let (data, response) = try await resolveSession.data(for: get)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else { return address }
@@ -1132,6 +1151,10 @@ struct CustomUnblockSource: UnblockSource {
             // instead of handing the player a link that can never load.
             return .dead("HTTP \(status)")
         }
+        let lower = address.lowercased()
+        if lower.contains(".ogg") || lower.contains(".opus") {
+            return .dead("地址是 .ogg，iOS 无法播放")
+        }
         guard case .live(let probe) = outcome else {
             // No HTTP response at all (network error, timeout, DNS
             // failure): the address may still play, keep the old behavior
@@ -1147,12 +1170,13 @@ struct CustomUnblockSource: UnblockSource {
             AudioQualityOption.unifiedTitle(quality: $0, reportedBitrate: nil,
                                             byteCount: probe.byteCount, durationSeconds: seconds)
         }
-        return .live(UnblockStream(url: url, quality: served, bitrate: bitrate.map { Int($0) }, title: title))
+        return .live(UnblockStream(url: probe.finalURL ?? url, quality: served, bitrate: bitrate.map { Int($0) }, title: title))
     }
 
     private struct Probe {
         let header: Data
         let byteCount: Double?
+        var finalURL: URL? = nil
     }
 
     /// What the address probe found. `.dead` is only used when the server
@@ -1205,7 +1229,7 @@ struct CustomUnblockSource: UnblockSource {
         } else {
             total = nil
         }
-        return .live(Probe(header: header, byteCount: total))
+        return .live(Probe(header: header, byteCount: total, finalURL: http.url))
     }
 
     // MARK: - Strict address verification (health check)

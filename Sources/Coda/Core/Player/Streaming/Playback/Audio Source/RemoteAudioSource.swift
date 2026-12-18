@@ -224,11 +224,19 @@ public class RemoteAudioSource: AudioStreamSource {
     private func initialRequest(completion: @escaping () -> Void) {
         let urlRequest = fetchUrlForPartialContent(with: url)
         let task: NetworkDataStream = networkingClient.stream(request: urlRequest)
+        var finished = false
         task.responseStream { [weak self] event in
+            // Failure/complete must also finish: ignoring them hung the
+            // first byte for the full 60s request timeout with no error.
+            guard !finished else { return }
             switch event {
             case let .response(urlResponse):
+                finished = true
                 self?.parseResponseHeader(response: urlResponse)
                 task.cancel()
+                completion()
+            case .stream(.failure), .complete:
+                finished = true
                 completion()
             default:
                 break

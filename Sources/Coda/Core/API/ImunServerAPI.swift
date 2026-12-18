@@ -192,6 +192,19 @@ final class ImunServerAPI: ObservableObject {
     @Published private var loginState: ImunSession?
     @Published private(set) var tokenRevision = UUID()
     private var loginAttempt = UUID()
+    /// In-memory catalog cache: home/search/playlist views used to
+    /// refetch everything on every appearance (4 requests, 0 hits).
+    private var catalogCache: [String: (Date, Any)] = [:]
+    private func cached<T>(_ key: String, ttl: TimeInterval) -> T? {
+        guard let hit = catalogCache[key], Date().timeIntervalSince(hit.0) < ttl,
+              let value = hit.1 as? T else { return nil }
+        return value
+    }
+    private func store<T>(_ key: String, _ value: T) -> T {
+        if catalogCache.count > 200 { catalogCache.removeAll() }
+        catalogCache[key] = (Date(), value)
+        return value
+    }
     private var audioSourceSyncTask: Task<Void, Never>?
     private var audioSourceSyncRevision: UUID?
     var email: String? { loginState?.email }
@@ -267,8 +280,9 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func modes() async throws -> [Mode] {
+        if let hit: [Mode] = cached("modes", ttl: 900) { return hit }
         let (data, _) = try await send("v1/catalog/modes")
-        return try decode(data)
+        return store("modes", try decode(data) as [Mode])
     }
 
     func modeSongs(_ mode: Mode) async throws -> [ImunCatalogItem] {
@@ -280,35 +294,40 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func playlists(provider: String) async throws -> [ImunCatalogItem] {
+        if let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
         if provider == "radio" {
             let (data, _) = try await send("v1/catalog/radios")
-            return try decode(data)
+            return store("playlists:\(provider)", try decode(data) as [ImunCatalogItem])
         }
         let (data, _) = try await send("v1/catalog/playlists", query: [.init(name: "provider", value: provider)])
         let items: [ImunCatalogItem] = try decode(data)
-        return items.filter { $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio") }
+        return store("playlists:\(provider)",
+                     items.filter { $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio") })
     }
 
     func searchSongs(query: String, limit: Int, offset: Int) async throws -> ImunSongPage {
+        let cacheKey = "search:\(query.lowercased()):\(limit):\(offset)"
+        if let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
         let (data, response) = try await send("v1/catalog/search/songs", query: [
             .init(name: "q", value: query), .init(name: "offset", value: String(offset)),
             .init(name: "limit", value: String(limit))
         ])
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
-        return ImunSongPage(items: items.filter { $0.kind == "song" },
+        return store(cacheKey, ImunSongPage(items: items.filter { $0.kind == "song" },
                             hasMore: response.value(forHTTPHeaderField: "X-Imun-More") == "1",
-                            unavailable: partial.split(separator: ",").map { String($0) })
+                            unavailable: partial.split(separator: ",").map { String($0) }))
     }
 
     func playlist(_ item: ImunCatalogItem) async throws -> ImunCatalogDetail {
         guard ["netease", "qishui"].contains(item.provider), (1...20).contains(item.id.utf8.count),
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
+        if let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
         let route = item.kind == "radio" ? "radios/\(item.id)" : "playlists/\(item.provider)/\(item.id)"
         let (data, _) = try await send("v1/catalog/" + route)
         let value: ImunCatalogDetail = try decode(data)
         guard value.provider == item.provider, value.id == item.id, value.kind == item.kind else { throw ImunAPIError.decoding }
-        return value
+        return store("playlist:\(item.key)", value)
     }
 
     func favorites() async throws -> [ImunFavorite] {

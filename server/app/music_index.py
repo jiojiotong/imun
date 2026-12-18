@@ -53,9 +53,9 @@ def store(provider,kind,value,limit=0):
                               payload={'info':summary,'ids':[i.id for i in rows]}))
         elif kind=='list':
             old=db.get(Snapshot,(provider,'shelf'))
-            if not old or old.payload['limit']<=limit or old.updated+86400<now:
+            if not old or old.payload['limit']<=len([1 for k,rid in data if k=='playlist']) or old.updated+86400<now:
                 db.merge(Snapshot(provider=provider,remote='shelf',updated=now,
-                                  payload={'limit':limit,'ids':[rid for k,rid in data if k=='playlist']}))
+                                  payload={'limit':len([1 for k,rid in data if k=='playlist']),'ids':[rid for k,rid in data if k=='playlist']}))
         from sqlalchemy.dialects import postgresql,sqlite
         insert=sqlite.insert if db.bind.dialect.name=='sqlite' else postgresql.insert
         stmt=insert(Entry)

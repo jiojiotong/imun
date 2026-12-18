@@ -90,7 +90,8 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0):
         previous=await library.run(library.read,name,remote,limit,True)
         if previous:
             return previous
-    await library.run(library.store,name,kind,value,limit)
+    if value if kind=='list' else value.items:
+        await library.run(library.store,name,kind,value,limit)
     return value
 
 
@@ -129,7 +130,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
         raise HTTPException(503, '暂无可用目录')
 
     async def page(adapter):
-        key = adapter.name, 'songs', text, count, offset
+        key = adapter.name, 'songs', ' '.join(text.casefold().split()), count, offset
         async def lookup():
             if adapter.name == 'qishui':
                 # Logged-in account search (official /luna/pc/search/track
@@ -138,7 +139,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                 # why 晴天 found no Qishui results at all.
                 try:
                     from . import account_qishui
-                    async with asyncio.timeout(14):
+                    async with asyncio.timeout(6):
                         rows = await account_qishui.search_songs(text, count, offset)
                     if rows:
                         await library.run(library.store, 'qishui', 'songs', rows)
@@ -163,7 +164,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
             await library.run(library.store,adapter.name,'songs',result)
             seen={x.id for x in result}
             return (result+[x for x in local if x.id not in seen])[:count]
-        return await _cached(key,30,lookup)
+        return await _cached(key,300,lookup)
 
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
@@ -191,7 +192,7 @@ async def radios():
 async def radio(remote_id: str):
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20:
         raise HTTPException(422, '电台编号无效')
-    results = await _cached(('qishui', 'radio', remote_id), 20,
+    results = await _cached(('qishui', 'radio', remote_id), 120,
                             lambda: public_feeds().feed(radio=remote_id))
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
                          items=results, track_count=len(results))
@@ -207,4 +208,4 @@ async def mode_feed(mode_id: str):
     mode = next((m for m in await modes() if m['id'] == mode_id), None)
     if not mode:
         raise HTTPException(404, '此模式已下线')
-    return await _cached(('qishui', 'mode', mode_id), 10, lambda: public_feeds().feed(mode=mode))
+    return await _cached(('qishui', 'mode', mode_id), 120, lambda: public_feeds().feed(mode=mode))

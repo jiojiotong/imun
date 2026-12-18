@@ -78,7 +78,7 @@ actor AudioCache {
     /// only so SettingsManager can migrate that untouched default safely.
     static let legacyDefaultMaximumSizeMB = 500
     static let automaticMaximumSizeMB = 256
-    static let automaticPlaybackEntryMaximumBytes: Int64 = 16_000_000
+    static let automaticPlaybackEntryMaximumBytes: Int64 = 64_000_000
 
     /// A completed entry older than this is a temporary buffer, not
     /// something to keep: the player purges it on launch. The age is

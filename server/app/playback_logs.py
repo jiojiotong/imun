@@ -33,6 +33,8 @@ class PlaybackLogEntry(BaseModel):
     result: Literal["success", "fail"]
     reason: str = Field(default="", max_length=200)
     quality: str = Field(default="", max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
+    duration_ms: int | None = Field(default=None, ge=0, le=120000)
+    resolve_ms: int | None = Field(default=None, ge=0, le=120000)
 
     @field_validator("reason")
     @classmethod
@@ -83,6 +85,8 @@ def serialize(row: PlaybackLog) -> dict:
         "result": row.result,
         "reason": row.reason,
         "quality": row.quality,
+        "duration_ms": row.duration_ms,
+        "resolve_ms": row.resolve_ms,
         "at": int(row.created_at.replace(tzinfo=timezone.utc).timestamp())
         if row.created_at else 0,
     }
@@ -96,8 +100,16 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
                       .offset((page - 1) * size).limit(size))
     success = db.scalar(select(func.count(PlaybackLog.id)).where(
         PlaybackLog.result == "success")) or 0
+    durations = {}
+    for name, ms in db.execute(select(PlaybackLog.source_name, PlaybackLog.duration_ms)
+            .where(PlaybackLog.result == "success", PlaybackLog.duration_ms.is_not(None))):
+        durations.setdefault(name, []).append(ms)
+    def p50(values):
+        if not values: return None
+        values = sorted(values); return values[len(values) // 2]
     by_source = [
-        {"source_name": name, "success": ok, "fail": total_for_source - ok}
+        {"source_name": name, "success": ok, "fail": total_for_source - ok,
+         "success_p50_ms": p50(durations.get(name, []))}
         for name, total_for_source, ok in db.execute(
             select(PlaybackLog.source_name,
                    func.count(PlaybackLog.id),

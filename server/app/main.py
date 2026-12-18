@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+import time as _time
 from .catalog import router
 from sqlalchemy import and_, delete as sql_delete, select, func
 from sqlalchemy.exc import IntegrityError
@@ -37,12 +39,14 @@ async def lifespan(app: FastAPI):
         runtime.flush()
 
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.include_router(router)
 app.include_router(auth_routes)
 app.include_router(admin_routes)
 
 @app.middleware('http')
 async def controls(request, call_next):
+    _started=_time.monotonic()
     path = request.scope['path']
     client = request.client.host if request.client else 'unknown'
     key = None
@@ -75,6 +79,7 @@ async def controls(request, call_next):
         reply.headers['X-Frame-Options']='DENY'
         reply.headers['Referrer-Policy']='no-referrer'
     reply.headers['Cache-Control']='private, no-store'
+    reply.headers['Server-Timing']=f'app;dur={(_time.monotonic()-_started)*1000:.0f}'
     reply.headers['X-Content-Type-Options']='nosniff'
     return reply
 

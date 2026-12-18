@@ -115,6 +115,10 @@ class PlaybackLog(Base):
     result: Mapped[str] = mapped_column(String(8))  # success | fail
     reason: Mapped[str] = mapped_column(String(200), default="")
     quality: Mapped[str] = mapped_column(String(32), default="")
+    # Attempt wall time (wave delay excluded) and whole-song resolve time;
+    # NULL from older clients. Added by init_db migration on old DBs.
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    resolve_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow,
                                                  nullable=False, index=True)
 
@@ -130,6 +134,12 @@ def init_db(bind=None) -> None:
         with bind.begin() as connection:
             connection.execute(
                 text("ALTER TABLE audio_sources ADD COLUMN capabilities TEXT"))
+    log_columns = {c["name"] for c in inspect(bind).get_columns("playback_logs")}
+    for column in ("duration_ms", "resolve_ms"):
+        if column not in log_columns:
+            with bind.begin() as connection:
+                connection.execute(text(
+                    f"ALTER TABLE playback_logs ADD COLUMN {column} INTEGER"))
 
 
 def db_session() -> Generator[Session, None, None]:

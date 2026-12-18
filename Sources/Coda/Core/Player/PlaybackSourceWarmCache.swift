@@ -5,7 +5,7 @@ import Foundation
 /// the URL is deliberately not persisted because CDN signatures expire.
 actor PlaybackSourceWarmCache {
     static let shared = PlaybackSourceWarmCache()
-    private static let lifetime: TimeInterval = 90
+    private static let lifetime: TimeInterval = 240
 
     private struct Key: Hashable {
         let trackID: Int

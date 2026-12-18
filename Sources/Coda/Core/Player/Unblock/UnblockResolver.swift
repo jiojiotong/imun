@@ -218,7 +218,7 @@ extension UnblockSource {
 /// back and forth does not search every platform again.
 actor UnblockFailureMemory {
     static let shared = UnblockFailureMemory()
-    static let lifetime: TimeInterval = 10 * 60
+    static let lifetime: TimeInterval = 60
 
     private struct Key: Hashable {
         let source: AudioSourceID

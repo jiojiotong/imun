@@ -541,6 +541,9 @@ final class PlayerService: ObservableObject {
             currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         }
         startPlaying(activeQueue[currentIndex])
+        if let artist = startTrack.artists.first?.name {
+            ImunListeningHistory.record(artists: [artist])
+        }
         qishuiContinuation.reset()
     }
 
@@ -930,8 +933,11 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
+        // Warm the next track at half-way or 90s from the end,
+        // whichever comes first: half of a six-minute song left the
+        // 90s warm cache expired before the track actually ended.
         if isPlaying, duration.isFinite, duration > 30,
-           seconds >= duration * 0.5,
+           seconds >= max(5, min(duration * 0.5, duration - 90)),
            currentTrack?.id != midpointPrefetchTrackID {
             midpointPrefetchTrackID = currentTrack?.id
             warmNextSourceIfNeeded()

@@ -22,11 +22,15 @@ struct PlaybackLogEntry: Encodable, Equatable, Sendable {
     let reason: String
     /// LX quality token tried/served (128k/320k/flac/flac24bit).
     let quality: String
+    var durationMS: Int? = nil
+    var resolveMS: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case title, artist, platform, result, reason, quality
         case sourceName = "source_name"
         case sourceManagedID = "source_managed_id"
+        case durationMS = "duration_ms"
+        case resolveMS = "resolve_ms"
     }
 }
 
@@ -80,6 +84,7 @@ final class PlaybackLogReporter: @unchecked Sendable {
         let platform: String
         let quality: String
         let reason: String
+        var durationMS: Int? = nil
     }
 
     /// Collapses one resolve's attempts into log entries: the winning
@@ -95,7 +100,7 @@ final class PlaybackLogReporter: @unchecked Sendable {
                 title: title, artist: artist, platform: winner.platform,
                 sourceName: winner.sourceName,
                 sourceManagedID: winner.sourceManagedID,
-                result: .success, reason: "", quality: winner.quality))
+                result: .success, reason: "", quality: winner.quality, durationMS: winner.durationMS))
         }
         var seen = Set<String>()
         for failure in failures {
@@ -111,7 +116,7 @@ final class PlaybackLogReporter: @unchecked Sendable {
                 sourceName: failure.sourceName,
                 sourceManagedID: failure.sourceManagedID,
                 result: .fail, reason: failure.reason,
-                quality: failure.quality))
+                quality: failure.quality, durationMS: failure.durationMS))
         }
         return result
     }

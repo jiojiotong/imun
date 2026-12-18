@@ -91,7 +91,7 @@ def exercise():
         assert data['total'] == 2 and data['success'] == 1 and data['fail'] == 1
         by_source = {row['source_name']: row for row in data['by_source']}
         assert by_source['fish_music'] == {
-            'source_name': 'fish_music', 'success': 1, 'fail': 0}
+            'source_name': 'fish_music', 'success': 1, 'fail': 0, 'success_p50_ms': None}
         assert by_source['非常刀']['fail'] == 1
         assert data['items'][0]['source_name'] == '非常刀'
         assert data['items'][0]['reason'] == 'HTTP 410'
