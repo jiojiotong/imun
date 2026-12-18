@@ -42,7 +42,11 @@ struct SettingsView: View {
                 AutoMixSettingsSection()
                 #endif
 
-                CustomSourcesSection()
+                // No audio-source section: sources are managed
+                // entirely in the server backend and synced after
+                // login; the client only plays. There is deliberately
+                // no source list or management entry anywhere in the
+                // app (iOS and macOS share this form).
 
                 #if os(iOS)
                 Section("音频") {

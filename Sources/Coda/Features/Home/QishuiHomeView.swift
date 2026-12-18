@@ -112,7 +112,7 @@ struct QishuiHomeView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("imun 的歌都来自音乐源。音源由服务器统一管理，登录 imun 账号后自动同步；服务器暂无音源时，在管理后台导入后同步。")
+            Text("imun 的歌都来自音乐源。音源由服务器统一管理，在设置里登录 imun 账号后自动同步；服务器暂无音源时，在管理后台导入。")
         }
     }
 

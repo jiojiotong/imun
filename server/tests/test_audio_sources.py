@@ -218,17 +218,24 @@ def exercise():
                            ('audio-sources/999999/delete', {})):
             post(path, body, expect=404)
 
-        # Import URL validation never reaches the fetcher.
+        # Import URL validation never reaches the fetcher. A non-GitHub
+        # https host is a script direct link now (covered below), so the
+        # rejected list is raw-host violations and non-https addresses.
         calls = []
+        direct_calls = []
         real_fetch = audio_sources.fetch_import_script
+        real_direct_fetch = audio_sources.fetch_direct_script
         audio_sources.fetch_import_script = (
             lambda url: calls.append(url) or fake_script(
-                '导入源', '4.0' if 'pdone' in url else '4.1'))
+                '导入源' if 'pdone' in url else '导入源二',
+                '4.0' if 'pdone' in url else '4.1'))
+        audio_sources.fetch_direct_script = (
+            lambda url: direct_calls.append(url) or fake_script('直链源', '0.1'))
         try:
             good_url = 'https://raw.githubusercontent.com/pdone/lx-music-source/main/source/a.js'
             for bad_url in (
                     'http://raw.githubusercontent.com/pdone/lx-music-source/main/a.js',
-                    'https://evil.example/pdone/lx-music-source/main/a.js',
+                    'http://scripts.example/a.js',
                     'https://raw.githubusercontent.com/pdone/lx-music-source/main',
                     'https://raw.githubusercontent.com/pdone/lx-music-source/a.js',
                     'https://raw.githubusercontent.com/-bad/repo/main/a.js',
@@ -247,7 +254,7 @@ def exercise():
             ):
                 r = post('audio-sources/import', {'url': bad_url}, expect=422)
                 assert 'secret' not in r.text
-            assert calls == [], calls
+            assert calls == [] and direct_calls == [], (calls, direct_calls)
 
             imported = post('audio-sources/import', {'url': good_url}).json()
             assert calls == [good_url]
@@ -270,8 +277,10 @@ def exercise():
             audio_sources.fetch_import_script = upstream
             missing = post('audio-sources/import', {'url': good_url}, expect=404)
             assert '文件不存在（HTTP 404）' in missing.json()['detail']
+            assert direct_calls == [], direct_calls
         finally:
             audio_sources.fetch_import_script = real_fetch
+            audio_sources.fetch_direct_script = real_direct_fetch
 
         # Fetch implementation against a mock transport (no real network).
         real_client = audio_sources._http_client
@@ -365,8 +374,9 @@ def exercise():
             post('audio-sources/repo-list', {'repo': 'pdone/lx-music-source'})
             assert tree_calls == ['pdone/lx-music-source', 'SomeOne/My.Sources'], tree_calls
 
-            for bad_repo in ('https://evil.example/pdone/lx-music-source',
-                             'https://github.com/pdone/lx-music-source/tree/main',
+            # A non-GitHub https URL is a script direct link, not a bad
+            # repository (covered in the direct-link section below).
+            for bad_repo in ('https://github.com/pdone/lx-music-source/tree/main',
                              'https://github.com/pdone/lx-music-source?x=1',
                              'https://github.com/onlyowner',
                              'owner/repo/extra',
@@ -670,6 +680,163 @@ def exercise():
             audio_sources._probe_http_client = real_probe_client
 
 
+        # Script direct links: the repo box lists one item, probe-confirm
+        # and import upgrade a same-name source in place, and the exact
+        # same script is a 409. Fetch and DNS are mocked throughout.
+        direct_url = 'https://scripts.example/fish.js'
+        direct_scripts = {direct_url: fake_script('直链源', '2.0')}
+        direct_calls = []
+        real_resolve_direct = audio_sources._resolve_host
+        audio_sources._resolve_host = lambda host: ['93.184.216.34']
+        audio_sources.fetch_direct_script = (
+            lambda url: direct_calls.append(url) or direct_scripts[url])
+        try:
+            existing = post('audio-sources',
+                            {'script': fake_script('直链源', '1.0')}).json()
+            listed = post('audio-sources/repo-list', {'repo': direct_url}).json()
+            assert listed['direct'] is True and listed['repo'] == ''
+            assert len(listed['items']) == 1
+            item = listed['items'][0]
+            assert item['name'] == '直链源' and item['version'] == '2.0'
+            assert item['url'] == direct_url and item['direct'] is True
+            assert item['imported'] is False and item['update'] is True
+            assert item['existing_version'] == '1.0'
+
+            # Probe prepare by direct link; confirm upgrades the same row.
+            prepared = post('audio-sources/probe', {'url': direct_url}).json()
+            assert prepared['name'] == '直链源' and prepared['version'] == '2.0'
+            assert prepared['source_url'] == direct_url
+            upgraded = post('audio-sources/probe-confirm', {
+                'token': prepared['token'], 'status': 'ok', 'enabled': False,
+                'capabilities': {'wy': {'actions': ['musicUrl'],
+                                        'qualitys': ['320k']}}}).json()
+            assert upgraded['id'] == existing['id'] and upgraded['updated'] is True
+            assert upgraded['version'] == '2.0' and upgraded['enabled'] is False
+            assert upgraded['source_url'] == direct_url
+            assert upgraded['script'] == fake_script('直链源', '2.0')
+            assert upgraded['capabilities'] == {
+                'wy': {'actions': ['musicUrl'], 'qualitys': ['320k']}}
+            same_name = [x for x in c.get(base + 'audio-sources').json()
+                         if x['name'] == '直链源']
+            assert len(same_name) == 1
+
+            # The same script again: listed as imported, confirm/import 409.
+            listed = post('audio-sources/repo-list', {'repo': direct_url}).json()
+            item = listed['items'][0]
+            assert item['imported'] is True and item['update'] is False
+            prepared = post('audio-sources/probe', {'url': direct_url}).json()
+            dup = post('audio-sources/probe-confirm',
+                       {'token': prepared['token'], 'status': 'ok'}, expect=409)
+            assert '已在库中' in dup.json()['detail']
+            post('audio-sources/import', {'url': direct_url}, expect=409)
+
+            # /import with a newer script upgrades in place too, taking the
+            # enabled switch and clearing the old capabilities label.
+            direct_scripts[direct_url] = fake_script('直链源', '2.1')
+            imported = post('audio-sources/import',
+                            {'url': direct_url, 'enabled': True}).json()
+            assert imported['id'] == existing['id'] and imported['updated'] is True
+            assert imported['version'] == '2.1' and imported['enabled'] is True
+            assert imported['capabilities'] is None
+
+            # A brand-new direct source imports as a new row.
+            direct_scripts['https://scripts.example/new.js'] = \
+                fake_script('直链新源', '1.0')
+            listed = post('audio-sources/repo-list',
+                          {'repo': 'https://scripts.example/new.js'}).json()
+            item = listed['items'][0]
+            assert item['imported'] is False and item['update'] is False
+            prepared = post('audio-sources/probe',
+                            {'url': 'https://scripts.example/new.js'}).json()
+            created = post('audio-sources/probe-confirm',
+                           {'token': prepared['token'], 'status': 'ok'}).json()
+            assert created['updated'] is False and created['id'] != existing['id']
+            post(f"audio-sources/{created['id']}/delete", {})
+
+            # A Raw address in the repo box lists as a direct item as well.
+            audio_sources.fetch_import_script = \
+                lambda url: fake_script('直链源', '2.1')
+            try:
+                listed = post('audio-sources/repo-list', {'repo': good_url}).json()
+            finally:
+                audio_sources.fetch_import_script = real_fetch
+            assert listed['direct'] is True
+            assert listed['items'][0]['imported'] is True
+
+            # Non-script content is refused at listing, probe and import.
+            direct_scripts['https://scripts.example/page'] = \
+                '<html><body>hi</body></html>'
+            r = post('audio-sources/repo-list',
+                     {'repo': 'https://scripts.example/page'}, expect=422)
+            assert '不是有效的 LX 音源脚本' in r.json()['detail']
+            post('audio-sources/probe',
+                 {'url': 'https://scripts.example/page'}, expect=422)
+            post('audio-sources/import',
+                 {'url': 'https://scripts.example/page'}, expect=422)
+
+            # Private / non-https direct links never reach the fetcher.
+            before = list(direct_calls)
+            for bad in ('https://127.0.0.1/x.js', 'https://192.168.1.1/x.js',
+                        'https://[::1]/x.js', 'http://scripts.example/x.js',
+                        'https://user@scripts.example/x.js',
+                        'https://scripts.example:8443/x.js'):
+                post('audio-sources/repo-list', {'repo': bad}, expect=422)
+                post('audio-sources/probe', {'url': bad}, expect=422)
+                post('audio-sources/import', {'url': bad}, expect=422)
+            assert direct_calls == before, direct_calls
+            post(f"audio-sources/{existing['id']}/delete", {})
+        finally:
+            audio_sources._resolve_host = real_resolve_direct
+            audio_sources.fetch_direct_script = real_direct_fetch
+
+        # Direct fetch implementation against a mock transport: https-only
+        # redirects, SSRF re-checked per hop, 5 MB truncation is an error
+        # (never a cut-off script), upstream status named.
+        real_probe_client_direct = audio_sources._probe_http_client
+        audio_sources._resolve_host = lambda host: ['93.184.216.34']
+
+        def direct_with_transport(handler):
+            audio_sources._probe_http_client = lambda timeout=None: httpx.Client(
+                transport=httpx.MockTransport(handler), follow_redirects=False)
+            try:
+                return audio_sources.fetch_direct_script(
+                    'https://scripts.example/fish.js')
+            finally:
+                audio_sources._probe_http_client = real_probe_client_direct
+
+        try:
+            assert direct_with_transport(
+                lambda req: httpx.Response(200, text=fake_script())) == fake_script()
+
+            def redir_ok(req):
+                if req.url.host == 'scripts.example':
+                    return httpx.Response(
+                        302, headers={'Location': 'https://cdn.example/fish.js'})
+                return httpx.Response(200, text=fake_script('跳转源', '1.0'))
+
+            assert '跳转源' in direct_with_transport(redir_ok)
+            for handler, status, needle in (
+                    (lambda req: httpx.Response(
+                        302, headers={'Location': 'http://cdn.example/fish.js'}),
+                     422, '非 https'),
+                    (lambda req: httpx.Response(
+                        302, headers={'Location': 'https://127.0.0.1/fish.js'}),
+                     422, '内网'),
+                    (lambda req: httpx.Response(404, text='nope'),
+                     404, '文件不存在（HTTP 404）'),
+                    (lambda req: httpx.Response(503, text='x'),
+                     502, '对方服务器错误（HTTP 503）'),
+                    (lambda req: httpx.Response(
+                        200, content=b'x' * (MAX_SCRIPT_BYTES + 1)),
+                     422, '5 MB')):
+                try:
+                    direct_with_transport(handler)
+                    raise AssertionError('direct fetch should have failed')
+                except ScriptError as exc:
+                    assert exc.status == status and needle in str(exc), exc
+        finally:
+            audio_sources._resolve_host = real_resolve_direct
+
         # Delete returns ok, removes visibility, and ids are never reused.
         assert post(f"audio-sources/{named['id']}/delete", {}).json() == {'ok': True}
         assert named['id'] not in [s['id'] for s in c.get(base + 'audio-sources').json()]
@@ -682,6 +849,7 @@ def exercise():
             rows = [(r.action, r.target) for r in db.scalars(select(Audit))]
         assert any(a == '创建音源' for a, _ in rows)
         assert any(a == '导入音源' for a, _ in rows)
+        assert any(a == '更新音源' for a, _ in rows)
         assert any(a == '删除音源' for a, _ in rows)
         assert all(MARKER not in target and 'token=' not in target for _, target in rows)
 
@@ -692,8 +860,15 @@ def exercise():
         assert 'audio-sources/repo-list' in page.text and '列出音源' in page.text
         assert 'https://github.com/pdone/lx-music-source' in page.text
         assert '仓库导入' in page.text and '粘贴脚本' in page.text and 'Raw 地址' in page.text
+        # Script direct links: repo box accepts them, the Raw page is a
+        # direct-link page, and a same-name item offers 更新 not 导入.
+        assert '仓库地址或脚本直链' in page.text and '脚本直链' in page.text
+        assert '任意 https 公网直链' in page.text
+        assert "item.update?'更新':'导入'" in page.text
+        assert '更新将覆盖' in page.text and 'item.direct' in page.text
+        assert 'saved.updated' in page.text
         assert 'src-mode' in page.text and '只支持 pdone' not in page.text
-        assert '已导入' in page.text and 'esc(item.path)' in page.text
+        assert '已导入' in page.text and 'esc(meta)' in page.text
         assert "$('srcScript').value=source.script" in page.text
         assert 'probeAndImport' in page.text and '仍要导入' in page.text
         assert '检测正常' in page.text and '未入库' in page.text

@@ -90,13 +90,20 @@ struct CustomSourceTests {
     }
 
     @Test func tierDeadlinesBoundHangingBackends() {
-        // FLAC gets the longest window; every tier hands over well
-        // inside the resolver cap instead of draining to the 15s
-        // script call timeout.
-        #expect(CustomUnblockSource.tierDeadline(rank: 0) == 3)
-        #expect(CustomUnblockSource.tierDeadline(rank: 2) == 2.5)
+        // Sized to the logged winner (<600ms in production), not to
+        // the hanging dead sources: flac 1.6 / flac24 0.8 / 320k 1.4
+        // / 128k 1.0. Every tier hands over well inside the resolver
+        // cap instead of draining to the script call timeout.
+        #expect(CustomUnblockSource.tierDeadline(rank: 0) == 1.6)
+        #expect(CustomUnblockSource.tierDeadline(rank: 1) == 0.8)
+        #expect(CustomUnblockSource.tierDeadline(rank: 2) == 1.4)
+        #expect(CustomUnblockSource.tierDeadline(rank: 3) == 1.0)
         let total = (0...3).map { CustomUnblockSource.tierDeadline(rank: $0) }.reduce(0, +)
+        #expect(abs(total - 4.8) < 0.001)
         #expect(total < UnblockResolver.musicSourceTimeout)
+        // The other race timings shrank with the deadlines.
+        #expect(CustomUnblockSource.waveDelay == 0.6)
+        #expect(CustomUnblockSource.loadDeadline == 1.5)
     }
 
     @Test func waveDelayStartsLastWinnerAndFirstSourcesImmediately() {
@@ -104,6 +111,29 @@ struct CustomSourceTests {
         #expect(CustomUnblockSource.waveDelay(sourceOrder: 3, isLastWinner: false) == 0)
         #expect(CustomUnblockSource.waveDelay(sourceOrder: 14, isLastWinner: true) == 0)
         #expect(CustomUnblockSource.waveDelay(sourceOrder: 14, isLastWinner: false) == CustomUnblockSource.waveDelay)
+    }
+
+    @Test func healthScoreCapsBothCounts() {
+        #expect(CustomUnblockSource.healthScore(successes: 0, failures: 0) == 0)
+        #expect(CustomUnblockSource.healthScore(successes: 3, failures: 0) == 6)
+        #expect(CustomUnblockSource.healthScore(successes: 0, failures: 6) == -6)
+        #expect(CustomUnblockSource.healthScore(successes: 2, failures: 3) == 1)
+        // Capped: a long-dead source is not buried forever, and a
+        // long-proven one does not become untouchable.
+        let cap = CustomUnblockSource.sourceHealthCountCap
+        #expect(CustomUnblockSource.healthScore(successes: 10_000, failures: 0) == cap * 2)
+        #expect(CustomUnblockSource.healthScore(successes: 0, failures: 10_000) == -cap)
+        #expect(CustomUnblockSource.healthScore(successes: 10_000, failures: 10_000) == cap)
+    }
+
+    @Test func healthOrderRacesProvenSourcesFirstAndSinksChronicFailures() {
+        // Server order: chronic failure, unproven, proven winner,
+        // unproven, mild failure. Proven first, chronic last, ties
+        // keep server order.
+        let scores = [-6, 0, 6, 0, -2]
+        #expect(CustomUnblockSource.healthOrder(scores: scores) == [2, 1, 3, 4, 0])
+        #expect(CustomUnblockSource.healthOrder(scores: []) == [])
+        #expect(CustomUnblockSource.healthOrder(scores: [0, 0, 0]) == [0, 1, 2])
     }
 
     @Test func identityKeywordsCleanTitleAndCredits() {
@@ -172,18 +202,6 @@ struct CustomSourceTests {
         #expect(try await target.importData(Self.script) == 1)
         #expect(target.sources.count == 2)
         await #expect(throws: CustomSourceStore.ImportError.self) { _ = try await target.importData("   ") }
-    }
-
-    @Test func versionKeepsASingleV() {
-        func source(_ version: String, _ author: String = "") -> CustomSource {
-            CustomSource(id: "x", name: "x", summary: "", version: version, author: author, homepage: "",
-                         script: "", sourceURL: nil, isEnabled: true, importedAt: Date(), capabilities: nil,
-                         managedID: nil)
-        }
-        #expect(CustomSourcesSection.detail(source("5")) == "v5")
-        #expect(CustomSourcesSection.detail(source("v5", "w")) == "v5 · w")
-        #expect(CustomSourcesSection.detail(source("V3.0.0")) == "V3.0.0")
-        #expect(CustomSourcesSection.detail(source("")) == nil)
     }
 
     @Test @MainActor func legacySourcesFileWithoutManagedIDStillLoads() throws {
@@ -318,7 +336,6 @@ struct CustomSourceTests {
         // loaded script's declaration; the badge is seeded per source.
         #expect(store.sources[0].capabilities == ["wy": ["128k", "flac"], "kw": ["128k"]])
         #expect(store.supportsSearch[store.sources[0].id] == true)
-        #expect(CustomSourcesSection.capabilitySummary(store.sources[0].capabilities) == "网易云、酷我 · 最高 flac")
         #expect(store.supportsSearch[store.sources[1].id] == false)
         #expect(store.sources[2].capabilities == nil)
         #expect(store.supportsSearch[store.sources[2].id] == nil)

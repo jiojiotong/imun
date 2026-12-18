@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.orm import Session
@@ -341,7 +342,8 @@ class AudioSourceTest(BaseModel, extra='forbid'):
 
 
 class AudioSourceRepoList(BaseModel, extra='forbid'):
-    repo: str = Field(max_length=512)
+    # A GitHub repository address, or an https script direct link.
+    repo: str = Field(max_length=2048)
 
 
 class AudioSourceProbePrepare(BaseModel, extra='forbid'):
@@ -415,6 +417,44 @@ def _reject_duplicate(db, script, name, version):
                      '要更新请编辑已有音源')
 
 
+def _store_imported(db, script, name, version, source_url, enabled,
+                    capabilities=None):
+    """Store an imported/probed script; returns (source, updated).
+
+    The exact same script bytes anywhere in the library is a 409 (already
+    imported). A same-name source with a different script is upgraded in
+    place — same row id, so clients see an update, not a second copy —
+    taking the new script/version/source_url/capabilities and the import
+    form's enabled switch. Anything else creates a new row."""
+    digest = audio_sources.script_sha256(script)
+    same_name = None
+    for row in db.scalars(select(AudioSource).order_by(AudioSource.id)):
+        if audio_sources.script_sha256(row.script) == digest:
+            raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
+        if same_name is None and row.name == name:
+            same_name = row
+    if same_name is not None:
+        same_name.script = script
+        same_name.version = version
+        same_name.source_url = source_url
+        same_name.capabilities = capabilities
+        same_name.enabled = enabled
+        same_name.updated_at = datetime.utcnow()
+        _source_event(db, '更新音源', same_name)
+        db.commit()
+        db.refresh(same_name)
+        return same_name, True
+    source = AudioSource(name=name, script=script, version=version,
+                         enabled=enabled, source_url=source_url,
+                         capabilities=capabilities)
+    db.add(source)
+    db.flush()
+    _source_event(db, '导入音源' if source_url else '创建音源', source)
+    db.commit()
+    db.refresh(source)
+    return source, False
+
+
 @router.get('/audio-sources')
 def list_audio_sources(db: Session = Depends(db_session)):
     rows = db.scalars(select(AudioSource).order_by(AudioSource.id))
@@ -438,29 +478,71 @@ def create_audio_source(value: AudioSourceCreate, db: Session = Depends(db_sessi
 # import/test are declared before /{source_id} so they are not captured as ids.
 @router.post('/audio-sources/import')
 def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_session)):
+    # A GitHub Raw address or any https script direct link; a same-name
+    # source with a different script is upgraded in place.
     try:
-        url = audio_sources.validate_import_url(value.url)
-        script = audio_sources.fetch_import_script(url)
+        url, script = audio_sources.fetch_script_url(value.url)
     except ScriptError as exc:
         raise exc.http()
     checked = _validated(script)
-    _reject_duplicate(db, script, checked['name'], checked['version'])
-    source = AudioSource(name=checked['name'], script=script,
-                         version=checked['version'], enabled=value.enabled, source_url=url)
-    db.add(source)
-    db.flush()
-    _source_event(db, '导入音源', source)
-    db.commit()
-    db.refresh(source)
-    return audio_sources.serialize(source, admin=True)
+    source, updated = _store_imported(
+        db, script, checked['name'], checked['version'], url, value.enabled)
+    return {**audio_sources.serialize(source, admin=True), 'updated': updated}
+
+
+def _direct_link_item(value, repo_error, db):
+    """One importable item for an https script direct link in the repo box.
+
+    Anything that is not an http(s) URL keeps the repository-address error;
+    a github.com address that is not a repository does too (fetching the
+    web page would only fail script validation with a confusing message)."""
+    text = value.strip() if isinstance(value, str) else ''
+    lowered = text.lower()
+    if not (lowered.startswith('https://') or lowered.startswith('http://')):
+        raise repo_error.http()
+    try:
+        host = urlsplit(text).hostname
+    except ValueError:
+        host = None
+    if host in ('github.com', 'www.github.com'):
+        raise repo_error.http()
+    try:
+        url, script = audio_sources.fetch_script_url(text)
+    except ScriptError as exc:
+        raise exc.http()
+    checked = _validated(script)
+    rows = list(db.scalars(select(AudioSource).order_by(AudioSource.id)))
+    sha = audio_sources.git_blob_sha(script)
+    imported = any(audio_sources.git_blob_sha(row.script) == sha for row in rows)
+    existing = next((row for row in rows if row.name == checked['name']), None)
+    item = {
+        'name': checked['name'],
+        'version': checked['version'],
+        'path': url,
+        'url': url,
+        'latest': False,
+        'sha': sha,
+        'direct': True,
+        # Exact same script already stored: 已导入. Same name, different
+        # script: the button offers 更新 (in-place upgrade on confirm).
+        'imported': imported,
+        'update': existing is not None and not imported,
+        'existing_version': (existing.version or '') if existing else '',
+    }
+    return {'repo': '', 'direct': True, 'items': [item]}
 
 
 @router.post('/audio-sources/repo-list')
 def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db_session)):
     # Browse any public GitHub repository the admin names; picking an entry
-    # imports through /audio-sources/import with full URL/script validation.
+    # imports through the probe flow with full URL/script validation. An
+    # https script direct link (not a repository) lists as a single
+    # importable item instead.
     try:
         repo = audio_sources.parse_repo_address(value.repo)
+    except ScriptError as repo_error:
+        return _direct_link_item(value.repo, repo_error, db)
+    try:
         items = audio_sources.repo_source_list(repo)
     except ScriptError as exc:
         raise exc.http()
@@ -479,7 +561,7 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
                     ('/' + item['name'] + '/') in (row.source_url or '')
                     or item['name'].lower() in row.name.lower())
                 for row in rows))
-    return {'repo': repo, 'items': items}
+    return {'repo': repo, 'direct': False, 'items': items}
 
 
 @router.post('/audio-sources/probe')
@@ -492,8 +574,8 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
     source_url = ''
     try:
         if value.url:
-            source_url = audio_sources.validate_import_url(value.url)
-            script = audio_sources.fetch_import_script(source_url)
+            # GitHub Raw address or any https script direct link.
+            source_url, script = audio_sources.fetch_script_url(value.url)
         else:
             script = value.script
     except ScriptError as exc:
@@ -561,20 +643,15 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
         db.commit()
         db.refresh(source)
         return audio_sources.serialize(source, admin=True)
-    _reject_duplicate(db, pending['script'], pending['name'], pending['version'])
     # Capabilities are stored whenever the sandbox observed the script's
     # declaration, including a forced import after a failed probe; a
     # forced import with no declaration observed stores NULL (unknown).
-    source = AudioSource(name=pending['name'], script=pending['script'],
-                         version=pending['version'], enabled=value.enabled,
-                         source_url=pending['source_url'],
-                         capabilities=capabilities)
-    db.add(source)
-    db.flush()
-    _source_event(db, '导入音源' if pending['source_url'] else '创建音源', source)
-    db.commit()
-    db.refresh(source)
-    return audio_sources.serialize(source, admin=True)
+    # A same-name source with a different script is upgraded in place;
+    # the exact same script is a 409.
+    source, updated = _store_imported(
+        db, pending['script'], pending['name'], pending['version'],
+        pending['source_url'], value.enabled, capabilities=capabilities)
+    return {**audio_sources.serialize(source, admin=True), 'updated': updated}
 
 
 @router.post('/audio-sources/probe-request')

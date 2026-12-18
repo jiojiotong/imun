@@ -561,6 +561,11 @@ function mountAccounts(){
 
 function repoItemDone(item){
  if(item.imported)return true;
+ // A direct link is done only when the exact script is stored; a
+ // same-name older version must stay actionable as 更新.
+ if(item.direct)return (state.sources||[]).some(s=>s.source_url===item.url
+  &&(!item.sha||s.git_blob_sha===item.sha)
+  ||(item.sha&&s.git_blob_sha===item.sha));
  return (state.sources||[]).some(s=>s.source_url===item.url
   ||(item.sha&&s.git_blob_sha===item.sha)
   ||(item.version&&s.version===item.version
@@ -591,13 +596,17 @@ function probeLogView(item){
 function repoItemView(item,index){
  const done=repoItemDone(item);
  const probing=state.repoProbeLogs[item.url]?.status==='probing';
+ const action=item.update?'更新':'导入';
+ const meta=item.update
+  ?(item.existing_version?`已有 v${item.existing_version}，更新将覆盖`:'已有同名音源，更新将覆盖')
+  :item.path;
  return `<div class="src-item" data-repo-index="${index}">
   <div class="src-main">
-   <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip('v'+item.version,'gray')}</div>
-   <small class="src-meta" title="${esc(item.url)}">${esc(item.path)}</small>
+   <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip(item.version?'v'+item.version:'直链','gray')}</div>
+   <small class="src-meta" title="${esc(item.url)}">${esc(meta)}</small>
    ${probeLogView(item)}
   </div>
-  <div class="src-side">${done?'<button type="button" class="src-import" disabled>已导入</button>':probing?'<button type="button" class="src-import" disabled>探活中…</button>':button('src-repo-import','导入','primary src-import',index)}</div>
+  <div class="src-side">${done?'<button type="button" class="src-import" disabled>已导入</button>':probing?'<button type="button" class="src-import" disabled>探活中…</button>':button('src-repo-import',action,'primary src-import',index)}</div>
  </div>`;
 }
 function repoProbeBarView(){
@@ -625,7 +634,9 @@ function updateRepoRow(index){
 function repoListView(){
  const items=state.repoItems;
  if(!items)return '';
- if(!items.length)return '<div class="empty">仓库里没有可导入的音源。</div>';
+ if(!items.length)return '<div class="empty">没有可导入的音源。</div>';
+ if(items.some(item=>item.direct))return `<div id="repoProbeBar">${repoProbeBarView()}</div>
+ <div class="src-list">${items.map((item,index)=>repoItemView(item,index)).join('')}</div>`;
  const latest=items.map((item,index)=>[item,index]).filter(([item])=>item.latest);
  const older=items.map((item,index)=>[item,index]).filter(([item])=>!item.latest);
  return `<div id="repoProbeBar">${repoProbeBarView()}</div>
@@ -667,11 +678,11 @@ function sourcesView(){
  </article>
  <article class="panel src-panel">
   <div class="panel-head"><h2>添加音源</h2></div>
-  <div class="src-seg" role="tablist" aria-label="添加方式">${seg('repo','仓库导入')}${seg('paste','粘贴脚本')}${seg('raw','Raw 地址')}</div>
+  <div class="src-seg" role="tablist" aria-label="添加方式">${seg('repo','仓库导入')}${seg('paste','粘贴脚本')}${seg('raw','脚本直链')}</div>
 
   <form id="srcRepo" class="src-form" ${mode==='repo'?'':'hidden'}>
-   <label>仓库地址</label>
-   <div class="src-inline"><input name="repo" required maxlength="512" inputmode="url" value="${esc(state.repoAddress)}" placeholder="https://github.com/仓库主/仓库">
+   <label>仓库地址或脚本直链</label>
+   <div class="src-inline"><input name="repo" required maxlength="2048" inputmode="url" value="${esc(state.repoAddress)}" placeholder="https://github.com/仓库主/仓库 或 https://…/xx.js 脚本直链">
    <button class="primary">列出音源</button></div>
    ${switchRow(state.repoEnabled)}
    <p class="src-result" aria-live="polite"></p>
@@ -687,7 +698,7 @@ function sourcesView(){
   </form>
 
   <form id="srcImport" class="src-form" ${mode==='raw'?'':'hidden'}>
-   <label>Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://raw.githubusercontent.com/仓库主/仓库/分支/…/xx.js"></label>
+   <label>脚本直链 / Raw 地址<input name="url" required maxlength="2048" inputmode="url" placeholder="https://…/xx.js（任意 https 公网直链，如 raw.githubusercontent.com/仓库主/仓库/分支/xx.js）"></label>
    ${switchRow(state.importEnabled)}
    <p class="src-result" aria-live="polite"></p>
    <div class="actions"><button class="primary">导入音源</button></div>
@@ -736,11 +747,12 @@ async function probeAndImport(prepareBody,enabled,out){
  }
  const took=`（耗时 ${((Date.now()-started)/1000).toFixed(1)} 秒）`;
  if(verdict.status==='ok'){
+  let saved;
   try{
-   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false,capabilities:verdict.capabilities||null});
+   saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false,capabilities:verdict.capabilities||null});
   }catch(err){say('未入库 · '+err.message);throw err}
-  say('检测正常 · '+verdict.message+took+'，已入库');
-  notify(`已导入音源「${prepared.name}」（检测正常）`);
+  say('检测正常 · '+verdict.message+took+(saved.updated?'，已更新已有音源':'，已入库'));
+  notify(saved.updated?`已更新音源「${prepared.name}」（检测正常）`:`已导入音源「${prepared.name}」（检测正常）`);
   await refresh();
   return true;
  }
@@ -749,8 +761,8 @@ async function probeAndImport(prepareBody,enabled,out){
  modal('探活'+(verdict.status==='skipped'?'未完成':'未通过'),
   label+'：'+verdict.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
   async()=>{
-   await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
-   return `已强制导入音源「${prepared.name}」`;
+   const saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
+   return saved.updated?`已强制更新音源「${prepared.name}」`:`已强制导入音源「${prepared.name}」`;
   },'','仍要导入');
  return false;
 }
@@ -820,7 +832,8 @@ async function confirmRepoImport(item,index,enabled,log,force){
  item.imported=true;
  const saved=state.repoProbeLogs[item.url];
  if(saved)saved.token=null;
- notify(log.status==='ok'?`已导入音源「${item.name}」（检测正常）`:`已强制导入音源「${item.name}」`);
+ const verb=item.update?'更新':'导入';
+ notify(log.status==='ok'?`已${verb}音源「${item.name}」（检测正常）`:`已强制${verb}音源「${item.name}」`);
  await refresh();
 }
 async function importRepoItem(item,index,el){
@@ -828,7 +841,7 @@ async function importRepoItem(item,index,el){
  state.repoEnabled=form?form.elements.enabled.checked:state.repoEnabled;
  let log=state.repoProbeLogs[item.url];
  if(log?.status==='probing')return;
- el.disabled=true;el.textContent='导入中…';
+ el.disabled=true;el.textContent=item.update?'更新中…':'导入中…';
  try{
   if(!log?.token||log.expiresAt<=Date.now()){
    if(log?.token)notify('探活结果已过期，正在重新探活…');
@@ -843,8 +856,8 @@ async function importRepoItem(item,index,el){
   const label=log.status==='skipped'?'未检测':'检测失败';
   modal('探活'+(log.status==='skipped'?'未完成':'未通过'),
    label+'：'+log.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
-   ()=>confirmRepoImport(item,index,state.repoEnabled,log,true),'','仍要导入');
-  if(el.isConnected){el.disabled=false;el.textContent='导入'}
+   ()=>confirmRepoImport(item,index,state.repoEnabled,log,true),'',item.update?'仍要更新':'仍要导入');
+  if(el.isConnected){el.disabled=false;el.textContent=item.update?'更新':'导入'}
  }catch(err){
   notify(err.message);
   updateRepoRow(index);
@@ -859,7 +872,7 @@ async function submitSourceForm(form){
    if(state.repoProbeRun?.running){out.textContent='探活进行中，先停止探活再重新列出';return notify('探活进行中，先停止探活再重新列出')}
    state.repoAddress=form.elements.repo.value.trim();
    state.repoEnabled=form.elements.enabled.checked;
-   out.textContent='正在读取仓库列表…';
+   out.textContent='正在读取音源列表…';
    try{
     const r=await api('audio-sources/repo-list',{repo:state.repoAddress});
     state.repoItems=r.items;state.repoProbeRun=null;
@@ -880,8 +893,8 @@ async function submitSourceForm(form){
    await probeAndImport({...(name?{name}:{}),script:form.elements.script.value},form.elements.enabled.checked,out);
   }else{
    if(!form.elements.url.value.trim()){
-    out.textContent='请先填写 Raw 地址，再点导入音源。';
-    notify('Raw 地址为空');
+    out.textContent='请先填写脚本直链，再点导入音源。';
+    notify('脚本直链为空');
     form.elements.url.focus();
     return;
    }

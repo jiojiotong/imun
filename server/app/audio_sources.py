@@ -1,9 +1,10 @@
 """LX audio-source script validation and restricted import.
 
 Scripts are stored and handed to logged-in clients, which execute them in
-the iOS LX runtime. The server never executes a script, never logs script
-content, and only imports .js files from raw.githubusercontent.com (any
-public GitHub repository the admin picks).
+the iOS LX runtime. The server never executes a script and never logs
+script content. Imports come from raw.githubusercontent.com (any public
+GitHub repository the admin picks) or from an https script direct link on
+any public host, fetched behind the SSRF guard below.
 """
 import hashlib
 import json
@@ -178,6 +179,86 @@ def fetch_import_script(url):
     return text
 
 
+# --- Script direct links: any https public URL serving one LX script -----
+# Some sources publish only a direct link (no GitHub repository). The admin
+# pastes it into the repository box or the Raw-address page; the fetch goes
+# through fetch_public, so every redirect hop is re-checked against the
+# SSRF guard and must stay https. validate_script + the browser probe still
+# gate storing, exactly like a repository import.
+
+def validate_direct_script_url(url):
+    """https public address only; returns the trimmed URL."""
+    if not isinstance(url, str):
+        raise ScriptError("脚本直链无效")
+    value = url.strip()
+    if not value or len(value) > 2048:
+        raise ScriptError("脚本直链无效")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise ScriptError("脚本直链无效")
+    if parts.scheme != "https":
+        raise ScriptError("脚本直链只允许 https 地址")
+    if (not parts.hostname or parts.username or parts.password
+            or port not in (None, 443) or parts.fragment):
+        raise ScriptError("脚本直链无效")
+    # SSRF: every resolved address must be global (also rejects
+    # backslashes, control characters and non-standard ports).
+    return validate_public_url(value)
+
+
+def fetch_direct_script(url):
+    """Download a validated direct link. Module-level so tests can mock it."""
+    result = fetch_public(
+        url, headers={"Accept": "application/javascript, text/plain, */*",
+                      "User-Agent": "imun-server audio-source import"},
+        max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT, https_only=True)
+    if result["truncated"]:
+        # Never store a cut-off script: over the cap is an error, not a
+        # shorter source.
+        raise ScriptError("脚本超过 5 MB")
+    code = result["status"]
+    if code != 200:
+        if code == 404:
+            raise ScriptError(
+                "下载音源失败：文件不存在（HTTP 404），请检查脚本直链",
+                status=404)
+        if code in (403, 429):
+            raise ScriptError(
+                f"下载音源失败：对方限流或拒绝访问（HTTP {code}），"
+                "请稍等几分钟再试", status=502)
+        if code >= 500:
+            raise ScriptError(
+                f"下载音源失败：对方服务器错误（HTTP {code}），请稍后重试",
+                status=502)
+        raise ScriptError(f"下载音源失败（HTTP {code}）", status=502)
+    try:
+        return result["body"].decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ScriptError("脚本不是有效的 UTF-8 文本")
+
+
+def fetch_script_url(url):
+    """(canonical_url, script) for a Raw address or an https direct link.
+
+    raw.githubusercontent.com keeps the strict repository-file guard (no
+    query strings, no traversal, redirects refused); every other host is a
+    direct link behind the SSRF guard."""
+    if not isinstance(url, str) or not url.strip():
+        raise ScriptError("导入地址无效")
+    value = url.strip()
+    try:
+        host = urlsplit(value).hostname
+    except ValueError:
+        host = None
+    if host == IMPORT_HOST:
+        canonical = validate_import_url(value)
+        return canonical, fetch_import_script(canonical)
+    canonical = validate_direct_script_url(value)
+    return canonical, fetch_direct_script(canonical)
+
+
 # --- Repository browsing: fill in the repo address, pick a source to import ---
 # Any public GitHub repository the admin names. The listing comes from the
 # GitHub API (repo info for the default branch, then git trees); importing a
@@ -194,7 +275,8 @@ _repo_cache = {}
 
 def parse_repo_address(value):
     """Accept a github.com repo URL or owner/repo shorthand; return owner/repo."""
-    hint = "仓库地址无效，请填写 GitHub 仓库地址，如 " + EXAMPLE_REPO_URL
+    hint = ("仓库地址无效，请填写 GitHub 仓库地址（如 " + EXAMPLE_REPO_URL
+            + "）或 https 脚本直链")
     if not isinstance(value, str):
         raise ScriptError(hint)
     text = value.strip()
@@ -557,9 +639,15 @@ def _probe_http_client(timeout=None):
 
 
 def fetch_public(url, method="GET", headers=None, body=None,
-                 max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None):
-    """Fetch a public URL, re-validating every redirect hop against SSRF."""
+                 max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None,
+                 https_only=False):
+    """Fetch a public URL, re-validating every redirect hop against SSRF.
+
+    https_only (script direct links) also refuses a redirect that
+    downgrades to http."""
     current = validate_public_url(url)
+    if https_only and urlsplit(current).scheme != "https":
+        raise ScriptError("只允许访问 https 地址")
     payload = body
     for _ in range(4):
         chunks, total = [], 0
@@ -572,6 +660,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
                         if not location:
                             raise ScriptError("上游重定向无效", status=502)
                         current = validate_public_url(urljoin(current, location))
+                        if https_only and urlsplit(current).scheme != "https":
+                            raise ScriptError("脚本直链重定向到非 https 地址，已拒绝")
                         if response.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
                             # URLSession turns these into a bodyless GET.
                             method, payload = "GET", None
