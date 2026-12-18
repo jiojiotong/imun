@@ -160,12 +160,42 @@ def exercise():
         # Admin list includes disabled; normal users only see enabled, by id.
         admin_list = c.get(base + 'audio-sources').json()
         assert [s['id'] for s in admin_list] == [first['id'], second['id']]
-        mine = c.get('/v1/me/audio-sources', headers=alice).json()
+        mine_response = c.get('/v1/me/audio-sources', headers=alice)
+        mine = mine_response.json()
         assert [s['id'] for s in mine] == [first['id']]
-        assert set(mine[0]) == {'id', 'name', 'version', 'script', 'enabled',
-                                'source_url', 'capabilities', 'updated_at'}
+        # Metadata only: playback resolves server-side, so neither the
+        # script body nor its source URL is sent to normal users.
+        assert set(mine[0]) == {'id', 'name', 'version', 'enabled',
+                                'capabilities', 'updated_at'}
         assert mine[0]['capabilities'] is None
-        assert mine[0]['enabled'] is True and mine[0]['script'] == fake_script()
+        assert mine[0]['enabled'] is True
+        assert MARKER not in mine_response.text
+        assert 'source_url' not in mine_response.text
+
+        # Editing into another source's script, or its name+version,
+        # is refused like a duplicate import; re-saving a source's own
+        # script/name is not a duplicate of itself.
+        dup_edit = post(f"audio-sources/{second['id']}",
+                        {'script': fake_script()}, expect=409)
+        assert '脚本相同' in dup_edit.json()['detail']
+        dup_edit = post(f"audio-sources/{second['id']}",
+                        {'script': fake_script('测试音源', '1.2.3',
+                                               '// different bytes')},
+                        expect=409)
+        assert '同名同版本' in dup_edit.json()['detail']
+        unchanged = {x['id']: x for x in c.get(base + 'audio-sources').json()}
+        assert unchanged[second['id']]['script'] == fake_script('乙源', '2.0')
+        assert unchanged[second['id']]['name'] == '禁用源'
+        own = post(f"audio-sources/{first['id']}",
+                   {'name': '测试音源', 'script': fake_script()}).json()
+        assert own['id'] == first['id'] and own['version'] == '1.2.3'
+        third = post('audio-sources',
+                     {'script': fake_script('丙源', '1.2.3'),
+                      'enabled': False}).json()
+        dup_rename = post(f"audio-sources/{third['id']}",
+                          {'name': '测试音源'}, expect=409)
+        assert '同名同版本' in dup_rename.json()['detail']
+        post(f"audio-sources/{third['id']}/delete", {})
 
         # Static test endpoint.
         checked = post('audio-sources/test', {'script': fake_script('丙源', '3.1')}).json()
@@ -622,7 +652,7 @@ def exercise():
             if path == '/dead.mp3':
                 return httpx.Response(410, text='gone')
             if path == '/voice.mp3':
-                return httpx.Response(206, content=b'x' * 42,
+                return httpx.Response(206, content=b'ID3' + b'x' * 39,
                                       headers={'Content-Range': 'bytes 0-41/181000',
                                                'Content-Type': 'audio/mpeg'})
             if path == '/song.ogg':
@@ -630,7 +660,7 @@ def exercise():
                                       headers={'Content-Range': 'bytes 0-41/5000000',
                                                'Content-Type': 'audio/ogg'})
             if path == '/song.mp3':
-                return httpx.Response(206, content=b'x' * 42,
+                return httpx.Response(206, content=b'ID3' + b'x' * 39,
                                       headers={'Content-Range': 'bytes 0-41/5000000',
                                                'Content-Type': 'audio/mpeg'})
             return httpx.Response(404, text='nope')
@@ -711,7 +741,9 @@ def exercise():
                 'capabilities': {'wy': {'actions': ['musicUrl'],
                                         'qualitys': ['320k']}}}).json()
             assert upgraded['id'] == existing['id'] and upgraded['updated'] is True
-            assert upgraded['version'] == '2.0' and upgraded['enabled'] is False
+            # Same-name upgrade keeps the standing enabled state (the
+            # confirm's enabled=False does not disable an enabled source).
+            assert upgraded['version'] == '2.0' and upgraded['enabled'] is True
             assert upgraded['source_url'] == direct_url
             assert upgraded['script'] == fake_script('直链源', '2.0')
             assert upgraded['capabilities'] == {
@@ -730,14 +762,17 @@ def exercise():
             assert '已在库中' in dup.json()['detail']
             post('audio-sources/import', {'url': direct_url}, expect=409)
 
-            # /import with a newer script upgrades in place too, taking the
-            # enabled switch and clearing the old capabilities label.
+            # /import with a newer script upgrades in place too. It
+            # observes no capabilities, so the known label survives, and
+            # a disabled source stays disabled despite enabled=True.
+            post(f"audio-sources/{existing['id']}/state", {'enabled': False})
             direct_scripts[direct_url] = fake_script('直链源', '2.1')
             imported = post('audio-sources/import',
                             {'url': direct_url, 'enabled': True}).json()
             assert imported['id'] == existing['id'] and imported['updated'] is True
-            assert imported['version'] == '2.1' and imported['enabled'] is True
-            assert imported['capabilities'] is None
+            assert imported['version'] == '2.1' and imported['enabled'] is False
+            assert imported['capabilities'] == {
+                'wy': {'actions': ['musicUrl'], 'qualitys': ['320k']}}
 
             # A brand-new direct source imports as a new row.
             direct_scripts['https://scripts.example/new.js'] = \
@@ -890,6 +925,15 @@ def exercise():
         assert 'today_error_breakdown' in page.text
         assert '能力未知' in page.text and 'capabilityChip' in page.text
         assert 'cap-search' in page.text and 'src-reprobe' in page.text
+        # Version display never doubles the v; probing disables the
+        # row's buttons; collapsing the accounts fold resets shotTimer
+        # (suspend) so screenshot polling resumes on re-expand.
+        assert 'versionLabel' in page.text and "'v'+s.version" not in page.text
+        assert "'v'+item.version" not in page.text
+        assert 'reprobeDisabled' in page.text and 'probing?' in page.text
+        assert 'suspend:stopShot' in page.text and 'shotInFlight' in page.text
+        css = c.get('/admin/screen.css').text
+        assert 'repeat(2,minmax(0,1fr))' in css  # 320px src-actions
         assert '重新探活' in page.text and 'reprobeSource' in page.text
         assert 'capabilities:verdict.capabilities' in page.text
         assert 'capabilities:log.capabilities' in page.text
@@ -914,6 +958,26 @@ def exercise():
         assert "script-src 'unsafe-eval'" in worker_csp
         assert "connect-src 'none'" in worker_csp and "default-src 'none'" in worker_csp
         assert "worker-src 'none'" in worker_csp
+
+        # Rate-limit buckets: with the 90/min console bucket exhausted,
+        # batch-probe reprobe/confirm and the account check poll still
+        # go through (console-probe), while ordinary console actions
+        # and the manual provider catalog check stay limited.
+        from collections import deque
+        from time import monotonic
+        runtime.hits[('console', 'testclient')] = deque([monotonic()] * 90)
+        try:
+            assert c.post(base + 'audio-sources/test', headers=headers,
+                          json={'script': fake_script()}).status_code == 429
+            assert c.post(base + 'providers/netease/check', headers=headers,
+                          json={}).status_code == 429
+            assert post(f"audio-sources/{again['id']}/reprobe", {}).status_code == 200
+            post('audio-sources/probe-confirm',
+                 {'token': 'no-such-token', 'status': 'ok'}, expect=404)
+            assert c.post(base + 'accounts/unknown/check', headers=headers,
+                          json={}).status_code == 404
+        finally:
+            runtime.hits.clear()
 
         check_playlists(c, alice, bob)
     print('Audio sources, import guard, audit and playlist completion OK')

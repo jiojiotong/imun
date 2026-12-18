@@ -342,9 +342,16 @@ final class PlayerService: ObservableObject {
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
     private var sourceWarmTask: Task<Void, Never>?
-    /// The half-way trigger is one-shot per current track; the 30 Hz clock
-    /// otherwise schedules the same prefetch over and over after 50%.
-    private var midpointPrefetchTrackID: Int?
+    /// The last next-track warm-up attempt (current→next pair, when,
+    /// and whether the server accepted it). The 30 Hz clock calls
+    /// the warm-up check every tick inside the warm window; this
+    /// state is what keeps that from re-prefetching every tick,
+    /// while still letting a failed attempt retry after a cooldown
+    /// and a long pause re-warm before the cached address expires.
+    private var warmAttempt: (currentID: Int, nextID: Int, at: Date, succeeded: Bool)?
+    /// The queue cache-fill window opens once per current track;
+    /// the warm-up check above is the one that may repeat.
+    private var queuePrefetchWindowTrackID: Int?
 
     private enum ResolvedURLLoadResult {
         case loaded
@@ -783,7 +790,16 @@ final class PlayerService: ObservableObject {
             guard !Task.isCancelled, generation == resolveGeneration,
                   currentTrack?.id == track.id, scope == offlineAccountScope else { return }
             guard let resolved = resolution.source else {
-                ToastCenter.shared.show("服务器暂不支持此音质，继续原音质播放")
+                // Name the actual failure (logged out, no sources,
+                // every source failed) when the resolve recorded
+                // one; only an unexplained miss reads as the tier
+                // being unsupported. The switch slot is separate
+                // from playback's, so this cannot steal or plant a
+                // playback toast.
+                let reason = CustomUnblockSource.takeLastFailureReason(
+                    forTitle: track.name, purpose: .qualitySwitch)
+                ToastCenter.shared.show(reason.map { "\($0)，继续原音质播放" }
+                    ?? "服务器暂不支持此音质，继续原音质播放")
                 return
             }
             url = resolved.url
@@ -929,15 +945,23 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        // Warm the next track at half-way or 90s from the end,
-        // whichever comes first: half of a six-minute song left the
-        // 90s warm cache expired before the track actually ended.
+        // Warm the next track 90s from the end, however long the
+        // song is. The old half-way trigger (`min(duration * 0.5,
+        // duration - 90)`) warmed a ten-minute song at five
+        // minutes, and the warmed address (240s local cache, and
+        // the server's resolved cache alike) had expired long
+        // before the track ended. 90s still leaves the server's
+        // background resolve (single-digit seconds) ample room,
+        // and `warmNextSourceIfNeeded` gates repeats/retries, so
+        // calling it every tick inside the window is cheap. The
+        // queue cache-fill window opens at the same point.
         if isPlaying, duration.isFinite, duration > 30,
-           seconds >= max(5, min(duration * 0.5, duration - 90)),
-           currentTrack?.id != midpointPrefetchTrackID {
-            midpointPrefetchTrackID = currentTrack?.id
+           seconds >= max(5, duration - 90) {
             warmNextSourceIfNeeded()
-            scheduleUpdatePrefetch()
+            if currentTrack?.id != queuePrefetchWindowTrackID {
+                queuePrefetchWindowTrackID = currentTrack?.id
+                scheduleUpdatePrefetch()
+            }
         }
         if isPlaying,
            duration.isFinite, duration > 1,
@@ -1230,6 +1254,16 @@ final class PlayerService: ObservableObject {
         loadMoreQishui(feed, userInitiated: false, background: true)
     }
 
+    /// Append tracks to the tail of the queue without disturbing
+    /// playback (scene-mode continuation). Shuffle order gets the
+    /// same tail so the appended songs are reachable either way.
+    func appendToQueue(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        queue.append(contentsOf: tracks)
+        if shuffleEnabled { shuffledQueue.append(contentsOf: tracks) }
+        persistState()
+    }
+
     private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool, background: Bool = false) {
         if !background { pause() }
         qishuiFeedDrained = !background
@@ -1339,7 +1373,8 @@ final class PlayerService: ObservableObject {
         currentTrack = track
         endedItemID = nil
         endOfTrackClock = nil
-        midpointPrefetchTrackID = nil
+        warmAttempt = nil
+        queuePrefetchWindowTrackID = nil
         playbackAccountID = ImunServerAPI.isConfigured
             ? ImunServerAPI.shared.userID
             : AccountStore.shared.profile?.userId
@@ -1534,10 +1569,32 @@ final class PlayerService: ObservableObject {
     }
 
     private func handleUnplayable(_ track: Track, reason explicitReason: String? = nil) {
-        consecutiveFailures += 1
-        let reason = explicitReason ?? track.playability(privilege: nil,
+        // Callers that only know the resolve failed still get the
+        // recorded reason (not found / no sources / logged out)
+        // instead of a generic toast.
+        let reason = explicitReason
+            ?? CustomUnblockSource.takeLastFailureReason(forTitle: track.name)
+            ?? track.playability(privilege: nil,
                                        isLoggedIn: AccountStore.shared.isLoggedIn,
                                        vipType: AccountStore.shared.vipType).reason
+        // Logged out, every network track fails the same way:
+        // stop on this song and point at login instead of
+        // skip-chaining through the queue five toasts at a time.
+        // Local copies never reach here, so offline playback is
+        // unaffected; after login the same tap resolves normally.
+        if reason == "请先登录 imun 账号" {
+            consecutiveFailures = 0
+            advancingAfterFailure = false
+            isPlaying = false
+            isBuffering = false
+            clearEngine()
+            releaseCurrentPlaybackResources()
+            endAutoAdvanceBackgroundTask()
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            ToastCenter.shared.show("请先登录 imun 账号后播放")
+            return
+        }
+        consecutiveFailures += 1
         ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")"))
         guard isPlaying else {
             clearEngine()
@@ -2014,25 +2071,54 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Warms the next track on the server (`POST v1/me/prefetch`):
+    /// the server resolves and caches it in the background without
+    /// writing a playback log, so the switch is a cache hit. This
+    /// used to run a full playback resolve for the next song,
+    /// which logged a play that never happened. The quality is
+    /// the playback preference, so the cached entry is keyed at
+    /// the tier the switch will actually ask for.
+    ///
+    /// Called every clock tick inside the warm window; the gates
+    /// below make repeats cheap and failures retryable: one
+    /// in-flight attempt at a time, a failed attempt retries after
+    /// 30s (the old one-shot flag never retried, so one dropped
+    /// request meant a cold switch), and a successful warm is
+    /// repeated after 10 minutes so a long pause cannot leave an
+    /// expired address behind. A changed next track (queue edit)
+    /// is a new pair and warms immediately.
     private func warmNextSourceIfNeeded() {
-        sourceWarmTask?.cancel()
-        guard let next = upNextTrackPreview,
+        guard sourceWarmTask == nil,
+              let next = upNextTrackPreview,
               let current = currentTrack,
               isPlaying,
               !isBuffering,
               networkState.connected,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        if let attempt = warmAttempt,
+           attempt.currentID == current.id, attempt.nextID == next.id {
+            let age = Date().timeIntervalSince(attempt.at)
+            if attempt.succeeded, age < 600 { return }
+            if !attempt.succeeded, age < 30 { return }
+        }
         let quality = SettingsManager.shared.preferredPlaybackQuality
+        // Record the attempt up front so the next tick does not
+        // start a second one while this is in flight; the outcome
+        // overwrites it on completion.
+        let attemptAt = Date()
+        warmAttempt = (current.id, next.id, attemptAt, false)
         sourceWarmTask = Task { [weak self] in
+            let accepted = await ImunServerAPI.shared.prefetchOnServer(
+                UnblockQuery(track: next), quality: quality)
             guard let self else { return }
-            let resolution = await UnblockResolver.resolveMusicSource(
-                next, quality: quality, purpose: .prefetch)
-            guard !Task.isCancelled, resolution.source != nil,
-                  self.currentTrack?.id == current.id else { return }
-            if let source = resolution.source {
-                await PlaybackSourceWarmCache.shared.put(
-                    trackID: next.id, quality: quality.rawValue, source: source)
-            }
+            // Only this attempt owns the state: a skip meanwhile
+            // reset it (and may have started a new warm task,
+            // whose reference this late completion must not clear).
+            guard self.warmAttempt?.currentID == current.id,
+                  self.warmAttempt?.nextID == next.id,
+                  self.warmAttempt?.at == attemptAt else { return }
+            self.sourceWarmTask = nil
+            self.warmAttempt = (current.id, next.id, Date(), accepted)
         }
     }
 
@@ -2390,7 +2476,8 @@ final class PlayerService: ObservableObject {
         offlineScan?.cancel(); offlineScan = nil; offlineScanID = UUID(); offlineIssue = nil
         playbackAccountID = nil
         sourceWarmTask?.cancel(); sourceWarmTask = nil
-        midpointPrefetchTrackID = nil
+        warmAttempt = nil
+        queuePrefetchWindowTrackID = nil
         queuePrefetcher.update(nil)
         showNowPlaying = false
         audioQualityBadgeState = nil

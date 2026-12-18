@@ -466,8 +466,8 @@ final class ImunServerAPI: ObservableObject {
         let title: String
     }
 
-    func modes() async throws -> [Mode] {
-        if let hit: [Mode] = cached("modes", ttl: 900) { return hit }
+    func modes(force: Bool = false) async throws -> [Mode] {
+        if !force, let hit: [Mode] = cached("modes", ttl: 900) { return hit }
         let (data, _) = try await send("v1/catalog/modes")
         return store("modes", try decode(data) as [Mode])
     }
@@ -480,8 +480,8 @@ final class ImunServerAPI: ObservableObject {
         return try decode(data)
     }
 
-    func playlists(provider: String) async throws -> [ImunCatalogItem] {
-        if let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
+    func playlists(provider: String, force: Bool = false) async throws -> [ImunCatalogItem] {
+        if !force, let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
         if provider == "radio" {
             let (data, _) = try await send("v1/catalog/radios")
             return store("playlists:\(provider)", try decode(data) as [ImunCatalogItem])
@@ -492,24 +492,27 @@ final class ImunServerAPI: ObservableObject {
                      items.filter { $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio") })
     }
 
-    func searchSongs(query: String, limit: Int, offset: Int) async throws -> ImunSongPage {
+    func searchSongs(query: String, limit: Int, offset: Int, force: Bool = false) async throws -> ImunSongPage {
         let cacheKey = "search:\(query.lowercased()):\(limit):\(offset)"
-        if let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
+        if !force, let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
         let (data, response) = try await send("v1/catalog/search/songs", query: [
             .init(name: "q", value: query), .init(name: "offset", value: String(offset)),
             .init(name: "limit", value: String(limit))
         ])
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
-        return store(cacheKey, ImunSongPage(items: items.filter { $0.kind == "song" },
+        let page = ImunSongPage(items: items.filter { $0.kind == "song" },
                             hasMore: response.value(forHTTPHeaderField: "X-Imun-More") == "1",
-                            unavailable: partial.split(separator: ",").map { String($0) }))
+                            unavailable: partial.split(separator: ",").map { String($0) })
+        // A partial page (one provider down) must not be cached: the
+        // missing provider would stay missing for the whole TTL.
+        return page.unavailable.isEmpty ? store(cacheKey, page) : page
     }
 
-    func playlist(_ item: ImunCatalogItem) async throws -> ImunCatalogDetail {
+    func playlist(_ item: ImunCatalogItem, force: Bool = false) async throws -> ImunCatalogDetail {
         guard ["netease", "qishui"].contains(item.provider), (1...20).contains(item.id.utf8.count),
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
-        if let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
+        if !force, let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
         let route = item.kind == "radio" ? "radios/\(item.id)" : "playlists/\(item.provider)/\(item.id)"
         let (data, _) = try await send("v1/catalog/" + route)
         let value: ImunCatalogDetail = try decode(data)
@@ -543,10 +546,12 @@ final class ImunServerAPI: ObservableObject {
     /// Asks the server to resolve one song through the account's
     /// managed sources (`POST v1/me/resolve`) — the only playback
     /// resolution the client has; no script is stored or run
-    /// on-device. `quality` nil is the automatic order; a manual
-    /// quality switch passes its tier. Every failure throws: no
-    /// session is `unauthorized`, a 404 (every source failed
-    /// server-side) carries the server's detail, and transport
+    /// on-device. Callers pass the tier they want (playback: the
+    /// user's quality preference; a manual switch: its tier);
+    /// `quality` nil would be the server's automatic order and no
+    /// playback path sends it. Every failure throws: no
+    /// session is `unauthorized`, a 404 carries the server's
+    /// detail (no sources vs every source failed), and transport
     /// errors pass through. Cancelling the calling task (a skip)
     /// cancels the request. The server writes the playback log for
     /// its own resolve, so the client reports nothing.
@@ -559,15 +564,26 @@ final class ImunServerAPI: ObservableObject {
         return try decode(data)
     }
 
-    /// Fire-and-forget server prefetch for the next queue track:
-    /// the server resolves and caches it so the switch is instant.
-    /// Failures are silent by design.
-    func prefetchOnServer(_ query: UnblockQuery, quality: AudioQuality?) async {
+    /// Server prefetch for the next queue track: the server
+    /// resolves and caches it in the background (202, no playback
+    /// log — it is not a play) so the switch is a cache hit.
+    /// Failures are silent to the user, but the result is returned
+    /// so the caller can retry a failed warm-up instead of
+    /// treating one dropped request as warmed. `true` means the
+    /// server accepted/queued it; the background resolve itself
+    /// can still fail, in which case playback re-resolves.
+    @discardableResult
+    func prefetchOnServer(_ query: UnblockQuery, quality: AudioQuality?) async -> Bool {
         guard isLoggedIn,
               let body = try? JSONEncoder().encode(ImunResolveRequest(query: query, quality: quality))
-        else { return }
-        _ = try? await send("v1/me/prefetch", method: "POST", body: body,
-                            authenticated: true, timeout: 15)
+        else { return false }
+        do {
+            _ = try await send("v1/me/prefetch", method: "POST", body: body,
+                               authenticated: true, timeout: 15)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {

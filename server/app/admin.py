@@ -115,12 +115,15 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
             query=query.where(Traffic.day==day.isoformat())
         rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in r.failures.items()]
         rows.sort(key=lambda x:(x['at'],x['route']),reverse=True)
-        pages=max(1,(len(rows)+size-1)//size)
+        total=len(rows)
+        pages=max(1,(total+size-1)//size)
         page=min(page,pages)
         items=rows[(page-1)*size:page*size]
     else:
         raise HTTPException(422,'未知记录类型')
-    return dict(page=page,pages=pages,items=items)
+    # total feeds the fold-card summary （共 N 条） in the console; without
+    # it the 异常接口/操作日志 summaries stayed blank forever.
+    return dict(page=page,pages=pages,total=total,items=items)
 
 
 @router.get('/playback-logs')
@@ -496,13 +499,16 @@ def _validated(script, name=None, fallback_name=None):
         raise exc.http()
 
 
-def _reject_duplicate(db, script, name, version):
+def _reject_duplicate(db, script, name, version, exclude_id=None):
     """Same script bytes, or same name+version, is already in the library.
 
     Importing it again would sync two copies to the App; updating an
-    existing source goes through its edit action instead."""
+    existing source goes through its edit action instead. The edit
+    action passes exclude_id so a source never duplicates itself."""
     digest = audio_sources.script_sha256(script)
     for row in db.scalars(select(AudioSource)):
+        if row.id == exclude_id:
+            continue
         if audio_sources.script_sha256(row.script) == digest:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
         if version and row.version == version and row.name == name:
@@ -518,8 +524,12 @@ def _store_imported(db, script, name, version, source_url, enabled,
     The exact same script bytes anywhere in the library is a 409 (already
     imported). A same-name source with a different script is upgraded in
     place — same row id, so clients see an update, not a second copy —
-    taking the new script/version/source_url/capabilities and the import
-    form's enabled switch. Anything else creates a new row."""
+    taking the new script/version/source_url. Its enabled state is the
+    admin's standing decision and survives the upgrade (the import
+    form's switch only applies to a brand-new row), and a known
+    capabilities label survives an upgrade that observed none (a plain
+    import never probes); freshly observed capabilities replace it.
+    Anything else creates a new row."""
     digest = audio_sources.script_sha256(script)
     same_name = None
     for row in db.scalars(select(AudioSource).order_by(AudioSource.id)):
@@ -531,8 +541,9 @@ def _store_imported(db, script, name, version, source_url, enabled,
         same_name.script = script
         same_name.version = version
         same_name.source_url = source_url
-        same_name.capabilities = capabilities
-        same_name.enabled = enabled
+        if capabilities is not None:
+            same_name.capabilities = capabilities
+        # enabled deliberately untouched: see docstring.
         same_name.updated_at = datetime.utcnow()
         _source_event(db, '更新音源', same_name)
         db.commit()
@@ -783,6 +794,11 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
         checked = _validated(value.script,
                               name=value.name if 'name' in fields else None,
                               fallback_name=source.name)
+        # Editing into another source's script (or its name+version)
+        # would leave two copies in the library, exactly what create /
+        # import refuse; check before mutating anything.
+        _reject_duplicate(db, value.script, checked['name'],
+                          checked['version'], exclude_id=source.id)
         if value.script != source.script:
             # Capabilities describe the old script's declaration; a changed
             # script is unknown again until re-probed. Re-saving the same
@@ -795,6 +811,8 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
         name = audio_sources.clean_name(value.name or '')
         if not name:
             raise HTTPException(422, '请填写音源名称')
+        _reject_duplicate(db, source.script, name, source.version,
+                          exclude_id=source.id)
         source.name = name
     if 'enabled' in fields and value.enabled is not None:
         source.enabled = value.enabled

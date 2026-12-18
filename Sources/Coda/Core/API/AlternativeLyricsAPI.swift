@@ -115,10 +115,26 @@ enum AlternativeLyricsAPI {
         switch source {
         case .automatic: return []
         case .netease:
-            // A QQ, Kugou or Qishui track's id is a local handle, not a Netease id.
-            guard track.platformSong == nil else { return [] }
-            let response = try await NeteaseAPI.lyric(id: track.id)
-            return [LyricsCandidate(source: .netease, id: String(track.id), title: track.name,
+            // A QQ, Kugou or Qishui track's id is a local handle, not a
+            // Netease id. But an imun track carries its exact Netease id
+            // in lxPlatformID (lxPlatform "wy") — the old platformSong
+            // guard rejected those too, so the exact source never ran
+            // for imun songs and only fuzzy search sources remained.
+            let neteaseID: Int?
+            if let song = track.platformSong {
+                if song.lxPlatform == "wy" {
+                    neteaseID = song.lxPlatformID.flatMap(Int.init)
+                } else if song.lxPlatform == nil, song.source == .netease {
+                    neteaseID = song.id
+                } else {
+                    neteaseID = nil
+                }
+            } else {
+                neteaseID = track.id
+            }
+            guard let neteaseID, neteaseID > 0 else { return [] }
+            let response = try await NeteaseAPI.lyric(id: neteaseID)
+            return [LyricsCandidate(source: .netease, id: String(neteaseID), title: track.name,
                 artists: track.artists.map(\.name), album: track.album.name, duration: track.duration,
                 response: response, matchedByID: true)]
         case .qqMusic: return try await qqMusic(track)
@@ -131,11 +147,20 @@ enum AlternativeLyricsAPI {
 
     private static func qishui(_ track: Track) async throws -> [LyricsCandidate] {
         let api = await QishuiMusicAPI.shared
-        if let id = track.platformSong?.qishui?.trackID, !id.isEmpty {
-            let response = try await api.lyric(trackID: id)
-            return [LyricsCandidate(source: .qishui, id: id, title: track.name,
-                artists: track.artists.map(\.name), album: track.album.name, duration: track.duration,
-                response: response, matchedByID: true)]
+        // An imun Qishui track has no qishui reference; its exact track
+        // id rides in lxPlatformID (lxPlatform "qs"). Without this the
+        // exact source fell through to search, which needs a Qishui
+        // session the imun client does not have.
+        let exactID = track.platformSong?.qishui?.trackID
+            ?? (track.platformSong?.lxPlatform == "qs" ? track.platformSong?.lxPlatformID : nil)
+        if let id = exactID, !id.isEmpty {
+            do {
+                let response = try await api.lyric(trackID: id)
+                return [LyricsCandidate(source: .qishui, id: id, title: track.name,
+                    artists: track.artists.map(\.name), album: track.album.name, duration: track.duration,
+                    response: response, matchedByID: true)]
+            } catch { try Task.checkCancellation() }
+            // Exact fetch failed; searching remains possible, like QQ.
         }
 
         let keyword = ([track.name] + track.artists.prefix(1).map(\.name)).joined(separator: " ")

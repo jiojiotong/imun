@@ -83,6 +83,7 @@ def exercise():
             assert time.monotonic() < deadline, f'timed out: {what}'
             time.sleep(0.05)
 
+    nas.mkdir(parents=True)  # mounted archive; never fabricated
     song = {'title': '缓存歌', 'artists': ['甲'], 'duration_ms': 20000,
             'platform': 'wy', 'platform_id': 'song1'}
     with TestClient(app, base_url='https://testserver') as client:
@@ -165,6 +166,49 @@ def exercise():
         assert alias_file.read_bytes() == AUDIO
         wait_for(lambda: (nas / alias_file.name).is_file(),
                  'legacy alias NAS sync')
+
+        # NAS mount down: _ready must not fabricate the directory
+        # on local disk, and the degradation is logged.
+        import logging as _logging
+        missing_nas = root / 'missing-nas'
+        warnings = []
+        handler = _logging.Handler()
+        handler.emit = lambda record: warnings.append(record.getMessage())
+        song_cache.log.addHandler(handler)
+        song_cache._ready_warned.clear()
+        real_nas_dir = settings.song_cache_nas_dir
+        settings.song_cache_nas_dir = str(missing_nas)
+        try:
+            assert song_cache._nas_ready() is False
+            assert not missing_nas.exists(), 'NAS dir fabricated'
+            assert warnings and 'NAS' in warnings[0], warnings
+        finally:
+            settings.song_cache_nas_dir = real_nas_dir
+            song_cache.log.removeHandler(handler)
+            song_cache._ready_warned.clear()
+
+        # Auto + only a 128k file: served now, but a background
+        # upgrade race lands the flac file for the next play
+        # (128k used to poison auto forever).
+        low_song = {'title': '升档歌', 'artists': ['丙'],
+                    'duration_ms': 20000, 'platform': 'wy',
+                    'platform_id': 'song128'}
+        low_req = resolve_module.ResolveRequest(**low_song)
+        low_digest = resolve_module._song_digest(low_req)
+        (local / f'wy_song128_128k_{low_digest}.mp3').write_bytes(AUDIO)
+        song_cache._invalidate_index()
+        before_downloads = downloads['count']
+        response = client.post('/v1/me/resolve', json=low_song,
+                               headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json()['quality'] == '128k', response.text
+        assert response.json()['source_name'] == '缓存', response.text
+        wait_for(lambda: list(local.glob('wy_song128_flac_*.flac')),
+                 '128k upgrade race downloads flac')
+        assert downloads['count'] == before_downloads + 1
+        response = client.post('/v1/me/resolve', json=low_song,
+                               headers=auth)
+        assert response.json()['quality'] == 'flac', response.text
 
         # LRU: cap below two songs, oldest local file is pruned,
         # the NAS archive keeps both.

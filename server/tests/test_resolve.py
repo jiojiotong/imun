@@ -135,7 +135,7 @@ def exercise():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from fastapi.testclient import TestClient
 
-    from app import audio_sources, resolve as resolve_module
+    from app import audio_sources, resolve as resolve_module, song_cache
     from app.db import AudioSource, PlaybackLog, SessionLocal, engine
     from app.main import app
 
@@ -149,6 +149,58 @@ def exercise():
     assert resolve_module._tokens('320k', ['128k', '320k', 'flac']) == ['320k', '128k']
     assert resolve_module._tokens('flac', ['128k', '320k']) == ['320k', '128k']
     assert resolve_module._tokens('auto', []) == ['flac']
+
+    # probe_media: a non-audio 200 (HTML/JSON error page, even
+    # mislabelled audio/* or padded past the placeholder floor)
+    # is refused by mime whitelist + magic; real audio heads pass.
+    probe_case = {}
+    real_fetch_public = audio_sources.fetch_public
+    audio_sources.fetch_public = lambda url, **kw: {
+        'status': 200, 'url': url, 'truncated': False,
+        'headers': {'content-type': probe_case['mime'],
+                    'content-length': '10000000'},
+        'body': probe_case['body']}
+    try:
+        for mime, body, ok in [
+                ('text/html', b'<html>error</html>' + b'x' * 100, False),
+                ('audio/mpeg', b'<html>error</html>' + b'x' * 100, False),
+                ('application/json', b'{"error": "nope"}' + b' ' * 100, False),
+                ('audio/ogg', b'OggS' + b'\x00' * 100, False),
+                ('application/octet-stream', b'fLaC' + b'\x00' * 100, True),
+                ('audio/mpeg', b'\xff\xfb\x90\x00' + b'\x00' * 100, True),
+                ('audio/mp4', b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 100, True),
+                ('audio/flac', b'', False)]:
+            probe_case.update(mime=mime, body=body)
+            verdict = audio_sources.probe_media('https://cdn.example/x.flac')
+            assert verdict['ok'] is ok, (mime, verdict)
+    finally:
+        audio_sources.fetch_public = real_fetch_public
+
+    # probe_request: dict/form/formData bodies share the size cap.
+    for kwargs in ({'body': {'x': 'y' * 300000}},
+                   {'body': ['y' * 300000]},
+                   {'form': {'x': 'y' * 300000}},
+                   {'form_data': 'x=' + 'y' * 300000}):
+        try:
+            audio_sources.probe_request(
+                'https://cdn.example/api', 'POST', {},
+                kwargs.get('body'), kwargs.get('form'),
+                form_data=kwargs.get('form_data'))
+            raise AssertionError(f'oversized body accepted: {list(kwargs)}')
+        except audio_sources.ScriptError as exc:
+            assert '过大' in str(exc), exc
+
+    # SSRF: NAT64-embedded and IPv4-mapped private addresses refused
+    # (64:ff9b::/96 reads as global to ipaddress).
+    for url in ('http://[64:ff9b::7f00:1]/healthz',
+                'http://[64:ff9b::a9fe:a9fe]/latest/meta-data/',
+                'http://[64:ff9b:1::7f00:1]/',
+                'http://[::ffff:127.0.0.1]/'):
+        try:
+            audio_sources.validate_public_url(url)
+            raise AssertionError(f'SSRF address accepted: {url}')
+        except audio_sources.ScriptError:
+            pass
 
     real_probe_request = audio_sources.probe_request
     counters = {'count': 0, 'slow': 0}
@@ -419,16 +471,21 @@ def exercise():
                                json={'items': [prefetch_song]})
         assert response.status_code == 202, response.text
         assert response.json() == {'accepted': 1, 'queued': 1,
-                                   'cached': 0, 'inflight': 0}, response.text
+                                   'cached': 0, 'inflight': 0,
+                                   'dropped': 0}, response.text
         prefetch_req = resolve_module.ResolveRequest(**prefetch_song)
         deadline = time.monotonic() + 10
-        while resolve_module._cache_key(prefetch_req) \
+        while resolve_module._cache_key(prefetch_req, quality='flac') \
                 not in resolve_module._resolved_cache:
             assert time.monotonic() < deadline, 'prefetch did not fill cache'
             time.sleep(0.05)
         assert counters['count'] == before + 1
+        # Stored only under the won tier, never under "auto" (a low
+        # tier filed there would poison later auto requests).
+        assert resolve_module._cache_key(prefetch_req) \
+            not in resolve_module._resolved_cache
         # Playback is now a cache hit; explicit flac reuses the
-        # auto-prefetched address too (dual-key store).
+        # auto-prefetched address via the won-tier key.
         response, elapsed = resolve(prefetch_song)
         assert response.status_code == 200, response.text
         assert response.json()['attempts'][-1]['reason'] == '缓存命中'
@@ -455,9 +512,223 @@ def exercise():
             raise AssertionError('background call should yield')
         except lx_runtime.LXError as exc:
             assert '繁忙' in str(exc)
-        assert any('boom' in msg for _h, _u, msg
-                   in lx_runtime.pool._load_failures.values()), \
-            lx_runtime.pool._load_failures
+        # The load failure lands asynchronously (the worker start
+        # is its own task); poll instead of racing it.
+        deadline = time.monotonic() + 8
+        while not any('boom' in msg for _h, _u, msg
+                      in lx_runtime.pool._load_failures.values()):
+            assert time.monotonic() < deadline, \
+                lx_runtime.pool._load_failures
+            time.sleep(0.05)
+
+
+        # --- clean_reason strips every scheme; log batch survives
+        cleaned = resolve_module._clean_reason(
+            'down ftp://a.example/x ws://b.example file:///etc/passwd '
+            'data:text/plain;base64,AAAA magnet:?xt=urn:btih:abc')
+        assert '://' not in cleaned and 'a.example' not in cleaned, cleaned
+        with SessionLocal() as db:
+            any_log = db.query(PlaybackLog).first()
+        log_req = resolve_module.ResolveRequest(
+            title='日志歌', artists=['甲' * 600, '乙' * 600],
+            platform='wy', platform_id='log1')
+        resolve_module._record_logs(
+            any_log.user_id, log_req,
+            [{'source_name': '源' * 300, 'source_id': ids['fast'],
+              'platform': 'wy', 'quality': 'flac', 'result': 'fail',
+              'reason': 'down ftp://secret.example/x',
+              'duration_ms': 999999}],
+            {'source_name': 'fast', 'source_id': ids['fast'],
+             'platform': 'wy', 'quality': 'flac', 'result': 'success',
+             'reason': '', 'duration_ms': 10}, 999999)
+        with SessionLocal() as db:
+            log_rows = [r for r in db.query(PlaybackLog).all()
+                        if r.title == '日志歌']
+        assert len(log_rows) == 2, log_rows  # batch not dropped whole
+        assert all(len(r.artist) <= 512 for r in log_rows)
+        assert all('://' not in (r.reason or '') for r in log_rows)
+
+        # --- resolved-cache tier gate (low-tier poison refused)
+        auto_req = resolve_module.ResolveRequest(
+            title='档位歌', artists=['甲'], platform='wy', platform_id='1')
+        flac_req = resolve_module.ResolveRequest(
+            title='档位歌', artists=['甲'], platform='wy',
+            platform_id='1', quality='flac')
+        low = {'quality': '128k'}
+        assert not resolve_module._resolved_entry_acceptable(auto_req, low)
+        assert not resolve_module._resolved_entry_acceptable(flac_req, low)
+        assert resolve_module._resolved_entry_acceptable(
+            auto_req, {'quality': '320k'})
+        assert resolve_module._resolved_entry_acceptable(
+            flac_req, {'quality': 'flac'})
+
+        # --- identity pick gate + search health + busy exemption
+        real_pool = resolve_module.pool
+        search_hits = {}
+
+        async def fake_search_call(source, platform, action, info,
+                                   timeout=None, background=False):
+            if source['id'] == 9101:
+                raise resolve_module.LXError('音源繁忙')
+            if source['id'] == 9102:
+                raise resolve_module.LXError('search down')
+            return {'results': search_hits.get(source['id'], [])}
+
+        def search_source(sid):
+            return {'id': sid, 'name': f's{sid}', 'script': '',
+                    'version': '', 'capabilities': {}}
+
+        search_caps = {sid: {'tx': {'actions': ['search'],
+                                    'qualitys': ['flac']}}
+                       for sid in (9101, 9102, 9103)}
+        resolve_module.pool = SimpleNamespace(call=fake_search_call)
+        try:
+            # Same title, wrong artist, far duration: no pick, and
+            # nothing cached under the identity key.
+            search_hits[9103] = [{'name': '同名歌', 'singer': '别人',
+                                  'id': 'tx999', 'interval': '01:00'}]
+            gate_req = resolve_module.ResolveRequest(
+                title='同名歌', artists=['甲'], duration_ms=269000,
+                platform='wy', platform_id='w9')
+            pick = _asyncio.run(resolve_module._search_identity(
+                gate_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is None, pick
+            assert not any('同名歌' in k or 'tx' in k and '9103' in k
+                           for k in resolve_module._identity_cache)
+            # Search answered with hits: healthy.
+            assert resolve_module._health[9103]['s'] >= 1
+            # Wrong artist but duration close: pick accepted.
+            search_hits[9103] = [{'name': '同名歌', 'singer': '别人',
+                                  'id': 'tx998', 'interval': '04:30'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                gate_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'tx998', pick
+            # Artist matches, duration far: pick accepted.
+            search_hits[9103] = [{'name': '另一首同名', 'singer': '甲',
+                                  'id': 'tx997', 'interval': '01:00'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                resolve_module.ResolveRequest(
+                    title='另一首同名', artists=['甲'], duration_ms=269000,
+                    platform='wy', platform_id='w8'),
+                [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'tx997', pick
+            # Busy/yield search is not a health failure; a real
+            # search error is.
+            pick = _asyncio.run(resolve_module._search_identity(
+                resolve_module.ResolveRequest(
+                    title='繁忙歌', artists=['甲'], platform='wy',
+                    platform_id='w7'),
+                [search_source(9101), search_source(9102)],
+                search_caps, ['tx'], 2.0))
+            assert pick is None
+            assert resolve_module._health.get(9101, {}).get('f', 0) == 0
+            assert resolve_module._health[9102]['f'] >= 1
+
+            # Busy musicUrl candidate: attempt logged, no health fail.
+            async def busy_call(source, platform, action, info,
+                                timeout=None, background=False):
+                raise resolve_module.LXError('音源繁忙')
+            resolve_module.pool = SimpleNamespace(call=busy_call)
+            busy_attempts = []
+            busy_candidate = resolve_module._Candidate(
+                {'id': 9105, 'name': 'busy-src'}, 'wy', 'flac', {})
+            outcome = _asyncio.run(resolve_module._race_buckets(
+                {0: [busy_candidate]}, auto_req,
+                time.monotonic() + 2, busy_attempts))
+            assert outcome is None
+            assert busy_attempts and busy_attempts[0]['reason'] == '音源繁忙'
+            assert resolve_module._health.get(9105, {}).get('f', 0) == 0
+        finally:
+            resolve_module.pool = real_pool
+            for sid in (9101, 9102, 9103, 9105):
+                resolve_module._health.pop(sid, None)
+            resolve_module._flush_health()
+
+        # --- fallback phase: sibling gets a grace, not the 9s budget
+        real_search = resolve_module._search_identity
+        real_build = resolve_module._build_buckets
+        real_race = resolve_module._race_buckets
+        real_load = resolve_module._load_sources
+        real_grace = resolve_module.FALLBACK_GRACE
+        real_download = song_cache.schedule_download
+        fb_candidate = resolve_module._Candidate(
+            {'id': 9201, 'name': 'fb-src'}, 'wy', '128k', {})
+
+        async def fake_identity(*args, **kwargs):
+            return {'platform': 'tx', 'id': 'tx1', 'extra': {}}
+
+        async def fake_race(buckets, req, budget_end, attempts,
+                            wait_cap=None, background=False):
+            if buckets == 'carried':
+                return (fb_candidate, 'https://cdn.example/fb.flac',
+                        False, 10)
+            await _asyncio.sleep(5)
+            return (fb_candidate, 'https://cdn.example/late.flac',
+                    True, 10)
+
+        resolve_module._search_identity = fake_identity
+        resolve_module._build_buckets = (
+            lambda req, sources, caps, ids, extra_by_platform=None:
+            'carried' if 'wy' in ids else 'identity')
+        resolve_module._race_buckets = fake_race
+        resolve_module._load_sources = lambda: [{
+            'id': 9201, 'name': 'fb-src', 'script': '', 'version': '',
+            'capabilities': {'wy': {'actions': ['musicUrl'],
+                                    'qualitys': ['128k']}}}]
+        resolve_module.FALLBACK_GRACE = 0.3
+        song_cache.schedule_download = lambda *a, **kw: False
+
+        async def fake_warm(source):
+            return None
+        resolve_module.pool = SimpleNamespace(
+            peek=lambda sid: None, worker_for=fake_warm)
+        try:
+            started = time.monotonic()
+            status, body = _asyncio.run(resolve_module._resolve_track(
+                resolve_module.ResolveRequest(
+                    title='回落歌', artists=['甲'], platform='wy',
+                    platform_id='fb1'),
+                any_log.user_id, log=False))
+            elapsed = time.monotonic() - started
+        finally:
+            resolve_module._search_identity = real_search
+            resolve_module._build_buckets = real_build
+            resolve_module._race_buckets = real_race
+            resolve_module._load_sources = real_load
+            resolve_module.FALLBACK_GRACE = real_grace
+            song_cache.schedule_download = real_download
+            resolve_module.pool = real_pool
+        assert status == 200 and body['url'].endswith('fb.flac'), body
+        assert elapsed < 2.0, elapsed
+
+        # --- lookup off the event loop with a timeout cap
+        real_lookup = song_cache.lookup
+        real_lookup_timeout = resolve_module.LOOKUP_TIMEOUT
+        song_cache.lookup = lambda digest, quality: (
+            time.sleep(3), ({'quality': 'flac'}, 'local'))[1]
+        resolve_module.LOOKUP_TIMEOUT = 0.2
+        try:
+            started = time.monotonic()
+            assert _asyncio.run(
+                resolve_module._lookup_file('x' * 16, 'auto')) is None
+            assert time.monotonic() - started < 1.5
+        finally:
+            song_cache.lookup = real_lookup
+            resolve_module.LOOKUP_TIMEOUT = real_lookup_timeout
+
+        # --- prefetch queue is bounded, overflow dropped + reported
+        fakes = {f'fake-{i}' for i in range(
+            resolve_module.PREFETCH_QUEUE_LIMIT)}
+        resolve_module._prefetch_inflight.update(fakes)
+        try:
+            response = client.post('/v1/me/prefetch', headers=auth, json={
+                'items': [{'title': '队列歌', 'artists': ['甲'],
+                           'platform': 'wy', 'platform_id': 'queue1'}]})
+            assert response.status_code == 202, response.text
+            assert response.json()['dropped'] == 1, response.text
+            assert response.json()['queued'] == 0, response.text
+        finally:
+            resolve_module._prefetch_inflight.difference_update(fakes)
 
         # Rate limit seam.
         original_runtime = resolve_module.runtime

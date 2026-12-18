@@ -529,6 +529,7 @@ from urllib.parse import urlencode, urljoin
 
 PROBE_TOKEN_SECONDS = 600
 PROBE_REQUEST_MAX_BYTES = 2 * 1024 * 1024
+PROBE_BODY_MAX_BYTES = 256 * 1024
 PROBE_MEDIA_MAX_BYTES = 64 * 1024
 PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 # Client parity (SourceHealthCheck / probeURL): below 96 kbps over the
@@ -619,9 +620,31 @@ def validate_public_url(url):
             ip = ipaddress.ip_address(address)
         except ValueError:
             raise ScriptError("地址无效")
-        if not ip.is_global:
+        if not _is_public_ip(ip):
             raise ScriptError("拒绝访问内网或保留地址")
     return value
+
+
+# NAT64 prefixes embed an IPv4 address in the low bits: the
+# well-known 64:ff9b::/96 reads as global to ipaddress, so
+# 64:ff9b::7f00:1 (= 127.0.0.1) and 64:ff9b::a9fe:a9fe (cloud
+# metadata) would sail through an is_global check and a NAT64
+# translator on the path would deliver them to the embedded
+# address. Refuse both NAT64 prefixes outright, whatever they
+# embed; no legitimate audio/script host needs them. IPv4-mapped
+# addresses are judged by the embedded IPv4 for the same reason.
+_NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"),
+                   ipaddress.ip_network("64:ff9b:1::/48"))
+
+
+def _is_public_ip(ip):
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in network for network in _NAT64_NETWORKS):
+            return False
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return mapped.is_global
+    return ip.is_global
 
 
 _PROBE_HEADER = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -738,23 +761,29 @@ def probe_request(url, method, headers, body, form, form_data=None,
     form_values = form if isinstance(form, dict) and form else None
     if form_values is None and isinstance(form_data, dict) and form_data:
         form_values = form_data
+    # Every body shape shares one cap: the dict/form paths used to
+    # encode unbounded script-supplied values, so a source could
+    # make the server POST megabytes upstream (and hold them in
+    # memory twice) while str/bytes bodies were capped.
     if form_values:
-        payload = urlencode({str(k): str(v) for k, v in list(form_values.items())[:64]}).encode()
+        items = [(str(k), str(v))
+                 for k, v in list(form_values.items())[:64]]
+        if sum(len(k) + len(v) for k, v in items) > PROBE_BODY_MAX_BYTES:
+            raise ScriptError("请求体过大")
+        payload = urlencode(dict(items)).encode()
         cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
     elif isinstance(form_data, str) and form_data:
         payload = form_data.encode("utf-8")
         cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
     elif isinstance(body, (bytes, bytearray)) and body:
         payload = bytes(body)
-        if len(payload) > 256 * 1024:
-            raise ScriptError("请求体过大")
     elif isinstance(body, str) and body:
         payload = body.encode("utf-8")
-        if len(payload) > 256 * 1024:
-            raise ScriptError("请求体过大")
     elif isinstance(body, (dict, list)):
         payload = json.dumps(body).encode("utf-8")
         cleaned.setdefault("Content-Type", "application/json")
+    if payload is not None and len(payload) > PROBE_BODY_MAX_BYTES:
+        raise ScriptError("请求体过大")
     timeout = None
     if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
         seconds = min(float(timeout_ms) / 1000, 30.0)
@@ -778,6 +807,63 @@ def probe_request(url, method, headers, body, form, form_data=None,
     result["headers"] = {k: v[:2048] for k, v in list(result["headers"].items())[:64]}
     result["statusMessage"] = httpx.codes.get_reason_phrase(result["status"]) or ""
     return result
+
+# Content types a playable address may carry. Generic octet-stream
+# (and a missing type) is allowed only with a recognised audio
+# magic below; anything else -- text/html error pages, JSON
+# envelopes, images -- is not audio however large it claims to be.
+_PROBE_AUDIO_MIMES = {
+    "audio/mpeg", "audio/mp3", "audio/x-mp3", "audio/flac",
+    "audio/x-flac", "audio/mp4", "audio/mp4a-latm", "audio/x-m4a",
+    "audio/m4a", "audio/aac", "audio/x-aac", "audio/wav",
+    "audio/x-wav", "audio/wave", "audio/vnd.wave", "audio/aiff",
+    "audio/x-aiff", "audio/caf", "audio/x-caf", "audio/ape",
+    "audio/x-ape", "audio/x-ms-wma", "audio/basic", "audio/amr",
+    "audio/midi", "audio/x-midi",
+}
+_PROBE_GENERIC_MIMES = {
+    "", "application/octet-stream", "binary/octet-stream",
+    "application/x-octet-stream",
+}
+_ASF_GUID = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
+
+
+def _audio_magic(body):
+    """True when the head bytes are a container iOS can play.
+
+    A 200 alone proves nothing: dead backends answer 200 with an
+    HTML/JSON error page (sometimes mislabelled audio/*, sometimes
+    padded past the placeholder floor), and such an address used
+    to win the race and then fail on the phone. Ogg is recognised
+    here only to be refused by the caller (iOS cannot play it)."""
+    if not body or len(body) < 4:
+        return False
+    head = bytes(body[:16])
+    if head.startswith((b"fLaC", b"ID3", b"APETAGEX", b"MAC ",
+                        b"wvpk", b"DSD ", b"ADIF", b"#!AMR",
+                        b".snd", b"MThd", b"caff", _ASF_GUID)):
+        return True
+    if head[:4] in (b"RIFF", b"RF64", b"BW64") and head[8:12] == b"WAVE":
+        return True
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return True
+    # MP4 family (m4a): a box header first, usually ftyp, sometimes
+    # a free/skip/wide box ahead of it.
+    if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
+                     b"moov"):
+        return True
+    # MP3 frame sync (no ID3 tag) or ADTS AAC: 11 sync bits, then
+    # layer/bitrate/sample-rate fields that must be sane -- a bare
+    # 0xFFEx is too weak (random binary and UTF-16 text hit it).
+    if head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        layer = (head[1] >> 1) & 0x03
+        bitrate = (head[2] >> 4) & 0x0F
+        sample_rate = (head[2] >> 2) & 0x03
+        if layer == 0:  # ADTS
+            return head[1] & 0x06 == 0
+        return bitrate not in (0, 15) and sample_rate != 3
+    return False
+
 
 def probe_media(url, duration_ms=0):
     """Strict address verdict, mirroring the client's probeURL."""
@@ -809,6 +895,16 @@ def probe_media(url, duration_ms=0):
     if mime in ("audio/ogg", "audio/opus") or mime.startswith("video/"):
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": f"地址是 {mime}，iOS 无法播放"}
+    # Non-audio 200s (HTML/JSON error pages, captchas, images) are
+    # refused by mime whitelist AND by magic: a whitelisted mime
+    # with an HTML head is a mislabelled error page, and a generic
+    # mime needs recognised audio bytes to be believed.
+    if mime not in _PROBE_AUDIO_MIMES and mime not in _PROBE_GENERIC_MIMES:
+        return {"ok": False, "kind": "not_audio", "status": status,
+                "message": "地址不是音频"}
+    if not _audio_magic(result.get("body") or b""):
+        return {"ok": False, "kind": "not_audio", "status": status,
+                "message": "地址不是音频"}
     total = None
     content_range = headers.get("content-range") or ""
     if status == 206 and "/" in content_range:

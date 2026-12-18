@@ -75,7 +75,10 @@ new MutationObserver(mutations=>{
 const stamp=t=>new Date(typeof t==='number'?t*1000:t).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const icon=key=>`<svg aria-hidden="true"><use href="#${key}"/></svg>`;
 const chip=(s,cls='')=>`<span class="chip ${cls}">${esc(s)}</span>`;
-const button=(action,label,cls='',id='')=>`<button type="button" data-action="${action}" data-id="${esc(id)}" class="${cls}">${esc(label)}</button>`;
+const button=(action,label,cls='',id='',disabled=false)=>`<button type="button" data-action="${action}" data-id="${esc(id)}" class="${cls}"${disabled?' disabled':''}>${esc(label)}</button>`;
+// Script headers variously declare @version 1.2.3 or @version v1.2.3;
+// display exactly one leading v either way.
+const versionLabel=v=>v?(/^v/i.test(v)?v:'v'+v):'';
 const row=(title,text,value='')=>`<div class="row"><div><b>${esc(title)}</b><small>${esc(text)}</small></div>${value}</div>`;
 const wave=document.querySelector('.wave');
 for(let i=0;i<88;i++){
@@ -497,6 +500,11 @@ function mountPlayback(){
 const accountTimers=new Set();
 let accountControllers=[];
 function clearAccountTimers(){
+ // Suspend first: each card's shotTimer variable must reset too, or a
+ // stale (already cleared) timer id stays truthy and showVerify()
+ // believes screenshot polling is still running when the section is
+ // re-expanded — the verification image froze forever.
+ for(const c of accountControllers)c.suspend?.();
  for(const id of accountTimers)clearTimeout(id);
  accountTimers.clear();
 }
@@ -524,7 +532,7 @@ function mountAccounts(){
   // Remote view of the official verification component running in the
   // server browser: screenshot polling + pointer relay. The user solves
   // the challenge themselves; nothing is automated.
-  let shotTimer=0,verifyOpen=false,pendingEvents=[],flushTimer=0;
+  let shotTimer=0,shotInFlight=false,verifyOpen=false,pendingEvents=[],flushTimer=0;
   function stopShot(){if(shotTimer){clearTimeout(shotTimer);accountTimers.delete(shotTimer);shotTimer=0}}
   function flushEvents(){
    flushTimer=0;
@@ -598,11 +606,17 @@ function mountAccounts(){
   }
   let verifyImage=null;
   async function startShot(){
-   if(!verifyOpen||!card.isConnected||!verifyImage)return;
+   // One polling loop only: collapsing the section resets shotTimer
+   // via suspend while a shot may still be in flight, and re-expanding
+   // calls startShot again — the in-flight loop reschedules itself
+   // below if the section is open again by then.
+   if(shotInFlight||!verifyOpen||!card.isConnected||!verifyImage)return;
+   shotInFlight=true;
    try{
     const r=await api(`accounts/${p}/verify_shot`,{});
     if(r.image&&verifyOpen)verifyImage.src='data:image/jpeg;base64,'+r.image;
    }catch(_){}
+   shotInFlight=false;
    if(verifyOpen&&card.isConnected&&foldOpen('accounts')){
     shotTimer=setTimeout(startShot,700);accountTimers.add(shotTimer);
    }else shotTimer=0;
@@ -665,7 +679,7 @@ function mountAccounts(){
     const sum=$('accountsSummary');if(sum)sum.textContent=accountsSummary();
    }
   }
-  accountControllers.push({resume:()=>run('check')});
+  accountControllers.push({resume:()=>run('check'),suspend:stopShot});
   run('check');
  }
 }
@@ -710,11 +724,11 @@ function repoItemView(item,index){
  const probing=state.repoProbeLogs[item.url]?.status==='probing';
  const action=item.update?'更新':'导入';
  const meta=item.update
-  ?(item.existing_version?`已有 v${item.existing_version}，更新将覆盖`:'已有同名音源，更新将覆盖')
+  ?(item.existing_version?`已有 ${versionLabel(item.existing_version)}，更新将覆盖`:'已有同名音源，更新将覆盖')
   :item.path;
  return `<div class="src-item" data-repo-index="${index}">
   <div class="src-main">
-   <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip(item.version?'v'+item.version:'直链','gray')}</div>
+   <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip(item.version?versionLabel(item.version):'直链','gray')}</div>
    <small class="src-meta" title="${esc(item.url)}">${esc(meta)}</small>
    ${probeLogView(item)}
   </div>
@@ -787,7 +801,13 @@ function sourceOrigin(url){
 }
 function sourceItemView(s){
  const log=state.sourceProbeLogs[s.id];
- const meta=[s.version?'v'+s.version:'',sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
+ const probing=log?.status==='probing';
+ // While this source is probing every action on it is disabled (an
+ // edit/delete mid-probe voids or orphans the verdict); while a batch
+ // probe runs, other rows' 重新探活 is disabled too — the batch owns
+ // probing until it stops.
+ const reprobeDisabled=probing||!!state.ownedProbeRun?.running;
+ const meta=[versionLabel(s.version),sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
   .filter(Boolean).join(' · ');
  return `<div class="src-item src-owned${s.enabled?'':' is-off'}" data-source-id="${s.id}">
   <div class="src-main">
@@ -796,7 +816,7 @@ function sourceItemView(s){
    <small class="src-meta" title="${esc(s.source_url||'')}">${esc(meta)}</small>
    ${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}
   </div>
-  <div class="src-actions">${button('src-reprobe',log?.status==='probing'?'探活中…':'重新探活','',s.id)}${button('src-edit','编辑','',s.id)}${button('src-toggle',s.enabled?'停用':'启用','',s.id)}${button('src-delete','删除','danger',s.id)}</div>
+  <div class="src-actions">${button('src-reprobe',probing?'探活中…':'重新探活','',s.id,reprobeDisabled)}${button('src-edit','编辑','',s.id,probing)}${button('src-toggle',s.enabled?'停用':'启用','',s.id,probing)}${button('src-delete','删除','danger',s.id,probing)}</div>
  </div>`;
 }
 function sourcesView(){
@@ -1069,6 +1089,7 @@ async function probeOwnedSource(source,signal){
  return log;
 }
 async function reprobeSource(source,el){
+ if(state.sourceProbeLogs[source.id]?.status==='probing')return;
  if(state.ownedProbeRun?.running)return notify('一键探活进行中，先停止再单独探活');
  el.disabled=true;el.textContent='探活中…';
  const log=await probeOwnedSource(source);
@@ -1089,6 +1110,9 @@ async function probeAllOwnedSources(){
  const run={total:queue.length,done:0,ok:0,failed:0,skipped:0,stop:false,running:true,stopped:false,controller:new AbortController()};
  state.ownedProbeRun=run;
  updateOwnedProbeBar();
+ // Re-render rows so every 重新探活 button disables for the batch;
+ // the refresh() at the end re-enables them.
+ for(const source of queue)updateOwnedRow(source.id);
  // Same shape as the not-yet-imported batch: concurrency 2 with a
  // stagger, so probes do not hammer the same upstream backends.
  const summary=await window.ImunProbe.runBatch(queue,

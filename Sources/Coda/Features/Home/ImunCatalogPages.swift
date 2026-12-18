@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import Combine
+#endif
 
 @MainActor
 struct ImunHomePage: View {
@@ -24,6 +27,9 @@ struct ImunRecommendationSection: View {
     @State private var error: String?
     @State private var request = UUID()
     @State private var loading = false
+    /// Set by the refresh button so the next load bypasses the catalog
+    /// cache; a plain re-appearance keeps using the cached page.
+    @State private var forceRefresh = false
     private var label: String {
         if provider == "radio" { return "汽水电台" }
         return provider == "qishui" ? "汽水推荐歌单" : "网易云推荐歌单"
@@ -36,25 +42,32 @@ struct ImunRecommendationSection: View {
                 Spacer()
                 if loading { ProgressView() }
                 else {
-                    Button { request = UUID() } label: {
+                    Button { forceRefresh = true; request = UUID() } label: {
                         Image(systemName: "arrow.clockwise").frame(width: 38, height: 38)
                     }.buttonStyle(.plain).accessibilityLabel("刷新\(label)")
                 }
             }.padding(.horizontal, Theme.Layout.contentInset)
             if let error {
-                Text(error).font(.subheadline).foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                HStack(spacing: 12) {
+                    Text(error).font(.subheadline).foregroundStyle(.secondary)
+                    if !loading {
+                        Button("重试") { forceRefresh = true; request = UUID() }
+                            .font(.subheadline)
+                    }
+                }.padding(.horizontal, Theme.Layout.contentInset)
             }
             if !items.isEmpty { ImunCardRow(items: items) }
             else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
         }
         .task(id: request) {
             let id = request
+            let force = forceRefresh
+            forceRefresh = false
             loading = true
             error = nil
             defer { if id == request { loading = false } }
             do {
-                let result = try await ImunServerAPI.shared.playlists(provider: provider)
+                let result = try await ImunServerAPI.shared.playlists(provider: provider, force: force)
                 guard id == request, !Task.isCancelled else { return }
                 var seen = Set<String>()
                 items = result.filter { seen.insert($0.key).inserted }
@@ -228,6 +241,7 @@ struct ImunPlaylistView: View {
     @State private var loading = true
     @State private var error: String?
     @State private var request = UUID()
+    @State private var forceRefresh = false
     @State private var filter = ""
     private var visible: ImunSongQueue {
         guard !filter.isEmpty else { return queue }
@@ -253,17 +267,17 @@ struct ImunPlaylistView: View {
                 if loading { ProgressView().padding() }
                 else if let error {
                     Text(error).foregroundStyle(.secondary).padding()
-                    Button("重新加载") { request = UUID() }
+                    Button("重新加载") { forceRefresh = true; request = UUID() }
                 } else if queue.songs.isEmpty {
                     Text("当前暂无可读取的公开曲目，仍可收藏歌单。")
                         .font(.subheadline).foregroundStyle(.secondary).padding()
-                    Button("重新加载") { request = UUID() }
+                    Button("重新加载") { forceRefresh = true; request = UUID() }
                 } else {
                     Button { queue.play() } label: {
                         Label("播放全部", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
                     }.buttonStyle(.borderedProminent).padding(.horizontal, Theme.Layout.contentInset)
                     if item.kind == "radio" {
-                        Button("刷新电台曲目") { request = UUID() }.padding(.top, 10)
+                        Button("刷新电台曲目") { forceRefresh = true; request = UUID() }.padding(.top, 10)
                     }
                     TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter).textFieldStyle(.roundedBorder)
                         .padding(Theme.Layout.contentInset)
@@ -278,11 +292,13 @@ struct ImunPlaylistView: View {
         #endif
         .task(id: request) {
             let id = request
+            let force = forceRefresh
+            forceRefresh = false
             error = nil
             loading = true
             defer { if id == request { loading = false } }
             do {
-                let detail = try await ImunServerAPI.shared.playlist(item)
+                let detail = try await ImunServerAPI.shared.playlist(item, force: force)
                 guard id == request, !Task.isCancelled else { return }
                 queue = ImunSongQueue(detail.items)
             } catch { if id == request && !Task.isCancelled { self.error = error.localizedDescription } }
@@ -299,13 +315,25 @@ private struct ImunPublicModes: View {
     @State private var recent: [String] = []
     @State private var generation = UUID()
     @State private var failed = false
+    /// Distinguishes "still loading" from "loaded, server returned no
+    /// modes": the latter used to spin forever on the empty array.
+    @State private var loaded = false
+    @State private var forceRefresh = false
     @State private var reload = UUID()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if failed {
-                Button("模式加载失败，点此重试") { reload = UUID() }
-            } else if modes.isEmpty { ProgressView().frame(maxWidth: .infinity) }
+                Button("模式加载失败，点此重试") { loaded = false; forceRefresh = true; reload = UUID() }
+                    .padding(.horizontal, Theme.Layout.contentInset)
+            } else if !loaded { ProgressView().frame(maxWidth: .infinity) }
+            else if modes.isEmpty {
+                HStack(spacing: 12) {
+                    Text("暂无可用模式").font(.subheadline).foregroundStyle(.secondary)
+                    Button("重试") { loaded = false; forceRefresh = true; reload = UUID() }
+                        .font(.subheadline)
+                }.padding(.horizontal, Theme.Layout.contentInset)
+            }
             else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 10) {
@@ -319,9 +347,13 @@ private struct ImunPublicModes: View {
             }
         }
         .task(id: reload) {
+            let force = forceRefresh
+            forceRefresh = false
             failed = false
-            do { modes = try await ImunServerAPI.shared.modes() }
-            catch { if !Task.isCancelled { failed = true } }
+            do {
+                modes = try await ImunServerAPI.shared.modes(force: force)
+                if !Task.isCancelled { loaded = true }
+            } catch { if !Task.isCancelled { failed = true } }
         }
         .onDisappear { task?.cancel(); pending = nil }
     }
@@ -356,7 +388,124 @@ private struct ImunPublicModes: View {
                 recent = Array(([start.key] + recent).prefix(12))
                 ImunSongQueue([start] + eligible).play()
                 selected = mode.id
+                #if os(iOS)
+                // A mode queue is one modeSongs batch; hand it to the
+                // continuation watcher so playback refills near the tail
+                // instead of ending with the batch.
+                ImunModeContinuation.shared.start(mode: mode,
+                                                  queueTrackIDs: PlayerService.shared.queue.map(\.id))
+                #endif
             } catch { if generation == id && !Task.isCancelled { ToastCenter.shared.show(error.localizedDescription) } }
         }
     }
 }
+
+#if os(iOS)
+/// Keeps a listening-mode queue endless on iOS: one modeSongs batch is a
+/// finite queue, so when playback gets near its tail this watcher pulls
+/// the next batch for the same mode and appends it. It lives outside the
+/// home view (leaving the page must not end the mode) and stops as soon
+/// as the queue it owns is replaced — a different playlist, search queue
+/// or FM session never gets mode songs appended to it.
+@MainActor
+private final class ImunModeContinuation {
+    static let shared = ImunModeContinuation()
+
+    private var mode: ImunServerAPI.Mode?
+    /// Track IDs of the owned queue in queue order, including every
+    /// appended batch. The live queue must keep this exact prefix;
+    /// anything else means the user started something else.
+    private var expectedQueueIDs: [Int] = []
+    private var refillTask: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
+    private var consecutiveFailures = 0
+
+    private init() {
+        let player = PlayerService.shared
+        // @Published emits before the property settles, so the check
+        // runs on the emitted values, not on the player's properties.
+        player.$currentIndex
+            .combineLatest(player.$queue, player.$playNextList)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] values in
+                self?.checkTail(currentIndex: values.0, queueIDs: values.1.map(\.id),
+                                playNextCount: values.2.count)
+            }
+            .store(in: &cancellables)
+    }
+
+    func start(mode: ImunServerAPI.Mode, queueTrackIDs: [Int]) {
+        refillTask?.cancel()
+        refillTask = nil
+        self.mode = mode
+        expectedQueueIDs = queueTrackIDs
+        consecutiveFailures = 0
+        let player = PlayerService.shared
+        checkTail(currentIndex: player.currentIndex, queueIDs: player.queue.map(\.id),
+                  playNextCount: player.playNextList.count)
+    }
+
+    private func stop() {
+        mode = nil
+        expectedQueueIDs = []
+        refillTask?.cancel()
+        refillTask = nil
+    }
+
+    private func ownsQueue(_ queueIDs: [Int]) -> Bool {
+        !expectedQueueIDs.isEmpty
+            && queueIDs.count >= expectedQueueIDs.count
+            && Array(queueIDs.prefix(expectedQueueIDs.count)) == expectedQueueIDs
+    }
+
+    private func checkTail(currentIndex: Int, queueIDs: [Int], playNextCount: Int) {
+        guard let mode, refillTask == nil else { return }
+        let player = PlayerService.shared
+        guard !player.isFMMode, ownsQueue(queueIDs) else { stop(); return }
+        let remaining = queueIDs.count - currentIndex - 1 + playNextCount
+        guard currentIndex >= 0, remaining <= 3 else { return }
+        refillTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRefill(mode)
+            self.refillTask = nil
+            let player = PlayerService.shared
+            self.checkTail(currentIndex: player.currentIndex, queueIDs: player.queue.map(\.id),
+                           playNextCount: player.playNextList.count)
+        }
+    }
+
+    private func performRefill(_ mode: ImunServerAPI.Mode) async {
+        let player = PlayerService.shared
+        do {
+            let songs = try await ImunServerAPI.shared.modeSongs(mode)
+            guard !Task.isCancelled, self.mode?.id == mode.id,
+                  ownsQueue(player.queue.map(\.id)) else { return }
+            let existing = Set(player.queue.map(\.id) + player.playNextList.map(\.id))
+            let batch = ImunSongQueue(songs).tracks
+            var fresh = batch.filter { !existing.contains($0.id) }
+            if fresh.isEmpty {
+                // The server handed back the batch already in the queue.
+                // Replaying it shuffled still beats the queue ending.
+                fresh = batch.filter { $0.id != player.currentTrack?.id }.shuffled()
+            }
+            let appended = Array(fresh.prefix(30))
+            guard !appended.isEmpty else { throw URLError(.badServerResponse) }
+            player.appendToQueue(appended)
+            // Resync to whatever the append actually landed (it may
+            // dedupe), as long as the owned prefix is still intact.
+            if ownsQueue(player.queue.map(\.id)) {
+                expectedQueueIDs = player.queue.map(\.id)
+            }
+            consecutiveFailures = 0
+        } catch {
+            guard !Task.isCancelled, self.mode?.id == mode.id else { return }
+            consecutiveFailures += 1
+            guard consecutiveFailures < 5 else { return }
+            // Back off inside the refill task so a failing server is not
+            // hammered on every track change; the wrapper re-checks the
+            // tail afterwards and retries while songs remain.
+            try? await Task.sleep(for: .seconds(30))
+        }
+    }
+}
+#endif

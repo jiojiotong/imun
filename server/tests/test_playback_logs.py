@@ -97,6 +97,47 @@ def exercise():
         assert data['items'][0]['reason'] == 'HTTP 410'
         assert 'url' not in data['items'][0]
 
+        # Health counts song attempts, not quality tiers: one song
+        # tried at flac/320k/128k through the same source is one
+        # attempt (successful, timed by the successful tier), and a
+        # song failing every tier is one failure, not two.
+        tiers = {'items': [
+            entry(title='稻香', quality='flac', result='fail',
+                  reason='HTTP 410', duration_ms=9000),
+            entry(title='稻香', quality='320k', result='fail',
+                  reason='超时', duration_ms=8000),
+            entry(title='稻香', quality='128k', result='success',
+                  duration_ms=300),
+            entry(title='另一首', quality='flac', result='fail',
+                  reason='HTTP 404', duration_ms=700),
+            entry(title='另一首', quality='128k', result='fail',
+                  reason='HTTP 404', duration_ms=500),
+        ]}
+        assert c.post(path, json=tiers, headers=auth).status_code == 200
+        health = {row['source_name']: row for row in
+                  c.get('/admin/api/playback-logs').json()['source_health']}
+        fish = health['fish_music']
+        # 晴天 + 稻香 + 另一首 = 3 attempts from 6 log rows.
+        assert (fish['total'], fish['success'], fish['fail']) == (3, 2, 1), fish
+        assert fish['success_rate'] == round(2 / 3, 4)
+        assert fish['success_avg_ms'] == 300 and fish['avg_ms'] == 400
+        assert fish['consecutive_fails'] == 1
+        # A replay of the same song outside the dedupe window is a
+        # fresh attempt and counts again.
+        with SessionLocal() as db:
+            db.add(PlaybackLog(
+                user_id=user['user_id'], title='稻香', artist='周杰伦',
+                platform='wy', source_name='fish_music',
+                source_managed_id=3, result='fail', reason='超时',
+                quality='flac',
+                created_at=datetime.utcnow() + timedelta(minutes=10)))
+            db.commit()
+        fish = {row['source_name']: row for row in
+                c.get('/admin/api/playback-logs').json()['source_health']
+                }['fish_music']
+        assert (fish['total'], fish['success'], fish['fail']) == (4, 2, 2), fish
+        assert fish['consecutive_fails'] == 2
+
         # Renamed settings sections + the new playback card.
         app_js = c.get('/admin/app.js').text
         for label in ('本地歌单', '异常接口', '操作日志', '播放日志'):

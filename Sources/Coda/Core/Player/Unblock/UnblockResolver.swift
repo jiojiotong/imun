@@ -8,7 +8,7 @@ import os.log
 /// the result does not depend on timing. Playback itself goes through
 /// `resolveMusicSource` — the server only, no local fallback.
 enum UnblockResolver {
-    enum Purpose {
+    enum Purpose: Hashable {
         case playback
         /// Prefetch skips Qishui, which downloads the whole file up front.
         case prefetch
@@ -181,11 +181,37 @@ enum UnblockResolver {
         purpose: Purpose,
         timeout: TimeInterval
     ) async -> UnblockStream? {
-        if await UnblockFailureMemory.shared.remembersMiss(source.id, query) { return nil }
+        // Only playback consults or feeds the failure memory. A
+        // prefetch miss is speculative (nobody tapped; the tap a
+        // minute later must resolve for real, not short-circuit on
+        // the prefetch), and a quality-switch miss only says that
+        // tier failed — neither may block ordinary playback. The
+        // key also carries quality+purpose, so even a playback miss
+        // at one tier does not block another tier.
+        if purpose == .playback,
+           let reason = await UnblockFailureMemory.shared.rememberedMiss(
+               source.id, query, quality: quality, purpose: purpose) {
+            // The retry short-circuits, but the toast still names
+            // why the song failed instead of a generic reason.
+            if source.id == .custom {
+                CustomUnblockSource.recordFailure(
+                    title: query.title, reason: reason ?? "音乐源里没找到这首歌")
+            }
+            return nil
+        }
         do {
             let stream = try await withTimeout(timeout) { try await source.resolve(query, quality: quality, purpose: purpose) }
-            if stream == nil, !Task.isCancelled {
-                await UnblockFailureMemory.shared.rememberMiss(source.id, query)
+            if purpose == .playback, !Task.isCancelled {
+                if stream == nil {
+                    let reason = source.id == .custom
+                        ? CustomUnblockSource.peekLastFailureReason(forTitle: query.title)
+                        : nil
+                    await UnblockFailureMemory.shared.rememberMiss(
+                        source.id, query, quality: quality, purpose: purpose, reason: reason)
+                } else {
+                    await UnblockFailureMemory.shared.forgetMiss(
+                        source.id, query, quality: quality, purpose: purpose)
+                }
             }
             return stream
         } catch {
@@ -226,7 +252,9 @@ extension UnblockSource {
 }
 
 /// Remembers, for a while, that a source has no copy of a song, so skipping
-/// back and forth does not search every platform again.
+/// back and forth does not search every platform again. The key carries
+/// the quality and purpose the miss happened at, and the entry keeps the
+/// failure reason, so a short-circuited retry can still say why.
 actor UnblockFailureMemory {
     static let shared = UnblockFailureMemory()
     static let lifetime: TimeInterval = 60
@@ -234,22 +262,43 @@ actor UnblockFailureMemory {
     private struct Key: Hashable {
         let source: AudioSourceID
         let query: UnblockQuery
+        let quality: AudioQuality
+        let purpose: UnblockResolver.Purpose
     }
 
-    private var misses: [Key: Date] = [:]
+    private struct Entry {
+        let expiry: Date
+        let reason: String?
+    }
 
-    func remembersMiss(_ source: AudioSourceID, _ query: UnblockQuery) -> Bool {
-        let key = Key(source: source, query: query)
-        guard let expiry = misses[key] else { return false }
-        if expiry > Date() { return true }
+    private var misses: [Key: Entry] = [:]
+
+    /// The remembered failure reason (itself optional) when this
+    /// exact source+song+quality+purpose missed recently; nil when
+    /// there is no live miss and the caller should resolve for real.
+    func rememberedMiss(_ source: AudioSourceID, _ query: UnblockQuery,
+                        quality: AudioQuality,
+                        purpose: UnblockResolver.Purpose) -> String?? {
+        let key = Key(source: source, query: query, quality: quality, purpose: purpose)
+        guard let entry = misses[key] else { return nil }
+        if entry.expiry > Date() { return .some(entry.reason) }
         misses[key] = nil
-        return false
+        return nil
     }
 
-    func rememberMiss(_ source: AudioSourceID, _ query: UnblockQuery) {
+    func rememberMiss(_ source: AudioSourceID, _ query: UnblockQuery,
+                      quality: AudioQuality,
+                      purpose: UnblockResolver.Purpose, reason: String?) {
         let now = Date()
-        if misses.count > 500 { misses = misses.filter { $0.value > now } }
-        misses[Key(source: source, query: query)] = now.addingTimeInterval(Self.lifetime)
+        if misses.count > 500 { misses = misses.filter { $0.value.expiry > now } }
+        misses[Key(source: source, query: query, quality: quality, purpose: purpose)] =
+            Entry(expiry: now.addingTimeInterval(Self.lifetime), reason: reason)
+    }
+
+    func forgetMiss(_ source: AudioSourceID, _ query: UnblockQuery,
+                    quality: AudioQuality,
+                    purpose: UnblockResolver.Purpose) {
+        misses[Key(source: source, query: query, quality: quality, purpose: purpose)] = nil
     }
 
     func removeAll() {

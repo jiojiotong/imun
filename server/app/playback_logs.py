@@ -104,12 +104,25 @@ POOR_MIN_ATTEMPTS = 10
 POOR_RATE_MAX = 0.50
 
 
+# One resolve tries several quality tiers through the same source for
+# the same song and logs every tier; counting tiers would let one song
+# weigh as several attempts (flac+320k fail, 128k succeeds = 1/3 for a
+# song the source did serve). Rows for the same source+song landing
+# within this window are one attempt: success if any tier succeeded.
+# A later replay of the same song is a fresh attempt and counts again.
+DEDUPE_WINDOW_SECONDS = 120
+
+
 def source_health(db: Session) -> list[dict]:
     """Per-source success/fail/average-latency over the retained logs.
 
     Grouped by managed id when the report carries one (a renamed
     source stays one entry, named by its most recent report), else by
-    name. The table is pruned to MAX_ROWS on write, so reading the
+    name. Counts are per song attempt, not per log row: same-source,
+    same-song rows within DEDUPE_WINDOW_SECONDS (the quality tiers of
+    one resolve) collapse into one attempt, successful if any tier
+    succeeded, timed by its newest successful tier when there is one.
+    The table is pruned to MAX_ROWS on write, so reading the
     newest MAX_ROWS rows is the whole retained window and stays
     bounded even on a legacy database that was never pruned.
     ``suggest_disable`` is only ever set for managed sources: an
@@ -118,10 +131,13 @@ def source_health(db: Session) -> list[dict]:
     rows = db.execute(
         select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
                PlaybackLog.result, PlaybackLog.duration_ms,
-               PlaybackLog.created_at)
+               PlaybackLog.created_at, PlaybackLog.user_id,
+               PlaybackLog.title, PlaybackLog.artist,
+               PlaybackLog.platform)
         .order_by(PlaybackLog.id.desc()).limit(MAX_ROWS)).all()
     groups: dict = {}
-    for managed_id, name, result, duration_ms, created_at in rows:
+    for (managed_id, name, result, duration_ms, created_at,
+         user_id, title, artist, platform) in rows:
         key = ("id", managed_id) if managed_id is not None else ("name", name)
         group = groups.get(key)
         if group is None:
@@ -135,23 +151,54 @@ def source_health(db: Session) -> list[dict]:
                 "_ok_ms_total": 0, "_ok_ms_count": 0,
                 "consecutive_fails": 0, "_streak_open": True,
                 "last_at": created_at, "last_success_at": None,
+                "_attempts": [],
             }
-        group["total"] += 1
-        ok = result == "success"
-        group["success" if ok else "fail"] += 1
-        if group["_streak_open"]:
-            if ok:
-                group["_streak_open"] = False
-            else:
-                group["consecutive_fails"] += 1
-        if ok and group["last_success_at"] is None:
-            group["last_success_at"] = created_at
-        if duration_ms is not None:
-            group["_ms_total"] += duration_ms
-            group["_ms_count"] += 1
-            if ok:
-                group["_ok_ms_total"] += duration_ms
-                group["_ok_ms_count"] += 1
+        song = (user_id, title, artist, platform)
+        attempt = None
+        for candidate in group["_attempts"]:
+            if candidate["song"] != song:
+                continue
+            # Attempts are newest first and a cluster's span is capped
+            # by comparing against its newest row, so a chain of
+            # replays cannot merge into one endless attempt.
+            if (candidate["newest_at"] is None or created_at is None
+                    or abs((candidate["newest_at"] - created_at)
+                           .total_seconds()) <= DEDUPE_WINDOW_SECONDS):
+                attempt = candidate
+                break
+        if attempt is None:
+            attempt = {"song": song, "newest_at": created_at,
+                       "ok": False, "duration_ms": duration_ms,
+                       "ok_duration_ms": None, "last_success_at": None}
+            group["_attempts"].append(attempt)
+        if result == "success":
+            attempt["ok"] = True
+            if attempt["last_success_at"] is None:
+                # Rows arrive newest first: first success seen in the
+                # cluster is its newest successful tier.
+                attempt["last_success_at"] = created_at
+                attempt["ok_duration_ms"] = duration_ms
+    for group in groups.values():
+        for attempt in group.pop("_attempts"):
+            group["total"] += 1
+            ok = attempt["ok"]
+            group["success" if ok else "fail"] += 1
+            if group["_streak_open"]:
+                if ok:
+                    group["_streak_open"] = False
+                else:
+                    group["consecutive_fails"] += 1
+            if ok and group["last_success_at"] is None:
+                group["last_success_at"] = attempt["last_success_at"]
+            duration_ms = attempt["ok_duration_ms"]
+            if duration_ms is None:
+                duration_ms = attempt["duration_ms"]
+            if duration_ms is not None:
+                group["_ms_total"] += duration_ms
+                group["_ms_count"] += 1
+                if ok:
+                    group["_ok_ms_total"] += duration_ms
+                    group["_ok_ms_count"] += 1
 
     def epoch(value):
         return int(value.replace(tzinfo=timezone.utc).timestamp()) if value else 0

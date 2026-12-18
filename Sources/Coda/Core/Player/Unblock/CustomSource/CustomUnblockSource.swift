@@ -4,8 +4,10 @@ import Foundation
 ///
 /// The LX source scripts live only on the server: the client stores
 /// no script, runs no script, and races nothing locally. A tap (or a
-/// prefetch, or a quality switch) sends the song identity to
-/// `POST v1/me/resolve`; the server races its managed sources and
+/// quality switch, or a cache-fill download) sends the song identity
+/// to `POST v1/me/resolve` — next-track warm-up instead goes through
+/// `POST v1/me/prefetch`, which logs no play — the server races its
+/// managed sources and
 /// returns one playable address, or fails — and a failure is a
 /// failure, surfaced to the player as an error, never papered over
 /// by a local fallback. The server writes the playback log for its
@@ -27,25 +29,31 @@ struct CustomUnblockSource: UnblockSource {
         await ImunServerAPI.shared.isLoggedIn
     }
 
-    /// The direct entry point serves prefetch: automatic quality
-    /// order, and a failure records no user-facing reason — nobody
+    /// The direct entry point serves callers that need an address
+    /// (tier probing, cache-fill downloads): it resolves the tier it
+    /// was asked for and records no user-facing reason — nobody
     /// tapped anything yet, and the tap that follows resolves again
     /// (a server cache hit when the prefetch landed).
     func resolve(_ query: UnblockQuery, quality: AudioQuality) async throws -> UnblockStream? {
-        try await serverStream(query, quality: nil, recordFailure: false)
+        try await serverStream(query, quality: quality, failurePurpose: nil)
     }
 
-    /// A manual quality switch names its tier; ordinary playback and
-    /// prefetch take the server's automatic (lossless-first) order.
-    /// Only playback records the failure reason the player toasts.
+    /// Every purpose resolves the tier it was asked for: playback
+    /// passes the user's quality preference, a manual switch names
+    /// its tier, and prefetch passes the tier its download wants.
+    /// Sending `"auto"` for playback silently ignored the
+    /// preference (a standard-quality user still got lossless).
+    /// Playback and quality-switch failures record their reason in
+    /// separate slots, so a failed switch never becomes the next
+    /// playback toast (and vice versa); prefetch records nothing.
     func resolve(_ query: UnblockQuery, quality: AudioQuality, purpose: UnblockResolver.Purpose) async throws -> UnblockStream? {
         switch purpose {
         case .qualitySwitch:
-            return try await serverStream(query, quality: quality, recordFailure: false)
+            return try await serverStream(query, quality: quality, failurePurpose: .qualitySwitch)
         case .playback:
-            return try await serverStream(query, quality: nil, recordFailure: true)
+            return try await serverStream(query, quality: quality, failurePurpose: .playback)
         case .prefetch:
-            return try await serverStream(query, quality: nil, recordFailure: false)
+            return try await serverStream(query, quality: quality, failurePurpose: nil)
         }
     }
 
@@ -68,12 +76,13 @@ struct CustomUnblockSource: UnblockSource {
     /// throws — a skip cancels the request and must not be read as
     /// a failure of the next song.
     private func serverStream(_ query: UnblockQuery, quality: AudioQuality?,
-                              recordFailure: Bool) async throws -> UnblockStream? {
+                              failurePurpose: UnblockResolver.Purpose?) async throws -> UnblockStream? {
         do {
             let result = try await ImunServerAPI.shared.resolveOnServer(query, quality: quality)
             guard let stream = result.stream else {
-                if recordFailure {
-                    Self.lastFailure.record(title: query.title, reason: "服务器返回的播放地址无效")
+                if let failurePurpose {
+                    Self.lastFailure.record(title: query.title, reason: "服务器返回的播放地址无效",
+                                            purpose: failurePurpose)
                 }
                 return nil
             }
@@ -82,14 +91,16 @@ struct CustomUnblockSource: UnblockSource {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
             if Task.isCancelled { throw CancellationError() }
-            if recordFailure {
-                Self.lastFailure.record(title: query.title, reason: Self.failureMessage(for: error))
+            if let failurePurpose {
+                Self.lastFailure.record(title: query.title, reason: Self.failureMessage(for: error),
+                                        purpose: failurePurpose)
             }
             return nil
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            if recordFailure {
-                Self.lastFailure.record(title: query.title, reason: Self.failureMessage(for: error))
+            if let failurePurpose {
+                Self.lastFailure.record(title: query.title, reason: Self.failureMessage(for: error),
+                                        purpose: failurePurpose)
             }
             return nil
         }
@@ -106,7 +117,19 @@ struct CustomUnblockSource: UnblockSource {
             case .unauthorized:
                 return "请先登录 imun 账号"
             case .serverStatus(let status, let message):
-                return status == 404 ? "音乐源里没找到这首歌" : message
+                // A 404's detail says which failure it was — no
+                // sources configured ("没有可用的音源"), every
+                // source failed ("全部音源都没有返回可播地址"), or
+                // the song was not found — so pass it through
+                // verbatim instead of flattening all three into
+                // "没找到". Only the synthetic fallback the API
+                // layer invents when the body carried no detail
+                // reads as the generic not-found.
+                let detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if status == 404, detail.isEmpty || detail.hasPrefix("请求失败（") {
+                    return "音乐源里没找到这首歌"
+                }
+                return detail.isEmpty ? "服务器解析失败" : detail
             case .server(let message):
                 return message
             case .invalidServerURL:
@@ -128,38 +151,57 @@ struct CustomUnblockSource: UnblockSource {
         return "服务器解析失败"
     }
 
-    /// The most recent playback resolve failure, for the player's
-    /// unplayable toast: the title it belongs to and the reason.
-    /// A single slot behind a lock; `take` clears it and only
-    /// answers for the matching title, so a stale failure can never
-    /// be blamed on the next song.
+    /// The most recent resolve failure per purpose, for the
+    /// player's toasts: the title it belongs to and the reason.
+    /// One slot per purpose behind a lock, so a quality-switch
+    /// failure cannot be read back as a playback failure (or the
+    /// reverse); `take` clears its slot and only answers for the
+    /// matching title, so a stale failure can never be blamed on
+    /// the next song.
     private static let lastFailure = LastFailure()
 
-    static func takeLastFailureReason(forTitle title: String) -> String? {
-        lastFailure.take(title: title)
+    static func takeLastFailureReason(forTitle title: String,
+                                      purpose: UnblockResolver.Purpose = .playback) -> String? {
+        lastFailure.take(title: title, purpose: purpose)
+    }
+
+    /// The recorded reason without consuming it: the failure
+    /// memory stores it alongside the miss, so a retry that
+    /// short-circuits on the memory can still toast why.
+    static func peekLastFailureReason(forTitle title: String,
+                                      purpose: UnblockResolver.Purpose = .playback) -> String? {
+        lastFailure.peek(title: title, purpose: purpose)
     }
 
     /// Records a failure that never reached the server (the
     /// resolver's availability gate), for the same toast.
-    static func recordFailure(title: String, reason: String) {
-        lastFailure.record(title: title, reason: reason)
+    static func recordFailure(title: String, reason: String,
+                              purpose: UnblockResolver.Purpose = .playback) {
+        lastFailure.record(title: title, reason: reason, purpose: purpose)
     }
 
     private final class LastFailure: @unchecked Sendable {
         private let lock = NSLock()
-        private var entry: (title: String, reason: String)?
+        private var entries: [UnblockResolver.Purpose: (title: String, reason: String)] = [:]
 
-        func record(title: String, reason: String) {
+        func record(title: String, reason: String, purpose: UnblockResolver.Purpose) {
             lock.lock()
             defer { lock.unlock() }
-            entry = (title, reason)
+            entries[purpose] = (title, reason)
         }
 
-        func take(title: String) -> String? {
+        func peek(title: String, purpose: UnblockResolver.Purpose) -> String? {
             lock.lock()
             defer { lock.unlock() }
-            guard let entry, entry.title == title else { return nil }
-            self.entry = nil
+            guard let entry = entries[purpose], entry.title == title else { return nil }
+            return entry.reason
+        }
+
+        func take(title: String, purpose: UnblockResolver.Purpose) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[purpose], entry.title == title else { return nil }
+            entries[purpose] = nil
             return entry.reason
         }
     }

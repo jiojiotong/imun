@@ -43,17 +43,26 @@ struct ImunSearchPage: View {
                     ImunRecommendationSection(provider: "netease").padding(.top, 16)
                 } else {
                     if !partial.isEmpty {
-                        Text(partial).font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, Theme.Layout.contentInset)
+                        HStack(spacing: 12) {
+                            Text(partial).font(.caption).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            // Partial pages are not cached, and only a
+                            // forced reload proves the missing source
+                            // is back instead of replaying the cache.
+                            Button("重新搜索") { Task { await load(reset: true, force: true) } }
+                                .font(.caption).disabled(loading)
+                        }.padding(.horizontal, Theme.Layout.contentInset)
                     }
                     ImunSongRows(queue: queue)
                     if loading { ProgressView().frame(maxWidth: .infinity).padding() }
                     else if let error {
                         Text(error).font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
-                        Button("重试") { Task { await load(reset: offset == 0) } }
+                        Button("重试") { Task { await load(reset: offset == 0, force: true) } }
                             .frame(maxWidth: .infinity)
                     } else if queue.songs.isEmpty {
                         Text("没有找到相关歌曲").frame(maxWidth: .infinity).foregroundStyle(.secondary).padding()
+                        Button("重新搜索") { Task { await load(reset: true, force: true) } }
+                            .frame(maxWidth: .infinity)
                     } else if hasMore {
                         Button("加载更多") { Task { await load(reset: false) } }.frame(maxWidth: .infinity).padding()
                     }
@@ -62,6 +71,9 @@ struct ImunSearchPage: View {
             }
         }
         .appRootNavigationTitle(String(localized: "探索"))
+        .refreshable {
+            if !keyword.isEmpty { await load(reset: true, force: true) }
+        }
         .onChange(of: focusRequested) { value in
             if value { focused = true; focusRequested = false }
         }
@@ -79,7 +91,7 @@ struct ImunSearchPage: View {
         }
     }
 
-    private func load(reset: Bool) async {
+    private func load(reset: Bool, force: Bool = false) async {
         guard reset || !loading, !keyword.isEmpty else { return }
         let id = UUID()
         request = id
@@ -89,7 +101,7 @@ struct ImunSearchPage: View {
         error = nil
         defer { if id == request { loading = false } }
         do {
-            let page = try await ImunServerAPI.shared.searchSongs(query: term, limit: limit, offset: start)
+            let page = try await ImunServerAPI.shared.searchSongs(query: term, limit: limit, offset: start, force: force)
             guard request == id, keyword == term, !Task.isCancelled else { return }
             let old = reset ? [] : queue.songs
             let next = ImunSongQueue(old + page.items)

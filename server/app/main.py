@@ -63,8 +63,14 @@ async def controls(request, call_next):
     if path.startswith('/admin/api/') and request.method == 'POST':
         # verify_shot polls ~1.4/s and verify_input carries pointer/text
         # events; sharing the 90/min console bucket starved them into
-        # 429s that silently dropped the SMS code (2026-12-18).
-        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media','/verify_shot','/verify_input','/verify_cancel')) else 'console'
+        # 429s that silently dropped the SMS code (2026-12-18). The same
+        # applies to the account check poll (every few seconds per
+        # provider while a login is pending) and to batch probing, which
+        # spends a reprobe + probe-confirm per source: all of those ride
+        # the roomy console-probe bucket, not the 90/min console one.
+        # The provider catalog check stays on console: it is a manual,
+        # upstream-hammering action, not a poll.
+        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe-request','/audio-sources/probe-media','/audio-sources/probe-confirm','/reprobe','/verify_shot','/verify_input','/verify_cancel')) or (path.startswith('/admin/api/accounts/') and path.endswith('/check')) else 'console'
     elif path.startswith('/v1/me/cache/'):
         key = None  # signed stream URL; Range requests must not 429
     elif path.startswith('/v1/'):
@@ -185,9 +191,14 @@ def report_playback_logs(value: playback_logs.PlaybackLogBatch,
 @app.get("/v1/me/audio-sources")
 def my_audio_sources(user: User = Depends(current_user), db: Session = Depends(db_session)):
     # Enabled sources only; disabled ones stay invisible to normal users.
+    # Metadata only: playback resolves on the server, so the script body
+    # and its source URL never leave the admin console. The allowlist is
+    # explicit so a future serialize() field cannot leak by default.
     rows = db.scalars(select(AudioSource).where(AudioSource.enabled.is_(True))
                       .order_by(AudioSource.id))
-    return [audio_sources.serialize(row) for row in rows]
+    return [{key: item[key] for key in
+             ("id", "name", "version", "enabled", "capabilities", "updated_at")}
+            for item in (audio_sources.serialize(row) for row in rows)]
 
 
 class PlaylistCreate(BaseModel):

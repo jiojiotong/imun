@@ -215,9 +215,15 @@ final class QueuePrefetcher {
         return CachingAudioResourceLoader.resourceContentType(for: value) == nil ? nil : value
     }
 
-    /// Resolve every network prefetch on the imun server, the same
-    /// path playback takes. Platform APIs only provide the catalog
-    /// track and playlist metadata.
+    /// Resolve every cache-fill download on the imun server at the
+    /// requested (preferred) quality. Unlike the next-track
+    /// warm-up, which only needs the server's cache warm and goes
+    /// through `prefetchOnServer`, this path needs the actual
+    /// address to download bytes into the song cache, so it
+    /// resolves. Its failures record no toast reason and feed no
+    /// failure memory, so they cannot block the eventual tap.
+    /// Platform APIs only provide the catalog track and playlist
+    /// metadata.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         let wanted = AudioQuality(rawValue: quality) ?? .exhigh
         let resolution = await UnblockResolver.resolveMusicSource(

@@ -7,13 +7,21 @@ struct ImunAccountSection: View {
     @State private var registering = false
     @State private var busy = false
     @State private var error: String?
+    @State private var confirmLogout = false
     @State private var submitTask: Task<Void, Never>?
 
     var body: some View {
         Section {
             if api.isLoggedIn {
                 Label(api.email ?? "imun", systemImage: "person.crop.circle.fill")
-                Button("退出登录", role: .destructive) { api.logout() }
+                Button("退出登录", role: .destructive) { confirmLogout = true }
+                    .confirmationDialog("退出登录？", isPresented: $confirmLogout,
+                                        titleVisibility: .visible) {
+                        Button("退出登录", role: .destructive) { api.logout() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("收藏仍保存在你的 imun 账号中，重新登录即可查看。")
+                    }
             } else {
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
@@ -78,6 +86,9 @@ struct ImunLoginSheet: View {
                     ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 }
         }
+        // Toasts raised while the login sheet is up must render above
+        // the sheet, not on the covered root overlay.
+        .modifier(ToastOverlay())
         .onChange(of: api.isLoggedIn) { value in if value { dismiss() } }
     }
 }

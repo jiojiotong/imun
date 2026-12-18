@@ -108,8 +108,14 @@ def exercise():
             song=CatalogItem(provider='netease',kind='song',id='123',title='A')
             PROVIDERS['netease'].playlist.return_value=CatalogDetail(provider='netease',id='2',items=[song])
             assert post('providers/netease/check')['ok']
-        assert c.get(base+'logs?kind=events').json()['items']
-        assert c.get(base+'logs?kind=errors&day=2000-01-01').json()['items']==[]
+        events=c.get(base+'logs?kind=events').json()
+        assert events['items'] and events['total']>=len(events['items'])
+        # total feeds the 异常接口 fold summary （共 N 条）.
+        errors=c.get(base+'logs?kind=errors').json()
+        assert errors['total']==len(errors['items']) or errors['pages']>1
+        assert set(errors)=={'page','pages','total','items'}
+        old=c.get(base+'logs?kind=errors&day=2000-01-01').json()
+        assert old['items']==[] and old['total']==0
         post('cache')
         details=post('backup')
         with sqlite3.connect(root/'backups'/details['file']) as db:

@@ -173,7 +173,7 @@ struct ImunServerResolveTests {
                 == "请先登录 imun 账号")
         #expect(CustomUnblockSource.failureMessage(
                     for: ImunAPIError.serverStatus(404, "没有可用的音源"))
-                == "音乐源里没找到这首歌")
+                == "没有可用的音源")
         #expect(CustomUnblockSource.failureMessage(
                     for: ImunAPIError.serverStatus(429, "操作太频繁，请稍后再试"))
                 == "操作太频繁，请稍后再试")

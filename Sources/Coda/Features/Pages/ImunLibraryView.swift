@@ -88,6 +88,9 @@ struct ImunLibraryView: View {
                         }
                     }
             }
+            // Toasts raised inside the sheet (logout, account actions)
+            // render on the root overlay, which the sheet covers.
+            .modifier(ToastOverlay())
         }
     }
 
@@ -113,6 +116,9 @@ struct ImunPersonalLists: View {
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var lists: [ImunPersonalList] = []
     @State private var listsLoaded = false
+    /// A failed first load used to leave listsLoaded false forever:
+    /// spinner spinning, create/list disabled, no way out but closing.
+    @State private var loadFailed = false
     @State private var listTask: Task<Void, Never>?
     @State private var title = ""
     @State private var busy = false
@@ -131,8 +137,11 @@ struct ImunPersonalLists: View {
                 Button(track == nil ? "创建" : "创建并添加") { perform(nil) }
                     .disabled(!listsLoaded || busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.disabled(busy || !listsLoaded)
-            if busy || !listsLoaded { ProgressView() }
+            if busy || (!listsLoaded && !loadFailed) { ProgressView() }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            if loadFailed {
+                Button("重试") { loadLists() }.disabled(busy)
+            }
             List {
                 ForEach(lists) { list in
                     Button { perform(list) } label: {
@@ -147,24 +156,33 @@ struct ImunPersonalLists: View {
                 }
             }.disabled(busy || !listsLoaded)
         }.padding().frame(minWidth: 280, minHeight: 300)
+        // Presented as a sheet from the library and the player; toasts
+        // raised here must render above the sheet, not on the root.
+        .modifier(ToastOverlay())
         .task(id: api.tokenRevision) {
-            listTask?.cancel()
-            lists = []; listsLoaded = false; message = ""
-            guard api.isLoggedIn else { dismiss(); return }
-            listTask = Task { @MainActor in
-                do {
-                    let loaded = try await api.personalLists()
-                    guard !Task.isCancelled else { return }
-                    lists = loaded; listsLoaded = true
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    message = error.localizedDescription
-                    listsLoaded = false
-                }
-            }
+            loadLists()
             await listTask?.value
         }
         .onDisappear { listTask?.cancel() }
+    }
+
+    private func loadLists() {
+        listTask?.cancel()
+        lists = []; listsLoaded = false; loadFailed = false; message = ""
+        guard api.isLoggedIn else { dismiss(); return }
+        let revision = api.tokenRevision
+        listTask = Task { @MainActor in
+            do {
+                let loaded = try await api.personalLists()
+                guard !Task.isCancelled, revision == api.tokenRevision else { return }
+                lists = loaded; listsLoaded = true
+            } catch {
+                guard !Task.isCancelled, revision == api.tokenRevision else { return }
+                message = error.localizedDescription
+                listsLoaded = false
+                loadFailed = true
+            }
+        }
     }
 
     private func delete(_ list: ImunPersonalList) {

@@ -108,12 +108,15 @@ dialog.wide{width:min(760px,94vw)}
 @media(max-width:760px){
  .src-item{flex-wrap:wrap;row-gap:10px}
  .src-owned .src-main{flex:1 1 100%}
- .src-actions{width:100%;display:grid;grid-template-columns:repeat(4,1fr)}
- .src-actions button{padding:7px 4px}
+ .src-actions{width:100%;display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+ .src-actions button{padding:7px 4px;min-width:0}
  .src-title b{white-space:normal;overflow-wrap:anywhere}
  .src-inline button{padding:9px 14px}
 }
 @media(max-width:360px){
+ /* 320px: four nowrap buttons （重新探活 alone needs ~60px) overflow
+    the ~262px panel; two columns keep every label whole. */
+ .src-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
  .src-actions button{font-size:13px}
  .src-import{min-width:68px}
 }

@@ -54,6 +54,9 @@ DEMOTE_PROBATION_SECONDS = 1800  # demoted source retries first wave after this
 DEMOTE_PENALTY = 50
 PREFETCH_LIMIT = 10
 PREFETCH_CONCURRENCY = 2
+PREFETCH_QUEUE_LIMIT = 20   # queued+running prefetch tasks, hard bound
+LOOKUP_TIMEOUT = 2.0        # file-cache lookup off the event loop, capped
+UPGRADE_RETRY_SECONDS = 1800  # auto+128k file-cache upgrade re-race spell
 
 # Per-process (single uvicorn worker): resolved-address cache and
 # identity cache. Source health + last winner also live in memory but
@@ -70,6 +73,8 @@ _resolved_cache = {}
 _identity_cache = {}
 _prefetch_inflight = set()
 _prefetch_semaphore = None
+_upgrade_inflight = set()    # digests with a low-tier upgrade race running
+_upgrade_attempts = {}       # digest -> last upgrade race monotonic
 
 
 class ResolveRequest(BaseModel):
@@ -152,10 +157,26 @@ def _artist_matches(want, hit):
 
 
 def _clean_reason(text):
-    """Attempt/log reason: short category, never a URL or script echo."""
-    cleaned = re.sub(r"https?://\S+", "", str(text or ""))
+    """Attempt/log reason: short category, never a URL or script echo.
+
+    Every scheme is stripped, not just http(s): a reason carrying
+    ftp://, ws:// or file:// used to survive cleaning, fail the
+    playback-log validator (any "://" is refused) and drop the
+    whole log batch."""
+    cleaned = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "", str(text or ""))
+    cleaned = re.sub(
+        r"\b(?:https?|ftp|ftps|ws|wss|file|data|blob|javascript|magnet):\S+",
+        "", cleaned, flags=re.I)
+    cleaned = cleaned.replace("://", " ")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()[:200]
     return cleaned or "音源没有返回有效地址"
+
+
+def _is_busy(exc):
+    """Worker busy/yield refusal (lx_runtime): the source was never
+    asked, so it must not count as a health failure -- prefetch
+    yielding to playback used to demote healthy sources."""
+    return str(exc).strip() == "音源繁忙"
 
 
 def _tokens(quality, declared):
@@ -574,6 +595,9 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
         return ("dead", "", "音源请求超时",
                 int((time.monotonic() - started) * 1000))
     except LXError as exc:
+        if _is_busy(exc):
+            return ("busy", "", "音源繁忙",
+                    int((time.monotonic() - started) * 1000))
         return ("dead", "", _clean_reason(exc),
                 int((time.monotonic() - started) * 1000))
     except Exception:
@@ -644,6 +668,10 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     if fallback is None:
                         fallback = (candidate, url, False, ms)
                         fallback_at = time.monotonic()
+                elif kind == "busy":
+                    # Never asked (worker busy / prefetch yield):
+                    # an attempt for the log, not a health failure.
+                    attempts.append(candidate.attempt("fail", reason, ms))
                 else:
                     attempts.append(candidate.attempt("fail", reason, ms))
                     failed_sources.add(candidate.source["id"])
@@ -652,8 +680,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         raise
     outcome = best_live()
     won = outcome is not None
+    # Pending candidates cut off by a grace deadline (fallback in
+    # hand, budget not exhausted) did not fail -- we stopped
+    # waiting. Only a truly exhausted budget counts as timeout.
+    grace_cut = fallback is not None and time.monotonic() < budget_end
     for task, candidate in list(pending.items()):
-        if candidate.started and not won:
+        if candidate.started and not won and not grace_cut:
             attempts.append(candidate.attempt(
                 "fail", "超时未响应",
                 int(max(0.0, budget_end - time.monotonic()) * 1000)))
@@ -752,6 +784,10 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                     {"keyword": keyword, "page": 1, "limit": 20},
                     timeout=remaining, background=background)
             except LXError as exc:
+                # Identity search counts toward source health like
+                # musicUrl does (a source whose search always dies
+                # should not keep winning first-wave search slots),
+                # except busy/yield refusals, which never asked it.
                 # Some scripts declare search but only answer musicSearch.
                 if action == "search" and re.search(
                         r"不支持|not support|unsupported", str(exc), re.I):
@@ -761,13 +797,18 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                             {"keyword": keyword, "page": 1, "limit": 20},
                             timeout=max(0.1, deadline_at - time.monotonic()),
                             background=background)
-                    except LXError:
+                    except LXError as retry_exc:
+                        if not _is_busy(retry_exc):
+                            _record_health(source["id"], False)
                         return []
                 else:
+                    if not _is_busy(exc):
+                        _record_health(source["id"], False)
                     return []
             except asyncio.CancelledError:
                 raise
             except Exception:
+                _record_health(source["id"], False)
                 return []
             hits = []
             for hit in reply.get("results") or []:
@@ -788,6 +829,10 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                         "strMediaMid": str(hit.get("strMediaMid") or ""),
                     },
                 })
+            if hits:
+                # Answered with results: healthy. An empty answer
+                # is neutral (the song may simply not be there).
+                _record_health(source["id"], True)
             return hits
 
     want_title = _normalized(_title_core_raw(req.title))
@@ -808,6 +853,25 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         if hit["duration_ms"] and req.duration_ms:
             return abs(hit["duration_ms"] - req.duration_ms) <= 15000
         return True
+
+    def acceptable(hit):
+        """Pick gate: exact title alone is not identity -- a same-
+        titled song by another artist (or a different take) used to
+        be picked and then cached for 24h. The artist must match
+        or the duration must be close; with neither artist nor
+        duration on the request there is nothing to check against,
+        so the exact title is accepted but not cached."""
+        if _artist_matches(req.artists, hit["singer"]):
+            return True
+        if hit["duration_ms"] and req.duration_ms:
+            return abs(hit["duration_ms"] - req.duration_ms) <= 15000
+        return not req.artists and not req.duration_ms
+
+    def cacheable(hit):
+        return (_artist_matches(req.artists, hit["singer"])
+                or bool(hit["duration_ms"] and req.duration_ms
+                        and abs(hit["duration_ms"] - req.duration_ms)
+                        <= 15000))
 
     for keyword in _identity_keywords(req):
         if time.monotonic() >= deadline_at:
@@ -835,7 +899,8 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                         continue
                     hits.extend(task.result())
                 exact = [h for h in hits
-                         if _normalized(_title_core_raw(h["name"])) == want_title]
+                         if _normalized(_title_core_raw(h["name"])) == want_title
+                         and _version_tag(h["name"]) == _version_tag(req.title)]
                 if any(confident(h) for h in exact):
                     break
                 if exact and grace_end is None:
@@ -844,13 +909,15 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                     grace_end = time.monotonic() + HIGHER_TIER_GRACE
         finally:
             _cancel_background(tasks)
-        if not exact:
+        picks = [h for h in exact if acceptable(h)]
+        if not picks:
             continue
-        exact.sort(key=sort_key)
-        pick = exact[0]
-        if len(_identity_cache) >= CACHE_LIMIT:
-            _identity_cache.pop(next(iter(_identity_cache)), None)
-        _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
+        picks.sort(key=sort_key)
+        pick = picks[0]
+        if cacheable(pick):
+            if len(_identity_cache) >= CACHE_LIMIT:
+                _identity_cache.pop(next(iter(_identity_cache)), None)
+            _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
         return pick
     return None
 
@@ -896,18 +963,36 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
             "quality": "", "result": "fail", "reason": "无可用结果",
             "duration_ms": None,
         }]
-    batch = playback_logs.PlaybackLogBatch(items=[{
-        "title": req.title,
-        "artist": "、".join(req.artists),
-        "platform": entry["platform"],
-        "source_name": entry["source_name"],
-        "source_managed_id": entry["source_id"],
-        "result": "success" if entry["result"] == "success" else "fail",
-        "reason": _clean_reason(entry["reason"]) if entry["reason"] else "",
-        "quality": entry["quality"],
-        "duration_ms": entry["duration_ms"],
-        "resolve_ms": resolve_ms,
-    } for entry in entries])
+    # Truncate/clamp every field to the log schema and validate
+    # entries one by one: a joined artist list over 512 chars (or
+    # any single malformed entry) used to fail the whole batch's
+    # validation and silently drop every log row for the play.
+    items = []
+    for entry in entries:
+        duration = entry["duration_ms"]
+        item = {
+            "title": (req.title or "未知歌曲")[:512],
+            "artist": "、".join(req.artists)[:512],
+            "platform": str(entry["platform"] or "")[:32],
+            "source_name": (str(entry["source_name"] or "音源"))[:200],
+            "source_managed_id": entry["source_id"]
+            if isinstance(entry["source_id"], int)
+            and entry["source_id"] >= 1 else None,
+            "result": "success" if entry["result"] == "success" else "fail",
+            "reason": _clean_reason(entry["reason"]) if entry["reason"] else "",
+            "quality": str(entry["quality"] or "")[:32],
+            "duration_ms": min(duration, 120000)
+            if isinstance(duration, int) and duration >= 0 else None,
+            "resolve_ms": min(max(resolve_ms, 0), 120000)
+            if isinstance(resolve_ms, int) else None,
+        }
+        try:
+            items.append(playback_logs.PlaybackLogEntry(**item))
+        except ValidationError:
+            continue  # one bad entry never drops the batch
+    if not items:
+        return
+    batch = playback_logs.PlaybackLogBatch(items=items)
     with SessionLocal() as db:
         playback_logs.record(db, user_id, batch)
 
@@ -922,7 +1007,70 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     return body
 
 
-async def _resolve_track(req, user_id, log=True, background=False):
+_lookup_slots = threading.BoundedSemaphore(4)
+
+
+def _lookup_file_sync(digest, quality):
+    # A hung NAS mount leaves lookup threads stuck in listdir;
+    # cap how many may pile up so they cannot starve the shared
+    # executor that probe/lx.request fetches also use.
+    if not _lookup_slots.acquire(blocking=False):
+        return None
+    try:
+        return song_cache.lookup(digest, quality)
+    finally:
+        _lookup_slots.release()
+
+
+async def _lookup_file(digest, quality):
+    """song_cache.lookup off the event loop, time-capped: it stats
+    and lists directories, and the NAS archive is a slow relay --
+    a hung mount used to stall every request on the loop. On
+    timeout the caller races sources instead; the abandoned thread
+    finishing late only touches LRU/pull-back bookkeeping."""
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(EXECUTOR, _lookup_file_sync, digest, quality),
+            LOOKUP_TIMEOUT)
+    except Exception:
+        return None
+
+
+def _schedule_upgrade(req, user_id, digest):
+    """Background re-race for an auto request whose only cached
+    file is 128k: this play streams the file now, a better tier
+    lands in the cache for the next play. Throttled per song so a
+    song that only exists at 128k is not re-raced every play, and
+    bounded with the prefetch queue."""
+    now = time.monotonic()
+    if digest in _upgrade_inflight:
+        return False
+    if now - _upgrade_attempts.get(digest, 0.0) < UPGRADE_RETRY_SECONDS:
+        return False
+    if len(_upgrade_inflight) + len(_prefetch_inflight) \
+            >= PREFETCH_QUEUE_LIMIT:
+        return False
+    if len(_upgrade_attempts) >= CACHE_LIMIT:
+        _upgrade_attempts.pop(next(iter(_upgrade_attempts)), None)
+    _upgrade_attempts[digest] = now
+    _upgrade_inflight.add(digest)
+
+    async def run():
+        try:
+            await _resolve_track(req, user_id, log=False,
+                                 background=True, upgrade=True)
+        except Exception:
+            pass
+        finally:
+            _upgrade_inflight.discard(digest)
+
+    asyncio.create_task(run())
+    return True
+
+
+async def _resolve_track(req, user_id, log=True, background=False,
+                         upgrade=False):
     """(status, body) resolve pipeline shared by playback and
     prefetch. Prefetch runs with log=False (it is not a play, so it
     must not pollute playback statistics) and background=True (its
@@ -956,14 +1104,18 @@ async def _resolve_track(req, user_id, log=True, background=False):
                 "platform": candidate.platform, "quality": candidate.token,
                 "expires": time.monotonic() + CACHE_TTL,
             }
-            # Store under both the requested quality and the won
-            # tier, so an auto resolve also serves a later explicit
-            # flac request (and vice versa) instead of re-racing.
-            for key in {_cache_key(req),
-                        _cache_key(req, quality=candidate.token)}:
-                if len(_resolved_cache) >= CACHE_LIMIT:
-                    _resolved_cache.pop(next(iter(_resolved_cache)), None)
-                _resolved_cache[key] = entry
+            # Store ONLY under the won tier. The old dual-key store
+            # also filed the entry under the requested quality, so
+            # an auto (or explicit flac) resolve that only managed
+            # 128k poisoned that key: later auto/flac requests were
+            # served the cached 128k and never re-raced for better.
+            # Auto still reuses a won flac/320k via _resolved_probe_keys,
+            # and an explicit tier reuses exactly its own won tier.
+            key = _cache_key(req, quality=candidate.token)
+            if len(_resolved_cache) >= CACHE_LIMIT \
+                    and key not in _resolved_cache:
+                _resolved_cache.pop(next(iter(_resolved_cache)), None)
+            _resolved_cache[key] = entry
         winner_attempt = candidate.attempt(
             "success", "缓存命中" if cached else ("" if confirmed else "验活未确认"), ms)
         resolve_ms = elapsed_ms()
@@ -988,32 +1140,49 @@ async def _resolve_track(req, user_id, log=True, background=False):
     # NAS archive, pulled back to local in the background) with no
     # source race at all.
     digest = _song_digest(req)
-    hit = song_cache.lookup(digest, req.quality)
+    hit = await _lookup_file(digest, req.quality)
     if hit is None:
         # Files cached before the identity normalization carry the
         # legacy digest; serve them and alias-migrate in the
         # background so the archive is not orphaned by the new key.
         legacy = _legacy_song_digest(req)
         if legacy != digest:
-            hit = song_cache.lookup(legacy, req.quality)
+            hit = await _lookup_file(legacy, req.quality)
             if hit is not None:
                 song_cache.schedule_alias(hit[0], digest)
     if hit is not None:
         info, _where = hit
-        candidate = _Candidate(
-            {"id": None, "name": "缓存"}, info["platform"],
-            info["quality"], {"songmid": info["song_id"]})
-        return 200, await finish(
-            (candidate, song_cache.stream_url(info["filename"]),
-             True, elapsed_ms()), cached=True)
+        # An auto request with only a 128k file used to be served
+        # that file forever, never re-racing for a better tier.
+        # Serve it now (no playback delay) but trigger a throttled
+        # background upgrade race; the upgrade run itself skips
+        # the low file and the resolved cache and races fresh.
+        if req.quality == "auto" and info["quality"] == "128k":
+            if upgrade:
+                hit = None
+            else:
+                _schedule_upgrade(req, user_id, digest)
+        if hit is not None:
+            candidate = _Candidate(
+                {"id": None, "name": "缓存"}, info["platform"],
+                info["quality"], {"songmid": info["song_id"]})
+            return 200, await finish(
+                (candidate, song_cache.stream_url(info["filename"]),
+                 True, elapsed_ms()), cached=True)
 
     # 30-minute resolved cache, re-probed before reuse (client parity).
     # An auto request may reuse a cached flac/320k address; a cached
     # 128k is not served for auto, a fresh race may do better.
-    probe_keys = _resolved_probe_keys(req)
+    # An upgrade race must reach the sources (and the file
+    # download in finish); a resolved-cache hit would end it
+    # without upgrading the cached file.
+    probe_keys = [] if upgrade else _resolved_probe_keys(req)
     for key in probe_keys:
         cached = _resolved_cache.get(key)
         if not cached or cached["expires"] <= time.monotonic():
+            continue
+        if not _resolved_entry_acceptable(req, cached):
+            _resolved_cache.pop(key, None)  # low-tier poison, drop it
             continue
         verdict = await _probe(cached["url"], req.duration_ms, PROBE_TIMEOUT)
         if verdict.get("ok"):
@@ -1102,8 +1271,15 @@ async def _resolve_track(req, user_id, log=True, background=False):
                    asyncio.create_task(identity_phase()): "identity"}
     outcomes = {}
     pending = set(phase_tasks)
+    fallback_deadline = None
     while pending:
-        remaining = budget_end - time.monotonic()
+        # Once one phase holds an unconfirmed (probe-timeout)
+        # fallback, the sibling gets only FALLBACK_GRACE to confirm
+        # something better -- it used to hold playback for the full
+        # 9s budget even though a playable address was in hand.
+        wait_end = budget_end if fallback_deadline is None \
+            else min(budget_end, fallback_deadline)
+        remaining = wait_end - time.monotonic()
         if remaining <= 0:
             break
         done, pending = await asyncio.wait(
@@ -1119,6 +1295,9 @@ async def _resolve_track(req, user_id, log=True, background=False):
         confirmed = [o for o in outcomes.values() if o is not None and o[2]]
         if confirmed:
             break
+        if fallback_deadline is None and any(
+                o is not None and not o[2] for o in outcomes.values()):
+            fallback_deadline = time.monotonic() + FALLBACK_GRACE
     _cancel_background(pending)
     outcome = None
     for name in ("carried", "identity"):
@@ -1164,11 +1343,21 @@ def _legacy_song_digest(req):
 
 # --- prefetch ------------------------------------------------------------------
 
+def _resolved_entry_acceptable(req, entry):
+    """May this cached entry serve the request? Auto never takes a
+    cached 128k (a fresh race may do better); an explicit tier
+    takes only its own tier, never a lower fallback filed under
+    its key by an older dual-key store."""
+    if req.quality == "auto":
+        return entry.get("quality") in ("flac", "flac24bit", "320k")
+    return entry.get("quality") == req.quality
+
+
 def _resolved_probe_keys(req):
     """Resolved-cache keys that may serve this request, best first.
-    Auto reuses flac/320k but not a cached 128k (a fresh race may
-    do better); an explicit tier reuses only its own tier, which
-    the dual-key store fills from auto resolves that won it."""
+    Entries are stored only under the won tier; the legacy "auto"
+    key is still probed but _resolved_entry_acceptable refuses a
+    low tier filed there."""
     if req.quality == "auto":
         tiers = ["auto", "flac", "flac24bit", "320k"]
     else:
@@ -1178,12 +1367,16 @@ def _resolved_probe_keys(req):
     return [_cache_key(req, quality=tier) for tier in tiers]
 
 
-def _already_cached(req):
-    if song_cache.lookup(_song_digest(req), req.quality) is not None:
-        return True
+async def _already_cached(req):
+    hit = await _lookup_file(_song_digest(req), req.quality)
+    if hit is not None:
+        # Auto with only a 128k file still wants an upgrade race.
+        if not (req.quality == "auto" and hit[0]["quality"] == "128k"):
+            return True
     return any(
         (cached := _resolved_cache.get(key))
         and cached["expires"] > time.monotonic()
+        and _resolved_entry_acceptable(req, cached)
         for key in _resolved_probe_keys(req))
 
 
@@ -1194,7 +1387,7 @@ async def _prefetch_one(req, user_id):
     digest = _song_digest(req)
     try:
         async with _prefetch_semaphore:
-            if _already_cached(req):
+            if await _already_cached(req):
                 return
             await _resolve_track(req, user_id, log=False, background=True)
     except Exception:
@@ -1231,16 +1424,27 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
         raise HTTPException(422, "预取列表无效")
     if not runtime.allowed(("prefetch", user.id), 30):
         raise HTTPException(429, "操作频繁，请稍后再试")
-    queued = cached = inflight = 0
-    for req in requests:
+    # Cache checks run concurrently off the event loop (file
+    # lookup may touch the NAS relay); queueing itself is bounded:
+    # repeated prefetch calls used to pile up unbounded tasks
+    # behind the 2-wide semaphore, each eventually racing a stale
+    # song. Beyond PREFETCH_QUEUE_LIMIT, items are dropped and
+    # reported -- playback re-resolves on demand anyway.
+    cached_flags = await asyncio.gather(
+        *(_already_cached(req) for req in requests))
+    queued = cached = inflight = dropped = 0
+    for req, is_cached in zip(requests, cached_flags):
         digest = _song_digest(req)
         if digest in _prefetch_inflight:
             inflight += 1
-        elif _already_cached(req):
+        elif is_cached:
             cached += 1
+        elif len(_prefetch_inflight) + len(_upgrade_inflight) \
+                >= PREFETCH_QUEUE_LIMIT:
+            dropped += 1
         else:
             _prefetch_inflight.add(digest)
             asyncio.create_task(_prefetch_one(req, user.id))
             queued += 1
     return {"accepted": len(requests), "queued": queued,
-            "cached": cached, "inflight": inflight}
+            "cached": cached, "inflight": inflight, "dropped": dropped}

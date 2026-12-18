@@ -12,6 +12,7 @@ race: caching must never break playback.
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
@@ -67,12 +68,50 @@ def _nas_dir():
     return Path(settings.song_cache_nas_dir) if settings.song_cache_nas_dir else None
 
 
-def _ready(directory):
+log = logging.getLogger("imun.song_cache")
+_ready_warned = {}           # dir str -> last warning monotonic
+_READY_WARN_SECONDS = 300.0
+
+
+def _warn_not_ready(directory, label, why):
+    # lookup() asks on every resolve; warn at most once per spell
+    # per directory so a down NAS is visible in the logs without
+    # flooding them.
+    now = time.monotonic()
+    key = str(directory)
+    with _lock:
+        if now - _ready_warned.get(key, 0.0) < _READY_WARN_SECONDS:
+            return
+        _ready_warned[key] = now
+    log.warning("song cache %s dir %s not usable: %s", label, directory, why)
+
+
+def _ready(directory, create=True, label="local"):
+    """Usable cache dir? Only the local dir may be created: the NAS
+    dir is a mount, and mkdir-ing it while the mount is down
+    fabricates a look-alike directory on the server disk -- songs
+    "synced" there vanish behind the real mount when it returns,
+    splitting the archive. A missing/unwritable NAS dir is a
+    logged degradation, never a silent fake."""
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory.is_dir() and os.access(directory, os.W_OK)
-    except OSError:
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        if not directory.is_dir():
+            _warn_not_ready(directory, label, "missing (mount down?)"
+                            if not create else "not a directory")
+            return False
+        if not os.access(directory, os.W_OK):
+            _warn_not_ready(directory, label, "not writable")
+            return False
+        return True
+    except OSError as exc:
+        _warn_not_ready(directory, label, f"{type(exc).__name__}: {exc}")
         return False
+
+
+def _nas_ready():
+    nas = _nas_dir()
+    return nas is not None and _ready(nas, create=False, label="NAS")
 
 
 def request_digest(cache_key):
@@ -180,7 +219,7 @@ def lookup(digest, quality):
                 pass
             return hit, "local"
     nas = _nas_dir()
-    if nas is not None and _ready(nas):
+    if nas is not None and _nas_ready():
         hit = _indexed_pick(nas, digest, quality)
         if hit:
             _schedule(_pull_back, hit["filename"])
@@ -319,8 +358,17 @@ def _download(meta):
                 declared = response.headers.get("content-length") or ""
                 if declared.isdigit() and int(declared) > MAX_SONG_BYTES:
                     return
+                head = bytearray()
                 with open(part, "wb") as sink:
                     for chunk in response.iter_bytes(256 * 1024):
+                        if len(head) < 16:
+                            head.extend(chunk[:16 - len(head)])
+                            if len(head) >= 16 and not \
+                                    audio_sources._audio_magic(bytes(head)):
+                                # A .flac URL serving an HTML/JSON
+                                # error page must not enter the
+                                # archive as a song.
+                                return
                         total += len(chunk)
                         if total > MAX_SONG_BYTES:
                             return
@@ -363,7 +411,7 @@ def _download(meta):
 
 def _sync_to_nas(filename):
     nas = _nas_dir()
-    if nas is None or not _ready(nas):
+    if nas is None or not _nas_ready():
         return
     source = _local_dir() / filename
     target = nas / filename
@@ -383,7 +431,7 @@ def _sync_to_nas(filename):
 
 def _pull_back(filename):
     local, nas = _local_dir(), _nas_dir()
-    if nas is None or not _ready(local):
+    if nas is None or not _ready(local) or not _nas_ready():
         return
     source, target = nas / filename, local / filename
     try:
@@ -450,8 +498,10 @@ def schedule_alias(info, new_digest):
 def _alias(meta):
     filename = (f"{meta['platform']}_{meta['song_id']}_{meta['quality']}_"
                 f"{meta['digest']}.{meta['ext']}")
-    for directory in (_local_dir(), _nas_dir()):
-        if directory is None or not _ready(directory):
+    for directory, create in ((_local_dir(), True), (_nas_dir(), False)):
+        if directory is None or not _ready(
+                directory, create=create,
+                label="local" if create else "NAS"):
             continue
         source, target = directory / meta["filename"], directory / filename
         try:
@@ -479,7 +529,7 @@ def sync_missing_to_nas():
     """Startup catch-up: push local files the NAS does not have yet
     (e.g. downloaded while the NAS mount was down)."""
     local, nas = _local_dir(), _nas_dir()
-    if nas is None or not _ready(local) or not _ready(nas):
+    if nas is None or not _ready(local) or not _nas_ready():
         return
     try:
         for name in os.listdir(local):
