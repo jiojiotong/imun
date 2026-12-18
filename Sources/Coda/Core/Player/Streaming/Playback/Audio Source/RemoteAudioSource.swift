@@ -235,7 +235,7 @@ public class RemoteAudioSource: AudioStreamSource {
                 self?.parseResponseHeader(response: urlResponse)
                 task.cancel()
                 completion()
-            case .stream(.failure), .complete:
+            case .stream(.failure(_)), .complete(_):
                 finished = true
                 completion()
             default:

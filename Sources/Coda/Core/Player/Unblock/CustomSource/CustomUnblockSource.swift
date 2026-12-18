@@ -238,7 +238,7 @@ struct CustomUnblockSource: UnblockSource {
 
     private static func resolveTier(_ candidates: [Candidate], durationMS: Int, start: Date, rank: Int = 0) async -> (TierOutcome?, [(Candidate, String, Int)]) {
         guard !candidates.isEmpty else { return (nil, []) }
-        return await withTaskGroup(of: CandidateResult.self, returning: (TierOutcome?, [(Candidate, String)]).self) { group in
+        return await withTaskGroup(of: CandidateResult.self, returning: (TierOutcome?, [(Candidate, String, Int)]).self) { group in
             for candidate in candidates {
                 group.addTask {
                     let attemptStart = Date()
