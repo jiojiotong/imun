@@ -666,4 +666,13 @@ async def mode_feed(response: Response, mode_id: str):
         raise HTTPException(422, '目录数据无效') from exc
     if degraded:
         _degraded_header(response, ['qishui'])
+    # Warm the batch's resolves server-side in parallel with the
+    # response trip + client queue setup: the first song's race
+    # used to start only after the feed landed, serializing
+    # ~1.4s of feed and 2-7s of cold resolve before first sound.
+    try:
+        from .resolve import warm_catalog_songs
+        warm_catalog_songs(rows)
+    except Exception:
+        log.warning('mode feed warm failed', exc_info=True)
     return rows

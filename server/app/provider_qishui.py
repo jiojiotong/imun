@@ -65,15 +65,18 @@ class QishuiCatalog(CatalogProvider):
     # (5.8s) before the first song could even resolve. Pages are
     # a stateful session (request count + played_media advance),
     # so they cannot be parallelized without duplicate draws.
-    # Assembly is therefore time-boxed once a usable batch is in
-    # hand: at >=12 fresh songs and >=2s spent, stop topping up
-    # and let the client's tail refill (remaining<=3) draw the
-    # next batch in the background. Repeat-heavy draws below the
-    # soft target keep paging -- finding fresh songs is the whole
-    # point of the extra pages -- and fast upstream pages still
-    # assemble the full 30.
-    _FEED_SOFT_TARGET = 12
-    _FEED_SOFT_DEADLINE = 2.0
+    # Assembly therefore returns the first usable page: at >=6
+    # fresh songs stop topping up and let the client's tail
+    # refill (remaining<=3, i.e. half the batch still queued)
+    # draw the next batch in the background while music plays.
+    # The 12-song/2s soft stop still made every tap pay two
+    # serial pages (~2.8s) before the first song could even
+    # resolve (user report 2026-12-20, 熟悉模式点击慢); one page
+    # is ~1.4s and the refill has minutes of playback to land.
+    # Repeat-heavy draws below the soft target keep paging --
+    # finding fresh songs is the whole point of the extra pages.
+    _FEED_SOFT_TARGET = 6
+    _FEED_SOFT_DEADLINE = 0.0
     _FEED_SEEN_LIMIT = 300   # seen-ring capacity per mode
     _FEED_PLAYED_LIMIT = 20  # played_media entries sent per page
 

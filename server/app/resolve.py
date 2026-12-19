@@ -4732,6 +4732,50 @@ async def _prefetch_one(req, user_id, generation=0):
         _prefetch_inflight.discard(key)
 
 
+def warm_catalog_songs(items, limit=6):
+    """Server-side warm-up for a just-drawn mode-feed batch.
+
+    The tap path used to serialize feed assembly (~1.4s/page)
+    and only then start the first song's identity search + race
+    (2-7s cold), so 熟悉模式 took 5-10s to first sound. The
+    client shuffles the batch, so any of its songs can be first:
+    queue background resolves for the whole first page the
+    moment the feed answers. The client's own resolve joins the
+    same dedupe slot (or hits the address/file cache), and its
+    next-track prefetch then only has to top up. Best-effort:
+    bounded by the same queue limit, already-queued songs are
+    skipped, failures only log inside _prefetch_one."""
+    queued = 0
+    for item in list(items)[:limit]:
+        if len(_prefetch_inflight) + len(_upgrade_inflight) \
+                >= PREFETCH_QUEUE_LIMIT:
+            break
+        credits = (item.metadata.get("artists")
+                   or item.metadata.get("artist")
+                   or item.subtitle or "")
+        artists = [part.strip() for part in
+                   re.split(r"\s*/\s*", credits) if part.strip()]
+        try:
+            req = ResolveRequest(
+                title=item.title, artists=artists,
+                album=item.metadata.get("album", ""),
+                duration_ms=item.duration_ms or 0,
+                platform="qs", platform_id=item.id)
+        except ValidationError:
+            continue
+        key = _prefetch_key(req, 0)
+        if key in _prefetch_inflight:
+            continue
+        _prefetch_inflight.add(key)
+        _spawn(_prefetch_one(req, 0, 0))
+        queued += 1
+    if queued:
+        log.info("mode feed warm queued=%d titles=%s", queued,
+                 "、".join(item.title[:64]
+                           for item in list(items)[:queued]))
+    return queued
+
+
 @router.post("/v1/me/prefetch", status_code=202)
 async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     """Queue background resolves (next-track warm-up): each item runs

@@ -52,7 +52,7 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
         catalog._feed_account_flag = 'a1'
         return catalog
 
-    async def test_slow_six_song_pages_soft_stop_at_twelve(self):
+    async def test_slow_six_song_pages_return_first_page(self):
         clock = FakeClock()
         catalog = self._catalog(clock)
         calls = {'n': 0}
@@ -69,19 +69,21 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
                              lambda: 'a1'):
             rows, degraded = await catalog.feed_with_status(
                 mode=FAMILIAR)
-        # Two pages / 12 songs / ~2.8s instead of four pages /
-        # 24 songs / 5.8s chasing the unreachable 30.
-        self.assertEqual(calls['n'], 2)
-        self.assertEqual(len(rows), 12)
+        # One page / 6 songs / ~1.4s: the tap pays a single
+        # upstream page; the client tail refill draws the next
+        # batch in the background while music plays. (Was two
+        # pages / 12 songs / ~2.8s, still felt slow on tap.)
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(len(rows), 6)
         self.assertFalse(degraded)
 
     async def test_repeat_heavy_draw_keeps_paging(self):
         clock = FakeClock()
         catalog = self._catalog(clock)
-        pages = [[song(i) for i in range(1, 7)],
-                 [song(i) for i in range(1, 7)],      # all repeats
-                 [song(i) for i in range(7, 13)],
-                 [song(i) for i in range(13, 19)]]
+        pages = [[song(i) for i in range(1, 4)],
+                 [song(i) for i in range(1, 4)],      # all repeats
+                 [song(i) for i in range(4, 7)],
+                 [song(i) for i in range(7, 13)]]
         calls = {'n': 0}
 
         async def account_page(mode, payload, **_kw):
@@ -95,14 +97,14 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
                              lambda: 'a1'):
             rows, _degraded = await catalog.feed_with_status(
                 mode=FAMILIAR)
-        # Below the soft target the soft deadline does not stop
-        # the draw: page 3 is fetched at 2.8s to find fresh
-        # songs; page 4 is not, once 12 are in hand.
+        # Below the 6-song soft target paging continues: the
+        # repeat page does not stop the draw, page 3 tops the
+        # batch up to 6 fresh, page 4 is not fetched.
         self.assertEqual(calls['n'], 3)
         self.assertEqual([r.id for r in rows],
-                         [str(i) for i in range(1, 13)])
+                         [str(i) for i in range(1, 7)])
 
-    async def test_fast_pages_still_assemble_full_batch(self):
+    async def test_fast_pages_also_return_first_page(self):
         clock = FakeClock()
         catalog = self._catalog(clock)
         calls = {'n': 0}
@@ -119,8 +121,11 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
                              lambda: 'a1'):
             rows, _degraded = await catalog.feed_with_status(
                 mode=FAMILIAR)
-        self.assertEqual(calls['n'], 4)
-        self.assertEqual(len(rows), 24)
+        # Even fast pages return after one page: queue depth
+        # beyond the first batch is the refill's job, and a
+        # uniform small batch keeps tap latency predictable.
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(len(rows), 6)
 
     async def test_radio_soft_stop(self):
         clock = FakeClock()
@@ -144,8 +149,8 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
                              radio_page):
             rows, degraded = await catalog.feed_with_status(
                 radio='123')
-        self.assertEqual(calls['n'], 2)
-        self.assertEqual(len(rows), 12)
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(len(rows), 6)
         self.assertFalse(degraded)
 
 
@@ -383,3 +388,29 @@ class IdentityWasteTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModeFeedWarmTest(unittest.IsolatedAsyncioTestCase):
+    async def test_warm_catalog_songs_queues_first_page_once(self):
+        # Tap latency: the feed batch's resolves start server-side
+        # in parallel with the response trip; a repeat warm of
+        # the same batch queues nothing twice.
+        spawned = []
+
+        def fake_spawn(coro):
+            spawned.append(coro)
+            coro.close()
+
+        items = [song(i) for i in range(1, 9)]
+        for item in items:
+            item.metadata = {'artists': '歌手甲 / 歌手乙',
+                             'album': '专辑'}
+        with patch.object(R, '_spawn', fake_spawn):
+            queued = R.warm_catalog_songs(items)
+            again = R.warm_catalog_songs(items)
+        try:
+            self.assertEqual(queued, 6)   # first page only
+            self.assertEqual(again, 0)    # already inflight
+            self.assertEqual(len(spawned), 6)
+        finally:
+            R._prefetch_inflight.clear()

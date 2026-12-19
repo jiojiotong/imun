@@ -103,10 +103,12 @@ class ModeSessionTest(unittest.TestCase):
             return first, second
 
         first, second = asyncio.run(main())
-        self.assertEqual([x.id for x in first], [str(i) for i in range(1, 31)])
-        # 31..40 were surplus on the topping-up page; not burned into the
-        # seen ring, so the next request can still serve them.
-        self.assertEqual([x.id for x in second], [str(i) for i in range(31, 61)])
+        # First usable page returns as-is (tap latency): no
+        # topping up to 30 across serial pages. Songs past the
+        # batch stay unseen, so the next request serves the
+        # next page verbatim instead of repeats.
+        self.assertEqual([x.id for x in first], [str(i) for i in range(1, 11)])
+        self.assertEqual([x.id for x in second], [str(i) for i in range(11, 21)])
 
     def test_all_repeat_pages_recycle_oldest_half(self):
         # Seen exhaustion must not return [] forever: after a full
@@ -123,13 +125,14 @@ class ModeSessionTest(unittest.TestCase):
         second = asyncio.run(main())
         self.assertEqual([x.id for x in second],
                          [str(i) for i in range(1, 16)])
-        # 1 page first batch + 4 repeat pages + 4 recycle pages.
+        # 1 page first batch + 4 repeat pages + 1 recycle page
+        # (the recycled page alone tops the batch past the
+        # 6-song soft target, so no further pages are drawn).
         self.assertEqual(len(upstream.calls),
-                         1 + 2 * QishuiCatalog._FEED_MAX_PAGES)
+                         2 + QishuiCatalog._FEED_MAX_PAGES)
         state = catalog._feed_sessions['familiar']
-        # Count restarted at the recycle, then advanced 4 pages.
-        self.assertEqual(state['request_count'],
-                         QishuiCatalog._FEED_MAX_PAGES)
+        # Count restarted at the recycle, then advanced 1 page.
+        self.assertEqual(state['request_count'], 1)
         self.assertEqual(len(state['seen']), 30)
 
 

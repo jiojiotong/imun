@@ -493,7 +493,13 @@ private struct ImunPublicModes: View {
         task = Task { @MainActor in
             defer { if generation == id { pending = nil } }
             do {
-                let songs = try await ImunServerAPI.shared.modeSongs(mode)
+                // The first batch is one upstream page (6 songs)
+                // for a fast first sound; if recent/current
+                // filtering empties it (restarted server handing
+                // back the opening batch), draw once more -- the
+                // server session has advanced -- instead of
+                // toasting with nothing played.
+                var songs = try await ImunServerAPI.shared.modeSongs(mode)
                 guard generation == id, !Task.isCancelled else { return }
                 let current = PlayerService.shared.currentTrack
                 // First batch: drop the playing song and every recent
@@ -503,13 +509,21 @@ private struct ImunPublicModes: View {
                 // it in the same order from the same first song is the
                 // repeat this guards against. No fallback to a recent
                 // song: an all-recent batch means ask again, not replay.
-                var seenKeys = Set<String>()
-                let eligible = songs.filter { item in
-                    seenKeys.insert(item.key).inserted &&
-                    !recent.contains(item.key) &&
-                    item.id != current?.platformSong?.lxPlatformID &&
-                    (item.title != current?.name || item.subtitle != current?.artistNames)
-                }.shuffled()
+                func eligibleSongs(_ batch: [ImunCatalogItem]) -> [ImunCatalogItem] {
+                    var seenKeys = Set<String>()
+                    return batch.filter { item in
+                        seenKeys.insert(item.key).inserted &&
+                        !recent.contains(item.key) &&
+                        item.id != current?.platformSong?.lxPlatformID &&
+                        (item.title != current?.name || item.subtitle != current?.artistNames)
+                    }.shuffled()
+                }
+                var eligible = eligibleSongs(songs)
+                if eligible.isEmpty {
+                    songs = try await ImunServerAPI.shared.modeSongs(mode)
+                    guard generation == id, !Task.isCancelled else { return }
+                    eligible = eligibleSongs(songs)
+                }
                 guard let start = eligible.first else {
                     ToastCenter.shared.show("暂无其他推荐歌曲，请稍后再试")
                     return
