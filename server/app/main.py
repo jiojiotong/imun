@@ -47,7 +47,25 @@ async def lifespan(app: FastAPI):
         await lx_pool.shutdown()
 
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+class _SelectiveGZip(GZipMiddleware):
+    """GZipMiddleware compresses synchronously on the event loop.
+    Admin responses carry whole audio-source scripts (MBs of JSON,
+    ~10-25ms of gzip each) and the signed cache stream is already
+    compressed audio; neither belongs on the loop. Public catalog
+    and /v1 JSON still compress."""
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope.get("type") == "http" and (
+                path.startswith("/admin") or "/v1/me/cache/" in path):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+app.add_middleware(_SelectiveGZip, minimum_size=1024)
 app.include_router(router)
 app.include_router(auth_routes)
 app.include_router(admin_routes)

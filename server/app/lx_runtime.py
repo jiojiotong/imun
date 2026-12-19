@@ -37,9 +37,19 @@ MAX_WORKERS = 32
 MAX_PENDING_CALLS = 32
 LOAD_FAILURE_TTL = 60.0      # broken script is not respawned every resolve
 BACKGROUND_YIELD_AT = 4      # prefetch calls wait past this many fg calls
-# probe_request/probe_media are blocking httpx; a dedicated pool keeps
+# probe_request/probe_media are blocking httpx; dedicated pools keep
 # abandoned (cancelled-race) fetches from starving the default executor.
+# EXECUTOR serves resolve's probe/lookup/load/log work; lx.request
+# forwards (script-chosen timeouts up to 30s, abandoned on race loss)
+# get their own pool so a pile of dead forwards cannot queue the
+# file lookup or the winning candidate's probe behind them.
 EXECUTOR = ThreadPoolExecutor(max_workers=48, thread_name_prefix="lx-net")
+FORWARD_EXECUTOR = ThreadPoolExecutor(max_workers=32,
+                                      thread_name_prefix="lx-forward")
+# Worker wire messages larger than this are JSON-parsed off the event
+# loop: a script may legally answer search with a fat payload, and
+# json.loads of a multi-MB line is milliseconds of loop stall.
+_LARGE_MESSAGE_BYTES = 256 * 1024
 
 
 def _debug(message):
@@ -112,13 +122,40 @@ def script_info(name, version, script):
     }
 
 
+def _json_size_estimate(value, cap=256 * 1024):
+    """Upper-bound JSON size without serializing: walks the value
+    counting string/key lengths, stopping as soon as the cap is
+    passed. json.dumps of a script-supplied body ran on the event
+    loop purely to measure it."""
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += len(item) + 2
+        elif isinstance(item, dict):
+            total += 2
+            for key, sub in item.items():
+                total += len(str(key)) + 3
+                stack.append(sub)
+        elif isinstance(item, (list, tuple)):
+            total += 2
+            stack.extend(item)
+        else:
+            total += 8
+        if total > cap:
+            return total
+    return total
+
+
 class _Worker:
-    def __init__(self, source):
+    def __init__(self, source, script_hash=None):
         self.source_id = source["id"]
         self.name = source["name"]
         self.version = source.get("version") or ""
         self.script = source["script"]
-        self.script_hash = hashlib.sha256(self.script.encode("utf-8")).hexdigest()
+        self.script_hash = script_hash or hashlib.sha256(
+            self.script.encode("utf-8")).hexdigest()
         self.proc = None
         self.capabilities = None     # inited sources, once loaded
         self.load_error = None
@@ -228,7 +265,15 @@ class _Worker:
         async with self._write_lock:
             try:
                 self.proc.stdin.write(line)
-                await self.proc.stdin.drain()
+                # A worker stuck in a synchronous loop stops reading
+                # stdin; without a cap, drain() (and every send queued
+                # on the write lock behind it, ping and cancel
+                # included) waits forever and the call timeout, which
+                # only arms after _send, never fires.
+                await asyncio.wait_for(self.proc.stdin.drain(), 5.0)
+            except asyncio.TimeoutError:
+                asyncio.create_task(self.kill())
+                raise LXError("音源脚本进程已退出") from None
             except (OSError, RuntimeError) as exc:
                 raise LXError("音源脚本进程已退出") from exc
 
@@ -247,7 +292,11 @@ class _Worker:
                 if not line:
                     break
                 try:
-                    message = json.loads(line)
+                    if len(line) > _LARGE_MESSAGE_BYTES:
+                        message = await asyncio.get_running_loop(
+                        ).run_in_executor(EXECUTOR, json.loads, line)
+                    else:
+                        message = json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(message, dict):
@@ -295,18 +344,24 @@ class _Worker:
         req_id = str(message.get("reqId") or "")
         try:
             body = message.get("body")
-            if isinstance(body, (dict, list)) and len(
-                    json.dumps(body)) > 256 * 1024:
+            if isinstance(body, (dict, list)) and _json_size_estimate(
+                    body) > 256 * 1024:
                 raise audio_sources.ScriptError("请求体过大")
             if message.get("bodyBase64"):
+                encoded = str(message["bodyBase64"])
+                # Reject by encoded length before decoding: decoding
+                # first let a script make the loop base64-decode up
+                # to the 16MB wire cap only to refuse it afterwards.
+                if len(encoded) > 256 * 1024 * 4 // 3 + 4:
+                    raise audio_sources.ScriptError("请求体过大")
                 try:
-                    body = base64.b64decode(str(message["bodyBase64"]), validate=True)
+                    body = base64.b64decode(encoded, validate=True)
                 except ValueError:
                     raise audio_sources.ScriptError("请求体无效")
                 if len(body) > 256 * 1024:
                     raise audio_sources.ScriptError("请求体过大")
             result = await asyncio.get_running_loop().run_in_executor(
-                EXECUTOR, lambda: audio_sources.probe_request(
+                FORWARD_EXECUTOR, lambda: audio_sources.probe_request(
                     message.get("url"), message.get("method"), message.get("headers"),
                     body, message.get("form"), message.get("formData"),
                     bool(message.get("binary")), message.get("timeout") or 0))
@@ -321,8 +376,14 @@ class _Worker:
             else:
                 text = result.get("body") or ""
                 # Client host parity: a JSON body reaches the script parsed.
+                # Fat bodies parse off the loop (probe_request caps at
+                # 2MB; parsing that inline stalls every other resolve).
                 try:
-                    parsed = json.loads(text)
+                    if len(text) > _LARGE_MESSAGE_BYTES:
+                        parsed = await asyncio.get_running_loop(
+                        ).run_in_executor(EXECUTOR, json.loads, text)
+                    else:
+                        parsed = json.loads(text)
                 except ValueError:
                     parsed = None
                 response["body"] = parsed if isinstance(parsed, (dict, list)) else text
@@ -447,7 +508,22 @@ class LXPool:
         """Ready worker for a source dict, or None when wait=False and
         it is still starting (the start continues in the background)."""
         source_id = source["id"]
-        script_hash = hashlib.sha256(source["script"].encode("utf-8")).hexdigest()
+        # Every candidate of every race lands here; hashing the whole
+        # script (up to 5MB) on the event loop each time cost ~0.6ms
+        # per 500KB per call, dozens of calls per cold resolve. A
+        # warm worker holding byte-identical script text (memcmp is
+        # ~40x cheaper) lends its hash; only a changed/new script
+        # pays for sha256.
+        existing = self._workers.get(source_id)
+        if existing is not None and not existing.dead \
+                and existing.script == source["script"]:
+            script_hash = existing.script_hash
+        elif source.get("script_hash"):
+            # Precomputed by the loader in an executor thread.
+            script_hash = source["script_hash"]
+        else:
+            script_hash = hashlib.sha256(
+                source["script"].encode("utf-8")).hexdigest()
         async with self._lock:
             failed = self._load_failures.get(source_id)
             if failed and failed[0] == script_hash \
@@ -466,7 +542,7 @@ class LXPool:
             if worker is None:
                 if len(self._workers) >= MAX_WORKERS:
                     raise LXError("音源数量过多")
-                worker = _Worker(source)
+                worker = _Worker(source, script_hash)
                 self._workers[source_id] = worker
                 starting = asyncio.create_task(self._start(worker))
                 # A background start nobody waits on must not surface as

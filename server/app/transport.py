@@ -40,7 +40,12 @@ async def request_json(
                     provider, f"{provider} upstream returned HTTP {response.status_code}", response.status_code
                 )
             try:
-                body = response.json()
+                # A fat playlist detail is MBs of JSON; parsing it
+                # inline stalls the loop for every other request.
+                if len(response.content) > 256 * 1024:
+                    body = await asyncio.to_thread(response.json)
+                else:
+                    body = response.json()
             except (ValueError, json.JSONDecodeError) as exc:
                 raise UpstreamProviderError(provider, f"{provider} upstream returned invalid JSON") from exc
             if not isinstance(body, dict):

@@ -1,12 +1,16 @@
-"""Anonymous NetEase catalogue. Only public playlist and song metadata."""
+"""NetEase catalogue: account-personalized shelf/search when the server
+account is logged in, public anonymous endpoints as fallback."""
+import asyncio
 import json
+import logging
 
-import httpx
 
 from .config import settings
 from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, image_url, string
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
+
+log = logging.getLogger('imun.netease_catalog')
 
 _API = "https://music.163.com/api"
 _BATCH = 50
@@ -57,21 +61,72 @@ def _summary(row: dict) -> CatalogItem | None:
 class NeteaseCatalog(CatalogProvider):
     name = "netease"
 
-    async def _get(self, path: str, **params: str | int) -> dict:
-        # No shared session, environment proxy or redirect to another host.
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, trust_env=False,
-                                     follow_redirects=False) as client:
-            data = await request_json(client, self.name, "GET", _API + path, params=params)
+    async def _get(self, path: str, cookies: dict | None = None,
+                   **params: str | int) -> dict:
+        # Shared keep-alive client; account cookies ride as a header
+        # so the pool itself stays account-free. No environment proxy
+        # or redirect to another host.
+        extra = {}
+        if cookies:
+            extra["headers"] = {"Cookie": "; ".join(
+                f"{key}={value}" for key, value in cookies.items())}
+        data = await request_json(
+            self.shared_client(settings.request_timeout_seconds),
+            self.name, "GET", _API + path, params=params, **extra)
         if data.get("code") != 200:
             raise UpstreamProviderError(self.name, "NetEase public catalogue request rejected")
         return data
 
     async def playlists(self, limit: int = 30) -> list[CatalogItem]:
+        # 推荐歌单 shelf: the logged-in account's personalized playlists
+        # first (profile-verified in account_netease; anonymous/bogus
+        # calls to that endpoint return generic playlists with code
+        # 200). The anonymous hot list is only the fallback — it was
+        # the whole shelf before, so recommendations never reflected
+        # the account (hot vs personalized overlap 0/30, 2026-12-19).
+        try:
+            from . import account_netease
+            async with asyncio.timeout(8):
+                rows = await account_netease.personalized_playlists(limit)
+        except Exception:
+            log.warning("netease personalized shelf failed", exc_info=True)
+            rows = None
+        if rows:
+            log.info("netease shelf via account playlists=%d", len(rows))
+            return rows[:limit]
+        log.warning("netease shelf anonymous hot fallback")
         data = await self._get("/playlist/list", cat="全部", order="hot", limit=limit, offset=0)
         return [item for row in _rows(data.get("playlists")) if (item := _summary(as_dict(row)))][:limit]
 
     async def search_songs(self, query: str, limit: int = 50, offset: int = 0) -> list[CatalogItem]:
-        data = await self._get("/search/get", s=query, type=1, limit=limit, offset=offset)
+        # Anonymous /search/get silently degrades: it answers 10
+        # generic, unrelated songs for most queries (晴天/周杰伦/稻香
+        # measured 2026-12-19) while the same request with the account
+        # cookie — and /cloudsearch/pc either way — returns the real
+        # 30. Use cloudsearch (the Swift client's searchDirect shape)
+        # with the saved account cookies when present; /search/get
+        # with cookies is only the fallback.
+        from . import account_netease
+        cookies = account_netease.saved_cookies()
+        try:
+            headers = {"Referer": "https://music.163.com/"}
+            if cookies:
+                headers["Cookie"] = "; ".join(
+                    f"{key}={value}" for key, value in cookies.items())
+            data = await request_json(
+                self.shared_client(settings.request_timeout_seconds),
+                self.name, "POST", _API + "/cloudsearch/pc",
+                data={"s": query, "type": "1", "limit": str(limit),
+                      "offset": str(offset), "total": "true"},
+                headers=headers)
+            if data.get("code") != 200:
+                raise UpstreamProviderError(
+                    self.name, "NetEase cloudsearch request rejected")
+        except UpstreamProviderError:
+            log.warning("netease cloudsearch failed; /search/get fallback "
+                        "logged_in=%s", bool(cookies), exc_info=True)
+            data = await self._get("/search/get", cookies=cookies,
+                                   s=query, type=1, limit=limit, offset=offset)
         result = as_dict(data.get("result"))
         if result.get("songCount") == 0:
             return []
@@ -88,18 +143,23 @@ class NeteaseCatalog(CatalogProvider):
             return
         covers: dict[str, str] = {}
         try:
-            for start in range(0, len(missing), _BATCH):
-                batch = missing[start:start + _BATCH]
+            async def batch_covers(batch):
                 query = json.dumps([{"id": int(item.id)} for item in batch],
                                    separators=(",", ":"))
                 details = await self._get("/v3/song/detail", c=query)
-                for raw in _rows(details.get("songs")):
-                    song = _song(as_dict(raw))
-                    if song and song.cover_url:
-                        covers[song.id] = song.cover_url
+                return [song for raw in _rows(details.get("songs"))
+                        if (song := _song(as_dict(raw))) and song.cover_url]
+            # Batches are independent; serially they stacked an
+            # upstream RTT (plus retry) per 50 songs on search.
+            for songs in await asyncio.gather(*(
+                    batch_covers(missing[start:start + _BATCH])
+                    for start in range(0, len(missing), _BATCH))):
+                for song in songs:
+                    covers[song.id] = song.cover_url
         except UpstreamProviderError:
             # Artwork is best-effort: a detail outage must not fail search.
-            pass
+            log.warning("netease search cover fill failed songs=%d",
+                        len(missing), exc_info=True)
         for item in missing:
             if cover := covers.get(item.id):
                 item.cover_url = cover
@@ -120,16 +180,30 @@ class NeteaseCatalog(CatalogProvider):
             raise UpstreamProviderError(self.name, "Incomplete public playlist index")
         songs = {item.id: item for t in preview if (item := _song(as_dict(t)))}
         missing = list(dict.fromkeys(i for i in ids if i not in songs))
-        for start in range(0, len(missing), _BATCH):
-            batch = missing[start:start + _BATCH]
-            query = json.dumps([{"id": int(i)} for i in batch], separators=(",", ":"))
-            details = await self._get("/v3/song/detail", c=query)
-            for raw in _rows(details.get("songs")):
-                song = _song(as_dict(raw))
-                if song and song.id in batch:
-                    songs[song.id] = song
-            if any(i not in songs for i in batch):
-                raise UpstreamProviderError(self.name, "Incomplete public song metadata")
+        # A large playlist is dozens of 50-song batches; serially
+        # each paid an upstream RTT (6s timeout, retried) in front
+        # of the shelf, easily eating the whole catalog budget.
+        # Bounded-concurrent instead; completeness is still checked
+        # over the whole id list before returning.
+        semaphore = asyncio.Semaphore(6)
+
+        async def batch_songs(batch):
+            async with semaphore:
+                query = json.dumps([{"id": int(i)} for i in batch],
+                                   separators=(",", ":"))
+                details = await self._get("/v3/song/detail", c=query)
+                wanted = set(batch)
+                return [song for raw in _rows(details.get("songs"))
+                        if (song := _song(as_dict(raw)))
+                        and song.id in wanted]
+
+        for batch_result in await asyncio.gather(*(
+                batch_songs(missing[start:start + _BATCH])
+                for start in range(0, len(missing), _BATCH))):
+            for song in batch_result:
+                songs[song.id] = song
+        if any(i not in songs for i in ids):
+            raise UpstreamProviderError(self.name, "Incomplete public song metadata")
         return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
                              track_count=len(ids), items=[songs[i] for i in ids])

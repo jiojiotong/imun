@@ -45,6 +45,22 @@ struct AudioCacheTests {
             for: 1,
             requestedQuality: "standard"
         ) == nil)
+
+        // Served above the requested tier (server won flac for a
+        // 320k request) is usable online, not rejected forever
+        // while the prefetcher counts it cached.
+        try await write(
+            trackID: 11,
+            requestedQuality: "exhigh",
+            servedQuality: "lossless",
+            source: .unblock("自定义音源"),
+            into: cache
+        )
+        #expect(try await cache.entry(
+            for: 11,
+            requestedQuality: "exhigh",
+            requiresServedQuality: true
+        ) != nil)
     }
 
     @Test func reportedBitrateIsKeptAndOlderMetadataStillDecodes() throws {

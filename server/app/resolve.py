@@ -38,7 +38,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from . import audio_sources, playback_logs, song_cache
 from .config import settings
@@ -119,7 +119,13 @@ IDENTITY_MISS_CACHE_SECONDS = 300  # catalog-absence miss: prefetch stops
 # racing in the first wave after every deploy.
 _health = {}                 # id -> {s, f, streak, last_fail, last_ok}
 _health_loaded = False
+_health_loading = False
+_identity_loading = False
 _health_lock = threading.Lock()
+# Serializes the actual file writes; _health_lock only guards the
+# in-memory dicts and is taken on the event loop (scoring/record),
+# so no file IO may happen under it.
+_persist_lock = threading.Lock()
 _health_timer = None
 _last_winner = None
 _resolved_cache = {}
@@ -132,7 +138,35 @@ _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
 _identity_loaded = False
 _identity_timer = None
+_load_retry_at = {}          # "health"/"identity" -> monotonic
+_persist_warned = {}         # kind -> last warning monotonic
+_spawned = set()             # strong refs for fire-and-forget tasks
 _upgrade_attempts = {}       # digest -> last upgrade race monotonic
+
+
+def _spawn(coro):
+    """Fire-and-forget with a strong reference. A bare
+    asyncio.create_task result nobody keeps may be garbage
+    collected before it runs: a prefetch task collected that way
+    never executes its finally, leaving its digest in
+    _prefetch_inflight forever -- the song is then reported
+    "inflight" and never prefetched again, silently."""
+    task = asyncio.ensure_future(coro)
+    _spawned.add(task)
+    task.add_done_callback(_spawned.discard)
+    return task
+
+
+def _warn_persist(kind, message):
+    """Throttled warning for health/identity persistence failures:
+    silent before, so a read-only cache dir quietly meant health
+    and identity picks relearned from scratch after every deploy,
+    with nothing in the logs to say why."""
+    now = time.monotonic()
+    if now - _persist_warned.get(kind, -1e18) < 300:
+        return
+    _persist_warned[kind] = now
+    log.warning("persist %s: %s", kind, message)
 
 
 class ResolveRequest(BaseModel):
@@ -270,59 +304,90 @@ def _health_path():
 
 def _load_health():
     """Restore persisted health + last winner once, lazily. Any
-    failure leaves in-memory state alone and retries on next use."""
-    global _health_loaded, _last_winner
+    failure leaves in-memory state alone and retries on next use.
+    The file read/parse happens outside _health_lock (this is called
+    from the event loop via scoring): a slow volume must not stall
+    every resolve behind the state lock. A concurrent caller while
+    a load is in flight just scores without history."""
+    global _health_loaded, _health_loading, _last_winner
     if _health_loaded:
         return
+    if time.monotonic() < _load_retry_at.get("health", 0.0):
+        return
     with _health_lock:
-        if _health_loaded:
+        if _health_loaded or _health_loading:
             return
+        _health_loading = True
+    try:
         try:
             raw = _health_path().read_text(encoding="utf-8")
         except FileNotFoundError:
-            _health_loaded = True
+            with _health_lock:
+                _health_loaded = True
             return
-        except OSError:
+        except OSError as exc:
+            # Retry, but not on every candidate scoring call:
+            # _health_score -> _load_health used to re-read (and
+            # re-fail) the file per candidate per resolve.
+            _load_retry_at["health"] = time.monotonic() + 60
+            _warn_persist("health-load", f"{type(exc).__name__}: {exc}")
             return
+        loaded = {}
+        winner = None
         try:
             data = json.loads(raw)
             for key, entry in (data.get("sources") or {}).items():
-                _health[int(key)] = {
+                loaded[int(key)] = {
                     "s": int(entry.get("s") or 0),
                     "f": int(entry.get("f") or 0),
                     "streak": int(entry.get("streak") or 0),
                     "last_fail": float(entry.get("last_fail") or 0),
                     "last_ok": float(entry.get("last_ok") or 0),
                 }
-            winner = data.get("last_winner")
-            if isinstance(winner, int):
+            if isinstance(data.get("last_winner"), int):
+                winner = data["last_winner"]
+        except (ValueError, TypeError, AttributeError) as exc:
+            # Corrupt file: start fresh, next flush overwrites.
+            _warn_persist("health-load",
+                          f"corrupt, starting fresh: {exc}")
+        with _health_lock:
+            for key, entry in loaded.items():
+                # Fresh records during the load win over history.
+                _health.setdefault(key, entry)
+            if _last_winner is None:
                 _last_winner = winner
-        except (ValueError, TypeError, AttributeError):
-            pass  # corrupt file: start fresh, next flush overwrites
-        _health_loaded = True
+            _health_loaded = True
+    finally:
+        with _health_lock:
+            _health_loading = False
 
 
 def _flush_health():
-    """Atomically persist health (tmp + replace). Best effort."""
+    """Atomically persist health (tmp + replace). Best effort.
+    Snapshot under the state lock, write under _persist_lock only:
+    holding _health_lock across mkdir/write/replace stalled event-
+    loop scoring and recording behind volume IO."""
     with _health_lock:
         cutoff = time.time() - 30 * 86400
         payload = {
             "version": 1,
             "last_winner": _last_winner,
             "sources": {
-                str(source_id): entry
+                str(source_id): dict(entry)
                 for source_id, entry in _health.items()
                 if max(entry["last_fail"], entry["last_ok"]) >= cutoff
             },
         }
-        path = _health_path()
+    path = _health_path()
+    with _persist_lock:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _warn_persist("health-flush",
+                          f"{type(exc).__name__}: {exc}")
 
 
 def _schedule_health_flush():
@@ -438,6 +503,18 @@ _VERSION_MARKERS = (
     ("rerecord", ("重录", "re-record", "rerecord")),
     ("sped", ("sped up", "nightcore", "加速版")),
     ("slowed", ("slowed", "降速版")),
+    # Production 2026-12-19: 天地龙鳞 (王力宏) identity-picked
+    # 天地龙鳞 (童声版) by 胡义南&君正樱跃下的我们 -- the parenthetical
+    # is stripped from the title core, 童声 was no version marker,
+    # and the close duration passed the artist gate. Child-voice /
+    # gender-voice / choir / solo-instrument takes are different
+    # recordings from the studio cut, exactly like Live.
+    ("child", ("童声", "儿童版", "儿歌版")),
+    ("voice", ("女声版", "男声版", "清唱版")),
+    ("choir", ("合唱版", "合唱团版")),
+    ("piano", ("钢琴版", "钢琴独奏")),
+    ("guitar", ("吉他版", "吉他弹唱")),
+    ("strings", ("弦乐版",)),
 )
 
 
@@ -521,8 +598,7 @@ def _cancel_background(tasks):
     for task in tasks:
         task.cancel()
     if tasks:
-        asyncio.ensure_future(
-            asyncio.gather(*tasks, return_exceptions=True))
+        _spawn(asyncio.gather(*tasks, return_exceptions=True))
 
 
 def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
@@ -589,13 +665,14 @@ async def _unwrap_endpoint(url, timeout):
             # fetch_public follows redirects; a landed audio URL is the answer.
             if result["url"] != url and 200 <= result["status"] <= 299:
                 return result["url"]
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("unwrap HEAD failed: %s", type(exc).__name__)
         try:
             result = audio_sources.fetch_public(
                 url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-65535"},
                 max_bytes=65536)
-        except Exception:
+        except Exception as exc:
+            log.debug("unwrap GET failed: %s", type(exc).__name__)
             return url
         if not 200 <= result["status"] <= 299:
             return url
@@ -663,7 +740,14 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
                     int((time.monotonic() - started) * 1000))
         return ("dead", "", _clean_reason(exc),
                 int((time.monotonic() - started) * 1000))
-    except Exception:
+    except Exception as exc:
+        # Unexpected (not an LXError): the attempt reason stays
+        # generic for the client, but the server log names it --
+        # a bug here used to look exactly like a dead source.
+        log.warning("candidate failed source=%s platform=%s "
+                    "quality=%s: %s", candidate.source["name"],
+                    candidate.platform, candidate.token,
+                    type(exc).__name__)
         return ("dead", "", "音源没有返回有效地址",
                 int((time.monotonic() - started) * 1000))
 
@@ -731,6 +815,11 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     if fallback is None:
                         fallback = (candidate, url, False, ms)
                         fallback_at = time.monotonic()
+                    else:
+                        # Losing unconfirmed candidates used to
+                        # leave no attempt row at all.
+                        attempts.append(
+                            candidate.attempt("fail", reason, ms))
                 elif kind == "busy":
                     # Never asked (worker busy / prefetch yield):
                     # an attempt for the log, not a health failure.
@@ -755,13 +844,21 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             failed_sources.add(candidate.source["id"])
     _cancel_background(pending)
     if outcome is not None:
+        if fallback is not None \
+                and fallback[0].source["id"] != outcome[0].source["id"]:
+            attempts.append(fallback[0].attempt(
+                "fail", "验活未确认", fallback[3]))
         _record_health(outcome[0].source["id"], True)
         failed_sources.discard(outcome[0].source["id"])
         for source_id in failed_sources:
             _record_health(source_id, False)
         return outcome
+    # The unconfirmed fallback winner delivered a playable-looking
+    # address; the probe timeout is the server's network, not the
+    # source's failure. Recording it as a health failure demoted
+    # exactly the sources that were winning slow-CDN songs.
     if fallback is not None:
-        failed_sources.add(fallback[0].source["id"])
+        failed_sources.discard(fallback[0].source["id"])
     for source_id in failed_sources:
         _record_health(source_id, False)
     return fallback
@@ -802,63 +899,107 @@ def _hit_duration_ms(hit):
 
 
 def _identity_cache_key(req, platforms):
-    return (f"{_normalized(_title_core_raw(req.title))}‖"
+    # Version tag included: the pick cache used to key on title
+    # core + artist only, so a Live/童声版 request and the studio
+    # cut shared one cached pick and served each other's recording.
+    return (f"{_normalized(_title_core_raw(req.title))}"
+            f"|{_version_tag(req.title)}‖"
             f"{_artist_key(req.artists)}|{','.join(platforms)}")
 
 
 def _load_identity_cache():
     """Restore persisted identity picks once, lazily. The in-memory
     cache alone meant every deploy re-paid the cross-platform search
-    (the slowest part of a qs resolve) for every song again."""
-    global _identity_loaded
+    (the slowest part of a qs resolve) for every song again. Read
+    and validation run outside _health_lock (called from the event
+    loop); a concurrent caller just misses the cache once."""
+    global _identity_loaded, _identity_loading
     if _identity_loaded:
         return
+    if time.monotonic() < _load_retry_at.get("identity", 0.0):
+        return
     with _health_lock:
-        if _identity_loaded:
+        if _identity_loaded or _identity_loading:
             return
+        _identity_loading = True
+    try:
         try:
             raw = (Path(settings.song_cache_dir)
                    / "identity-cache.json").read_text(encoding="utf-8")
         except FileNotFoundError:
-            _identity_loaded = True
+            with _health_lock:
+                _identity_loaded = True
             return
-        except OSError:
+        except OSError as exc:
+            _load_retry_at["identity"] = time.monotonic() + 60
+            _warn_persist("identity-load",
+                          f"{type(exc).__name__}: {exc}")
             return
+        loaded = {}
         try:
             data = json.loads(raw)
+            if data.get("version") != 2:
+                # v1 picks were gated by duration alone (a close
+                # duration passed a wrong singer: 天地龙鳞 picked
+                # the 童声版) and keyed without the version tag.
+                # They are not trustworthy for another 24h; drop
+                # the table and re-search. Next flush writes v2.
+                log.info("identity cache v1 dropped (%d picks)",
+                         len(data.get("picks") or {}))
+                with _health_lock:
+                    _identity_loaded = True
+                return
             now_wall, now_mono = time.time(), time.monotonic()
             for key, entry in (data.get("picks") or {}).items():
                 expires = float(entry.get("expires") or 0)
                 pick = entry.get("pick")
-                if expires > now_wall and isinstance(pick, dict) \
-                        and pick.get("platform") and pick.get("id"):
-                    _identity_cache[key] = (
-                        now_mono + (expires - now_wall), pick)
-        except (ValueError, TypeError, AttributeError):
-            pass  # corrupt file: start fresh, next flush overwrites
-        _identity_loaded = True
+                if expires <= now_wall or not isinstance(pick, dict) \
+                        or not pick.get("platform") \
+                        or not pick.get("id"):
+                    continue
+                # Re-validate against the key's artist billing: a
+                # pick whose singer contradicts it never loads,
+                # however it got filed.
+                artist_segment = key.rsplit("‖", 1)[-1] \
+                    .rsplit("|", 1)[0]
+                singer = str(pick.get("singer") or "")
+                if artist_segment and singer and not _artist_matches(
+                        artist_segment.split("+"), singer):
+                    log.warning("identity cache pick dropped "
+                                "key=%s singer=%s", key[:80], singer)
+                    continue
+                loaded[key] = (now_mono + (expires - now_wall), pick)
+        except (ValueError, TypeError, AttributeError) as exc:
+            _warn_persist("identity-load",
+                          f"corrupt, starting fresh: {exc}")
+        with _health_lock:
+            for key, entry in loaded.items():
+                _identity_cache.setdefault(key, entry)
+            _identity_loaded = True
+    finally:
+        with _health_lock:
+            _identity_loading = False
 
 
 def _flush_identity_cache():
     with _health_lock:
         now_wall, now_mono = time.time(), time.monotonic()
-        try:
-            entries = list(_identity_cache.items())
-        except RuntimeError:
-            return  # mutated mid-copy; next flush retries
-        payload = {"version": 1, "picks": {
-            key: {"expires": now_wall + (expires - now_mono), "pick": pick}
-            for key, (expires, pick) in entries
-            if expires > now_mono}}
-        path = Path(settings.song_cache_dir) / "identity-cache.json"
+        entries = list(_identity_cache.items())
+    payload = {"version": 2, "picks": {
+        key: {"expires": now_wall + (expires - now_mono), "pick": pick}
+        for key, (expires, pick) in entries
+        if expires > now_mono}}
+    path = Path(settings.song_cache_dir) / "identity-cache.json"
+    with _persist_lock:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False),
                            encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _warn_persist("identity-flush",
+                          f"{type(exc).__name__}: {exc}")
 
 
 def _schedule_identity_flush():
@@ -910,6 +1051,13 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                 searchers.append((source, platform,
                                   "search" if "search" in actions else "musicSearch"))
     if not searchers:
+        # No source declares search on these platforms: the
+        # alternate chain cannot run at all. That used to be
+        # indistinguishable from "searched, not found".
+        log.info("identity miss title=%s platforms=%s background=%s "
+                 "ms=%d answered=False reason=no-searchers",
+                 req.title[:64], ",".join(platforms), background,
+                 int((time.monotonic() - search_started) * 1000))
         return None
     searchers.sort(key=lambda item: -_health_score(item[0]["id"]))
     # Cap searchers per platform: flooding every worker with search
@@ -965,7 +1113,10 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                     return [], False
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                log.warning("identity search failed source=%s "
+                            "platform=%s: %s", source["name"],
+                            platform, type(exc).__name__)
                 _record_health(source["id"], False)
                 return [], False
             hits = []
@@ -1026,29 +1177,44 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         return True
 
     def acceptable(hit):
-        """Pick gate: exact title alone is not identity -- a same-
-        titled song by another artist (or a different take) used to
-        be picked and then cached for 24h. The artist must match
-        or the duration must be close; with neither artist nor
-        duration on the request there is nothing to check against,
-        so the exact title is accepted but not cached."""
+        """Pick gate: exact title alone is not identity. A singer
+        who is present and does not match the request is a
+        different recording however close the duration is --
+        production 天地龙鳞 (王力宏) picked the 童声版 by
+        胡义南&君正樱跃下的我们 on duration alone and cached it
+        for 24h. Duration only substitutes for a MISSING singer.
+        With neither
+        artist nor duration on the request there is nothing to
+        check against, so the exact title is accepted but (see
+        cacheable) not cached."""
         if _artist_matches(req.artists, hit["singer"]):
+            # Artist-confirmed: a far-off duration alone does not
+            # reject (queue duration metadata can be off; the
+            # version tag already separates Live/童声版 takes).
             return True
+        if req.artists and hit["singer"].strip():
+            return False
         if hit["duration_ms"] and req.duration_ms:
             return abs(hit["duration_ms"] - req.duration_ms) <= 15000
         return not req.artists and not req.duration_ms
 
     def cacheable(hit):
-        return (_artist_matches(req.artists, hit["singer"])
-                or bool(hit["duration_ms"] and req.duration_ms
-                        and abs(hit["duration_ms"] - req.duration_ms)
-                        <= 15000))
+        # Only an artist-confirmed pick, or a singer-less hit whose
+        # duration confirms it, may poison the 24h cache.
+        if _artist_matches(req.artists, hit["singer"]):
+            return True
+        return (not hit["singer"].strip()
+                and bool(hit["duration_ms"] and req.duration_ms
+                         and abs(hit["duration_ms"] - req.duration_ms)
+                         <= 15000))
 
     keywords = _identity_keywords(req)
     all_answered = bool(searchers)
+    searched_any = False
     for keyword_index, keyword in enumerate(keywords):
         if time.monotonic() >= deadline_at:
             break
+        searched_any = True
         # A keyword with no exact hit used to wait out the slowest
         # searcher (the full identity budget), so the next keyword
         # never ran and the race started seconds late. Cap each
@@ -1112,14 +1278,18 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
             _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
             _schedule_identity_flush()
         _identity_miss_cache.pop(cache_key, None)
-        log.info("identity pick title=%s platform=%s background=%s ms=%d",
-                 req.title[:64], pick["platform"], background,
+        # Singer/name in the line: a wrong-version pick was
+        # invisible when only the platform was logged.
+        log.info("identity pick title=%s platform=%s name=%s "
+                 "singer=%s background=%s ms=%d",
+                 req.title[:64], pick["platform"],
+                 pick["name"][:64], pick["singer"][:64], background,
                  int((time.monotonic() - search_started) * 1000))
         return pick
     # The alternate chain used to fail invisibly: search outcomes
     # produce no attempts and had no log line, so a cold switch
     # could not be told apart from "never searched".
-    if all_answered:
+    if all_answered and searched_any:
         if len(_identity_miss_cache) >= CACHE_LIMIT:
             _identity_miss_cache.pop(
                 next(iter(_identity_miss_cache)), None)
@@ -1142,27 +1312,58 @@ async def warm_sources():
         sources = await asyncio.get_running_loop().run_in_executor(
             EXECUTOR, _load_sources)
     except Exception:
+        log.warning("warm sources: load failed", exc_info=True)
         return
     async def warm(source):
         try:
             await pool.worker_for(source)
-        except Exception:
-            pass
-    await asyncio.gather(*(warm(s) for s in sources), return_exceptions=True)
+            return True
+        except Exception as exc:
+            log.warning("warm source failed name=%s: %s",
+                        source["name"], exc)
+            return False
+    results = await asyncio.gather(
+        *(warm(s) for s in sources), return_exceptions=True)
+    log.info("warm sources ready=%d of %d",
+             sum(1 for r in results if r is True), len(sources))
 
 
 # --- endpoint ------------------------------------------------------------------
 
+_sources_cache = {"stamp": None, "rows": []}
+_sources_cache_lock = threading.Lock()
+
+
 def _load_sources():
+    """Enabled sources with full script text. Every cold resolve
+    used to re-read every script (up to 5MB each) from SQLite and
+    the race then re-hashed them on the event loop. A cheap stamp
+    query (id/updated_at/script length, no script text) validates
+    the cached rows; hashes are precomputed here, in the executor
+    thread, once per actual change."""
     with SessionLocal() as db:
+        stamp = tuple(db.execute(
+            select(AudioSource.id, AudioSource.updated_at,
+                   func.length(AudioSource.script))
+            .where(AudioSource.enabled.is_(True))
+            .order_by(AudioSource.id)).all())
+        with _sources_cache_lock:
+            if _sources_cache["stamp"] == stamp:
+                return _sources_cache["rows"]
         rows = db.scalars(select(AudioSource)
                           .where(AudioSource.enabled.is_(True))
                           .order_by(AudioSource.id)).all()
-        return [{
+        loaded = [{
             "id": row.id, "name": row.name, "version": row.version or "",
             "script": row.script,
+            "script_hash": hashlib.sha256(
+                row.script.encode("utf-8")).hexdigest(),
             "capabilities": audio_sources.decode_capabilities(row.capabilities),
         } for row in rows]
+        with _sources_cache_lock:
+            _sources_cache["stamp"] = stamp
+            _sources_cache["rows"] = loaded
+        return loaded
 
 
 def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
@@ -1203,6 +1404,11 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
             items.append(playback_logs.PlaybackLogEntry(**item))
         except ValidationError:
             continue  # one bad entry never drops the batch
+    if len(items) < len(entries):
+        _warn_persist("playback-log",
+                      f"dropped {len(entries) - len(items)} of "
+                      f"{len(entries)} log entries for "
+                      f"{req.title[:64]}")
     if not items:
         return
     batch = playback_logs.PlaybackLogBatch(items=items)
@@ -1235,6 +1441,10 @@ def _lookup_file_sync(digest, quality):
     # cap how many may pile up so they cannot starve the shared
     # executor that probe/lx.request fetches also use.
     if not _lookup_slots.acquire(blocking=False):
+        # A false miss, not a real one: say so, or a hung NAS
+        # mount looks exactly like an empty cache.
+        _warn_persist("lookup-slots",
+                      "file lookup slots exhausted, treating as miss")
         return None
     try:
         return song_cache.lookup(digest, quality)
@@ -1253,7 +1463,14 @@ async def _lookup_file(digest, quality):
         return await asyncio.wait_for(
             loop.run_in_executor(EXECUTOR, _lookup_file_sync, digest, quality),
             LOOKUP_TIMEOUT)
+    except asyncio.TimeoutError:
+        _warn_persist("lookup-timeout",
+                      f"file lookup exceeded {LOOKUP_TIMEOUT}s, "
+                      "treating as miss")
+        return None
     except Exception:
+        log.warning("file lookup failed digest=%s", digest,
+                    exc_info=True)
         return None
 
 
@@ -1280,14 +1497,26 @@ def _schedule_upgrade(req, user_id, digest):
 
     async def run():
         try:
-            await _resolve_track(req, user_id, log=False,
-                                 background=True, upgrade=True)
+            status, _body = await _resolve_track(
+                req, user_id, log=False, background=True,
+                upgrade=True)
+            if status != 200:
+                # Attempted is not upgraded: a failed upgrade used
+                # to burn the full 30-minute throttle, so every
+                # re-prefetch in that spell reported the song warm
+                # at 128k and never re-raced. Retry in 5 minutes.
+                _upgrade_attempts[digest] = (
+                    time.monotonic()
+                    - (UPGRADE_RETRY_SECONDS - 300))
+                log.info("upgrade race failed title=%s status=%d",
+                         req.title[:64], status)
         except Exception:
-            pass
+            log.warning("upgrade race failed title=%s",
+                        req.title[:64], exc_info=True)
         finally:
             _upgrade_inflight.discard(digest)
 
-    asyncio.create_task(run())
+    _spawn(run())
     return True
 
 
@@ -1375,13 +1604,27 @@ async def _resolve_track(req, user_id, log=True, background=False,
                  body["resolve_ms"], leader_background)
         attempts = body["attempts"]
         winner = attempts[-1] if status == 200 and attempts else None
-        try:
+        # Fire-and-forget: the playable address must not wait on a
+        # SQLite write+prune (a locked DB waits out the busy
+        # timeout) or on executor queueing behind dead forwards.
+        async def _log_later():
             await asyncio.get_running_loop().run_in_executor(
                 EXECUTOR, _record_logs, user_id, req,
                 attempts[:-1] if winner else attempts, winner,
                 body["resolve_ms"])
-        except Exception:
-            pass  # logging never fails playback
+
+        log_task = asyncio.create_task(_log_later())
+        _spawned.add(log_task)
+
+        def _log_done(task, title=req.title):
+            _spawned.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                # Logging never fails playback, but a dead log path
+                # must not be silent either.
+                logger.warning("playback log failed title=%s",
+                               title[:64], exc_info=task.exception())
+
+        log_task.add_done_callback(_log_done)
     return status, body
 
 
@@ -1448,8 +1691,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             # upgrades it to the full TTL, failure evicts it.
             # Playback never waits for either.
             entry = _store_resolved(req, candidate, url, confirmed=False)
-            asyncio.create_task(
-                _confirm_unconfirmed(req, candidate, url, entry))
+            _spawn(_confirm_unconfirmed(req, candidate, url, entry))
         winner_attempt = candidate.attempt(
             "success", "缓存命中" if cached else ("" if confirmed else "验活未确认"), ms)
         resolve_ms = elapsed_ms()
@@ -1505,7 +1747,11 @@ async def _resolve_track_inner(req, user_id, background=False,
                     try:
                         song_cache.schedule_alias(hit[0], target)
                     except Exception:
-                        pass  # aliasing never fails playback
+                        # Aliasing never fails playback, but a
+                        # broken alias path means every variant
+                        # identity re-misses forever: log it.
+                        log.warning("alias schedule failed title=%s",
+                                    req.title[:64], exc_info=True)
             return hit
         return None
 
@@ -1614,8 +1860,12 @@ async def _resolve_track_inner(req, user_id, background=False,
     async def warm(source):
         try:
             await pool.worker_for(source)
-        except Exception:
-            pass  # load failure surfaces as that source's attempt
+        except Exception as exc:
+            # Load failure surfaces as that source's attempt; the
+            # debug line keeps a permanently broken worker visible
+            # even when another source wins every race.
+            log.debug("worker warm failed name=%s: %s",
+                      source["name"], exc)
 
     warm_tasks = [asyncio.create_task(warm(s)) for s in sources]
     # Only sources with no declared capabilities need a loaded worker
@@ -1629,8 +1879,8 @@ async def _resolve_track_inner(req, user_id, background=False,
     capabilities = {}
     for source in sources:
         worker = pool.peek(source["id"])
-        if worker is not None and worker.script_hash == hashlib.sha256(
-                source["script"].encode("utf-8")).hexdigest():
+        if worker is not None and worker.script_hash == source.get(
+                "script_hash"):
             capabilities[source["id"]] = worker.capabilities
         elif source["capabilities"]:
             # Declared at import; the worker loads on first call.
@@ -1778,9 +2028,12 @@ def _store_resolved(req, candidate, url, confirmed):
         _cache_key(req, quality=candidate.token,
                    include_duration=False))))
     for key in keys:
-        if key not in _resolved_cache:
-            while len(_resolved_cache) >= CACHE_LIMIT:
-                _resolved_cache.pop(next(iter(_resolved_cache)), None)
+        # Move-to-end on re-store: eviction pops the oldest
+        # insertion, and a refreshed entry keeping its old slot
+        # could be evicted while expired newer entries stayed.
+        _resolved_cache.pop(key, None)
+        while len(_resolved_cache) >= CACHE_LIMIT:
+            _resolved_cache.pop(next(iter(_resolved_cache)), None)
         _resolved_cache[key] = entry
     return entry
 
@@ -1800,9 +2053,17 @@ async def _confirm_unconfirmed(req, candidate, url, entry):
     try:
         verdict = await _probe(url, req.duration_ms, 4.0)
     except Exception:
-        verdict = {"ok": False}
+        verdict = {"ok": False, "kind": "network"}
     if not verdict.get("ok"):
-        _evict_resolved(entry)
+        # Only a definitive verdict evicts. A second probe timeout
+        # is still just the server's network: evicting on it threw
+        # away an address the phone could play and forced a full
+        # re-race at the tap. The short TTL bounds the risk.
+        if verdict.get("kind") in ("dead", "not_audio",
+                                   "placeholder", "invalid"):
+            _evict_resolved(entry)
+            log.info("unconfirmed address evicted title=%s kind=%s",
+                     req.title[:64], verdict.get("kind"))
         return
     keys = (_cache_key(req, quality=candidate.token),
             _cache_key(req, quality=candidate.token,
@@ -1896,7 +2157,12 @@ async def _resolved_cache_hit(req, background=False):
     primary_prefix = _identity_key(req) + "|"
     for key in _resolved_probe_keys(req):
         cached = _resolved_cache.get(key)
-        if not cached or cached["expires"] <= time.monotonic():
+        if not cached:
+            continue
+        if cached["expires"] <= time.monotonic():
+            # Drop expired keys on sight: they occupied the
+            # bounded cache and could evict live entries.
+            _resolved_cache.pop(key, None)
             continue
         if not key.startswith(primary_prefix):
             # No-duration alias hit: bucket-boundary jitter is
@@ -1922,9 +2188,21 @@ async def _resolved_cache_hit(req, background=False):
                 cached["url"], req.duration_ms,
                 BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT)
             if not verdict.get("ok"):
-                _evict_resolved(cached)  # primary + alias keys
+                # Definitive death evicts; a probe timeout only
+                # skips this hit (the race decides now, the entry
+                # may verify next time). Evicting on timeout threw
+                # away playable addresses on slow CDNs.
+                if verdict.get("kind") in ("dead", "not_audio",
+                                           "placeholder", "invalid"):
+                    _evict_resolved(cached)
                 continue
-            cached["verified_at"] = time.monotonic()
+            now = time.monotonic()
+            cached["verified_at"] = now
+            # Just verified: the TTL restarts from verification,
+            # not from the original store (an entry verified at
+            # minute 29 used to expire at minute 30 anyway).
+            cached["expires"] = max(cached["expires"],
+                                    now + CACHE_TTL)
         candidate = _Candidate(cached["source"], cached["platform"],
                                cached["quality"],
                                {"songmid": cached.get("songmid", "")})
@@ -1960,47 +2238,68 @@ async def _already_cached(req):
     return False
 
 
+def _prefetch_key(req):
+    # Quality in the key: the digest alone made a 128k prefetch
+    # block an auto prefetch of the same song (reported inflight,
+    # never queued), and vice versa.
+    return f"{_song_digest(req)}|{req.quality}"
+
+
 async def _prefetch_one(req, user_id, generation=0):
     global _prefetch_semaphore
     if _prefetch_semaphore is None:
         _prefetch_semaphore = asyncio.Semaphore(PREFETCH_CONCURRENCY)
-    digest = _song_digest(req)
+    key = _prefetch_key(req)
     started = time.monotonic()
+
+    def stale():
+        return bool(generation
+                    and _prefetch_generation.get(user_id, 0) > generation)
+
     try:
-        async with _prefetch_semaphore:
-            # A newer batch supersedes queued stale songs: rapid
-            # skipping used to leave the queue warming songs already
-            # skipped past while the actual next track waited behind
-            # them (production: prefetch landed ~30s after the queue
-            # had moved on). Running races finish; queued stale
-            # items drop here.
-            if generation and _prefetch_generation.get(user_id, 0) > generation:
-                log.info("prefetch stale-drop title=%s", req.title[:64])
-                return
-            if await _already_cached(req):
-                return
-            status, _body = await _resolve_track(
-                req, user_id, log=False, background=True)
-            if status != 200:
-                # One delayed retry: the first attempt may have lost
-                # to a foreground race hogging every head source;
-                # by now that race has crowned a winner. Without
-                # this, a failed prefetch was silently final and the
-                # tap paid the whole race again.
+        status = None
+        for attempt in range(2):
+            if attempt:
+                # One delayed retry: the first attempt may have
+                # lost to a foreground race hogging every head
+                # source; by now that race has crowned a winner.
+                # Without this, a failed prefetch was silently
+                # final and the tap paid the whole race again.
+                # The sleep is OUTSIDE the semaphore: holding one
+                # of three slots while sleeping starved the actual
+                # next tracks behind a retry wait.
                 await asyncio.sleep(3.0)
-                if generation and _prefetch_generation.get(
-                        user_id, 0) > generation:
+                if stale():
+                    log.info("prefetch stale-drop title=%s",
+                             req.title[:64])
                     return
-                if not await _already_cached(req):
-                    status, _body = await _resolve_track(
-                        req, user_id, log=False, background=True)
-            # status=200 means the address is warm and the file
-            # download is scheduled; song_cache logs the landing
-            # (or failure) separately, so the two lines together
-            # show whether a switch will be a file hit.
-            log.info("prefetch done title=%s status=%d ms=%d",
-                     req.title[:64], status,
-                     int((time.monotonic() - started) * 1000))
+            async with _prefetch_semaphore:
+                # A newer batch supersedes queued stale songs:
+                # rapid skipping used to leave the queue warming
+                # songs already skipped past while the actual next
+                # track waited behind them (production: prefetch
+                # landed ~30s after the queue had moved on).
+                # Running races finish; queued stale items drop.
+                if stale():
+                    log.info("prefetch stale-drop title=%s",
+                             req.title[:64])
+                    return
+                if await _already_cached(req):
+                    if attempt == 0:
+                        log.info("prefetch cached-skip title=%s",
+                                 req.title[:64])
+                    return
+                status, _body = await _resolve_track(
+                    req, user_id, log=False, background=True)
+            if status == 200:
+                break
+        # status=200 means the address is warm and the file
+        # download is scheduled; song_cache logs the landing (or
+        # failure) separately, so the two lines together show
+        # whether a switch will be a file hit.
+        log.info("prefetch done title=%s status=%d ms=%d",
+                 req.title[:64], status,
+                 int((time.monotonic() - started) * 1000))
     except Exception:
         # Best-effort, but not silent: a prefetch that died here
         # used to leave no trace at all (production 天地龙鳞:
@@ -2008,7 +2307,7 @@ async def _prefetch_one(req, user_id, generation=0):
         log.warning("prefetch failed title=%s", req.title[:64],
                     exc_info=True)
     finally:
-        _prefetch_inflight.discard(digest)
+        _prefetch_inflight.discard(key)
 
 
 @router.post("/v1/me/prefetch", status_code=202)
@@ -2047,12 +2346,22 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     # reported -- playback re-resolves on demand anyway.
     generation = _prefetch_generation.get(user.id, 0) + 1
     _prefetch_generation[user.id] = generation
+    # Bounded concurrency: gathering all items at once let one
+    # prefetch batch occupy every file-lookup slot, so concurrent
+    # taps (and the batch's own later items) got slot-exhaustion
+    # false misses and re-raced songs already on disk.
+    check_slots = asyncio.Semaphore(PREFETCH_CONCURRENCY)
+
+    async def check(req):
+        async with check_slots:
+            return await _already_cached(req)
+
     cached_flags = await asyncio.gather(
-        *(_already_cached(req) for req in requests))
+        *(check(req) for req in requests))
     queued = cached = inflight = dropped = 0
     for req, is_cached in zip(requests, cached_flags):
-        digest = _song_digest(req)
-        if digest in _prefetch_inflight or _dedupe_key(req) in _inflight:
+        key = _prefetch_key(req)
+        if key in _prefetch_inflight or _dedupe_key(req) in _inflight:
             inflight += 1
         elif is_cached:
             cached += 1
@@ -2060,8 +2369,8 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
                 >= PREFETCH_QUEUE_LIMIT:
             dropped += 1
         else:
-            _prefetch_inflight.add(digest)
-            asyncio.create_task(_prefetch_one(req, user.id, generation))
+            _prefetch_inflight.add(key)
+            _spawn(_prefetch_one(req, user.id, generation))
             queued += 1
     # One line per warm request: whether the client's prefetch
     # reached the server at all, and why items were not queued,

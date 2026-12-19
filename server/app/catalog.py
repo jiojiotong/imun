@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections import OrderedDict
 from itertools import zip_longest
 import time
@@ -13,6 +14,7 @@ from .ops import runtime
 from . import music_index as library
 
 router = APIRouter(prefix='/v1/catalog')
+log = logging.getLogger('imun.catalog')
 _cache = OrderedDict()
 _pending = {}
 _permits = asyncio.Semaphore(8)
@@ -69,13 +71,27 @@ async def _cached(key, seconds, fetch):
     return await asyncio.shield(task)
 
 
-async def indexed(adapter,kind,fetch,remote='shelf',limit=0):
+_store_tasks: set = set()
+
+
+def _store_later(*args):
+    """Index persistence is a fallback cache, not part of the answer:
+    the in-memory _cached layer already serves repeats. Awaiting the
+    SQLite store put a contended write (busy timeout up to 5s) in
+    front of every shelf/detail/search response."""
+    task = asyncio.create_task(library.run(library.store, *args))
+    _store_tasks.add(task)
+    task.add_done_callback(_store_tasks.discard)
+
+
+async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
     name=adapter.name
     if adapter is not PROVIDERS[name]:
         return await fetch()
-    local=await library.run(library.read,name,remote,limit)
-    if local:
-        return local
+    if fresh_local:
+        local=await library.run(library.read,name,remote,limit)
+        if local:
+            return local
     try:
         async with asyncio.timeout(16):
             value=await fetch()
@@ -91,7 +107,7 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0):
         if previous:
             return previous
     if value if kind=='list' else value.items:
-        await library.run(library.store,name,kind,value,limit)
+        _store_later(name,kind,value,limit)
     return value
 
 
@@ -99,7 +115,11 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0):
 async def playlists(provider: str, limit: int = Query(30, ge=1, le=100)):
     adapter = _adapter(provider)
     count = min(limit, settings.catalog_max_limit)
-    return await _cached((provider, 'list', count), runtime.controls.shelf_seconds, lambda: indexed(adapter,'list',lambda: adapter.playlists(count),limit=count))
+    # No fresh-local shelf snapshot: it is valid for 24h in the index,
+    # which hid the refresh button and would keep serving the old
+    # anonymous shelf after the account shelf landed. The snapshot
+    # remains the stale-if-error fallback inside indexed().
+    return await _cached((provider, 'list', count), runtime.controls.shelf_seconds, lambda: indexed(adapter,'list',lambda: adapter.playlists(count),limit=count,fresh_local=False))
 
 
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
@@ -142,26 +162,31 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                     async with asyncio.timeout(6):
                         rows = await account_qishui.search_songs(text, count, offset)
                     if rows:
-                        await library.run(library.store, 'qishui', 'songs', rows)
+                        _store_later('qishui', 'songs', rows)
                         return rows
+                    log.warning('qishui account search empty; corpus fallback')
                 except Exception:
-                    pass
+                    log.warning('qishui account search failed; corpus fallback',
+                                exc_info=True)
             if adapter is not PROVIDERS[adapter.name]:
                 return await adapter.search_songs(text,count,offset)
             local=await library.run(library.matches,adapter.name,'song',text,count,offset) or []
-            # Index rows stored before search covers were filled have empty
-            # cover_url; serving a full local page would keep them forever.
-            # Fall through to upstream so the store overwrites them.
-            if len(local)==count and all(item.cover_url for item in local):
-                return local
+            # Upstream first, local index only as fallback/fill: a full
+            # local page used to short-circuit search forever, so rows
+            # stored by the degraded anonymous NetEase search (10
+            # generic songs) or without covers kept being served after
+            # the upstream path was fixed.
             try:
                 async with asyncio.timeout(16):
                     result=await adapter.search_songs(text,count,offset)
             except (TimeoutError,UpstreamProviderError):
                 if local:
+                    log.warning('%s search upstream failed; local index '
+                                'fallback songs=%d', adapter.name, len(local),
+                                exc_info=True)
                     return local
                 raise
-            await library.run(library.store,adapter.name,'songs',result)
+            _store_later(adapter.name,'songs',result)
             seen={x.id for x in result}
             return (result+[x for x in local if x.id not in seen])[:count]
         return await _cached(key,300,lookup)
@@ -192,8 +217,15 @@ async def radios():
 async def radio(remote_id: str):
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20:
         raise HTTPException(422, '电台编号无效')
-    results = await _cached(('qishui', 'radio', remote_id), 120,
-                            lambda: public_feeds().feed(radio=remote_id))
+    # No shared cache: the 120s cache handed the identical radio batch
+    # to the first tap, the refresh button and every refill inside the
+    # window. Each request draws a fresh page (account-signed first).
+    try:
+        async with asyncio.timeout(25):
+            async with _permits:
+                results = await public_feeds().feed(radio=remote_id)
+    except (TimeoutError, UpstreamProviderError) as exc:
+        raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
                          items=results, track_count=len(results))
 

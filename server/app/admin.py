@@ -53,7 +53,7 @@ def backups():
 
 
 @router.get('/overview')
-async def overview(db: Session=Depends(db_session)):
+def overview(db: Session=Depends(db_session)):
     runtime.flush()
     now = datetime.now(LOCAL)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).replace(tzinfo=None)
@@ -279,7 +279,7 @@ class SettingsPatch(BaseModel, extra='forbid'):
 
 
 @router.post('/settings')
-async def save(patch:SettingsPatch,db:Session=Depends(db_session)):
+def save(patch:SettingsPatch,db:Session=Depends(db_session)):
     current=controls()
     updates=patch.changes
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
@@ -355,15 +355,19 @@ async def probe(name:str,db:Session=Depends(db_session)):
         raise HTTPException(409,'检测期间设置或缓存发生变化，请重新检测')
     result.update(ok=status=='ok',status=status,detail=message,at=int(time.time()),
                   ms=round(1000*(time.monotonic()-started)))
-    db.merge(ProbeRecord(name=name,result=result))
-    event(db,{'ok':'目录测试通过','partial':'目录部分异常','empty':'目录数据为空','failed':'目录测试失败'}[status],name)
-    db.commit()
+    def persist():
+        from .db import SessionLocal
+        with SessionLocal() as session:
+            session.merge(ProbeRecord(name=name,result=result))
+            event(session,{'ok':'目录测试通过','partial':'目录部分异常','empty':'目录数据为空','failed':'目录测试失败'}[status],name)
+            session.commit()
+    await asyncio.to_thread(persist)
     runtime.checks[name]=result
     return result
 
 
 @router.post('/cache')
-async def clear_cache(db:Session=Depends(db_session)):
+def clear_cache(db:Session=Depends(db_session)):
     n=len(catalog._cache)
     runtime.version+=1
     catalog._cache.clear()

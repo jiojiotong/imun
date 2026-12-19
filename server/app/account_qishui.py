@@ -134,6 +134,7 @@ class QishuiAccount:
         self.executable = executable
         self.token = None; self.expires = 0.0; self.last_poll = 0.0; self.scanned = False
         self._logged_in = False
+        self._sign_failed_at = -3600.0
         self.last_stage = 'initialize'
         self.last_error_code = self.last_http = None
         self.next_poll = self.transients = self.profile_attempts = 0
@@ -874,19 +875,74 @@ class QishuiAccount:
         # playlists/items list that upstream never sends, so the admin
         # test always counted 0. One call yields ~8-10; reroll to fill.
         found: dict[str, CatalogItem] = {}
-        for _ in range(5):
+
+        async def draw():
             r = await self.context.request.post(
                 ORIGIN + "/luna/discover/mix", params={"aid": "386088"},
                 headers={"Content-Type": "application/json; charset=utf-8"},
-                data=json.dumps({"count": min(50, max(1, int(count)))}))
+                data=json.dumps({"count": min(50, max(1, int(count)))}),
+                timeout=7000)
             if r.status != 200:
-                break
+                log.warning("qishui recommendations upstream http=%s", r.status)
+                return []
+            return discover_playlists(await r.json())
+
+        # Rerolls are independent draws; serially five of them could
+        # eat the whole 10s shelf budget one RTT at a time.
+        for width in (3, 2):
             before = len(found)
-            for item in discover_playlists(await r.json()):
-                found.setdefault(item.id, item)
+            for items in await asyncio.gather(
+                    *(draw() for _ in range(width)),
+                    return_exceptions=True):
+                if isinstance(items, Exception):
+                    log.warning("qishui recommendations draw failed",
+                                exc_info=items)
+                    continue
+                for item in items:
+                    found.setdefault(item.id, item)
             if len(found) >= count or len(found) == before:
                 break
-        return list(found.values())[:count] or None
+        rows = list(found.values())[:count]
+        if not rows:
+            # e.g. status_code 1000006 with no inner_block: the account
+            # cookie on the beta-luna.douyin.com host answers exactly
+            # that (measured 2026-12-19); this api.qishui.com shape is
+            # the one that can attribute the request to the account.
+            log.warning("qishui recommendations empty (session may be stale)")
+        return rows or None
+
+    async def discover_mix(self, channel) -> dict | None:
+        """Logged-in pc discover/mix page (radios channel -2, playlists
+        channel 0). The anonymous page draws from the generic pool:
+        anon-vs-anon radio overlap was 19/30 vs anon-vs-cookie 9/30
+        (2026-12-19), i.e. the cookie page is a different, account-
+        attributed draw. Returns the unwrapped body or None."""
+        if not self._logged_in:
+            return None
+        if not self.context:
+            await self._open()
+        r = await self.context.request.post(
+            ORIGIN + "/luna/pc/discover/mix",
+            params={"aid": "386088", "app_name": "luna_pc", "region": "cn"},
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            data=json.dumps({"block_type": "discover_playlist_mix",
+                             "sub_channel_id": channel,
+                             "exposure_radio_list": []}), timeout=7000)
+        if r.status != 200:
+            log.warning("qishui discover/mix channel=%s http=%s",
+                        channel, r.status)
+            return None
+        try:
+            data = unwrap(await r.json())
+        except Exception:
+            log.warning("qishui discover/mix channel=%s unparseable",
+                        channel, exc_info=True)
+            return None
+        if data.get('status_code') not in (None, 0, '0'):
+            log.warning("qishui discover/mix channel=%s status_code=%s",
+                        channel, data.get('status_code'))
+            return None
+        return data
 
     async def _ensure_page(self):
         """Signer page for account APIs (search). Restore opens only the
@@ -912,15 +968,24 @@ class QishuiAccount:
         the same request returns 20 tracks. msToken/a_bogus, when the
         signer returns them, ride along as _ms_token/_a_bogus for the
         caller to append to the query (Swift signedPCRequest shape)."""
+        if time.monotonic() - self._sign_failed_at < 30:
+            # Signer just failed; every search/page used to re-pay
+            # its 10s timeout before falling back. Fail fast inside
+            # the cooldown so callers reach the anonymous path now.
+            raise RuntimeError("qishui signer cooling down")
         import httpx
         signer = os.getenv("QISHUI_SIGNER_URL", "http://127.0.0.1:18125/sign")
         token = os.getenv("QISHUI_SIGNER_TOKEN", "")
         payload = {"url": url, "method": method, "body": body, "headers": headers,
                    "ts_ms": int(time.time() * 1000)}
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.post(signer, json=payload, headers=(
-                {"Authorization": f"Bearer {token}"} if token else {}))
-        r.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                r = await client.post(signer, json=payload, headers=(
+                    {"Authorization": f"Bearer {token}"} if token else {}))
+            r.raise_for_status()
+        except Exception:
+            self._sign_failed_at = time.monotonic()
+            raise
         reply = r.json()
         signed = reply.get("headers") or {}
         signed = {str(k).lower(): str(v) for k, v in signed.items()}
@@ -977,18 +1042,27 @@ class QishuiAccount:
                 log.warning("qishui search signer unavailable")
                 return None
             send = {k: v for k, v in headers.items() if k != 'Cookie'}
-            signed.pop('_ms_token', None)
-            signed.pop('_a_bogus', None)
+            # msToken/a_bogus ride in the query like the Swift
+            # signedPCRequest and mode_feed_page; they used to be
+            # popped and dropped here.
+            for key, name in (('_ms_token', 'msToken'), ('_a_bogus', 'a_bogus')):
+                value = signed.pop(key, None)
+                if value:
+                    url += f"&{name}={quote(value, safe='')}"
             send.update(signed)
-            r = await self.context.request.get(url, headers=send)
+            r = await self.context.request.get(url, headers=send, timeout=7000)
             if r.status != 200:
+                log.warning("qishui search upstream http=%s", r.status)
                 return None
             text = await r.text()
             if not text:
+                log.warning("qishui search upstream empty body")
                 return None
             body = unwrap(json.loads(text))
             groups = body.get('result_groups')
             if not isinstance(groups, list):
+                log.warning("qishui search upstream no result_groups "
+                            "status_code=%s", body.get('status_code'))
                 return None
             for group in groups:
                 if not isinstance(group, dict):
@@ -1006,10 +1080,12 @@ class QishuiAccount:
                 break
             cursor = nxt
         rows = list(found.values())
+        if not rows:
+            log.warning("qishui account search returned no songs")
         return rows[offset:offset + limit] or None
 
-    async def mode_feed_page(self, payload) -> list[CatalogItem] | None:
-        """One logged-in mode-feed page: POST /luna/pc/feed/song-tab with
+    async def signed_feed_page(self, path, payload) -> list[CatalogItem] | None:
+        """One logged-in feed page: POST /luna/pc/feed/<path> with
         the Swift client's signedPCPost shape (full PC query, account
         cookie, x-helios/x-medusa, X-SS-STUB). This is the official
         熟悉/新鲜/默认推荐 stream: feed_preference in the payload only
@@ -1041,7 +1117,7 @@ class QishuiAccount:
             ('fp', self.device_id),
         ]
         params.sort()
-        url = ORIGIN + '/luna/pc/feed/song-tab?' + urlencode(params, quote_via=quote)
+        url = ORIGIN + '/luna/pc/feed/' + path + '?' + urlencode(params, quote_via=quote)
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True,
                           separators=(',', ':'))
         headers = {
@@ -1055,7 +1131,7 @@ class QishuiAccount:
         try:
             signed = await self._sign(url, headers, method='POST', body=body)
         except Exception:
-            log.warning("qishui mode feed signer unavailable")
+            log.warning("qishui feed %s signer unavailable", path)
             return None
         for key, name in (('_ms_token', 'msToken'), ('_a_bogus', 'a_bogus')):
             value = signed.pop(key, None)
@@ -1067,19 +1143,20 @@ class QishuiAccount:
             async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
                 r = await client.post(url, content=body.encode(), headers=headers)
         except Exception:
-            log.warning("qishui mode feed upstream unavailable")
+            log.warning("qishui feed %s upstream unavailable", path)
             return None
         if r.status_code != 200 or not r.content:
-            log.warning("qishui mode feed upstream http=%s len=%s",
-                        r.status_code, len(r.content))
+            log.warning("qishui feed %s upstream http=%s len=%s",
+                        path, r.status_code, len(r.content))
             return None
         try:
             data = unwrap(r.json())
         except Exception:
+            log.warning("qishui feed %s unparseable body", path, exc_info=True)
             return None
         if data.get('status_code') not in (None, 0, '0'):
-            log.warning("qishui mode feed upstream status_code=%s",
-                        data.get('status_code'))
+            log.warning("qishui feed %s upstream status_code=%s",
+                        path, data.get('status_code'))
             return None
         songs = {}
         for row in data.get('items') or []:
@@ -1087,7 +1164,19 @@ class QishuiAccount:
                 item = qishui_song(track_entity(row))
                 if item:
                     songs.setdefault(item.id, item)
+        if not songs:
+            log.warning("qishui feed %s returned no songs", path)
         return list(songs.values()) or None
+
+    async def mode_feed_page(self, payload) -> list[CatalogItem] | None:
+        return await self.signed_feed_page('song-tab', payload)
+
+    async def radio_feed_page(self, payload) -> list[CatalogItem] | None:
+        """Logged-in radio page. The anonymous radio/tracks page draws
+        generic songs (0/16 by recently-played artists over 6 pages,
+        2026-12-19); the cookie page drew 3/18, and the Swift client
+        always sends this signed+cookie."""
+        return await self.signed_feed_page('radio/tracks', payload)
 
 # Module-level async facade preserves the legacy account(port, action) call style.
 _default: QishuiAccount | None = None
@@ -1167,11 +1256,10 @@ async def logout():
     await close_account()
     return dict(configured=True,connected=False,status='idle')
 
-async def recommendations(count):
-    return await _default.recommendations(count) if _default else None
 
 
 _restore_lock = asyncio.Lock()
+_restore_failed_at = -3600.0
 
 
 async def _ensure_account():
@@ -1179,16 +1267,27 @@ async def _ensure_account():
     first use; None when no session is saved or it no longer verifies.
     Serialized: mode feed pages and search can arrive together and must
     not both launch a restore browser."""
-    global _default
+    global _default, _restore_failed_at
     async with _restore_lock:
         if not _default:
             if not STATE.exists():
                 return None
             _default = QishuiAccount()
         if not _default._logged_in:
+            if time.monotonic() - _restore_failed_at < 60:
+                # Restore just failed (expired session, browser
+                # trouble): every search/feed/shelf used to queue on
+                # this lock and re-run the whole browser restore
+                # serially before falling back to anonymous.
+                return None
             info = await _default.restore()
             if not info.get('connected'):
+                _restore_failed_at = time.monotonic()
+                log.warning("qishui saved session restore status=%s; "
+                            "account endpoints fall back to anonymous",
+                            info.get('status'))
                 return None
+            _restore_failed_at = -3600.0
         return _default
 
 
@@ -1209,3 +1308,27 @@ async def mode_feed_page(payload):
     if not account:
         return None
     return await account.mode_feed_page(payload)
+
+
+async def recommendations(count):
+    """Logged-in recommended playlists, restoring the saved session on
+    first use. This used to read _default only, so after a server
+    restart it silently returned None until a check/search/mode call
+    happened to restore the account first."""
+    account = await _ensure_account()
+    return await account.recommendations(count) if account else None
+
+
+async def discover_mix(channel):
+    """Logged-in pc discover/mix body; None when not logged in."""
+    account = await _ensure_account()
+    return await account.discover_mix(channel) if account else None
+
+
+async def radio_feed_page(payload):
+    """One logged-in radio page; None when not logged in (caller
+    falls back to the anonymous public page)."""
+    account = await _ensure_account()
+    if not account:
+        return None
+    return await account.radio_feed_page(payload)

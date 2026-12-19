@@ -24,6 +24,15 @@ struct AudioCacheEntry: Sendable {
     let metadata: AudioCacheMetadata
 }
 
+/// An entry plus the lease protecting it, taken in one actor turn:
+/// entry-then-retain as two hops left a window where a concurrent
+/// enforce could evict the file the player was about to open, and
+/// queued the start path behind whatever the actor did in between.
+struct AudioCacheRetainedEntry: Sendable {
+    let entry: AudioCacheEntry
+    let leaseID: UUID
+}
+
 struct AudioCacheWriteSession: Sendable {
     let id: UUID
     let partialFileURL: URL
@@ -71,6 +80,13 @@ enum AudioCacheError: LocalizedError {
 /// the file came from.
 actor AudioCache {
     static let shared = AudioCache()
+
+    /// Tier order for served-vs-requested comparisons; unknown
+    /// labels rank below every known tier, so an unrecognised
+    /// served quality never meets a known request.
+    nonisolated static func qualityRank(_ quality: String) -> Int {
+        AudioQuality.allCases.firstIndex { $0.rawValue == quality } ?? -1
+    }
     /// Automatic playback buffering is deliberately small. Manual downloads use
     /// their own storage and are not governed by this limit.
     static let defaultMaximumSizeMB = 100
@@ -100,6 +116,13 @@ actor AudioCache {
     /// (`ImunLikedTracks`). Owners of the liked set keep this current via
     /// `setProtectedTrackIDs`; the cache never reads liked state itself.
     private var protectedTrackIDs: Set<Int> = []
+    private var directoriesEnsured = false
+    private var lastPartialCleanup: Date?
+    /// Set when a commit may have pushed the cache over its limit;
+    /// release() only pays the full-directory enforce scan then (or
+    /// when the limit changed), not on every track switch.
+    private var enforceDirty = false
+    private var lastEnforcedBytes: Int64?
 
     /// Where the cache lives, for storage accounting.
     nonisolated var directory: URL { cacheDirectory }
@@ -119,7 +142,18 @@ actor AudioCache {
     ) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
         guard entry.metadata.requestedQuality == requestedQuality else { return nil }
-        guard !requiresServedQuality || entry.metadata.servedQuality == requestedQuality else { return nil }
+        if requiresServedQuality {
+            // At-or-above the requested tier serves: the server
+            // race/file cache may legitimately win a better tier
+            // than asked (flac file for a 320k request), and exact
+            // equality made the player reject that local file on
+            // every play while the prefetcher counted it cached
+            // and never refilled. Below the requested tier still
+            // rejects online, so a fresh resolve can do better.
+            guard let served = entry.metadata.servedQuality,
+                  Self.qualityRank(served) >= Self.qualityRank(requestedQuality)
+            else { return nil }
+        }
         try touch(entry.fileURL)
         return entry
     }
@@ -128,6 +162,22 @@ actor AudioCache {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
         try touch(entry.fileURL)
         return entry
+    }
+
+    func entryAndRetain(
+        for trackID: Int,
+        requestedQuality: String,
+        requiresServedQuality: Bool = false
+    ) throws -> AudioCacheRetainedEntry? {
+        guard let entry = try entry(
+            for: trackID, requestedQuality: requestedQuality,
+            requiresServedQuality: requiresServedQuality) else { return nil }
+        return AudioCacheRetainedEntry(entry: entry, leaseID: retain(entry))
+    }
+
+    func fallbackEntryAndRetain(for trackID: Int) throws -> AudioCacheRetainedEntry? {
+        guard let entry = try fallbackEntry(for: trackID) else { return nil }
+        return AudioCacheRetainedEntry(entry: entry, leaseID: retain(entry))
     }
 
     /// Tracks with a complete cached copy this player may use, for offline
@@ -147,7 +197,14 @@ actor AudioCache {
         if !leases.values.contains(fileURL), clearAfterRelease.remove(fileURL) != nil {
             try removeCompletedFile(at: fileURL)
         }
-        try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
+        // Enforce is a full scan (listdir + decode every metadata +
+        // stat every file) on this actor; running it on every track
+        // switch queued the next song's cache lookup behind it even
+        // when nothing had been written since the last enforce.
+        let limit = Int64(maximumSizeMB) * 1_000_000
+        if enforceDirty || lastEnforcedBytes != limit {
+            try enforce(maximumBytes: limit)
+        }
     }
 
     func beginWrite(
@@ -162,7 +219,13 @@ actor AudioCache {
     ) throws -> AudioCacheWriteSession {
         self.maximumSizeMB = max(maximumSizeMB, 0)
         try ensureDirectories()
-        try removeInactivePartialFiles()
+        // Partial cleanup scans the partial directory; beginWrite is
+        // on the install path (and every prefetch), so sweep at most
+        // every five minutes instead of per write.
+        if lastPartialCleanup.map({ Date().timeIntervalSince($0) > 300 }) ?? true {
+            try removeInactivePartialFiles()
+            lastPartialCleanup = Date()
+        }
         let id = UUID()
         let normalizedFileExtension = try sanitizedFileExtension(fileExtension)
         let totalMaximumBytes = Int64(self.maximumSizeMB) * 1_000_000
@@ -259,6 +322,7 @@ actor AudioCache {
         }
         let entry = AudioCacheEntry(fileURL: finalFileURL, metadata: metadata)
         let leaseID = retain(entry)
+        enforceDirty = true
         do {
             try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
         } catch {
@@ -321,6 +385,37 @@ actor AudioCache {
         return removed
     }
 
+    /// Launch maintenance in one directory scan. The player used to
+    /// queue purgeOversizedEntries + purgeExpired + enforce back to
+    /// back, each listdir-ing and decoding every metadata file on
+    /// this actor, so the first tap's entry lookup waited behind
+    /// three full scans.
+    func launchMaintenance(
+        protectedTrackIDs: Set<Int>,
+        automatic: Bool,
+        maximumSizeMB: Int
+    ) throws {
+        self.protectedTrackIDs = protectedTrackIDs
+        self.maximumSizeMB = max(maximumSizeMB, 0)
+        let cutoff = Date().addingTimeInterval(-Self.temporaryEntryMaxAge)
+        var survivors: [AudioCacheEntry] = []
+        for entry in try completedEntries() {
+            let leased = leases.values.contains(entry.fileURL)
+            let protected = protectedTrackIDs.contains(entry.metadata.trackID)
+            let oversized = automatic
+                && entry.metadata.byteCount > Self.automaticPlaybackEntryMaximumBytes
+            let expired = entry.metadata.completedAt < cutoff
+            if !leased, !protected, oversized || expired {
+                try removeEntry(entry)
+            } else {
+                survivors.append(entry)
+            }
+        }
+        try enforce(
+            maximumBytes: Int64(self.maximumSizeMB) * 1_000_000,
+            entries: survivors)
+    }
+
     func usage() throws -> CacheUsage {
         try removeInactivePartialFiles()
         let entries = try completedEntries()
@@ -340,19 +435,24 @@ actor AudioCache {
         }
 
         clearAfterWrite.formUnion(activeWrites.keys)
+        enforceDirty = false
         let partialFiles = try fileManager.contentsOfDirectory(
             at: partialDirectory,
             includingPropertiesForKeys: nil
         )
-        let activePartialFilePaths = activePartialFilePaths()
+        let activeNames = activePartialFileNames()
         for partialFile in partialFiles
-        where !activePartialFilePaths.contains(partialFile.resolvingSymlinksInPath().path) {
+        where !activeNames.contains(partialFile.lastPathComponent) {
             try fileManager.removeItem(at: partialFile)
         }
     }
 
     private func enforce(maximumBytes: Int64) throws {
-        let entries = try completedEntries().map { entry in
+        try enforce(maximumBytes: maximumBytes, entries: try completedEntries())
+    }
+
+    private func enforce(maximumBytes: Int64, entries completed: [AudioCacheEntry]) throws {
+        let entries = completed.map { entry in
             (entry, try allocatedSize(of: entry.fileURL), try modificationDate(of: entry.fileURL))
         }
         var bytes = entries.reduce(into: Int64(0)) { $0 += $1.1 }
@@ -375,11 +475,18 @@ actor AudioCache {
             try removeEntry(entry)
             bytes -= entryBytes
         }
+        enforceDirty = false
+        lastEnforcedBytes = maximumBytes
     }
 
     private func ensureDirectories() throws {
+        // Called on every loadEntry/beginWrite/completedEntries; the
+        // directories do not move during the process lifetime.
+        if directoriesEnsured,
+           fileManager.fileExists(atPath: partialDirectory.path) { return }
         try fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: partialDirectory, withIntermediateDirectories: true)
+        directoriesEnsured = true
     }
 
     private func loadEntry(trackID: Int) throws -> AudioCacheEntry? {
@@ -461,14 +568,17 @@ actor AudioCache {
             }
         }
 
-        let protectedFilePaths = Set(
-            entries.map { $0.fileURL.resolvingSymlinksInPath().path }
-                + leases.values.map { $0.resolvingSymlinksInPath().path }
+        // Names are unique inside the cache directory; comparing them
+        // avoids resolvingSymlinksInPath() (a filesystem walk) for
+        // every entry, lease and listed file on every scan.
+        let protectedFileNames = Set(
+            entries.map { $0.fileURL.lastPathComponent }
+                + leases.values.map { $0.lastPathComponent }
         )
         for fileURL in cacheContents where fileURL.pathExtension != "json" {
             let values = try fileURL.resourceValues(forKeys: [.isDirectoryKey])
             guard values.isDirectory != true,
-                  !protectedFilePaths.contains(fileURL.resolvingSymlinksInPath().path) else { continue }
+                  !protectedFileNames.contains(fileURL.lastPathComponent) else { continue }
             try fileManager.removeItem(at: fileURL)
             print("Audio cache removed orphaned file \(fileURL.lastPathComponent).")
         }
@@ -498,6 +608,11 @@ actor AudioCache {
     }
 
     private func touch(_ fileURL: URL) throws {
+        // LRU order only needs hour granularity; a metadata write on
+        // every cache hit was pure start-path IO.
+        if Date().timeIntervalSince(try modificationDate(of: fileURL)) < 3600 {
+            return
+        }
         try fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
     }
 
@@ -546,19 +661,19 @@ actor AudioCache {
 
     private func removeInactivePartialFiles() throws {
         try ensureDirectories()
-        let activePartialFilePaths = activePartialFilePaths()
+        let activeNames = activePartialFileNames()
         let partialFiles = try fileManager.contentsOfDirectory(
             at: partialDirectory,
             includingPropertiesForKeys: nil
         )
         for partialFile in partialFiles
-        where !activePartialFilePaths.contains(partialFile.resolvingSymlinksInPath().path) {
+        where !activeNames.contains(partialFile.lastPathComponent) {
             try fileManager.removeItem(at: partialFile)
         }
     }
 
-    private func activePartialFilePaths() -> Set<String> {
-        Set(activeWrites.values.map { $0.partialFileURL.resolvingSymlinksInPath().path })
+    private func activePartialFileNames() -> Set<String> {
+        Set(activeWrites.values.map { $0.partialFileURL.lastPathComponent })
     }
 
     private func removeFileIfPresent(at fileURL: URL) throws {

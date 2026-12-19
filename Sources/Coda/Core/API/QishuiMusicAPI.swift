@@ -447,7 +447,14 @@ final class QishuiMusicAPI: ObservableObject {
     }
 
     func recommendedPlaylists(limit: Int) async throws -> [ProviderPlaylist] {
-        let body = try await request(path: "/luna/discover/mix", payload: ["count": min(50, max(1, limit))])
+        // api.qishui.com with the account cookie (send's default), not
+        // the beta-luna.douyin.com app host: upstream answers the
+        // session cookie on that host with status_code 1000006 and
+        // zero playlists (measured 2026-12-19), so a logged-in client
+        // got an empty recommendation shelf.
+        let body = try await request(host: .pc, path: "/luna/discover/mix",
+                                     query: ["aid": "386088"],
+                                     payload: ["count": min(50, max(1, limit))])
         return try Self.discoveryPlaylists(in: body, limit: limit)
     }
 
@@ -542,7 +549,11 @@ final class QishuiMusicAPI: ObservableObject {
         ], payload: [
             "block_type": "discover_playlist_mix", "sub_channel_id": channel,
             "exposure_radio_list": exposureIDs
-        ], cookie: "")
+            // No explicit empty cookie: send defaults to the account
+            // cookie when logged in. The anonymous page is a generic
+            // draw (radio shelf anon-vs-anon overlap 19/30 vs
+            // anon-vs-cookie 9/30, measured 2026-12-19).
+        ])
         guard let blocks = body["inner_block"] as? [[String: Any]] else { throw QishuiError.invalidResponse }
         return (blocks, Self.boolean(body["has_more"]))
     }

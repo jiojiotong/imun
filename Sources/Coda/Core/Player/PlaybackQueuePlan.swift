@@ -113,10 +113,19 @@ struct PrefetchLimits: Equatable {
         var result: [Track] = []
         var duration: TimeInterval = 0
         for track in candidates {
-            guard result.count < tracks, track.duration.isFinite, track.duration > 0,
-                  duration + track.duration <= seconds else { break }
+            guard result.count < tracks else { break }
+            // Unknown duration is missing metadata, not excess:
+            // it used to empty the whole window (the server warm
+            // still fired, the phone downloaded nothing). Count
+            // it as zero; the track cap still bounds the window.
+            let trackDuration = track.duration.isFinite && track.duration > 0
+                ? track.duration : 0
+            // The very next track is always in, even if it alone
+            // exceeds the duration budget: a 25-minute next song
+            // used to leave the window empty and land cold.
+            guard result.isEmpty || duration + trackDuration <= seconds else { break }
             result.append(track)
-            duration += track.duration
+            duration += trackDuration
         }
         return result
     }

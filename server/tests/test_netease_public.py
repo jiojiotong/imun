@@ -11,6 +11,17 @@ class PublicCatalogTests(unittest.IsolatedAsyncioTestCase):
         mock = patch('app.provider_netease.request_json')
         self.get = mock.start()
         self.addCleanup(mock.stop)
+        # No saved account in unit tests: shelf/search take the public
+        # path deterministically regardless of the host's /data.
+        for target, value in (
+                ('app.account_netease.personalized_playlists', None),
+                ('app.account_netease.saved_cookies', {})):
+            m = patch(target, return_value=value)
+            if target.endswith('personalized_playlists'):
+                from unittest.mock import AsyncMock
+                m = patch(target, new=AsyncMock(return_value=None))
+            m.start()
+            self.addCleanup(m.stop)
 
     async def test_public_list(self):
         self.get.return_value = {'code': 200, 'playlists': [
@@ -25,17 +36,20 @@ class PublicCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.get.await_args.kwargs), {'params'})
 
     async def test_search(self):
-        # /search/get albums carry picId only; the cover must be filled
-        # from one batched song-detail call or queues show no artwork.
-        song = {'id': 8, 'name': '夜曲', 'album': {'id': 9, 'name': 'A', 'picId': 109951}, 'duration': 42,
-                'artists': [{'id': 4, 'name': 'B'}, {'name': 'C'}], 'extra': 'ignored'}
+        # Cloudsearch, not anonymous /search/get: the latter silently
+        # answers 10 generic unrelated songs (measured 2026-12-19).
+        # Albums without picUrl still get the batched detail cover fill.
+        song = {'id': 8, 'name': '夜曲', 'al': {'id': 9, 'name': 'A', 'picId': 109951}, 'dt': 42,
+                'ar': [{'id': 4, 'name': 'B'}, {'name': 'C'}], 'extra': 'ignored'}
         detail = {'id': 8, 'name': '夜曲', 'al': {'id': 9, 'name': 'A',
                   'picUrl': 'http://p2.music.126.net/x/109951.jpg'}}
         self.get.side_effect = [{'code': 200, 'result': {'songs': [song]}},
                                 {'code': 200, 'songs': [detail]}]
         item, = await self.catalog.search_songs('夜曲', 2, 1)
-        self.assertEqual(self.get.await_args_list[0].kwargs['params'],
-                         {'s': '夜曲', 'limit': 2, 'offset': 1, 'type': 1})
+        first = self.get.await_args_list[0]
+        self.assertEqual(first.args[2:], ('POST', 'https://music.163.com/api/cloudsearch/pc'))
+        self.assertEqual(first.kwargs['data'],
+                         {'s': '夜曲', 'type': '1', 'limit': '2', 'offset': '1', 'total': 'true'})
         self.assertEqual(json.loads(self.get.await_args.kwargs['params']['c']), [{'id': 8}])
         self.assertEqual(item.cover_url, 'https://p2.music.126.net/x/109951.jpg')
         self.assertEqual(item.metadata, {'album_id': '9', 'album': 'A', 'artist_id': '4',
@@ -43,7 +57,7 @@ class PublicCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item.duration_ms, 42)
 
     async def test_search_cover_fill_failure_keeps_results(self):
-        song = {'id': 8, 'name': '夜曲', 'album': {'id': 9, 'name': 'A'}, 'artists': []}
+        song = {'id': 8, 'name': '夜曲', 'al': {'id': 9, 'name': 'A'}, 'ar': []}
         self.get.side_effect = [{'code': 200, 'result': {'songs': [song]}}, {'code': 503}]
         item, = await self.catalog.search_songs('夜曲', 2, 0)
         self.assertEqual((item.id, item.cover_url), ('8', ''))

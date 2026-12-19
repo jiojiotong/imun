@@ -51,7 +51,7 @@ class AccountRecommendationsTest(unittest.TestCase):
         calls = []
 
         class Request:
-            async def post(self, url, params=None, headers=None, data=None):
+            async def post(self, url, params=None, headers=None, data=None, **_kw):
                 calls.append((url, params, headers, data))
                 return FakeResponse(pages[len(calls) - 1])
 

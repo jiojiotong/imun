@@ -158,7 +158,9 @@ class ServiceState:
         while True:
             await asyncio.sleep(30)
             try:
-                self.flush()
+                # flush() is sync SQLite; on the event loop a locked
+                # database stalled every request for the busy timeout.
+                await asyncio.to_thread(self.flush)
             except Exception:
                 logging.warning('Traffic summary not saved yet')
 

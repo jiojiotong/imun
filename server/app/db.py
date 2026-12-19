@@ -1,7 +1,7 @@
 from collections.abc import Generator
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
+from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, String, Text, UniqueConstraint, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from .config import settings
@@ -9,6 +9,22 @@ from .config import settings
 
 connect_args = {"check_same_thread": False} if settings.database_is_sqlite else {}
 engine = create_engine(settings.database_url, connect_args=connect_args, pool_pre_ping=True)
+
+if settings.database_is_sqlite:
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_connection, _record):
+        # WAL: readers (auth check on every request, catalog index)
+        # no longer queue behind a writer (playback log, index store)
+        # and vice versa. busy_timeout is explicit instead of the
+        # driver default so a contended write waits a bounded spell
+        # in its thread instead of erroring or hanging unbounded.
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 

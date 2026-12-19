@@ -61,6 +61,8 @@ final class QueuePrefetcher {
     private var pendingDownloadTrackIDs: Set<Int> = []
     private var windowBytes: Int64 = 0
     private var visitedTrackIDs: Set<Int> = []
+    private var retriedTrackIDs: Set<Int> = []
+    private let retryDelay: Duration
     private var windowStopped = false
     private(set) var completedTrackIDs: [Int] = []
 
@@ -69,7 +71,8 @@ final class QueuePrefetcher {
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
          download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
-         completion: @escaping (Track, String?) async -> Void = QueuePrefetcher.keepPlaybackData) {
+         completion: @escaping (Track, String?) async -> Void = QueuePrefetcher.keepPlaybackData,
+         retryDelay: Duration = .seconds(10)) {
         self.cache = cache
         self.limits = limits
         self.cacheLimitMB = cacheLimitMB
@@ -77,6 +80,7 @@ final class QueuePrefetcher {
         self.resolver = resolver
         self.download = download
         self.completion = completion
+        self.retryDelay = retryDelay
     }
 
     /// Only a free, unmetered network and a device not saving power fill the
@@ -100,6 +104,7 @@ final class QueuePrefetcher {
         request = next
         completedTrackIDs = []
         windowBytes = 0
+        retriedTrackIDs = []
         visitedTrackIDs = next.map { Set([$0.currentTrackID]) } ?? []
         windowStopped = false
         guard let next else { return }
@@ -126,19 +131,38 @@ final class QueuePrefetcher {
 
     private func run(_ request: QueuePrefetchRequest, ticket: Int) async {
         let tracks = limits.window(request.tracks)
+        // Resolve the whole window's addresses concurrently first:
+        // server resolves are seconds each and used to stack serially
+        // between downloads, so the third song did not even start
+        // resolving until the second had landed. Downloads below stay
+        // serial in queue order -- parallel transfers would split
+        // bandwidth and land the *next* song later, which is the one
+        // that matters most.
+        var prefetched = await preResolve(tracks, request: request, ticket: ticket)
+        guard isCurrent(ticket) else { return }
         while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
             guard isCurrent(ticket) else { return }
             visitedTrackIDs.insert(track.id)
             if isDownloaded(track.id) { continue }
             do {
-                if let cached = try await cache.entry(for: track.id, requestedQuality: request.quality) {
+                if try await cache.entry(for: track.id, requestedQuality: request.quality) != nil {
                     guard isCurrent(ticket) else { return }
-                    guard cached.metadata.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
-                    windowBytes += cached.metadata.byteCount
+                    // Already on the phone: it must not consume the
+                    // window's byte budget or stop the window --
+                    // charging it here left later, uncached tracks
+                    // unprefetched behind a song that needed no
+                    // transfer at all (downloaded tracks already
+                    // skip free above).
                     continue
                 }
                 guard isCurrent(ticket) else { return }
-                guard let source = try await resolver(track, request.quality) else { continue }
+                let source: QueuePrefetchSource?
+                if let early = prefetched.removeValue(forKey: track.id) {
+                    source = try early.get()
+                } else {
+                    source = try await resolver(track, request.quality)
+                }
+                guard let source else { continue }
                 guard isCurrent(ticket) else { return }
                 guard !pendingDownloadTrackIDs.contains(track.id) else { visitedTrackIDs.remove(track.id); continue }
                 let limitMB = await cacheLimitMB()
@@ -158,11 +182,64 @@ final class QueuePrefetcher {
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
                 guard isCurrent(ticket) else { return }
-                // Network trouble ends this window rather than retrying on a
-                // playback timer; an unavailable song only consumes its slot.
-                if error is URLError { windowStopped = true; return }
+                // One delayed retry per track on network trouble:
+                // a transient URLError used to stop the whole
+                // window for the rest of the current song, with
+                // nothing re-triggering it (update() with the same
+                // request is a no-op once stopped). A second
+                // failure ends the window; an unavailable song
+                // only consumes its slot.
+                if error is URLError {
+                    guard !retriedTrackIDs.contains(track.id) else {
+                        windowStopped = true
+                        return
+                    }
+                    retriedTrackIDs.insert(track.id)
+                    visitedTrackIDs.remove(track.id)
+                    try? await Task.sleep(for: retryDelay)
+                    guard isCurrent(ticket) else { return }
+                }
             }
         }
+    }
+
+    /// Concurrent address resolution for every window track that is
+    /// not already downloaded, pending, visited or cached. Cached and
+    /// downloaded tracks are marked visited here (free, no budget),
+    /// mirroring the serial loop's accounting.
+    private func preResolve(
+        _ tracks: [Track], request: QueuePrefetchRequest, ticket: Int
+    ) async -> [Int: Result<QueuePrefetchSource?, Error>] {
+        var candidates: [Track] = []
+        for track in tracks
+        where !visitedTrackIDs.contains(track.id)
+            && !pendingDownloadTrackIDs.contains(track.id) {
+            guard isCurrent(ticket) else { return [:] }
+            if isDownloaded(track.id) {
+                visitedTrackIDs.insert(track.id)
+                continue
+            }
+            if (try? await cache.entry(for: track.id, requestedQuality: request.quality)) != nil {
+                visitedTrackIDs.insert(track.id)
+                continue
+            }
+            candidates.append(track)
+        }
+        guard candidates.count > 1 else {
+            // Single candidate: the serial loop resolves it inline,
+            // preserving the one-retry accounting exactly.
+            return [:]
+        }
+        let resolver = self.resolver
+        let quality = request.quality
+        let tasks = candidates.map { track in
+            (track.id, Task { try await resolver(track, quality) })
+        }
+        var results: [Int: Result<QueuePrefetchSource?, Error>] = [:]
+        for (id, task) in tasks {
+            results[id] = await task.result
+        }
+        return results
     }
 
     /// Downloads one song into the cache. Returns its byte count, or nil when
@@ -171,6 +248,10 @@ final class QueuePrefetcher {
     private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int,
                        maximumEntryBytes: Int64, ticket: Int) async throws -> Int64? {
         var urlRequest = URLRequest(url: source.url)
+        // Idle timeout: the single worker used to hang forever on
+        // a stalled CDN (URLSession's default resource timeout is
+        // days), so the rest of the window never prefetched.
+        urlRequest.timeoutInterval = 30
         urlRequest.allowsExpensiveNetworkAccess = false
         urlRequest.allowsConstrainedNetworkAccess = false
         let (temporary, response) = try await download(urlRequest)
@@ -191,8 +272,12 @@ final class QueuePrefetcher {
                                                  source: source.source, fileExtension: fileExtension,
                                                  maximumSizeMB: limitMB, maximumEntryBytes: maximumEntryBytes)
         do {
-            try fileManager.removeItem(at: session.partialFileURL)
-            try fileManager.moveItem(at: temporary, to: session.partialFileURL)
+            // Same-volume move, but still file IO on the main actor.
+            let partial = session.partialFileURL
+            try await Task.detached(priority: .utility) {
+                try FileManager.default.removeItem(at: partial)
+                try FileManager.default.moveItem(at: temporary, to: partial)
+            }.value
             kept = true
         } catch {
             try? await cache.discard(session)

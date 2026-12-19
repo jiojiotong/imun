@@ -145,6 +145,27 @@ enum AlternativeLyricsAPI {
         }
     }
 
+    /// Top candidate lyric fetches concurrently, order preserved.
+    /// Providers used to fetch their top 3 serially, stacking three
+    /// RTTs (each request allows 18s) before that provider's best
+    /// candidate could compete; automatic mode already races
+    /// providers, this removes the serial tail inside each one.
+    private static func concurrentCandidates<Item: Sendable>(
+        _ items: [Item],
+        fetch: @escaping @Sendable (Item) async -> LyricsCandidate?
+    ) async -> [LyricsCandidate] {
+        await withTaskGroup(of: (Int, LyricsCandidate?).self) { group in
+            for (index, item) in items.enumerated() {
+                group.addTask { (index, await fetch(item)) }
+            }
+            var slots: [Int: LyricsCandidate] = [:]
+            for await (index, candidate) in group {
+                if let candidate { slots[index] = candidate }
+            }
+            return items.indices.compactMap { slots[$0] }
+        }
+    }
+
     private static func qishui(_ track: Track) async throws -> [LyricsCandidate] {
         let api = await QishuiMusicAPI.shared
         // An imun Qishui track has no qishui reference; its exact track
@@ -168,15 +189,13 @@ enum AlternativeLyricsAPI {
         let matches = await rankedHits(page.songs.filter { $0.qishui?.trackID.isEmpty == false }, track: track) {
             ($0.name, [$0.artists], $0.album, $0.duration)
         }
-        var results: [LyricsCandidate] = []
-        for song in matches.prefix(3) {
-            try Task.checkCancellation()
-            guard let id = song.qishui?.trackID else { continue }
-            if let response = try? await api.lyric(trackID: id) {
-                results.append(LyricsCandidate(source: .qishui, id: id, title: song.name,
-                    artists: [song.artists], album: song.album, duration: song.duration, response: response))
-            }
+        let results = await concurrentCandidates(Array(matches.prefix(3))) { song in
+            guard let id = song.qishui?.trackID,
+                  let response = try? await api.lyric(trackID: id) else { return nil }
+            return LyricsCandidate(source: .qishui, id: id, title: song.name,
+                artists: [song.artists], album: song.album, duration: song.duration, response: response)
         }
+        try Task.checkCancellation()
         return results
     }
 
@@ -195,16 +214,14 @@ enum AlternativeLyricsAPI {
         let matches = await rankedHits(songs.filter { $0.bodian != nil }, track: track) {
             ($0.name, $0.bodian?.artists?.map(\.name) ?? [$0.artists], $0.album, $0.duration)
         }
-        var results: [LyricsCandidate] = []
-        for song in matches.prefix(3) {
-            try Task.checkCancellation()
+        let results = await concurrentCandidates(Array(matches.prefix(3))) { song in
             guard let id = song.bodian?.musicID, let response = try? await api.lyric(musicID: id),
-                  response.nolyric != true,
-                  let candidate = makeCandidate(source: .bodian, id: id, title: song.name,
-                      artists: song.bodian?.artists?.map(\.name) ?? [song.artists], album: song.album,
-                      duration: song.duration, response: response, track: track) else { continue }
-            results.append(candidate)
+                  response.nolyric != true else { return nil }
+            return makeCandidate(source: .bodian, id: id, title: song.name,
+                artists: song.bodian?.artists?.map(\.name) ?? [song.artists], album: song.album,
+                duration: song.duration, response: response, track: track)
         }
+        try Task.checkCancellation()
         return results
     }
 
@@ -324,19 +341,28 @@ enum AlternativeLyricsAPI {
         let matches = await rankedHits(songs, track: track) {
             ($0["title"] as? String ?? "", artists($0), album($0), ($0["interval"] as? NSNumber)?.doubleValue)
         }
-        var results: [LyricsCandidate] = []
-        for song in matches.prefix(3) {
-            try Task.checkCancellation()
-            let mid = song["mid"] as! String
-            do {
-                let response = try await qqLyrics(songID: (song["id"] as? NSNumber)?.intValue, mid: mid)
-                if let candidate = makeCandidate(source: .qqMusic, id: mid, title: song["title"] as? String ?? "",
-                    artists: artists(song), album: album(song),
-                    duration: (song["interval"] as? NSNumber)?.doubleValue, response: response, track: track) {
-                    results.append(candidate)
-                }
-            } catch { try Task.checkCancellation() }
+        struct Hit: Sendable {
+            let mid: String
+            let songID: Int?
+            let title: String
+            let artists: [String]
+            let album: String?
+            let duration: Double?
         }
+        let hits = matches.prefix(3).map { song in
+            Hit(mid: song["mid"] as! String,
+                songID: (song["id"] as? NSNumber)?.intValue,
+                title: song["title"] as? String ?? "",
+                artists: artists(song), album: album(song),
+                duration: (song["interval"] as? NSNumber)?.doubleValue)
+        }
+        let results = await concurrentCandidates(hits) { hit in
+            guard let response = try? await qqLyrics(songID: hit.songID, mid: hit.mid) else { return nil }
+            return makeCandidate(source: .qqMusic, id: hit.mid, title: hit.title,
+                artists: hit.artists, album: hit.album, duration: hit.duration,
+                response: response, track: track)
+        }
+        try Task.checkCancellation()
         return results
     }
 
@@ -445,31 +471,46 @@ enum AlternativeLyricsAPI {
                  ((($0["duration"] as? NSNumber)?.doubleValue).map { $0 / 1000 }))
             }.map { ($0, false) }
         }
-        var results: [LyricsCandidate] = []
-        for (item, byHash) in matches.prefix(3) {
-            try Task.checkCancellation()
-            guard let id = item["id"] as? String, let key = item["accesskey"] as? String else { continue }
-            let title = byHash ? track.name : item["song"] as? String ?? ""
-            let artists = byHash ? track.artists.map(\.name) : [item["singer"] as? String ?? ""]
-            let duration = ((item["duration"] as? NSNumber)?.doubleValue).map { $0 / 1000 }
+        struct Hit: Sendable {
+            let id: String
+            let key: String
+            let title: String
+            let artists: [String]
+            let duration: Double?
+            let instrumental: Bool
+            let byHash: Bool
+        }
+        let hits: [Hit] = matches.prefix(3).compactMap { item, byHash in
+            guard let id = item["id"] as? String,
+                  let key = item["accesskey"] as? String else { return nil }
+            return Hit(
+                id: id, key: key,
+                title: byHash ? track.name : item["song"] as? String ?? "",
+                artists: byHash ? track.artists.map(\.name) : [item["singer"] as? String ?? ""],
+                duration: ((item["duration"] as? NSNumber)?.doubleValue).map { $0 / 1000 },
+                instrumental: item["language"] as? String == "纯音乐",
+                byHash: byHash)
+        }
+        let results = await concurrentCandidates(hits) { hit in
             do {
                 // Kugou flags instrumentals on the candidate; their lyric files
                 // are often user uploads of unrelated prose, so never read them.
                 let response: LyricResponse
-                if item["language"] as? String == "纯音乐" {
+                if hit.instrumental {
                     response = instrumentalResponse()
                 } else {
-                    let download = try await request("https://lyrics.kugou.com/download", query: ["ver": "1", "client": "pc", "id": id,
-                        "accesskey": key, "fmt": "krc", "charset": "utf8"])
-                    guard let content = download["content"] as? String else { continue }
+                    let download = try await request("https://lyrics.kugou.com/download", query: ["ver": "1", "client": "pc", "id": hit.id,
+                        "accesskey": hit.key, "fmt": "krc", "charset": "utf8"])
+                    guard let content = download["content"] as? String else { return nil }
                     response = try decodeKRC(content)
                 }
-                if let candidate = makeCandidate(source: .kugou, id: id, title: title, artists: artists, album: nil,
-                    duration: duration, response: response, track: track, matchedByID: byHash) {
-                    results.append(candidate)
-                }
-            } catch { try Task.checkCancellation() }
+                return makeCandidate(source: .kugou, id: hit.id, title: hit.title, artists: hit.artists, album: nil,
+                    duration: hit.duration, response: response, track: track, matchedByID: hit.byHash)
+            } catch {
+                return nil
+            }
         }
+        try Task.checkCancellation()
         return results
     }
 

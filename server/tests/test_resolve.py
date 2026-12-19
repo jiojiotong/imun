@@ -659,12 +659,31 @@ def exercise():
                            for k in resolve_module._identity_cache)
             # Search answered with hits: healthy.
             assert resolve_module._health[9103]['s'] >= 1
-            # Wrong artist but duration close: pick accepted.
+            # Wrong artist but duration close: NO pick. Duration
+            # alone used to pass a wrong singer (production
+            # 天地龙鳞/王力宏 picked the 童声版 by another singer
+            # and cached it 24h); it only substitutes for a
+            # missing singer now.
             search_hits[9103] = [{'name': '同名歌', 'singer': '别人',
                                   'id': 'tx998', 'interval': '04:30'}]
             pick = _asyncio.run(resolve_module._search_identity(
                 gate_req, [search_source(9103)], search_caps, ['tx'], 2.0))
-            assert pick is not None and pick['id'] == 'tx998', pick
+            assert pick is None, pick
+            # Child-voice take of the right title, wrong singer,
+            # close duration: no pick (version tag + singer gate).
+            search_hits[9103] = [{'name': '同名歌 (童声版)',
+                                  'singer': '别人', 'id': 'tx996',
+                                  'interval': '04:30'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                gate_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is None, pick
+            # Missing singer but duration close: pick accepted,
+            # and cacheable (duration confirms it).
+            search_hits[9103] = [{'name': '同名歌', 'singer': '',
+                                  'id': 'tx995', 'interval': '04:30'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                gate_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'tx995', pick
             # Artist matches, duration far: pick accepted.
             search_hits[9103] = [{'name': '另一首同名', 'singer': '甲',
                                   'id': 'tx997', 'interval': '01:00'}]
@@ -929,12 +948,19 @@ def exercise():
                 platform_id='dedupe1', quality='flac')
 
             async def dedupe_pair():
-                return await _asyncio.gather(
+                pair = await _asyncio.gather(
                     resolve_module._resolve_track(
                         dedupe_req, any_log.user_id, log=False,
                         background=True),
                     resolve_module._resolve_track(
                         dedupe_req, any_log.user_id, log=True))
+                # Playback logging is fire-and-forget; let it land
+                # before this loop closes (production loop lives).
+                if resolve_module._spawned:
+                    await _asyncio.gather(
+                        *list(resolve_module._spawned),
+                        return_exceptions=True)
+                return pair
             (s1, b1), (s2, b2) = _asyncio.run(dedupe_pair())
         finally:
             resolve_module.pool = real_pool
@@ -943,9 +969,16 @@ def exercise():
         # three wy flac candidates (fast/slow/broken) plus fast's
         # 320k, whose 150ms stagger lands before the 400ms win.
         assert dedupe_calls['n'] == 4, dedupe_calls
-        with SessionLocal() as db:
-            dedupe_logs = [r for r in db.query(PlaybackLog).all()
-                           if r.title == '合并歌']
+        # Playback logging is fire-and-forget off the response
+        # path; poll briefly for the row to land.
+        dedupe_logs = []
+        for _ in range(50):
+            with SessionLocal() as db:
+                dedupe_logs = [r for r in db.query(PlaybackLog).all()
+                               if r.title == '合并歌']
+            if dedupe_logs:
+                break
+            time.sleep(0.1)
         # The tap logged its play; the prefetch leader logged none.
         assert len(dedupe_logs) == 1, dedupe_logs
         assert dedupe_logs[0].result == 'success'
@@ -1153,8 +1186,13 @@ def exercise():
             resolve_module.runtime = original_runtime
 
         # Playback logs: winner + failures recorded, reasons URL-free.
-        with SessionLocal() as db:
-            rows = db.query(PlaybackLog).all()
+        rows = []
+        for _ in range(50):
+            with SessionLocal() as db:
+                rows = db.query(PlaybackLog).all()
+            if rows:
+                break
+            time.sleep(0.1)
         assert rows, 'no playback logs recorded'
         assert any(r.result == 'success' and r.source_name == 'fast' for r in rows)
         assert any(r.result == 'fail' for r in rows)
@@ -1164,6 +1202,100 @@ def exercise():
                    if r.title == '预取歌'), \
             [(r.result, r.reason) for r in rows if r.title == '预取歌']
         assert all('://' not in (r.reason or '') for r in rows)
+
+        # --- cache/prefetch/silent-failure audit regressions
+        # Version takes do not share identity or pick-cache keys.
+        studio = resolve_module.ResolveRequest(
+            title='天地龙鳞', artists=['王力宏'], duration_ms=197000)
+        child = resolve_module.ResolveRequest(
+            title='天地龙鳞 (童声版)', artists=['王力宏'],
+            duration_ms=197000)
+        assert resolve_module._version_tag(child.title) == 'child'
+        assert resolve_module._identity_key(studio) != \
+            resolve_module._identity_key(child)
+        assert resolve_module._identity_cache_key(studio, ['kw']) != \
+            resolve_module._identity_cache_key(child, ['kw'])
+        # Prefetch inflight is per quality, not per song alone.
+        assert resolve_module._prefetch_key(studio) != \
+            resolve_module._prefetch_key(
+                studio.model_copy(update={'quality': '128k'}))
+        # v1 identity cache (duration-gated picks) is dropped.
+        import json as _json
+        from pathlib import Path as _Path
+        identity_path = _Path(
+            resolve_module.settings.song_cache_dir) \
+            / 'identity-cache.json'
+        identity_path.parent.mkdir(parents=True, exist_ok=True)
+        identity_path.write_text(_json.dumps({'version': 1, 'picks': {
+            '天地龙鳞‖王力宏|tx,kg,kw': {
+                'expires': time.time() + 3600,
+                'pick': {'platform': 'kw', 'id': 'MUSIC_472573414',
+                         'name': '天地龙鳞 (童声版)',
+                         'singer': '胡义南&君正樱跃下的我们'}}}}),
+            encoding='utf-8')
+        resolve_module._identity_cache.clear()
+        resolve_module._identity_loaded = False
+        resolve_module._load_identity_cache()
+        assert resolve_module._identity_cache == {}
+        # Unconfirmed address: probe timeout does not evict,
+        # definitive death does.
+        unc_req2 = resolve_module.ResolveRequest(
+            title='未确认歌', artists=['甲'], duration_ms=200000)
+        unc_cand2 = resolve_module._Candidate(
+            {'id': 9301, 'name': 'unc'}, 'wy', 'flac',
+            {'songmid': 'u1'})
+        entry = resolve_module._store_resolved(
+            unc_req2, unc_cand2, 'https://cdn.example/u.flac',
+            confirmed=False)
+        real_probe2 = resolve_module._probe
+
+        async def timeout_probe(url, duration_ms, timeout):
+            return {'ok': False, 'kind': 'timeout'}
+
+        async def dead_probe(url, duration_ms, timeout):
+            return {'ok': False, 'kind': 'dead'}
+
+        try:
+            resolve_module._probe = timeout_probe
+            _asyncio.run(resolve_module._confirm_unconfirmed(
+                unc_req2, unc_cand2, 'https://cdn.example/u.flac',
+                entry))
+            assert entry in resolve_module._resolved_cache.values()
+            resolve_module._probe = dead_probe
+            _asyncio.run(resolve_module._confirm_unconfirmed(
+                unc_req2, unc_cand2, 'https://cdn.example/u.flac',
+                entry))
+            assert entry not in resolve_module._resolved_cache.values()
+        finally:
+            resolve_module._probe = real_probe2
+        # Unconfirmed fallback winner is not a health failure.
+        fb_cand = resolve_module._Candidate(
+            {'id': 9302, 'name': 'fb'}, 'wy', 'flac',
+            {'songmid': 'f1'})
+        real_run_candidate = resolve_module._run_candidate
+
+        async def unreachable_candidate(candidate, req, deadline_at,
+                                        background=False):
+            return ('unreachable', 'https://cdn.example/f.flac',
+                    '后端无响应（超时）', 5)
+
+        try:
+            resolve_module._run_candidate = unreachable_candidate
+            outcome = _asyncio.run(resolve_module._race_buckets(
+                {0: [fb_cand]}, unc_req2, time.monotonic() + 5, []))
+            assert outcome is not None and outcome[2] is False
+            health = resolve_module._health.get(9302) or {}
+            assert health.get('streak', 0) == 0, health
+        finally:
+            resolve_module._run_candidate = real_run_candidate
+        # Fire-and-forget tasks keep a strong reference.
+        async def _spawn_check():
+            async def noop():
+                return 1
+            task = resolve_module._spawn(noop())
+            assert task in resolve_module._spawned
+            assert await task == 1
+        _asyncio.run(_spawn_check())
 
 
 if __name__ == '__main__':

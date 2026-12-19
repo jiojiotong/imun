@@ -1,5 +1,8 @@
+import asyncio
 from abc import ABC, abstractmethod
 from typing import Any
+
+import httpx
 
 from .schemas import CatalogDetail, CatalogItem
 
@@ -10,6 +13,29 @@ class ProviderNotConfigured(RuntimeError):
 
 class CatalogProvider(ABC):
     name: str
+
+    _shared_client: httpx.AsyncClient | None = None
+    _shared_client_loop = None
+
+    def shared_client(self, timeout: float) -> httpx.AsyncClient:
+        """One keep-alive client per provider per event loop.
+
+        Every catalog call used to build a fresh AsyncClient, paying
+        TCP+TLS to the same upstream on every shelf/search/detail
+        (and on every 50-song batch of a large playlist). The loop
+        check keeps test processes that spin fresh loops from
+        reusing a pool bound to a dead one."""
+        loop = asyncio.get_running_loop()
+        client = self._shared_client
+        if client is None or client.is_closed \
+                or self._shared_client_loop is not loop:
+            client = httpx.AsyncClient(
+                timeout=timeout, trust_env=False, follow_redirects=False,
+                limits=httpx.Limits(max_connections=32,
+                                    max_keepalive_connections=16))
+            self._shared_client = client
+            self._shared_client_loop = loop
+        return client
 
     @abstractmethod
     async def playlists(self, limit: int = 30) -> list[CatalogItem]:

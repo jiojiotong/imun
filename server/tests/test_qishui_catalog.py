@@ -72,7 +72,7 @@ class AccountSearchTest(unittest.TestCase):
             async def text(self): return json.dumps(self._body)
 
         class Request:
-            async def get(self, url, headers=None):
+            async def get(self, url, headers=None, **_kw):
                 calls.append((url, headers or {}))
                 return Response(bodies[len(calls) - 1])
 

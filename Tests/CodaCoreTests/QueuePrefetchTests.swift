@@ -92,8 +92,11 @@ struct PlaybackQueuePlanTests {
         let limits = PrefetchLimits()
         #expect(limits.window(try (1...8).map { try queueTrack($0) }).count == 5)
         #expect(limits.window(try [queueTrack(1, seconds: 600), queueTrack(2, seconds: 601), queueTrack(3)]).map(\.id) == [1])
-        #expect(limits.window(try [queueTrack(1, seconds: 0), queueTrack(2)]).isEmpty)
-        #expect(limits.window(try [queueTrack(1, seconds: 1201), queueTrack(2)]).isEmpty)
+        // Unknown duration is missing metadata, not excess: it
+        // must not empty the window.
+        #expect(limits.window(try [queueTrack(1, seconds: 0), queueTrack(2)]).map(\.id) == [1, 2])
+        // The very next track is always in, even over budget.
+        #expect(limits.window(try [queueTrack(1, seconds: 1201), queueTrack(2)]).map(\.id) == [1])
     }
 
     @Test func onlyAFreeNetworkOnAChargedDeviceFillsTheCacheAhead() {
@@ -176,7 +179,7 @@ struct QueuePrefetchTests {
 
         // The current song is never fetched; each song was resolved once and
         // landed in the cache at the quality the player will ask for.
-        #expect(log.resolved == [2, 3])
+        #expect(log.resolved.sorted() == [2, 3])
         #expect(log.kept.map(\.0) == [2, 3] && log.kept.allSatisfy { $0.1 == "a" })
         let entry = try #require(try await cache.entry(for: 2, requestedQuality: "exhigh"))
         #expect(entry.metadata.byteCount == Int64(fixture.data.count) && entry.metadata.servedQuality == "exhigh")
@@ -188,7 +191,7 @@ struct QueuePrefetchTests {
         // The same window again is a no-op.
         prefetcher.update(try request([1, 2, 3]))
         try await Task.sleep(for: .milliseconds(50))
-        #expect(log.resolved == [2, 3])
+        #expect(log.resolved.sorted() == [2, 3])
     }
 
     @Test func skipsDownloadedCachedAndPendingSongsAndRevisitsAfterCancellation() async throws {
@@ -221,7 +224,7 @@ struct QueuePrefetchTests {
         try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
         try await Task.sleep(for: .milliseconds(50))
 
-        #expect(log.resolved == [2, 3])
+        #expect(log.resolved.sorted() == [2, 3])
         #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") == nil)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("partial").path).isEmpty)
     }
@@ -233,7 +236,7 @@ struct QueuePrefetchTests {
         let prefetcher = prefetcher(cache: cache, server: server, fixture: fixture, log: log, limitMB: 1, byteCount: 2_000_000)
 
         prefetcher.update(try request([1, 2, 3]))
-        try await waitForPrefetch { log.resolved == [2, 3] }
+        try await waitForPrefetch { log.resolved.sorted() == [2, 3] }
         try await Task.sleep(for: .milliseconds(50))
 
         #expect(prefetcher.completedTrackIDs.isEmpty)
@@ -255,5 +258,56 @@ struct QueuePrefetchTests {
         #expect(log.kept.isEmpty)
         #expect(try await cache.entry(for: 2, requestedQuality: "exhigh") == nil)
         #expect(((try? FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("partial").path)) ?? []).isEmpty)
+    }
+
+    @Test func aTransientNetworkFailureRetriesOnceInsteadOfStoppingTheWindow() async throws {
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        final class FailOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var failed = false
+            func shouldFail() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if failed { return false }
+                failed = true
+                return true
+            }
+        }
+        let failOnce = FailOnce()
+        let prefetcher = QueuePrefetcher(
+            cache: cache, limits: PrefetchLimits(), cacheLimitMB: { 500 },
+            isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            download: { request in
+                if failOnce.shouldFail() { throw URLError(.networkConnectionLost) }
+                return try await URLSession.shared.download(for: request)
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) },
+            retryDelay: .milliseconds(10))
+
+        prefetcher.update(try request([1, 2, 3]))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
+        #expect(log.resolved.sorted() == [2, 2, 3])
+    }
+
+    @Test func anAlreadyCachedSongDoesNotConsumeTheWindowBudget() async throws {
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let first = prefetcher(cache: cache, server: server, fixture: fixture, log: log)
+        first.update(try request([1, 2]))
+        try await waitForPrefetch { first.completedTrackIDs == [2] }
+
+        var limits = PrefetchLimits()
+        limits.bytes = Int64(fixture.data.count) + 10
+        let second = prefetcher(cache: cache, server: server, fixture: fixture, log: log, limits: limits)
+        second.update(try request([1, 2, 3]))
+        try await waitForPrefetch { second.completedTrackIDs == [3] }
+        #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") != nil)
     }
 }

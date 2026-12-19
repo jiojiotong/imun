@@ -11,6 +11,7 @@ any public host, fetched behind the SSRF guard below.
 import hashlib
 import json
 import re
+import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
 
@@ -571,17 +572,30 @@ def take_pending_probe(token):
 
 
 _dns_cache = {}
+_dns_failures = {}
 _DNS_CACHE_SECONDS = 120.0
+_DNS_FAILURE_SECONDS = 30.0
 
 
 def _resolve_host(host):
     # Cached: validate_public_url runs per lx.request and per redirect
     # hop; uncached getaddrinfo added visible latency to every fetch.
+    # Failures are cached briefly too: a dead host otherwise pays a
+    # full resolver timeout (getaddrinfo has none of its own) on
+    # every candidate that names it, pinning an executor thread.
     now = time.monotonic()
     cached = _dns_cache.get(host)
     if cached and cached[0] > now:
         return list(cached[1])
-    addresses = [info[4][0] for info in socket.getaddrinfo(host, None)]
+    if _dns_failures.get(host, 0.0) > now:
+        raise OSError("cached DNS failure")
+    try:
+        addresses = [info[4][0] for info in socket.getaddrinfo(host, None)]
+    except OSError:
+        if len(_dns_failures) >= 512:
+            _dns_failures.clear()
+        _dns_failures[host] = now + _DNS_FAILURE_SECONDS
+        raise
     if len(_dns_cache) >= 512:
         _dns_cache.clear()
     _dns_cache[host] = (now + _DNS_CACHE_SECONDS, addresses)
@@ -673,18 +687,24 @@ def _probe_headers(headers, extra=None):
 
 
 _shared_probe_client = None
+_probe_client_lock = threading.Lock()
 
 
 def _probe_http_client(timeout=None):
     # One keep-alive client for all lx.request/probe fetches: a fresh
     # client per fetch paid TCP+TLS to the same upstreams every time.
     # Per-request timeouts are passed to stream() by fetch_public.
+    # Locked: executor threads race the first creation and the loser
+    # used to leak a whole connection pool.
     global _shared_probe_client
     if _shared_probe_client is None:
-        _shared_probe_client = httpx.Client(
-            follow_redirects=False, trust_env=False, timeout=PROBE_TIMEOUT,
-            limits=httpx.Limits(max_connections=64,
-                                max_keepalive_connections=32))
+        with _probe_client_lock:
+            if _shared_probe_client is None:
+                _shared_probe_client = httpx.Client(
+                    follow_redirects=False, trust_env=False,
+                    timeout=PROBE_TIMEOUT,
+                    limits=httpx.Limits(max_connections=64,
+                                        max_keepalive_connections=32))
     return _shared_probe_client
 
 

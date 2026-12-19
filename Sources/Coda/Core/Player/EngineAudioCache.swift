@@ -62,7 +62,13 @@ actor EngineAudioCache {
     func cachedFileURL(for key: Key) -> URL? {
         let url = fileURL(for: key)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        // LRU granularity is hours; a metadata write per lookup is
+        // start-path IO for nothing.
+        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? .distantPast
+        if Date().timeIntervalSince(modified) > 3600 {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         return url
     }
 
@@ -145,14 +151,21 @@ actor EngineAudioCache {
     /// reached (see `NeteaseCDNHost`).
     private static func fetch(_ remote: URL) async throws -> (URL, URLResponse) {
         let first = NeteaseCDNHost.preferred(for: remote)
+        // Idle timeout: a stalled CDN otherwise holds the coalesced
+        // prefetch (and every caller awaiting it) indefinitely.
+        func request(_ url: URL) -> URLRequest {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 30
+            return request
+        }
         do {
-            let result = try await URLSession.shared.download(from: first)
+            let result = try await URLSession.shared.download(for: request(first))
             NeteaseCDNHost.markReachable(first)
             return result
         } catch {
             guard let twin = NeteaseCDNHost.failover(from: first, after: error) else { throw error }
             do {
-                let result = try await URLSession.shared.download(from: twin)
+                let result = try await URLSession.shared.download(for: request(twin))
                 NeteaseCDNHost.markReachable(twin)
                 return result
             } catch {

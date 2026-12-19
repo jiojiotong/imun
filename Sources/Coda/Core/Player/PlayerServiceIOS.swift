@@ -347,7 +347,7 @@ final class PlayerService: ObservableObject {
     /// This state keeps repeat checks from re-prefetching, while
     /// still letting a failed attempt retry after a cooldown and a
     /// long pause re-warm before the cached addresses expire.
-    private var warmAttempt: (currentID: Int, nextIDs: [Int], at: Date, succeeded: Bool)?
+    private var warmAttempt: (currentID: Int, nextIDs: [Int], quality: String, at: Date, succeeded: Bool)?
     /// The queue cache-fill window opens once per current track;
     /// the warm-up check above is the one that may repeat.
     private var queuePrefetchWindowTrackID: Int?
@@ -441,6 +441,8 @@ final class PlayerService: ObservableObject {
         Task.detached(priority: .utility) {
             _ = TemporaryFileCleaner.purgeStale()
             try? await ImageCache.shared.enforceDiskLimit()
+            // Warm the offline index/recovery scan off the start path.
+            try? await OfflineStore.shared.prepare()
         }
         // The cache keeps its default limit until something writes to it, and
         // trims to that on every release; a cache-only session must not lose
@@ -452,12 +454,13 @@ final class PlayerService: ObservableObject {
             let protectedTrackIDs = ImunLikedTracks.shared.likedTrackIDs
             let automaticCache = SettingsManager.shared.audioCacheAutomatic
             Task {
-                await AudioCache.shared.setProtectedTrackIDs(protectedTrackIDs)
-                if automaticCache {
-                    _ = try? await AudioCache.shared.purgeOversizedEntries()
-                }
-                _ = try? await AudioCache.shared.purgeExpired()
-                try? await AudioCache.shared.enforce(maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB())
+                // One scan for oversized + expired + size enforce;
+                // three queued scans used to block the first tap's
+                // cache lookup behind all of them.
+                try? await AudioCache.shared.launchMaintenance(
+                    protectedTrackIDs: protectedTrackIDs,
+                    automatic: automaticCache,
+                    maximumSizeMB: await SettingsManager.shared.effectiveAudioCacheSizeMB())
             }
         }
         // Batch 14: the decrypted official-route files live outside
@@ -1449,13 +1452,13 @@ final class PlayerService: ObservableObject {
 
         if cacheEnabled {
             do {
-                if let cached = try await AudioCache.shared.entry(
+                if let retained = try await AudioCache.shared.entryAndRetain(
                     for: track.id,
                     requestedQuality: quality,
                     requiresServedQuality: MusicProviderContext.shared.current == .netease && !usesOfflineQueue
                 ) {
-                    guard generation == resolveGeneration else { return }
-                    let lease = await AudioCache.shared.retain(cached)
+                    let cached = retained.entry
+                    let lease = retained.leaseID
                     guard generation == resolveGeneration else {
                         releaseAudioCacheLease(lease)
                         return
@@ -1636,9 +1639,9 @@ final class PlayerService: ObservableObject {
         resumeAt: TimeInterval = 0
     ) async -> Bool {
         do {
-            guard let cached = try await AudioCache.shared.fallbackEntry(for: track.id) else { return false }
-            guard generation == resolveGeneration else { return true }
-            let lease = await AudioCache.shared.retain(cached)
+            guard let retained = try await AudioCache.shared.fallbackEntryAndRetain(for: track.id) else { return false }
+            let cached = retained.entry
+            let lease = retained.leaseID
             guard generation == resolveGeneration else {
                 releaseAudioCacheLease(lease)
                 return true
@@ -2129,19 +2132,23 @@ final class PlayerService: ObservableObject {
             .prefix(3)
         guard !next.isEmpty else { return }
         let nextIDs = next.map(\.id)
+        let quality = SettingsManager.shared.preferredPlaybackQuality
+        // Quality is part of the signature: changing the quality
+        // preference used to leave the next tracks warmed only at
+        // the old tier for the whole cooldown.
         if let attempt = warmAttempt,
-           attempt.currentID == current.id, attempt.nextIDs == nextIDs {
+           attempt.currentID == current.id, attempt.nextIDs == nextIDs,
+           attempt.quality == quality.rawValue {
             let age = Date().timeIntervalSince(attempt.at)
             if attempt.succeeded, age < 180 { return }
             if !attempt.succeeded, age < 30 { return }
         }
-        let quality = SettingsManager.shared.preferredPlaybackQuality
         let queries = next.map { UnblockQuery(track: $0) }
         // Record the attempt up front so the next check does not
         // start a second one while this is in flight; the outcome
         // overwrites it on completion.
         let attemptAt = Date()
-        warmAttempt = (current.id, nextIDs, attemptAt, false)
+        warmAttempt = (current.id, nextIDs, quality.rawValue, attemptAt, false)
         sourceWarmTask = Task { [weak self] in
             let accepted = await ImunServerAPI.shared.prefetchOnServer(
                 queries, quality: quality)
@@ -2151,9 +2158,10 @@ final class PlayerService: ObservableObject {
             // whose reference this late completion must not clear).
             guard self.warmAttempt?.currentID == current.id,
                   self.warmAttempt?.nextIDs == nextIDs,
+                  self.warmAttempt?.quality == quality.rawValue,
                   self.warmAttempt?.at == attemptAt else { return }
             self.sourceWarmTask = nil
-            self.warmAttempt = (current.id, nextIDs, Date(), accepted)
+            self.warmAttempt = (current.id, nextIDs, quality.rawValue, Date(), accepted)
             // The queue may have changed while this POST was in
             // flight (shuffle toggle, play-next insert, feed
             // refill): the single-flight gate dropped that warm,

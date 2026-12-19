@@ -39,6 +39,11 @@ actor OfflineStore {
 
     func record(id: String) throws -> OfflineAudioRecord? { try preparedDatabase().record(id: id) }
 
+    /// Opens the index and runs launch recovery (orphan sweep,
+    /// interrupted-verification recovery) ahead of first use, so the
+    /// first tap does not pay the whole-library scan inside acquire.
+    func prepare() throws { _ = try preparedDatabase() }
+
     /// Every song that still has audio here, or is about to; their metadata
     /// stays on disk while everything else is pruned.
     func metadataTrackIDs() throws -> [String: Set<Int>] {
@@ -70,27 +75,39 @@ actor OfflineStore {
 
     func releaseDownloadReservation(token: String) { downloadReservations[token] = nil }
 
-    func availableRecords(accountScope: String) throws -> [OfflineAudioRecord] {
+    func availableRecords(accountScope: String) async throws -> [OfflineAudioRecord] {
         let db = try preparedDatabase()
-        return try db.allRecords().filter { $0.descriptor.identity.accountScope == accountScope && $0.state == .complete }
-            .compactMap { try availableRecord($0, database: db) }
+        var result: [OfflineAudioRecord] = []
+        for record in try db.allRecords()
+        where record.descriptor.identity.accountScope == accountScope && record.state == .complete {
+            if let available = try await availableRecord(record, database: db) {
+                result.append(available)
+            }
+        }
+        return result
     }
 
     /// Same filtering as the whole-library scan, for one song only.
-    func availableRecords(accountScope: String, trackID: Int) throws -> [OfflineAudioRecord] {
+    func availableRecords(accountScope: String, trackID: Int) async throws -> [OfflineAudioRecord] {
         let db = try preparedDatabase()
-        return try db.records(scope: accountScope, trackID: trackID).filter { $0.state == .complete }
-            .compactMap { try availableRecord($0, database: db) }
+        var result: [OfflineAudioRecord] = []
+        for record in try db.records(scope: accountScope, trackID: trackID)
+        where record.state == .complete {
+            if let available = try await availableRecord(record, database: db) {
+                result.append(available)
+            }
+        }
+        return result
     }
 
-    func reusableDescriptor(accountScope: String, trackID: Int, quality: String, retainingFor owner: String? = nil) throws -> OfflineAudioDescriptor? {
+    func reusableDescriptor(accountScope: String, trackID: Int, quality: String, retainingFor owner: String? = nil) async throws -> OfflineAudioDescriptor? {
         let db = try preparedDatabase()
         let rank = AudioQuality.allCases.map(\.rawValue)
         guard let requested = rank.firstIndex(of: quality) else { return nil }
         for record in try db.records(scope: accountScope, trackID: trackID) where record.state == .complete {
             guard Self.supportsOfflineSource(record.descriptor.identity.source),
                   (rank.firstIndex(of: record.descriptor.identity.quality) ?? -1) >= requested else { continue }
-            if var available = try availableRecord(record, database: db) {
+            if var available = try await availableRecord(record, database: db) {
                 if let owner { available.retainedBy.insert(owner); try db.save(available) }
                 return available.descriptor
             }
@@ -163,7 +180,7 @@ actor OfflineStore {
     }
 
     func acquire(accountScope: String, trackID: Int, preferredQuality: String,
-                 allowLowerQuality: Bool = true) throws -> OfflinePlaybackLease? {
+                 allowLowerQuality: Bool = true) async throws -> OfflinePlaybackLease? {
         let db = try preparedDatabase()
         let records = try playbackRecords(accountScope: accountScope, trackID: trackID, preferredQuality: preferredQuality)
         let qualities = AudioQuality.allCases.map(\.rawValue)
@@ -172,7 +189,7 @@ actor OfflineStore {
                 guard let requested = qualities.firstIndex(of: preferredQuality),
                       let stored = qualities.firstIndex(of: candidate.descriptor.identity.quality), stored >= requested else { continue }
             }
-            guard var record = try availableRecord(candidate, database: db) else { continue }
+            guard var record = try await availableRecord(candidate, database: db) else { continue }
             record.lastPlayed = Date()
             try db.save(record)
             let token = UUID()
@@ -199,19 +216,40 @@ actor OfflineStore {
 
     /// Completed assets are checked lazily here, so a file edited or truncated
     /// behind the app's back never plays; a full library rehash is unnecessary.
-    private func availableRecord(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase) throws -> OfflineAudioRecord? {
+    private func availableRecord(_ candidate: OfflineAudioRecord, database db: OfflineAudioDatabase) async throws -> OfflineAudioRecord? {
         var record = candidate
         let url = audioURL(record)
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         do {
             guard values?.fileSize.map(Int64.init) == record.descriptor.byteCount else { throw OfflineAudioError.incomplete }
             if record.verifiedModificationDate == nil || values?.contentModificationDate != record.verifiedModificationDate {
-                try OfflineAudioValidator.validate(url: url, descriptor: record.descriptor)
+                // Validation MD5-hashes and decodes the whole song.
+                // It used to run synchronously inside this actor, so
+                // one stale-mtime file blocked every other offline
+                // acquire/release behind a full-song decode on the
+                // start path. validateAudio already detaches.
+                validating.insert(record.id)
+                do {
+                    try await validateAudio(url, record.descriptor)
+                } catch {
+                    validating.remove(record.id)
+                    throw error
+                }
+                validating.remove(record.id)
+                // The actor was reentrant during validation: a
+                // removal may have won meanwhile.
+                guard let current = try db.record(id: record.id),
+                      current.state == .complete,
+                      current.descriptor == record.descriptor else { return nil }
+                record = current
                 record.verifiedModificationDate = values?.contentModificationDate
                 try db.save(record)
             }
             return record
         } catch {
+            guard let current = try db.record(id: record.id),
+                  current.state == .complete else { return nil }
+            record = current
             record.state = .missing
             try db.save(record)
             if !leases.values.contains(record.id) { try removeFiles(record) }
@@ -341,11 +379,14 @@ actor OfflineStore {
     private func removeOrphans(database: OfflineAudioDatabase) throws {
         guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey],
                                                          options: [.skipsHiddenFiles]) else { return }
+        // One index read for the whole sweep; a record(id:) query per
+        // file made first launch quadratic in library size.
+        let knownIDs = Set(try database.allRecords().map(\.id))
         for case let url as URL in files {
             guard ["audio", "staging"].contains(url.deletingLastPathComponent().lastPathComponent),
                   (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else { continue }
             let id = url.deletingPathExtension().lastPathComponent
-            guard id.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }), try database.record(id: id) == nil else { continue }
+            guard id.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }), !knownIDs.contains(id) else { continue }
             try FileManager.default.removeItem(at: url)
         }
     }

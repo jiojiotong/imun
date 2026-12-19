@@ -10,7 +10,7 @@ triggered the phone-side device-environment block. Profile, logout and
 recommendations stay on weapi. Credential format
 {cookies, user_id, nickname} is unchanged.
 """
-import asyncio, base64, json, os, time
+import asyncio, base64, json, logging, os, time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -19,7 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
-from .provider_base import image_url
+from .provider_base import bounded_int, image_url
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
 
@@ -29,6 +29,7 @@ _SECRET = "kumone2026abcDEF"
 _ENCSEC = ("38cef2efdbcc1cfd6a44d81620dae5d23091f50ef27e01a1b1bb7e998e0fde2d" + "7ab6002a9e79a3c195f661cbde80e21e6245997b11b54d28407115822f95d447" + "7cc06b5a77de46fab6568410abf1229abef81b4c8588f386149010d190bb0b04" + "f064be330bd877a4d4b99514febbdb4335b10744b13d9f7ee24d314d6e62cdc9")
 _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
 _lock = asyncio.Lock()
+log = logging.getLogger('imun.netease_account')
 _flow = None
 last_stage = 'initialize'
 last_error_code = None
@@ -254,16 +255,107 @@ def _song(row):
         metadata={k:v for k,v in {"artist":names,"album":album.get("name", "") if isinstance(album,dict) else ""}.items() if v})
 
 
+def saved_cookies() -> dict:
+    """Saved account cookies for catalog calls that personalize or
+    degrade when anonymous (search); {} when no account is saved."""
+    cred = _read()
+    return dict(cred.get("cookies") or {}) if cred else {}
+
+
+async def _verified_client():
+    """Client whose saved session still verifies as the saved user.
+
+    Daily/personalized endpoints answer code 200 with generic content
+    for anonymous AND for an expired/bogus MUSIC_U (measured
+    2026-12-19: bogus cookie -> 31 generic daily songs, 30 generic
+    personalized playlists), so a 200 there never proves login. Only
+    the profile check separates the account's own recommendations
+    from the generic shelf; without it an expired session silently
+    degrades to generic content labelled personalized.
+    """
+    cred = _read()
+    if not cred:
+        return None
+    client = httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False,
+                               follow_redirects=False,
+                               cookies=cred.get("cookies", {}))
+    try:
+        user = await _profile(client)
+    except Exception:
+        log.warning("netease account profile check failed", exc_info=True)
+        await client.aclose()
+        return None
+    if not user or str(user.get("userId")) != str(cred.get("user_id")):
+        log.warning("netease saved session no longer verifies; "
+                    "personalized endpoints would serve generic content")
+        await client.aclose()
+        return None
+    return client
+
+
 async def recommendations(count: int) -> list[CatalogItem] | None:
     """Return personalized daily recommended songs; None if unauthenticated/unavailable."""
-    cred = _read()
-    if not cred: return None
-    async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred.get("cookies", {})) as client:
+    client = await _verified_client()
+    if client is None:
+        return None
+    async with client:
         try:
             data = await _post(client, "/v3/discovery/recommend/songs", {})
-        except (httpx.HTTPError, ValueError): return None
+        except (httpx.HTTPError, ValueError):
+            log.warning("netease daily recommendations request failed",
+                        exc_info=True)
+            return None
+    if data.get("code") != 200:
+        log.warning("netease daily recommendations code=%s", data.get("code"))
+        return None
     songs = (data.get("data") or {}).get("dailySongs") or []
-    return [item for row in songs[:max(0, min(int(count), 100))] if (item := _song(row))]
+    rows = [item for row in songs[:max(0, min(int(count), 100))]
+            if (item := _song(row))]
+    return rows or None
+
+
+def _playlist(row):
+    if not isinstance(row, dict) or not str(row.get("id") or "").isdigit():
+        return None
+    if row.get("privacy", 0) not in (0, "0"):
+        return None
+    creator = row.get("creator") or {}
+    return CatalogItem(
+        id=str(row["id"]), provider="netease", kind="playlist",
+        title=str(row.get("name", "")),
+        subtitle=str(creator.get("nickname", "")) if isinstance(creator, dict) else "",
+        cover_url=image_url(row.get("coverImgUrl") or row.get("picUrl")),
+        play_count=bounded_int(row.get("playCount")),
+        track_count=bounded_int(row.get("trackCount")))
+
+
+async def personalized_playlists(count: int) -> list[CatalogItem] | None:
+    """Logged-in personalized playlists for the 推荐歌单 shelf.
+
+    The shelf used the anonymous hot list (/playlist/list order=hot),
+    so it never reflected the account (measured 2026-12-19: hot vs
+    personalized overlap 0/30). Anonymous/bogus-cookie calls to this
+    endpoint also return 30 generic playlists with code 200, hence
+    the profile verification in _verified_client.
+    """
+    client = await _verified_client()
+    if client is None:
+        return None
+    async with client:
+        try:
+            data = await _post(client, "/personalized/playlist",
+                               {"limit": max(1, min(int(count), 100)),
+                                "total": True, "n": 1000})
+        except (httpx.HTTPError, ValueError):
+            log.warning("netease personalized playlists request failed",
+                        exc_info=True)
+            return None
+    if data.get("code") != 200:
+        log.warning("netease personalized playlists code=%s", data.get("code"))
+        return None
+    rows = [item for row in data.get("result") or []
+            if (item := _playlist(row)) and item.title]
+    return rows[:count] or None
 
 
 async def cancel_pending():

@@ -312,6 +312,61 @@ def exercise():
         hit = song_cache.lookup('0123456789abcdef', 'auto')
         assert hit is not None and hit[1] == 'nas', hit
 
+        # --- cache/sync/silent-failure audit regressions
+        # Magic bytes name the file, not the URL label.
+        assert song_cache._magic_ext(b'fLaC' + b'\x00' * 12) == 'flac'
+        assert song_cache._magic_ext(b'ID3' + b'\x00' * 13) == 'mp3'
+        assert song_cache._magic_ext(
+            b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 4) == 'm4a'
+        assert song_cache._magic_ext(b'<html>nope</html>') == ''
+        # Index listdir failure keeps the stale index instead of
+        # replacing it with an empty one for a full TTL.
+        stale_key = str(nas)
+        with song_cache._lock:
+            _exp, by_digest = song_cache._index[stale_key]
+            song_cache._index[stale_key] = (0.0, by_digest)
+        real_listdir2 = os.listdir
+
+        def failing_listdir(path):
+            if str(path) == stale_key:
+                raise OSError('relay hiccup')
+            return real_listdir2(path)
+
+        os.listdir = failing_listdir
+        try:
+            kept = song_cache._build_index(nas, stale_key,
+                                           time.monotonic())
+        finally:
+            os.listdir = real_listdir2
+        assert kept is by_digest and kept, 'stale index dropped'
+        # Sync failure is recorded with backoff, not swallowed:
+        # a missing local source marks the filename failed and
+        # schedule_sync refuses until the backoff expires.
+        ghost = 'kw_MUSIC_404_flac_aaaaaaaaaaaaaaaa.flac'
+        song_cache._sync_failed.pop(('sync', ghost), None)
+        song_cache._sync_ok.pop(ghost, None)
+        song_cache._sync_to_nas(ghost)
+        assert song_cache._sync_backed_off('sync', ghost)
+        assert song_cache.schedule_sync(ghost) is False
+        song_cache._sync_failed.pop(('sync', ghost), None)
+        # Prune spares just-landed files (NAS sync may not have
+        # run yet) and sweeps stale .part files.
+        fresh = local / 'kw_MUSIC_777_flac_bbbbbbbbbbbbbbbb.flac'
+        fresh.write_bytes(AUDIO)
+        stale_part = local / 'kw_MUSIC_778_flac_cccccccccccccccc.flac.part'
+        stale_part.write_bytes(b'x' * 10)
+        old = time.time() - 7200
+        os.utime(stale_part, (old, old))
+        real_cap = settings.song_cache_max_bytes
+        settings.song_cache_max_bytes = 1
+        try:
+            song_cache._prune_local()
+        finally:
+            settings.song_cache_max_bytes = real_cap
+        assert fresh.is_file(), 'fresh file pruned before sync'
+        assert not stale_part.exists(), 'stale part not swept'
+        fresh.unlink()
+
     print('song cache ok')
 
 

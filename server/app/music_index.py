@@ -2,6 +2,7 @@
 import time
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import String, Text, Integer, JSON, select, func
 from sqlalchemy.orm import mapped_column, Mapped
 from sqlalchemy.exc import SQLAlchemyError
@@ -102,9 +103,16 @@ def matches(provider,kind,text,limit,offset,admin=False):
         return dict(totals=totals,items=items,total=db.scalar(select(func.count()).select_from(query.subquery())))
 
 
+# Dedicated pool: index reads/writes used the default executor,
+# where a long startup NAS sync or other to_thread work could queue
+# a catalog lookup behind it.
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="music-index")
+
+
 async def run(fn,*args):
     try:
-        return await asyncio.to_thread(fn,*args)
+        return await asyncio.get_running_loop().run_in_executor(
+            _executor, fn, *args)
     except (SQLAlchemyError,ValueError,KeyError):
         logging.warning('Music index operation unavailable: %s',fn.__name__)
         return None
