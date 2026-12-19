@@ -47,6 +47,25 @@ class DnsNegativeCacheTests(unittest.TestCase):
                     audio_sources._resolve_host("dead.invalid")
         self.assertEqual(calls, ["dead.invalid"])
 
+    def test_nxdomain_is_dead_not_network(self):
+        # 2026-12-19: a source backend host vanished (NXDOMAIN);
+        # probe classified it "network", so the instant dead
+        # address won every race as the unconfirmed fallback.
+        audio_sources._dns_failures.clear()
+        audio_sources._dns_cache.clear()
+
+        def nxdomain(host, port):
+            raise socket.gaierror(socket.EAI_NONAME, "Name unknown")
+
+        with patch.object(socket, "getaddrinfo", nxdomain):
+            verdict = audio_sources.probe_media(
+                "https://music-dl.example/api/?type=url")
+            self.assertEqual(verdict["kind"], "dead", verdict)
+            # Cached failure keeps the definitive verdict.
+            verdict = audio_sources.probe_media(
+                "https://music-dl.example/api/?type=url")
+            self.assertEqual(verdict["kind"], "dead", verdict)
+
 
 class SongCacheReadyTests(unittest.TestCase):
     def test_nas_readiness_is_cached(self):

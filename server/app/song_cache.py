@@ -1142,7 +1142,9 @@ def _download(meta):
         schedule_sync(filename)
         return True
     except Exception as exc:
-        return fail(type(exc).__name__)
+        # Name alone ("ScriptError") hid why every download of a
+        # dead-host address failed instantly (2026-12-19).
+        return fail(f"{type(exc).__name__}:{exc}"[:96])
     finally:
         try:
             part.unlink(missing_ok=True)

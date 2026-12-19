@@ -698,6 +698,23 @@ _dns_slots = threading.Semaphore(8)
 _dns_lock = threading.Lock()
 
 
+class _DnsDead(OSError):
+    """The hostname definitively does not exist (NXDOMAIN).
+
+    Distinct from a busy/timed-out resolver: a dead backend host
+    (production 2026-12-19: 幻音's music-dl.sayqz.com vanished)
+    answers instantly, so its candidate reached the race's
+    unconfirmed-fallback slot before any real source could
+    confirm, and won every song with an address no phone can
+    resolve either. NXDOMAIN is a dead address, not a
+    server-network hiccup the phone might not share."""
+
+
+def _dns_definitive(error):
+    return isinstance(error, socket.gaierror) and error.errno in (
+        socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5))
+
+
 def _resolve_host(host):
     # Cached: validate_public_url runs per lx.request and per redirect
     # hop; uncached getaddrinfo added visible latency to every fetch.
@@ -709,7 +726,10 @@ def _resolve_host(host):
         cached = _dns_cache.get(host)
         if cached and cached[0] > now:
             return list(cached[1])
-        if _dns_failures.get(host, 0.0) > now:
+        failure = _dns_failures.get(host)
+        if failure and failure[0] > now:
+            if failure[1]:
+                raise _DnsDead("cached DNS failure (NXDOMAIN)")
             raise OSError("cached DNS failure")
     if not _dns_slots.acquire(timeout=1.0):
         raise OSError("DNS resolver busy")
@@ -729,12 +749,15 @@ def _resolve_host(host):
     worker.start()
     worker.join(_DNS_TIMEOUT_SECONDS)
     if worker.is_alive() or "error" in outcome:
+        error = outcome.get("error")
+        definitive = _dns_definitive(error)
         with _dns_lock:
             if len(_dns_failures) >= 512:
                 _dns_failures.clear()
             _dns_failures[host] = (time.monotonic()
-                                   + _DNS_FAILURE_SECONDS)
-        error = outcome.get("error")
+                                   + _DNS_FAILURE_SECONDS, definitive)
+        if definitive:
+            raise _DnsDead(str(error))
         if isinstance(error, OSError):
             raise error
         raise OSError("DNS resolution timed out")
@@ -770,6 +793,8 @@ def validate_public_url(url):
     except ValueError:
         try:
             addresses = _resolve_host(host)
+        except _DnsDead:
+            raise ScriptError("地址域名不存在", status=502)
         except (OSError, UnicodeError):
             raise ScriptError("地址无法解析", status=502)
     if not addresses:
@@ -1097,6 +1122,12 @@ def probe_media(url, duration_ms=0):
     except ScriptError as exc:
         if exc.status == 502 and "超时" in str(exc):
             return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
+        if "域名不存在" in str(exc):
+            # NXDOMAIN is definitive on any network; classifying
+            # it "network" made the instant dead address the
+            # race's unconfirmed fallback winner (2026-12-19).
+            return {"ok": False, "kind": "dead",
+                    "message": "播放地址已失效（域名不存在）"}
         if exc.status == 502:
             return {"ok": False, "kind": "network", "message": "网络错误"}
         return {"ok": False, "kind": "invalid", "message": "音源没有返回有效地址"}
