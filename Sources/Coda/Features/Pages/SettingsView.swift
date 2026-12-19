@@ -12,10 +12,6 @@ struct SettingsView: View {
     @StateObject private var storageModel = StorageSpaceModel()
     @State private var pendingStorageDeletion: StorageItem?
     @State private var automaticCacheLimitMB: Int?
-    @ObservedObject private var equalizer = EqualizerSettings.shared
-    @ObservedObject private var soundEffects = SoundEffectSettings.shared
-    @State private var showsAudioEffects = false
-    @State private var audioEffectsInitialTab: AudioEffectsTab = .effects
     #if DEBUG
     @State private var showsOnboardingPreview = false
     #endif
@@ -48,38 +44,9 @@ struct SettingsView: View {
                 // no source list or management entry anywhere in the
                 // app (iOS and macOS share this form).
 
-                #if os(iOS)
-                Section("音频") {
-                    Button {
-                        audioEffectsInitialTab = .effects
-                        showsAudioEffects = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Label("音效", systemImage: "waveform")
-                            Spacer()
-                            Text(soundEffects.activePresetName)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("settingsSoundEffects")
-                    Button {
-                        audioEffectsInitialTab = .equalizer
-                        showsAudioEffects = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Label("均衡器", systemImage: "slider.vertical.3")
-                            Spacer()
-                            Text(equalizer.activePresetName)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("settingsEqualizer")
-                }
-                #endif
+                // No audio section: sound effects and the equalizer
+                // live in the player (waveform button / more menu),
+                // where they can be auditioned against the song.
 
                 #if os(macOS)
                 Section("外观") {
@@ -124,11 +91,6 @@ struct SettingsView: View {
         #endif
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)
-        #if os(iOS)
-        .sheet(isPresented: $showsAudioEffects) {
-            AudioEffectsView(initialTab: audioEffectsInitialTab)
-        }
-        #endif
         #if DEBUG
         .sheet(isPresented: $showsOnboardingPreview) {
             // Preview: never changes the accepted disclaimer version or completion state.

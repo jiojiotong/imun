@@ -19,7 +19,7 @@ import AVFoundation
 import UIKit
 
 /// Combined sound-effects and ten-band equalizer sheet, opened from the
-/// player controls and from Settings.
+/// player controls.
 struct AudioEffectsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var equalizer = EqualizerSettings.shared

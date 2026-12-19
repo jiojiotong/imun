@@ -458,12 +458,11 @@ struct ImunAccountPanel: View {
         return prefix.isEmpty ? email : prefix
     }
 
-    /// Two equal-width quiet actions under a hairline, centred in
+    /// Two equal-width quiet actions above a hairline, centred in
     /// their halves with a vertical hairline between, no filled
     /// buttons.
     private var accountActions: some View {
         VStack(spacing: 0) {
-            Rectangle().fill(Theme.Mono.hairline(colorScheme)).frame(height: 0.5)
             HStack(spacing: 0) {
                 Button("修改密码") { showChangePassword = true }
                     .frame(maxWidth: .infinity)
@@ -476,6 +475,7 @@ struct ImunAccountPanel: View {
             .foregroundStyle(.primary)
             .buttonStyle(.plain)
             .padding(.vertical, 14)
+            Rectangle().fill(Theme.Mono.hairline(colorScheme)).frame(height: 0.5)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
     }

@@ -14,6 +14,10 @@ struct ImunLibraryView: View {
     @State private var listsLoaded = false
     @State private var listsError: String?
     @State private var detailList: ImunPersonalList?
+    @State private var showLiked = false
+    @State private var renamingList: ImunPersonalList?
+    @State private var renameTitle = ""
+    @State private var renameBusy = false
     @State private var listsLoading = false
     @State private var listsGeneration = 0
     @Environment(\.openDestination) private var openDestination
@@ -77,7 +81,54 @@ struct ImunLibraryView: View {
             ImunPersonalLists(track: nil)
         }
         .sheet(item: $detailList) { list in
-            ImunPersonalListDetail(list: list)
+            ImunPersonalListDetail(list: list) { renamed in
+                if let index = personalLists.firstIndex(where: { $0.id == renamed.id }) {
+                    personalLists[index] = renamed
+                }
+            }
+        }
+        .sheet(isPresented: $showLiked) {
+            ImunLikedSongsDetail()
+        }
+        .alert("重命名歌单", isPresented: Binding(
+            get: { renamingList != nil },
+            set: { if !$0 { renamingList = nil } })) {
+            TextField("歌单名称", text: $renameTitle)
+            Button("保存") {
+                if let list = renamingList { renameList(list, to: renameTitle) }
+                renamingList = nil
+            }
+            Button("取消", role: .cancel) { renamingList = nil }
+        }
+    }
+
+    private func renameList(_ list: ImunPersonalList, to rawTitle: String) {
+        guard !renameBusy else { return }
+        let name = String(String.UnicodeScalarView(Array(
+            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                .unicodeScalars.prefix(512))))
+        guard !name.isEmpty else {
+            ToastCenter.shared.show("歌单名称不能为空")
+            return
+        }
+        guard name != list.title, api.isLoggedIn else { return }
+        let revision = api.tokenRevision
+        renameBusy = true
+        Task { @MainActor in
+            defer { renameBusy = false }
+            do {
+                let renamed = try await api.renameList(list.id, title: name)
+                guard revision == api.tokenRevision else { return }
+                if let index = personalLists.firstIndex(where: { $0.id == list.id }) {
+                    personalLists[index] = renamed
+                }
+                ToastCenter.shared.show("已重命名为「\(renamed.title)」")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                ToastCenter.shared.show(error.localizedDescription)
+            }
         }
     }
 
@@ -116,9 +167,6 @@ struct ImunLibraryView: View {
 
     private var pageHeader: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("imun").font(.title3.weight(.bold))
-            Text("·").foregroundStyle(.secondary)
-            Text("我的").foregroundStyle(.secondary)
             Spacer()
             Button { showSettings = true } label: {
                 Image(systemName: "slider.horizontal.3")
@@ -164,13 +212,24 @@ struct ImunLibraryView: View {
                         .buttonStyle(.plain)
                 }
                 HStack(spacing: 16) {
-                    coverCollage(songs.map(\.coverURL))
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("喜欢的歌").font(.headline)
-                        Text("\(songs.count) 首")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                    Button { showLiked = true } label: {
+                        HStack(spacing: 16) {
+                            ImunCoverCollage(covers: songs.map(\.coverURL))
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("喜欢的歌").font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("\(songs.count) 首")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 0)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看喜欢的歌")
                     Button { queue.play() } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 18))
@@ -184,38 +243,10 @@ struct ImunLibraryView: View {
                     .accessibilityLabel("播放喜欢的歌")
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
-                ImunSongRows(queue: queue)
             }
         }
     }
 
-    /// 2x2 cover collage; missing covers are quiet gray discs.
-    private func coverCollage(_ covers: [String]) -> some View {
-        let cells = Array(covers.prefix(4))
-        return VStack(spacing: 2) {
-            HStack(spacing: 2) { collageCell(cells, 0); collageCell(cells, 1) }
-            HStack(spacing: 2) { collageCell(cells, 2); collageCell(cells, 3) }
-        }
-        .frame(width: 92, height: 92)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .accessibilityHidden(true)
-    }
-
-    @ViewBuilder private func collageCell(_ covers: [String], _ index: Int) -> some View {
-        if covers.indices.contains(index), !covers[index].isEmpty {
-            CachedAsyncImage(url: covers[index].resizedImageURL(128))
-                .frame(width: 45, height: 45).clipped()
-        } else {
-            ZStack {
-                Theme.Mono.placeholder(colorScheme)
-                Circle().strokeBorder(Color.white.opacity(0.7), lineWidth: 1)
-                    .frame(width: 16, height: 16)
-                Circle().fill(Color.white.opacity(0.7))
-                    .frame(width: 3, height: 3)
-            }
-            .frame(width: 45, height: 45)
-        }
-    }
 
     // MARK: - Personal playlists
 
@@ -272,6 +303,19 @@ struct ImunLibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            Button {
+                renameTitle = list.title
+                renamingList = list
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(renameBusy)
+            .accessibilityLabel("重命名歌单\(list.title)")
             Button { playPersonalList(list) } label: {
                 Image(systemName: "play.fill")
                     .font(.system(size: 14))
@@ -286,6 +330,13 @@ struct ImunLibraryView: View {
         }
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.vertical, 7)
+        .contextMenu {
+            Button("重命名") {
+                renameTitle = list.title
+                renamingList = list
+            }
+            Button("播放全部") { playPersonalList(list) }
+        }
     }
 
     private func playPersonalList(_ list: ImunPersonalList) {
@@ -508,7 +559,11 @@ struct ImunPersonalLists: View {
         // raised here must render above the sheet, not on the root.
         .modifier(ToastOverlay())
         .sheet(item: $detailList) { list in
-            ImunPersonalListDetail(list: list)
+            ImunPersonalListDetail(list: list) { renamed in
+                if let index = lists.firstIndex(where: { $0.id == renamed.id }) {
+                    lists[index] = renamed
+                }
+            }
         }
         .confirmationDialog(
             pendingDelete.map { "删除歌单「\($0.title)」？" } ?? "",
@@ -740,9 +795,59 @@ struct ImunPersonalLists: View {
 /// server's delete-song endpoint had no client entry at all, and
 /// there was no way to see or fix a list's contents.
 @MainActor
+/// 2x2 cover collage shared by the liked card and playlist
+/// detail; missing covers are quiet gray discs.
+struct ImunCoverCollage: View {
+    let covers: [String]
+    var side: CGFloat = 92
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let cells = Array(covers.prefix(4))
+        let cell = (side - 2) / 2
+        VStack(spacing: 2) {
+            HStack(spacing: 2) { collageCell(cells, 0, cell); collageCell(cells, 1, cell) }
+            HStack(spacing: 2) { collageCell(cells, 2, cell); collageCell(cells, 3, cell) }
+        }
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func collageCell(_ covers: [String], _ index: Int,
+                                          _ cell: CGFloat) -> some View {
+        if covers.indices.contains(index), !covers[index].isEmpty {
+            CachedAsyncImage(url: covers[index].resizedImageURL(128))
+                .frame(width: cell, height: cell).clipped()
+        } else {
+            ZStack {
+                Theme.Mono.placeholder(colorScheme)
+                Circle().strokeBorder(Color.white.opacity(0.7), lineWidth: 1)
+                    .frame(width: 16, height: 16)
+                Circle().fill(Color.white.opacity(0.7))
+                    .frame(width: 3, height: 3)
+            }
+            .frame(width: cell, height: cell)
+        }
+    }
+}
+
 struct ImunPersonalListDetail: View {
     let list: ImunPersonalList
+    var onRenamed: ((ImunPersonalList) -> Void)? = nil
+    @State private var title: String
+    @State private var showRename = false
+    @State private var renameTitle = ""
+    @State private var renameBusy = false
+
+    init(list: ImunPersonalList,
+         onRenamed: ((ImunPersonalList) -> Void)? = nil) {
+        self.list = list
+        self.onRenamed = onRenamed
+        _title = State(initialValue: list.title)
+    }
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var songs: [ImunCatalogItem] = []
     @State private var loaded = false
@@ -764,41 +869,171 @@ struct ImunPersonalListDetail: View {
     @State private var loadGeneration = 0
 
     var body: some View {
-        VStack {
-            HStack {
-                Text(list.title).font(.headline).lineLimit(1)
-                Spacer()
-                Button(editing ? "完成" : "编辑") { editing.toggle() }
-                Button("关闭") { dismiss() }
-            }
-            HStack {
-                Button {
-                    ImunSongQueue(songs).play()
-                    dismiss()
-                } label: { Label("播放全部", systemImage: "play.fill") }
+        VStack(alignment: .leading, spacing: 0) {
+            topBar
+            header
+            actionRow
+            Rectangle()
+                .fill(Theme.Mono.hairline(colorScheme))
+                .frame(height: 1)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.top, 20)
+            content
+        }
+        .frame(minWidth: 300, minHeight: 360)
+        .monoPageBackground()
+        .modifier(ToastOverlay())
+        .alert("重命名歌单", isPresented: $showRename) {
+            TextField("歌单名称", text: $renameTitle)
+            Button("保存") { rename(to: renameTitle) }
+            Button("取消", role: .cancel) {}
+        }
+        .task { await load() }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 16) {
+            Spacer()
+            Button(editing ? "完成" : "编辑") { editing.toggle() }
+                .font(.subheadline).foregroundStyle(.secondary)
+                .buttonStyle(.plain)
                 .disabled(songs.isEmpty)
-                Spacer()
-                Button { Task { await load() } } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }.disabled(loading)
-            }.font(.subheadline)
-            if loading { ProgressView() }
-            if !message.isEmpty {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .background(Theme.Mono.fill(colorScheme), in: Circle())
+                    .contentShape(Circle())
             }
-            if loaded && songs.isEmpty && !loading {
-                Text("歌单还是空的。长按歌曲选择「添加到歌单」即可加入。")
-                    .font(.caption).foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭")
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, 14)
+    }
+
+    private var header: some View {
+        HStack(spacing: 16) {
+            ImunCoverCollage(covers: songs.map(\.coverURL), side: 96)
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    renameTitle = title
+                    showRename = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(title).font(Theme.Typography.detailTitle)
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                            .foregroundStyle(.primary)
+                        Image(systemName: "pencil")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(renameBusy)
+                .accessibilityLabel("重命名歌单")
+                if loaded {
+                    Text("\(songs.count) 首")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
             }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, 18)
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                ImunSongQueue(songs).play()
+                dismiss()
+            } label: {
+                Label("播放全部", systemImage: "play.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Theme.Mono.background(colorScheme))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(songs.isEmpty)
+            .opacity(songs.isEmpty ? 0.35 : 1)
+            Button {
+                ImunSongQueue(songs.shuffled()).play()
+                dismiss()
+            } label: {
+                Label("随机播放", systemImage: "shuffle")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .overlay(Capsule().strokeBorder(
+                        Theme.Mono.hairline(colorScheme), lineWidth: 1))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(songs.isEmpty)
+            .opacity(songs.isEmpty ? 0.35 : 1)
+            Button { Task { await load() } } label: {
+                Group {
+                    if loading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .overlay(Circle().strokeBorder(
+                    Theme.Mono.hairline(colorScheme), lineWidth: 1))
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(loading)
+            .accessibilityLabel("刷新")
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, 20)
+    }
+
+    @ViewBuilder private var content: some View {
+        if !message.isEmpty {
+            HStack(spacing: 12) {
+                Text(message).font(.subheadline).foregroundStyle(.secondary)
+                Button("重试") { Task { await load() } }
+                    .font(.subheadline)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.top, 16)
+        }
+        if loaded && songs.isEmpty && !loading {
+            VStack(spacing: 10) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 34, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text("歌单还是空的")
+                    .font(.headline).foregroundStyle(.primary)
+                Text("长按歌曲选择「添加到歌单」即可加入。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, Theme.Layout.contentInset)
+        } else if songs.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
             List {
                 ForEach(songs, id: \.key) { song in
-                    Button { ImunSongQueue(songs).play(song) } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(song.title).lineLimit(1)
-                            Text(song.subtitle).font(.caption)
-                                .foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
+                    songRow(song)
+                        .listRowInsets(EdgeInsets(
+                            top: 7, leading: Theme.Layout.contentInset,
+                            bottom: 7, trailing: Theme.Layout.contentInset))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparatorTint(Theme.Mono.hairline(colorScheme))
                 }
                 .onDelete { offsets in deleteSongs(at: offsets) }
                 .onMove { offsets, destination in
@@ -806,11 +1041,76 @@ struct ImunPersonalListDetail: View {
                     saveOrder()
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .environment(\.editMode, .constant(editing ? .active : .inactive))
         }
-        .padding().frame(minWidth: 300, minHeight: 360)
-        .modifier(ToastOverlay())
-        .task { await load() }
+    }
+
+    private func songRow(_ song: ImunCatalogItem) -> some View {
+        Button { ImunSongQueue(songs).play(song) } label: {
+            HStack(spacing: 10) {
+                CachedAsyncImage(url: song.coverURL.resizedImageURL(128))
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(song.title).font(.body.weight(.medium))
+                        .foregroundStyle(.primary).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(song.platformName).font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary).fixedSize()
+                        Text(song.subtitle).font(.caption)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                if let duration = song.durationMS, duration > 0 {
+                    Text(String(format: "%d:%02d",
+                                duration / 60000, duration / 1000 % 60))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("播放") { ImunSongQueue(songs).play(song) }
+            Button("从歌单移除", role: .destructive) {
+                if let index = songs.firstIndex(where: { $0.key == song.key }) {
+                    deleteSongs(at: IndexSet(integer: index))
+                }
+            }
+        }
+    }
+
+    private func rename(to rawTitle: String) {
+        guard !renameBusy else { return }
+        let name = String(String.UnicodeScalarView(Array(
+            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                .unicodeScalars.prefix(512))))
+        guard !name.isEmpty else {
+            ToastCenter.shared.show("歌单名称不能为空")
+            return
+        }
+        guard name != title, api.isLoggedIn else { return }
+        let revision = api.tokenRevision
+        renameBusy = true
+        Task { @MainActor in
+            defer { renameBusy = false }
+            do {
+                let renamed = try await api.renameList(list.id, title: name)
+                guard revision == api.tokenRevision else { return }
+                title = renamed.title
+                onRenamed?(renamed)
+                ToastCenter.shared.show("已重命名为「\(renamed.title)」")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
     }
 
     private func load() async {
@@ -889,5 +1189,61 @@ struct ImunPersonalListDetail: View {
                 await load()
             }
         }
+    }
+}
+
+
+/// Liked songs behind the collage card: the page itself only
+/// shows the card, tapping it lists the songs here.
+@MainActor
+struct ImunLikedSongsDetail: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = ImunFavoritesStore.shared
+
+    private var songs: [ImunCatalogItem] {
+        store.favorites.filter { $0.kind == "song" }.map(\.item)
+    }
+
+    var body: some View {
+        let queue = ImunSongQueue(songs)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("我喜欢的音乐").font(.headline)
+                    Text("\(songs.count) 首")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.top, 16)
+            HStack {
+                Button {
+                    queue.play()
+                    dismiss()
+                } label: { Label("播放全部", systemImage: "play.fill") }
+                .disabled(songs.isEmpty)
+                Spacer()
+            }
+            .font(.subheadline)
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 12)
+            if songs.isEmpty {
+                Text("还没有喜欢的歌。点歌曲旁的爱心试试。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ImunSongRows(queue: queue)
+                    }
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+        .frame(minWidth: 300, minHeight: 360)
+        .modifier(ToastOverlay())
     }
 }
