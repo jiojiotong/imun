@@ -12,6 +12,13 @@ import Foundation
 /// AccountStore clears the store on session change (login,
 /// logout, account switch), so a snapshot only outlives the
 /// session that produced it across cold starts of that account.
+// MainActor: `currentScope` reads the session from the
+// MainActor-isolated ImunServerAPI, and every caller (the catalog
+// views, AccountStore) is already on the main actor. The scope
+// parameters deliberately have no `= currentScope` default: a
+// default-argument expression is a nonisolated context and cannot
+// reference the isolated property.
+@MainActor
 enum ImunCatalogSnapshotStore {
     private struct Snapshot: Codable {
         var modes: [Mode] = []
@@ -64,35 +71,35 @@ enum ImunCatalogSnapshotStore {
         try? data.write(to: file(scope: scope), options: .atomic)
     }
 
-    static func modes(scope: String = ImunCatalogSnapshotStore.currentScope) -> [ImunServerAPI.Mode] {
+    static func modes(scope: String) -> [ImunServerAPI.Mode] {
         load(scope: scope).modes.map { .init(id: $0.id, title: $0.title) }
     }
 
-    static func saveModes(_ modes: [ImunServerAPI.Mode], scope: String = ImunCatalogSnapshotStore.currentScope) {
+    static func saveModes(_ modes: [ImunServerAPI.Mode], scope: String) {
         guard !modes.isEmpty else { return }
         var snapshot = load(scope: scope)
         snapshot.modes = modes.map { .init(id: $0.id, title: $0.title) }
         save(snapshot, scope: scope)
     }
 
-    static func shelf(provider: String, scope: String = ImunCatalogSnapshotStore.currentScope) -> [ImunCatalogItem] {
+    static func shelf(provider: String, scope: String) -> [ImunCatalogItem] {
         load(scope: scope).shelves[provider] ?? []
     }
 
     static func saveShelf(_ items: [ImunCatalogItem], provider: String,
-                          scope: String = ImunCatalogSnapshotStore.currentScope) {
+                          scope: String) {
         guard !items.isEmpty else { return }
         var snapshot = load(scope: scope)
         snapshot.shelves[provider] = Array(items.prefix(maximumItemsPerList))
         save(snapshot, scope: scope)
     }
 
-    static func playlist(key: String, scope: String = ImunCatalogSnapshotStore.currentScope) -> [ImunCatalogItem] {
+    static func playlist(key: String, scope: String) -> [ImunCatalogItem] {
         load(scope: scope).playlists[key] ?? []
     }
 
     static func savePlaylist(_ items: [ImunCatalogItem], key: String,
-                             scope: String = ImunCatalogSnapshotStore.currentScope) {
+                             scope: String) {
         guard !items.isEmpty else { return }
         var snapshot = load(scope: scope)
         if snapshot.playlists.count >= maximumPlaylists,
