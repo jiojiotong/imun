@@ -125,6 +125,24 @@ struct PlaybackAdvancePlanTests {
         #expect(PlaybackStallPlan.timeout > 15)
     }
 
+    @Test func pausedIntentPlanNudgesOnceThenFails() {
+        // Loaded but paused while intent is on (rapid-swipe
+        // install window): brief settle is left alone, one nudge,
+        // then the ordinary failure paths -- never an indefinite
+        // freeze at 0:00 that neither watchdog could see.
+        #expect(PlaybackPausedIntentPlan.action(pausedFor: 0, nudged: false) == .wait)
+        #expect(PlaybackPausedIntentPlan.action(
+            pausedFor: PlaybackPausedIntentPlan.nudgeAfter - 0.1, nudged: false) == .wait)
+        #expect(PlaybackPausedIntentPlan.action(
+            pausedFor: PlaybackPausedIntentPlan.nudgeAfter, nudged: false) == .nudge)
+        #expect(PlaybackPausedIntentPlan.action(
+            pausedFor: PlaybackPausedIntentPlan.nudgeAfter + 1, nudged: true) == .wait)
+        #expect(PlaybackPausedIntentPlan.action(
+            pausedFor: PlaybackPausedIntentPlan.failAfter, nudged: true) == .fail)
+        #expect(PlaybackPausedIntentPlan.action(
+            pausedFor: PlaybackPausedIntentPlan.failAfter + 60, nudged: false) == .fail)
+    }
+
     @Test func playedSecondsCountsSoundNotPosition() {
         // Resumed/seeked deep into a song and dying a second
         // later must not end a failure streak: only actually

@@ -371,6 +371,29 @@ enum PlaybackStallPlan {
     }
 }
 
+/// A loaded item sitting paused while playback intent is on. The
+/// buffering watchdog requires the loading state, so this state --
+/// intent flipped during install, a resume the deck refused, a
+/// non-EOF finish swallowed by the deck -- froze at 0:00 forever
+/// with no failure path. One nudge first (a refused resume often
+/// accepts a second later), then the ordinary failure paths.
+enum PlaybackPausedIntentPlan {
+    static let nudgeAfter: TimeInterval = 1
+    static let failAfter: TimeInterval = 4
+
+    enum Action: Equatable {
+        case wait
+        case nudge
+        case fail
+    }
+
+    static func action(pausedFor elapsed: TimeInterval, nudged: Bool) -> Action {
+        if elapsed >= failAfter { return .fail }
+        if !nudged, elapsed >= nudgeAfter { return .nudge }
+        return .wait
+    }
+}
+
 /// How much of the current song has actually sounded, for ending a
 /// failure streak. Position alone is not proof: a song resumed or
 /// seeked to 4:59 and dying a second later cleared the streak on

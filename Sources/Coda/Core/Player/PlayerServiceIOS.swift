@@ -175,6 +175,14 @@ final class PlayerService: ObservableObject {
     private var qishuiAdvanceRetryID = UUID()
     private var qishuiRefillFailures = 0
     private var qishuiRefillNotBefore = Date.distantPast
+    /// Identity of the in-flight `loadMoreQishui` load. Its
+    /// completion used to run unguarded: a refill landing after
+    /// the listener had already skipped into a new song could
+    /// append to a queue it no longer belonged to, toast over
+    /// it, and -- with the new song still resolving and the
+    /// engine itemless -- flip `isPlaying` false, so the song
+    /// installed paused at 0:00.
+    private var qishuiFeedLoadID: UUID?
     /// FM top-up fetch in flight (the post-advance refill), plus a
     /// next/trash that arrived while it runs.
     private var fmRefillInFlight = false
@@ -378,6 +386,24 @@ final class PlayerService: ObservableObject {
     private var audioCacheLease: UUID?
     private var engineInstallationID = UUID()
     private var resolveGeneration = 0
+    /// The generation whose song the listener asked to hear playing.
+    /// `isPlaying` alone cannot carry that intent across the
+    /// resolve/install window: asynchronous callbacks that have
+    /// nothing to do with this song (a Qishui refill landing at the
+    /// tail, an interruption) can flip it false while the song is
+    /// still loading, and the install then sampled the flipped
+    /// value and loaded the song paused at 0:00 with nobody left
+    /// to press play. A real pause cancels the resolution and
+    /// bumps the generation, so a still-current generation with
+    /// this intent set must autoplay; `pause()` and terminal
+    /// stops clear it.
+    private var playbackIntentGeneration: Int?
+    /// A loaded item sitting paused while playback intent is on:
+    /// which install, since when, and whether the one nudge
+    /// (`engine.play()`) was already spent. The buffering watchdog
+    /// never sees this state (it requires `.loading`), so without
+    /// this the song froze at 0:00 forever.
+    private var pausedIntentStall: (installationID: UUID, since: Date, nudged: Bool)?
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Bool, Never>)?
     private var consecutiveFailures = 0
     /// Actually-sounded seconds of the current song; ends the
@@ -642,7 +668,13 @@ final class PlayerService: ObservableObject {
             let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
             interruptionActive = false
-            guard shouldResume else { return }
+            guard shouldResume else {
+                // The system declined the resume: a song still
+                // installing must land paused, not autoplay off
+                // the intent recorded before the interruption.
+                playbackIntentGeneration = nil
+                return
+            }
             engine.play()
             // Still resolving (no engine item yet): keep the playing
             // intent so the install autoplays when it lands, instead
@@ -747,6 +779,7 @@ final class PlayerService: ObservableObject {
         // choice supersedes the refill.
         if qishuiBackgroundLoad {
             qishuiContinuation.cancel()
+            qishuiFeedLoadID = nil
             qishuiBackgroundLoad = false
             isLoadingQishuiFeed = false
             pendingUserAdvance = false
@@ -787,6 +820,7 @@ final class PlayerService: ObservableObject {
 
     private func resetQishuiContinuation() {
         qishuiContinuation.reset()
+        qishuiFeedLoadID = nil
         qishuiBackgroundLoad = false
         isLoadingQishuiFeed = false
         pendingUserAdvance = false
@@ -799,6 +833,7 @@ final class PlayerService: ObservableObject {
         // foreground load (scene pick, explicit tail advance) cancels.
         guard !qishuiBackgroundLoad else { return }
         qishuiContinuation.cancel()
+        qishuiFeedLoadID = nil
         pendingQishuiScene = nil
         isLoadingQishuiFeed = false
         pendingUserAdvance = false
@@ -923,6 +958,8 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        playbackIntentGeneration = nil
+        pausedIntentStall = nil
         wasPlayingBeforeInterruption = false
         fmLoadID = nil
         fmAdvancePendingRefill = false
@@ -1389,6 +1426,7 @@ final class PlayerService: ObservableObject {
     /// progress resets the episode, so a weak network that is
     /// still delivering is left alone.
     private func checkBufferingStall() {
+        checkPausedIntentStall()
         guard isPlaying, !interruptionActive, isBuffering,
               engine.state == .loading, engine.hasCurrentItem,
               !isReplacingQualityStream,
@@ -1422,6 +1460,52 @@ final class PlayerService: ObservableObject {
             handleItemFailure(track: track, generation: generation,
                               remoteURL: engine.sourceURL, durationMS: nil,
                               error: URLError(.timedOut))
+        }
+    }
+
+    /// The buffering watchdog's blind spot: a loaded item paused
+    /// while this generation still wants playback. A listener
+    /// pause clears the intent (and `isPlaying`), an interruption
+    /// suppresses it, and a resolution still in flight owns the
+    /// install -- none of those count. Anything else sitting
+    /// paused is a deck that settled without playing: nudge once,
+    /// then fail through the ordinary paths instead of freezing
+    /// at 0:00 (see `PlaybackPausedIntentPlan`).
+    private func checkPausedIntentStall() {
+        guard isPlaying || playbackIntentGeneration == resolveGeneration,
+              !interruptionActive, !isReplacingQualityStream,
+              trackResolution == nil,
+              engine.state == .paused, engine.hasCurrentItem,
+              !engine.endedNaturally,
+              let track = currentTrack else {
+            pausedIntentStall = nil
+            return
+        }
+        guard let episode = pausedIntentStall,
+              episode.installationID == engineInstallationID else {
+            pausedIntentStall = (engineInstallationID, Date(), false)
+            return
+        }
+        switch PlaybackPausedIntentPlan.action(
+            pausedFor: Date().timeIntervalSince(episode.since),
+            nudged: episode.nudged) {
+        case .wait:
+            return
+        case .nudge:
+            pausedIntentStall = (episode.installationID, episode.since, true)
+            isPlaying = true
+            engine.play()
+        case .fail:
+            pausedIntentStall = nil
+            let generation = resolveGeneration
+            lastStreamFailureReason = "播放未能开始"
+            if let sourceID = currentUnblockSourceID {
+                handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
+            } else {
+                handleItemFailure(track: track, generation: generation,
+                                  remoteURL: engine.sourceURL, durationMS: nil,
+                                  error: URLError(.timedOut))
+            }
         }
     }
 
@@ -1990,8 +2074,20 @@ final class PlayerService: ObservableObject {
         qishuiContinuation.record(currentTrack, position: progress)
         let excluded = PlaybackAdvancePlan.qishuiExclusions(
             queue: queue, playNext: playNextList, current: currentTrack)
+        let loadID = UUID()
+        qishuiFeedLoadID = loadID
         qishuiContinuation.load(state, excluding: excluded) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.qishuiFeedLoadID == loadID else { return }
+            self.qishuiFeedLoadID = nil
+            // The listener moved to another source while this
+            // refill was in flight: its batch, toast and terminal
+            // settle all belong to a queue that is gone.
+            guard self.source.qishuiFeed == state else {
+                self.isLoadingQishuiFeed = false
+                self.qishuiBackgroundLoad = false
+                self.pendingUserAdvance = false
+                return
+            }
             self.isLoadingQishuiFeed = false
             self.qishuiBackgroundLoad = false
             let pendingAdvance = self.pendingUserAdvance
@@ -2034,6 +2130,16 @@ final class PlayerService: ObservableObject {
             // Terminal: no advance is coming, so a failure streak
             // must not carry into the next manual start.
             self.advancingAfterFailure = false
+            // A song the listener skipped into is still resolving:
+            // the engine is itemless only because its install has
+            // not landed yet. Settling stopped here flipped
+            // `isPlaying` under that install and the song loaded
+            // paused at 0:00. The refill outcome is moot for a
+            // song already chosen; stay silent.
+            if self.trackResolution != nil {
+                self.persistState()
+                return
+            }
             // A background batch that a failure skip (or EOF) was
             // waiting on never paused anything: without this the
             // player stayed "playing" over a cleared/ended engine
@@ -2200,6 +2306,8 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
+        playbackIntentGeneration = generation
+        pausedIntentStall = nil
         playedSeconds.reset()
         bufferingStall = nil
         localRecoverySpent = false
@@ -2687,11 +2795,17 @@ final class PlayerService: ObservableObject {
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
-        // `isPlaying` doubles as resume intent during an interruption;
-        // the install must not start audio into the call. The
-        // interruption-end handler plays the loaded item.
+        // Autoplay follows the intent recorded for this generation,
+        // not the live `isPlaying` flag: an unrelated asynchronous
+        // callback flipping the flag during the resolve/install
+        // window used to load the song paused at 0:00. A real pause
+        // cancels the resolution and bumps the generation, so it
+        // never reaches here; an interruption still suppresses
+        // audio into the call, and its end handler plays the item.
+        let wantsPlayback = (isPlaying || playbackIntentGeneration == generation)
+            && !interruptionActive
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: isPlaying && !interruptionActive, bufferDuration: extendedBuffer ? 16 : 8)
+                                       autoplay: wantsPlayback, bufferDuration: extendedBuffer ? 16 : 8)
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if !loaded {
             // Single failure path: release what this install took
@@ -2712,8 +2826,19 @@ final class PlayerService: ObservableObject {
             progress = livePlaybackTime
             updateLyricsCursor(at: progress)
             lyricsCursor.seekRevision &+= 1
+            // Reconcile intent with the deck: a load that settled
+            // paused while this generation still wants playback
+            // (intent flipped mid-window, resume refused by the
+            // deck) gets its play here instead of freezing at
+            // 0:00 with a pause icon and no one left to press it.
+            if wantsPlayback, engine.state == .paused {
+                engine.play()
+            }
+            if wantsPlayback, engine.state == .playing || engine.state == .loading {
+                isPlaying = true
+            }
             if isPlaying { scrobbleStartIfNeeded() }
-            zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
+            zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress) wants=\(wantsPlayback) state=\(engine.state)")
         }
         return .loaded
     }

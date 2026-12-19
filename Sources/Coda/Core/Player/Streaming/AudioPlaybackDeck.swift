@@ -158,6 +158,29 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
     }
 
+    /// Tears a replaced player down off the main actor. Stopping
+    /// is `serializationQueue.sync` plus engine/hardware stop and
+    /// deinit, all of which used to run on the main thread on
+    /// every track change; rapid skips stacked several engine
+    /// teardowns against render callbacks waiting on the same
+    /// queue and froze the UI for seconds. The delegate is
+    /// detached and the output muted first, so nothing sounds or
+    /// reports back while the serial teardown queue drains; the
+    /// capture keeps the player (and the buffers its render
+    /// callback reads) alive until the stop completes.
+    private static let teardownQueue = DispatchQueue(
+        label: "top.anyther.imun.deck-teardown", qos: .userInitiated)
+
+    private func retirePlayer() {
+        guard let old = player else { return }
+        player = nil
+        old.delegate = nil
+        old.volume = 0
+        Self.teardownQueue.async {
+            old.stop()
+        }
+    }
+
     /// Settles a load as failed: the player is detached first so a
     /// late delegate event cannot also report the same failure
     /// through `onFailure` (the double-path race).
@@ -169,9 +192,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         self.error = error
         isSeeking = false
         wantsPlayback = false
-        player?.delegate = nil
-        player?.stop()
-        player = nil
+        retirePlayer()
         transition(to: .paused)
         continuation.resume(returning: false)
     }
@@ -240,9 +261,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         finishedPosition = nil
         currentEntryID = nil
         endedNaturally = false
-        player?.delegate = nil
-        player?.stop()
-        player = nil
+        retirePlayer()
         initialSeek = nil
         isSeeking = false
         wantsPlayback = false
@@ -293,7 +312,25 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         #if os(iOS)
         zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
         #endif
-        guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
+        guard player === self.player, currentEntryID == entryId else { return }
+        // A finish that is not EOF used to be swallowed whole: no
+        // state change, no failure, the deck froze at 0:00 and
+        // neither watchdog could see it. An error finish is a
+        // failure like any other; userAction/disposed are our own
+        // teardown racing back and stay silent.
+        guard stopReason == .eof else {
+            if stopReason == .error {
+                if loadContinuation != nil, let id = itemID {
+                    failLoad(id: id, error: URLError(.cannotDecodeContentData))
+                } else {
+                    isSeeking = false
+                    wantsPlayback = false
+                    transition(to: .paused)
+                    onFailure?(URLError(.cannotDecodeContentData))
+                }
+            }
+            return
+        }
         // EOF before the load settled is a load failure (a notice or
         // truncated file), reported once through the load result;
         // only a loaded item ends through `onEnded`.
