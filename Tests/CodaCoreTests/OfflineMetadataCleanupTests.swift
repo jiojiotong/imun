@@ -42,4 +42,20 @@ struct OfflineMetadataCleanupTests {
         #expect(await metadata.track(id: 1, scope: "test-account") == nil)
         #expect(await metadata.artwork(url: URL(string: "https://fixture.test/shared.png")!, scope: "test-account") == nil)
     }
+    @Test func storedLyricsRoundTripPerAccountScope() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coda-lyrics-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let metadata = OfflineMetadataStore(directory: root)
+        let response = try AlternativeLyricsAPI.response(lrc: "[00:01.00]hello")
+        try await metadata.saveLyrics(
+            .init(requestedSource: .automatic, resolvedSource: .qqMusic, response: response),
+            trackID: 7, scope: "a")
+        let stored = await metadata.lyrics(trackID: 7, scope: "a")
+        #expect(stored?.requestedSource == .automatic)
+        #expect(stored?.resolvedSource == .qqMusic)
+        #expect(stored?.response.lrc?.lyric == "[00:01.00]hello")
+        #expect(await metadata.lyrics(trackID: 7, scope: "b") == nil)
+        #expect(await metadata.lyrics(trackID: 8, scope: "a") == nil)
+    }
 }

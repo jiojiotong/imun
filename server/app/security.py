@@ -70,6 +70,12 @@ def current_user(
     except (jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="imun 登录已失效") from exc
     user = db.get(User, user_id)
-    if user is None or not user.is_active or not hmac.compare_digest(str(claims.get('account', '')), account_binding(user)):
+    # Bytes comparison: compare_digest(str, str) raises TypeError
+    # on a non-ASCII claim instead of simply not matching.
+    if (user is None or not user.is_active
+            or not hmac.compare_digest(
+                str(claims.get('account', '')).encode(
+                    'utf-8', 'surrogatepass'),
+                account_binding(user).encode())):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号不可用")
     return user

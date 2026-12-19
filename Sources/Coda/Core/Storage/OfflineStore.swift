@@ -39,6 +39,18 @@ actor OfflineStore {
 
     func record(id: String) throws -> OfflineAudioRecord? { try preparedDatabase().record(id: id) }
 
+    /// Quality rank in unified vocabulary: master/surround tiers
+    /// fold into hires, because "always highest" requests
+    /// jymaster while downloads are served (and stored) at most
+    /// hires/lossless -- ranking the raw tiers made online
+    /// playback reject its own download and re-resolve over the
+    /// network on every play, and made a re-download never reuse
+    /// the copy already on disk.
+    nonisolated static func qualityRank(_ quality: String) -> Int? {
+        guard let tier = AudioQuality(rawValue: quality) else { return nil }
+        return AudioQuality.allCases.firstIndex(of: tier.unifiedTier)
+    }
+
     /// Opens the index and runs launch recovery (orphan sweep,
     /// interrupted-verification recovery) ahead of first use, so the
     /// first tap does not pay the whole-library scan inside acquire.
@@ -102,11 +114,10 @@ actor OfflineStore {
 
     func reusableDescriptor(accountScope: String, trackID: Int, quality: String, retainingFor owner: String? = nil) async throws -> OfflineAudioDescriptor? {
         let db = try preparedDatabase()
-        let rank = AudioQuality.allCases.map(\.rawValue)
-        guard let requested = rank.firstIndex(of: quality) else { return nil }
+        guard let requested = Self.qualityRank(quality) else { return nil }
         for record in try db.records(scope: accountScope, trackID: trackID) where record.state == .complete {
             guard Self.supportsOfflineSource(record.descriptor.identity.source),
-                  (rank.firstIndex(of: record.descriptor.identity.quality) ?? -1) >= requested else { continue }
+                  (Self.qualityRank(record.descriptor.identity.quality) ?? -1) >= requested else { continue }
             if var available = try await availableRecord(record, database: db) {
                 if let owner { available.retainedBy.insert(owner); try db.save(available) }
                 return available.descriptor
@@ -183,11 +194,10 @@ actor OfflineStore {
                  allowLowerQuality: Bool = true) async throws -> OfflinePlaybackLease? {
         let db = try preparedDatabase()
         let records = try playbackRecords(accountScope: accountScope, trackID: trackID, preferredQuality: preferredQuality)
-        let qualities = AudioQuality.allCases.map(\.rawValue)
         for candidate in records {
             if !allowLowerQuality {
-                guard let requested = qualities.firstIndex(of: preferredQuality),
-                      let stored = qualities.firstIndex(of: candidate.descriptor.identity.quality), stored >= requested else { continue }
+                guard let requested = Self.qualityRank(preferredQuality),
+                      let stored = Self.qualityRank(candidate.descriptor.identity.quality), stored >= requested else { continue }
             }
             guard var record = try await availableRecord(candidate, database: db) else { continue }
             record.lastPlayed = Date()
@@ -207,10 +217,9 @@ actor OfflineStore {
         try preparedDatabase().records(scope: accountScope, trackID: trackID)
             .filter { $0.state == .complete && Self.supportsOfflineSource($0.descriptor.identity.source) }
             .sorted {
-                let qualities = AudioQuality.allCases.map(\.rawValue)
                 let lhs = $0.descriptor.identity.quality, rhs = $1.descriptor.identity.quality
                 if (lhs == preferredQuality) != (rhs == preferredQuality) { return lhs == preferredQuality }
-                return (qualities.firstIndex(of: lhs) ?? -1) > (qualities.firstIndex(of: rhs) ?? -1)
+                return (Self.qualityRank(lhs) ?? -1) > (Self.qualityRank(rhs) ?? -1)
             }
     }
 

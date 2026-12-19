@@ -22,7 +22,7 @@ from .config import settings
 from . import audio_sources, playback_logs
 from .audio_sources import ScriptError
 from .db import AudioSource, User, Favorite, db_session, engine
-from .ops import LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls
+from .ops import AUTH_WRITE_LOCK, LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls
 from .security import hash_password
 from . import catalog
 
@@ -256,8 +256,13 @@ def users(q:str=Query('',max_length=120),page:int=Query(1,ge=1,le=100000),db:Ses
             'since':u.created_at.isoformat()+'Z','favorites':count} for u,count in records]}
 
 
-class UserState(BaseModel):
+class UserState(BaseModel, extra='forbid'):
     active: bool = Field(strict=True)
+    # What the console window saw when it rendered the toggle: a
+    # stale window must not re-disable a user another window just
+    # re-enabled (settings saves already carry this guard; the
+    # user/source toggles did not).
+    expected_active: bool | None = Field(default=None, strict=True)
 
 
 class PasswordReset(BaseModel):
@@ -273,7 +278,17 @@ def get_user(db,uid):
 
 @router.post('/users/{uid}/state')
 def user_state(uid:IdPath, value:UserState, db:Session=Depends(db_session)):
-    u=get_user(db,uid)
+    with AUTH_WRITE_LOCK:
+        return _user_state(uid, value, db)
+
+
+def _user_state(uid, value, db):
+    u=db.get(User,uid,populate_existing=True)
+    if not u:
+        raise HTTPException(404,'找不到用户')
+    if (value.expected_active is not None
+            and u.is_active != value.expected_active):
+        raise HTTPException(409,'用户状态已被其他窗口修改，请刷新后重新确认')
     if u.is_active != value.active:
         u.is_active=value.active
         if not u.is_active:
@@ -294,9 +309,17 @@ def reset(uid:IdPath,value:PasswordReset,db:Session=Depends(db_session)):
         raise HTTPException(422,'密码不要带首尾空格')
     if len(value.password.get_secret_value())<10:
         raise HTTPException(422,'密码至少 10 位')
-    u.password_hash=hash_password(value.password.get_secret_value())
-    event(db,'重置密码',f'用户 #{uid}')
-    db.commit()
+    new_hash=hash_password(value.password.get_secret_value())
+    with AUTH_WRITE_LOCK:
+        # Serialized with the user's own password change / login
+        # issuance: whichever commit lands last is the password,
+        # and no token is minted against the overwritten hash.
+        u=db.get(User,uid,populate_existing=True)
+        if not u:
+            raise HTTPException(404,'找不到用户')
+        u.password_hash=new_hash
+        event(db,'重置密码',f'用户 #{uid}')
+        db.commit()
     log.info('admin reset password for user %s', uid)
     return {'ok':True}
 
@@ -329,7 +352,18 @@ def _save_settings(patch,db):
         if stored!=runtime.controls:
             log.warning('stored controls differ from runtime; '
                         'adopting stored values before settings save')
+            changed=[name for name in PROVIDERS if any(
+                getattr(stored,k)!=getattr(runtime.controls,k)
+                for k in (name,name+'_licensed'))]
             runtime.controls=stored
+            # Adoption is a settings change like any other: cached
+            # catalog answers and probe verdicts from the old
+            # controls must not outlive it, even when this save
+            # then 409s on the optimistic-lock comparison.
+            runtime.version+=1
+            catalog._cache.clear()
+            for name in changed:
+                runtime.checks.pop(name,None)
     current=controls()
     updates=patch.changes
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
@@ -343,6 +377,11 @@ def _save_settings(patch,db):
         raise HTTPException(422,'设置超出允许范围，请检查输入')
     if updates.get('registration') and not settings.register_enabled:
         raise HTTPException(409,'服务器配置已锁定注册开关')
+    if all(updates[k]==current[k] for k in updates):
+        # Nothing actually changes: do not bump the catalog
+        # version (which 503s in-flight fetches), clear the cache
+        # or write an audit event for a save that saved nothing.
+        return current
     invalidate=[]
     for name in PROVIDERS:
         keys={name,name+'_licensed'}
@@ -350,7 +389,16 @@ def _save_settings(patch,db):
             continue
         if not keys<=updates.keys():
             raise HTTPException(422,'请同时提交平台状态和目录模式')
-        if getattr(value,name+'_licensed') and not catalog.mode_info(name)['available']:
+        # Availability only gates turning licensed mode on (or
+        # re-enabling a provider already in licensed mode). It
+        # used to gate every save carrying the flag, so once the
+        # export expired the provider could not even be paused
+        # without also unchecking licensed in the same save.
+        turning_on=(updates[name+'_licensed']
+                    and not current[name+'_licensed']) or (
+                    updates[name] and not current[name]
+                    and getattr(value,name+'_licensed'))
+        if turning_on and not catalog.mode_info(name)['available']:
             raise HTTPException(409,'尚未配置有效的合作目录')
         if any(updates[k]!=current[k] for k in keys):
             invalidate.append(name)
@@ -386,7 +434,10 @@ async def probe(name:str,db:Session=Depends(db_session)):
             if detail.id==item.id and detail.provider==name:
                 return sum(t.kind=='song' and bool(t.id) for t in detail.items)
         except Exception:
-            pass
+            # Counted as a failed sample for the admin; the reason
+            # belongs in the log or a broken provider is undiagnosable.
+            log.warning('provider check detail failed provider=%s id=%s',
+                        name, item.id, exc_info=True)
         return -1
     try:
         async with asyncio.timeout(18):
@@ -395,7 +446,8 @@ async def probe(name:str,db:Session=Depends(db_session)):
             result['count']=len(rows)
             samples=await asyncio.gather(*(check(adapter,item) for item in rows[:3]))
     except Exception:
-        pass
+        log.warning('provider check failed provider=%s', name,
+                    exc_info=True)
     good=sum(n>0 for n in samples)
     status='failed'
     if good:
@@ -429,13 +481,25 @@ def clear_cache(db:Session=Depends(db_session)):
     return {'count':n}
 
 
+_backup_lock=threading.Lock()
+
+
 @router.post('/backup')
 def backup(db:Session=Depends(db_session)):
+    # The once-a-minute check reads the backup folder: concurrent
+    # clicks all passed it and wrote three backups in one second,
+    # rotating real history out.
+    with _backup_lock:
+        return _backup(db)
+
+
+def _backup(db):
     folder, files=backups()
     if folder is None:
         raise HTTPException(409,'当前数据库请用托管服务备份')
     if files and time.time()-files[0]['at'] < 60:
-        raise HTTPException(429,'每分钟可执行一次备份')
+        raise HTTPException(429,'每分钟可执行一次备份',headers={
+            'Retry-After':str(max(1,int(60-(time.time()-files[0]['at']))+1))})
     folder.mkdir(mode=0o700,exist_ok=True)
     label='imun-'+datetime.now(LOCAL).strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3)+'.db'
     tmp=folder/(label+'.tmp')
@@ -480,10 +544,14 @@ class AudioSourceUpdate(BaseModel, extra='forbid'):
     name: str | None = Field(default=None, max_length=200)
     script: str | None = None
     enabled: bool | None = Field(default=None, strict=True)
+    # updated_at the edit dialog was opened from: saving a stale
+    # dialog must not silently overwrite a newer edit/toggle.
+    expected_updated_at: str | None = Field(default=None, max_length=64)
 
 
 class AudioSourceState(BaseModel, extra='forbid'):
     enabled: bool = Field(strict=True)
+    expected_enabled: bool | None = Field(default=None, strict=True)
 
 
 class AudioSourceImport(BaseModel, extra='forbid'):
@@ -538,6 +606,10 @@ class EmptyBody(BaseModel, extra='forbid'):
     pass
 
 
+class AudioSourceDelete(EmptyBody):
+    expected_updated_at: str | None = Field(default=None, max_length=64)
+
+
 def get_source(db, source_id):
     source = db.get(AudioSource, source_id)
     if source is None:
@@ -545,21 +617,54 @@ def get_source(db, source_id):
     return source
 
 
+def _check_source_fresh(source, expected_updated_at):
+    if (expected_updated_at is not None
+            and expected_updated_at
+            != source.updated_at.isoformat() + 'Z'):
+        raise HTTPException(
+            409, '音源已被其他窗口修改，请刷新后重新确认')
+
+
 def _source_event(db, action, source):
     event(db, action, f'音源 #{source.id} {source.name}'[:120])
     log.info('admin audio-source write action=%s id=%s', action, source.id)
 
 
-def _drop_resolved(source_id):
+def _drop_resolved(source_id, script=None):
     """Drop this source's cached resolved addresses (30-min TTL).
 
     Disabling, replacing the script, or deleting a source used to
     leave its already-resolved addresses serving until expiry, so
     the admin action looked ineffective. Evicting here keeps the
     resolve hit path DB-free. Lazy import: resolve is the heavier
-    module and admin loads first in main."""
+    module and admin loads first in main. ``script`` is the script
+    being retired: its hash tombstones the resolved cache briefly,
+    so a race that was already in flight when the admin acted
+    cannot re-store the retired script's address afterwards."""
     from . import resolve
-    resolve.evict_resolved_for_source(source_id)
+    digest = (audio_sources.script_sha256(script)
+              if script is not None else None)
+    resolve.evict_resolved_for_source(source_id, digest)
+
+
+# Audio-source writes are check-then-write (duplicate name/script,
+# same-name upgrade, edit-vs-toggle) from the sync threadpool with
+# no unique constraint behind them: two concurrent imports of the
+# same script both passed the duplicate check and stored two rows,
+# and an edit dialog's stale enabled flag could overwrite a toggle
+# that landed while it was open. Serialize the writes process-wide
+# (single worker by design), like main._write_lock for playlists.
+_source_write_lock = threading.RLock()
+
+
+def _serialized_source_write(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _source_write_lock:
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def _validated(script, name=None, fallback_name=None):
@@ -644,6 +749,7 @@ def _store_imported(db, script, name, version, source_url, enabled,
             same_name = row
     if same_name is not None:
         previous_version = same_name.version or ''
+        previous_script = same_name.script
         downgrade, warning = _downgrade_warning(previous_version, version)
         same_name.script = script
         same_name.version = version
@@ -656,7 +762,7 @@ def _store_imported(db, script, name, version, source_url, enabled,
         _source_event(db, '更新音源', same_name)
         db.commit()
         db.refresh(same_name)
-        _drop_resolved(same_name.id)
+        _drop_resolved(same_name.id, previous_script)
         log.info('audio source upgraded in place id=%s name=%s '
                  'version %s -> %s enabled=%s downgrade=%s',
                  same_name.id, same_name.name, previous_version, version,
@@ -692,6 +798,7 @@ def list_audio_sources(db: Session = Depends(db_session)):
 
 
 @router.post('/audio-sources')
+@_serialized_source_write
 def create_audio_source(value: AudioSourceCreate, db: Session = Depends(db_session)):
     checked = _validated(value.script, name=value.name)
     _reject_duplicate(db, value.script, checked['name'], checked['version'])
@@ -715,8 +822,10 @@ def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_sessi
     except ScriptError as exc:
         raise exc.http()
     checked = _validated(script)
-    source, updated, info = _store_imported(
-        db, script, checked['name'], checked['version'], url, value.enabled)
+    with _source_write_lock:
+        source, updated, info = _store_imported(
+            db, script, checked['name'], checked['version'], url,
+            value.enabled)
     return {**audio_sources.serialize(source, admin=True),
             'updated': updated, **info}
 
@@ -799,6 +908,24 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
                     ('/' + item['name'] + '/') in (row.source_url or '')
                     or item['name'].lower() in row.name.lower())
                 for row in rows))
+        # Same preview the direct-link item carries: a not-yet-imported
+        # entry whose source is already in the library under another
+        # version will upgrade that row in place (enabled state
+        # preserved), not create a second copy. The button used to
+        # say 导入 with no hint, and a downgrade warning computed at
+        # confirm time never reached the console at all.
+        existing = next((row for row in rows
+                         if ('/' + item['name'] + '/')
+                         in (row.source_url or '')
+                         or item['name'].lower() in row.name.lower()),
+                        None)
+        item['update'] = existing is not None and not item['imported']
+        item['existing_version'] = (existing.version or '') if existing else ''
+        item['existing_enabled'] = bool(existing.enabled) if existing else None
+        downgrade, warning = _downgrade_warning(
+            existing.version if existing else '', item.get('version') or '')
+        item['version_downgrade'] = downgrade
+        item['warning'] = warning if item['update'] else ''
     return {'repo': repo, 'direct': False, 'items': items}
 
 
@@ -830,6 +957,7 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
 
 
 @router.post('/audio-sources/{source_id}/reprobe')
+@_serialized_source_write
 def prepare_audio_source_reprobe(source_id: IdPath, value: EmptyBody,
                                  db: Session = Depends(db_session)):
     # Re-probe an imported source: stash its stored script under a one-time
@@ -850,6 +978,7 @@ def prepare_audio_source_reprobe(source_id: IdPath, value: EmptyBody,
 
 
 @router.post('/audio-sources/probe-confirm')
+@_serialized_source_write
 def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
                                db: Session = Depends(db_session)):
     if value.status not in ('ok', 'failed', 'skipped'):
@@ -936,13 +1065,16 @@ def test_audio_source(value: AudioSourceTest):
 
 
 @router.post('/audio-sources/{source_id}')
+@_serialized_source_write
 def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
+    _check_source_fresh(source, value.expected_updated_at)
     fields = value.model_fields_set
     # Addresses resolved by the old script (or while enabled) must
     # not outlive a script change / disable; a rename, an enable,
     # or re-saving identical bytes keeps the warm cache.
     drop_resolved = False
+    retired_script = source.script
     if 'script' in fields:
         if value.script is None:
             raise HTTPException(422, '脚本为空')
@@ -960,6 +1092,12 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
             # bytes (the edit dialog always sends the script) keeps them.
             source.capabilities = None
             drop_resolved = True
+            # The stored bytes no longer come from source_url:
+            # keeping it made the repo list mark that file
+            # 已导入 (URL match) even though the library copy
+            # had been hand-edited away from it, so the original
+            # could never be re-imported to restore it.
+            source.source_url = ''
         source.script = value.script
         source.name = checked['name']
         source.version = checked['version']
@@ -979,13 +1117,18 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
     db.commit()
     db.refresh(source)
     if drop_resolved:
-        _drop_resolved(source.id)
+        _drop_resolved(source.id, retired_script)
     return audio_sources.serialize(source, admin=True)
 
 
 @router.post('/audio-sources/{source_id}/state')
+@_serialized_source_write
 def audio_source_state(source_id: IdPath, value: AudioSourceState, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
+    if (value.expected_enabled is not None
+            and bool(source.enabled) != value.expected_enabled):
+        raise HTTPException(
+            409, '音源状态已被其他窗口修改，请刷新后重新确认')
     if source.enabled != value.enabled:
         source.enabled = value.enabled
         source.updated_at = datetime.utcnow()
@@ -993,15 +1136,18 @@ def audio_source_state(source_id: IdPath, value: AudioSourceState, db: Session =
         db.commit()
         db.refresh(source)
         if not value.enabled:
-            _drop_resolved(source.id)
+            _drop_resolved(source.id, source.script)
     return audio_sources.serialize(source, admin=True)
 
 
 @router.post('/audio-sources/{source_id}/delete')
-def delete_audio_source(source_id: IdPath, value: EmptyBody, db: Session = Depends(db_session)):
+@_serialized_source_write
+def delete_audio_source(source_id: IdPath, value: AudioSourceDelete, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
+    _check_source_fresh(source, value.expected_updated_at)
+    retired_script = source.script
     _source_event(db, '删除音源', source)
     db.delete(source)
     db.commit()
-    _drop_resolved(source_id)
+    _drop_resolved(source_id, retired_script)
     return {'ok': True}

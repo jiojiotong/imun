@@ -631,6 +631,120 @@ def exercise():
         assert response.json()['quality'] == 'flac', response.text
         assert response.json()['source_name'] == '缓存', response.text
 
+
+        # --- round 4 (16): unplayable containers never serve or
+        # satisfy the download-existing check; LRU touch inside
+        # the prune grace; cap 0 means no cap.
+        assert song_cache._pick(
+            [{'quality': 'flac', 'ext': 'ape'},
+             {'quality': '320k', 'ext': 'mp3'}],
+            'auto')['ext'] == 'mp3'
+        assert song_cache._pick(
+            [{'quality': 'flac', 'ext': 'ape'}], 'flac',
+            exact_or_better=True) is None
+        touch_name = 'wy_touch1_flac_5555555555555555.flac'
+        (local / touch_name).write_bytes(AUDIO)
+        aged = time.time() - 400  # past touch, inside prune grace
+        os.utime(local / touch_name, (aged, aged))
+        song_cache._invalidate_index(local)
+        hit = song_cache.lookup('5' * 16, 'auto')
+        assert hit and hit[1] == 'local', hit
+        assert (local / touch_name).stat().st_mtime \
+            > time.time() - 60, 'streamed file not LRU-touched'
+        (local / touch_name).unlink()
+        (nas / touch_name).unlink(missing_ok=True)
+        song_cache._sync_ok.pop(touch_name, None)
+        song_cache._invalidate_index()
+
+        # --- round 4 (17): one-sided sidecar sha recopies instead
+        # of stamping the source sha onto different bytes; a
+        # hardlink alias verifies by inode; a stale sync-ok stamp
+        # does not let prune delete the last local copy.
+        one_name = 'wy_one1_flac_6666666666666666.flac'
+        write_with_sidecar(local / one_name, good)
+        (nas / one_name).write_bytes(bad)
+        (nas / one_name).with_suffix('.json').unlink(missing_ok=True)
+        song_cache._sync_failed.pop(('sync', one_name), None)
+        song_cache._sync_ok.pop(one_name, None)
+        song_cache._sync_to_nas(one_name)
+        assert (nas / one_name).read_bytes() == good, \
+            'one-sided sha kept bad NAS copy'
+        link_src = local / 'wy_link1_flac_7777777777777777.flac'
+        link_dst = local / 'wy_link1_flac_8888888888888888.flac'
+        write_with_sidecar(link_src, good)
+        link_dst.unlink(missing_ok=True)
+        os.link(link_src, link_dst)
+        assert song_cache._same_file_verified(link_src, link_dst)
+        for name in (one_name, link_src.name, link_dst.name):
+            for directory in (local, nas):
+                (directory / name).unlink(missing_ok=True)
+                (directory / name).with_suffix('.json').unlink(
+                    missing_ok=True)
+        song_cache._invalidate_index()
+        _plocal2 = root / 'prune-local2'
+        _pnas2 = root / 'prune-nas2'
+        _plocal2.mkdir(exist_ok=True)
+        _pnas2.mkdir(exist_ok=True)
+        keep_name = 'kw_MUSIC_999_flac_9999999999999999.flac'
+        (_plocal2 / keep_name).write_bytes(AUDIO)
+        os.utime(_plocal2 / keep_name, (_old, _old))
+        settings.song_cache_dir = str(_plocal2)
+        settings.song_cache_nas_dir = str(_pnas2)
+        try:
+            settings.song_cache_max_bytes = 0
+            song_cache._prune_local()
+            assert (_plocal2 / keep_name).is_file(), \
+                'cap 0 pruned the local cache'
+            settings.song_cache_max_bytes = 1
+            song_cache._sync_ok[keep_name] = \
+                time.monotonic() - 7200  # stale stamp, NAS empty
+            song_cache._prune_local()
+            assert (_plocal2 / keep_name).is_file(), \
+                'stale sync-ok stamp let prune delete last copy'
+        finally:
+            settings.song_cache_max_bytes = real_cap
+            settings.song_cache_dir, settings.song_cache_nas_dir = \
+                _real_dirs
+            song_cache._sync_ok.pop(keep_name, None)
+            song_cache._sync_failed.pop(('sync', keep_name), None)
+            song_cache._invalidate_index(_plocal2)
+            song_cache._invalidate_index(_pnas2)
+            wait_for(lambda: not any(
+                name == '_sync_to_nas' for name, _key
+                in list(song_cache._inflight)), 'sync drain')
+
+        # --- round 4 (18): a full download queue evicts the
+        # oldest QUEUED download to admit the newest instead of
+        # dropping the newest (the actual next track).
+        assert song_cache._pending_count('_download') == 0
+        dl_gate = _threading.Event()
+        dl_ran = []
+
+        def blocking_download(meta):
+            dl_gate.wait(10)
+            dl_ran.append(meta['digest'])
+
+        blocking_download.__name__ = '_download'
+        for i in range(song_cache._MAX_PENDING_DOWNLOADS):
+            assert song_cache._schedule(
+                blocking_download,
+                {'digest': f'{i:016x}', 'quality': 'flac'},
+                executor=song_cache._download_executor,
+                max_pending=song_cache._MAX_PENDING_DOWNLOADS)
+        assert song_cache._schedule(
+            blocking_download,
+            {'digest': 'f' * 16, 'quality': 'flac'},
+            executor=song_cache._download_executor,
+            max_pending=song_cache._MAX_PENDING_DOWNLOADS), \
+            'newest download dropped behind stale queue'
+        dl_gate.set()
+        wait_for(lambda: song_cache._pending_count('_download') == 0,
+                 'download drain')
+        assert 'f' * 16 in dl_ran, dl_ran
+        assert f'{4:016x}' not in dl_ran, \
+            f'oldest queued download was not evicted: {dl_ran}'
+        assert len(dl_ran) == song_cache._MAX_PENDING_DOWNLOADS
+
     print('song cache ok')
 
 

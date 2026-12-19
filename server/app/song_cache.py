@@ -49,6 +49,16 @@ COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
                               # pinned a sync worker indefinitely
 AUDIO_EXTS = {"flac", "mp3", "m4a", "aac", "wav", "ape", "wma"}
+# Containers AVPlayer can actually play. An ape/wma winner used to
+# land as a "flac"-tier file, win every auto pick over a playable
+# 320k mp3, block the upgrade race (desired tier already on disk)
+# and then fail on the phone -- a cache hit worse than a miss.
+PLAYABLE_EXTS = {"flac", "mp3", "m4a", "aac", "wav"}
+# LRU touch granularity, well under the 600s prune grace: at the
+# old 3600s threshold a file 700s old started streaming untouched,
+# so a prune triggered by downloads landing during playback could
+# unlink the song being streamed (range requests reopen by path).
+_LRU_TOUCH_SECONDS = 300
 EXT_MEDIA = {
     "flac": "audio/flac", "mp3": "audio/mpeg", "m4a": "audio/mp4",
     "aac": "audio/aac", "wav": "audio/wav", "ape": "audio/ape",
@@ -99,6 +109,7 @@ _SYNC_OK_SECONDS = 3600.0
 _sync_failed = {}            # (kind, filename) -> retry-after monotonic
 _sync_ok = {}                # filename -> last verified-sync monotonic
 _MAX_PENDING_DOWNLOADS = 12
+_download_futures = {}       # schedule key -> Future (queued eviction)
 _MAX_PENDING_SYNCS = 64
 # Directory index: digest -> [info]. lookup() used to listdir both
 # the local dir and the NAS relay mount on every resolve; with a
@@ -248,6 +259,11 @@ def _pick(candidates, quality, exact_or_better=False):
     exact_or_better is the download-existing check: a file at
     or above the tier about to be downloaded (token rank) makes
     the download redundant, a lower tier does not."""
+    # Unplayable containers never serve and never satisfy the
+    # download-existing check. Candidates without an ext (unit
+    # fixtures) are treated as playable.
+    candidates = [c for c in candidates
+                  if c.get("ext", "mp3") in PLAYABLE_EXTS]
     if not candidates:
         return None
     if quality == "auto" and not exact_or_better:
@@ -503,7 +519,7 @@ def lookup(digest, quality):
                 return nas_better, "nas"
             # LRU touch, hour granularity: a metadata write on
             # every lookup bought nothing.
-            if time.time() - hit.get("mtime", 0) > 3600:
+            if time.time() - hit.get("mtime", 0) > _LRU_TOUCH_SECONDS:
                 try:
                     os.utime(hit["path"])
                 except OSError:
@@ -544,8 +560,13 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
     # AVPlayer cannot send the bearer token, so the URL itself is
     # HMAC-signed and short-lived. Filename shape is strict: no
     # traversal, no arbitrary file read.
-    if not _parse(filename) or exp < time.time() or not hmac.compare_digest(
-            sig, _sign(filename, exp)):
+    # compare_digest on str raises TypeError for non-ASCII input:
+    # an anonymous sig=éé used to 500 this endpoint instead of
+    # 404ing like every other bad signature. Compare bytes.
+    if (not _parse(filename) or exp < time.time()
+            or not hmac.compare_digest(
+                sig.encode('utf-8', 'surrogatepass'),
+                _sign(filename, exp).encode())):
         raise HTTPException(404, "缓存不存在")
     for directory in (_local_dir(), _nas_dir()):
         if directory is None:
@@ -558,7 +579,7 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
             stat = path.stat()
             if stat.st_size > 0:
                 if directory == _local_dir():
-                    if time.time() - stat.st_mtime > 3600:
+                    if time.time() - stat.st_mtime > _LRU_TOUCH_SECONDS:
                         try:
                             os.utime(path)
                         except OSError:
@@ -604,12 +625,36 @@ def _schedule(fn, *args, executor=None, max_pending=None):
     with _lock:
         if key in _inflight:
             return False
+        if fn.__name__ == "_download":
+            # Lazily drop finished futures (a done-callback would
+            # run in the cancelling thread and re-take _lock).
+            for done_key in [k for k, f in _download_futures.items()
+                             if f.done()]:
+                _download_futures.pop(done_key, None)
         if max_pending is not None and sum(
                 1 for name, _ in _inflight
                 if name == fn.__name__) >= max_pending:
             # Checked under the lock: the callers' pre-checks
             # raced each other and the bound was advisory.
-            return False
+            # Downloads evict the OLDEST QUEUED entry instead of
+            # dropping the newest: rapid skipping filled the
+            # queue with stale songs and the actual next track
+            # was the one dropped, while stale downloads landed
+            # minutes later. Running downloads never cancel.
+            evicted = False
+            if fn.__name__ == "_download":
+                for old_key, future in list(
+                        _download_futures.items()):
+                    if future.cancel():
+                        _download_futures.pop(old_key, None)
+                        _inflight.discard(old_key)
+                        log.info("song download queue full, "
+                                 "evicted stale queued key=%s",
+                                 old_key[1])
+                        evicted = True
+                        break
+            if not evicted:
+                return False
         _inflight.add(key)
 
     def run():
@@ -626,7 +671,10 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                 _inflight.discard(key)
 
     try:
-        (executor or _sync_executor).submit(run)
+        future = (executor or _sync_executor).submit(run)
+        if fn.__name__ == "_download":
+            with _lock:
+                _download_futures[key] = future
     except RuntimeError:
         # Executor shut down (process exiting): the inflight key
         # must not stay claimed, or this digest/filename could
@@ -707,12 +755,9 @@ def schedule_download(url, digest, platform, song_id, quality,
         retry_after = _download_failed.get((digest, url), 0.0)
         if retry_after > time.monotonic():
             return False
-    if _pending_count("_download") >= _MAX_PENDING_DOWNLOADS:
-        # Rapid skipping queued stale downloads without bound
-        # behind the four workers; the tap re-ensures its own.
-        log.info("song download queue full, dropped title=%s",
-                 str(title or "")[:64])
-        return False
+    # No queue-full pre-check: _schedule evicts the oldest queued
+    # download to admit this newer one, dropping only when every
+    # pending download is already running.
     return _schedule(_download, {
         "url": url, "digest": digest, "platform": platform,
         "song_id": song_id, "quality": quality, "title": title,
@@ -841,6 +886,12 @@ def _download(meta):
     try:
         current = audio_sources.validate_public_url(meta["url"])
         for _ in range(4):
+            if time.monotonic() - started \
+                    > DOWNLOAD_DEADLINE_SECONDS:
+                # Deadline was checked only per body chunk: a
+                # redirect chain could pin a worker well past it
+                # before any body arrived.
+                return fail("download-deadline")
             client = audio_sources._probe_http_client()
             with client.stream(
                     "GET", current,
@@ -908,6 +959,11 @@ def _download(meta):
             ext = magic_ext
         if not ext:
             return fail("unknown-audio-type")
+        if ext not in PLAYABLE_EXTS:
+            # ape/wma bytes poison the tier (see PLAYABLE_EXTS);
+            # fail with backoff so a later race can win a
+            # playable address instead.
+            return fail("unplayable-container")
         if total < audio_sources.PROBE_PLACEHOLDER_FLOOR:
             return fail("placeholder-floor")
         if meta["duration_ms"] and total * 8 / (meta["duration_ms"] / 1000) \
@@ -1010,22 +1066,38 @@ def _same_file_verified(source, target):
     not proof: a torn/replaced same-size file (different take
     landed under the same name) used to be treated as synced
     forever. When both sidecars carry a sha256 they must
-    agree; a missing sidecar on either side falls back to the
-    size check (legacy files, and hashing the whole NAS file
-    to verify would cost more than the copy)."""
+    agree; a one-sided sidecar recopies (see below); only when
+    neither side has a sidecar does size alone decide (legacy
+    files with nothing to check against)."""
     try:
+        source_stat = source.stat()
+        target_stat = target.stat()
         if not target.is_file() \
-                or target.stat().st_size != source.stat().st_size:
+                or target_stat.st_size != source_stat.st_size:
             return False
     except OSError:
         return False
+    if (source_stat.st_dev, source_stat.st_ino) \
+            == (target_stat.st_dev, target_stat.st_ino):
+        return True  # hardlink alias: same inode, same bytes
     source_sha = _sidecar_sha(source)
     target_sha = _sidecar_sha(target)
-    if source_sha and target_sha and source_sha != target_sha:
-        log.warning("song cache same-size sha mismatch file=%s "
-                    "recopying", target.name)
+    if source_sha and target_sha:
+        if source_sha != target_sha:
+            log.warning("song cache same-size sha mismatch file=%s "
+                        "recopying", target.name)
+            return False
+        return True
+    if source_sha or target_sha:
+        # One-sided sha proves nothing about the other file, and
+        # the caller then copies the sidecar over -- stamping
+        # the source sha onto different same-size bytes, after
+        # which both sidecars agree and the wrong copy verifies
+        # forever. Recopy instead.
+        log.warning("song cache one-sided sha file=%s recopying",
+                    target.name)
         return False
-    return True
+    return True  # neither sidecar: legacy size-only fallback
 
 
 def _ensure_sidecar(source, target, force=False):
@@ -1123,6 +1195,12 @@ def _prune_local(keep="", force=True):
     local = _local_dir()
     cap = settings.song_cache_max_bytes
     now = time.time()
+    if cap <= 0:
+        # 0 means "no local cap" (admin card shows no percentage
+        # for it), not "prune everything": as a cap it deleted
+        # every synced local file on the next download landing.
+        # The stale-.part sweep in the scan still runs.
+        cap = float("inf")
     try:
         entries = []
         total = 0
@@ -1173,7 +1251,14 @@ def _prune_local(keep="", force=True):
                 # prune deleted it anyway. Re-ensure the sync
                 # and spare the file this round.
                 with _lock:
-                    synced = name in _sync_ok
+                    ok_at = _sync_ok.get(name)
+                    # Freshness matters: ok stamps never expire,
+                    # so a days-old stamp let prune delete the
+                    # last local copy on the strength of a NAS
+                    # file since removed from the archive.
+                    synced = ok_at is not None and \
+                        time.monotonic() - ok_at \
+                        < _SYNC_OK_SECONDS
                 if not synced:
                     # Same size is not proof the archive holds
                     # these bytes (sidecar sha must agree too),

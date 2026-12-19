@@ -35,6 +35,28 @@ actor OfflineMetadataStore {
 
     func artwork(url: URL, scope: String) -> Data? { try? Data(contentsOf: artworkURL(url, scope: scope)) }
 
+    /// Lyrics kept beside a cached/downloaded song so it shows
+    /// words offline like a download. `requestedSource` is the
+    /// listener's per-track choice the response answers; an
+    /// automatic response may serve any later automatic load,
+    /// a manual source's response only that source.
+    struct StoredLyrics: Codable {
+        let requestedSource: LyricsSource
+        let resolvedSource: LyricsSource
+        let response: LyricResponse
+    }
+
+    func saveLyrics(_ stored: StoredLyrics, trackID: Int, scope: String) throws {
+        try write(JSONEncoder().encode(stored),
+                  to: folder(scope).appendingPathComponent("lyrics-\(trackID).json"))
+    }
+
+    func lyrics(trackID: Int, scope: String) -> StoredLyrics? {
+        guard let data = try? Data(contentsOf: folder(scope).appendingPathComponent("lyrics-\(trackID).json"))
+        else { return nil }
+        return try? JSONDecoder().decode(StoredLyrics.self, from: data)
+    }
+
     func hasDisplayData(track: Track, scope: String) -> Bool {
         let hasArtwork = track.album.picUrl.flatMap(URL.init(string:)).map { artwork(url: $0, scope: scope) != nil } ?? true
         return hasArtwork

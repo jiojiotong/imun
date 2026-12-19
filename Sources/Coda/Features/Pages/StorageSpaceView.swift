@@ -68,6 +68,14 @@ struct StorageSpaceSections: View {
                         Text("2 GB").tag(Int64(2) << 30)
                         Text("8 GB").tag(Int64(8) << 30)
                         Text("不限").tag(Int64(0))
+                        // A limit stored by an older build/sync that
+                        // matches no tag left the picker blank while
+                        // still enforcing that hidden value.
+                        if ![Int64(512) << 20, Int64(2) << 30,
+                             Int64(8) << 30, 0].contains(settings.audioCacheLimit) {
+                            Text(format(settings.audioCacheLimit))
+                                .tag(settings.audioCacheLimit)
+                        }
                     }
                     .labelsHidden()
                     .fixedSize()

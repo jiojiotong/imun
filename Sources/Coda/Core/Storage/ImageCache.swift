@@ -33,6 +33,13 @@ actor ImageCache {
         var preview: PlatformImage?
     }
     private var inflight: [String: Request] = [:]
+    /// Definitive failures (404/410, undecodable body) by URL, so a
+    /// broken cover in a long list is not refetched -- twice, with
+    /// the retry sleep -- on every row appearance. Transient
+    /// network errors are never recorded: they must not suppress
+    /// the next retry.
+    private var failures: [String: Date] = [:]
+    private static let failureLifetime: TimeInterval = 300
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = ImageCache.defaultMaximumDiskBytes,
@@ -66,6 +73,10 @@ actor ImageCache {
         if let cached = cachedImage(for: url) { return cached }
         guard !Task.isCancelled else { return nil }
         let key = url.absoluteString
+        if let failedAt = failures[key], now().timeIntervalSince(failedAt) < Self.failureLifetime {
+            // A stale resident copy still beats a placeholder.
+            return memory.object(forKey: key as NSString)?.image
+        }
         let sourceURL = url.imageSourceURL
         let requestGeneration = generation
         if let existing = inflight[key], existing.generation == requestGeneration {
@@ -110,11 +121,24 @@ actor ImageCache {
                 try? await Task.sleep(for: .seconds(1))
                 result = try? await session.data(for: request)
             }
-            guard let (data, response) = result,
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = Self.decode(data, for: url) else { return stale }
+            guard let (data, response) = result else { return stale }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if let status, !(200..<300).contains(status) {
+                if status == 404 || status == 410, generation == requestGeneration {
+                    recordFailure(key)
+                }
+                return stale
+            }
+            guard let image = Self.decode(data, for: url) else {
+                if generation == requestGeneration { recordFailure(key) }
+                return stale
+            }
+            failures[key] = nil
             if generation == requestGeneration {
-                write(data, to: fileURL)
+                // A multi-megabyte original still displays (decoded
+                // bounded below) but must not evict the whole disk
+                // cache for one cover.
+                if data.count <= 24_000_000 { write(data, to: fileURL) }
                 store(image, url: url, fetchedAt: now(), generation: requestGeneration)
             }
             return image
@@ -124,6 +148,18 @@ actor ImageCache {
         if inflight[key]?.generation == requestGeneration { inflight[key] = nil }
         // Smaller fallbacks must not prevent a later resolution upgrade.
         return result
+    }
+
+    private func recordFailure(_ key: String) {
+        failures[key] = now()
+        if failures.count > 512 {
+            let cutoff = now().addingTimeInterval(-Self.failureLifetime)
+            failures = failures.filter { $0.value >= cutoff }
+            while failures.count > 512,
+                  let oldest = failures.min(by: { $0.value < $1.value })?.key {
+                failures[oldest] = nil
+            }
+        }
     }
 
     private nonisolated func isFresh(_ fetchedAt: Date) -> Bool {
@@ -224,7 +260,10 @@ actor ImageCache {
         } else if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            options[kCGImageSourceThumbnailMaxPixelSize] = max(width, height)
+            // No size hint (avatars, signed originals): cap the
+            // decode instead of materialising an 8000px original
+            // for a row. 2048 covers full-screen artwork.
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 2048)
         } else {
             return PlatformImage(data: data)
         }
@@ -299,6 +338,7 @@ actor ImageCache {
     func clear() throws {
         generation += 1
         diskBytes = 0
+        failures = [:]
         memory.removeAllObjects()
         if FileManager.default.fileExists(atPath: directory.path) {
             let info = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])

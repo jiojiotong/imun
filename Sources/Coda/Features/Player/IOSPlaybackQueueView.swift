@@ -13,7 +13,7 @@ struct IOSInlinePlaybackQueueView: View {
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                     Text("待播清单")
                         .font(Theme.Typography.sectionTitle.weight(.bold))
-                    Text("\(player.upcomingTrackCount) 首歌曲")
+                    Text(player.upcomingTrackCount > rows.count ? "\(player.upcomingTrackCount) 首歌曲 · 显示前 \(rows.count) 首" : "\(player.upcomingTrackCount) 首歌曲")
                         .font(Theme.Typography.secondary.weight(.medium))
                         .foregroundStyle(.white.opacity(0.55))
                 }

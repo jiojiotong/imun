@@ -95,7 +95,10 @@ async function api(path,body,signal){
  const controller=new AbortController();options.signal=controller.signal;
  const onAbort=()=>controller.abort();
  if(signal){if(signal.aborted)controller.abort();else signal.addEventListener('abort',onAbort,{once:true})}
- const timer=setTimeout(()=>controller.abort(),path==='backup'?60000:25000);
+ // probe-request forwards a script-chosen timeout up to 30s
+ // (total, server-capped); aborting at 25s misjudged slow-but-live
+ // backends as dead. Backup gets a minute; the rest 25s.
+ const timer=setTimeout(()=>controller.abort(),path==='backup'?60000:path==='audio-sources/probe-request'?35000:25000);
  let r,data;
  try{
   r=await fetch('./api/'+path,options);
@@ -106,7 +109,9 @@ async function api(path,body,signal){
  finally{clearTimeout(timer);if(signal)signal.removeEventListener('abort',onAbort)}
  if(!r.ok){
   if(r.status===401 && !$('shell').hidden){showLogin(true,true);$('authError').textContent='登录已过期，请重新登录。'}
-  throw Object.assign(Error((typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':'') || `请求失败（${r.status}）`),{status:r.status,retryable:[502,503,504].includes(r.status)&&!data?.detail});
+  const retryAfter=r.headers.get('Retry-After');
+  const detail=typeof data?.detail==='string'?data.detail:r.status===422?'输入有误或页面已过期，请检查或刷新页面':r.status===429?'操作频繁，请稍后再试':[502,503].includes(r.status)?'服务暂时不可用，请稍后重试':r.status===504?'服务响应超时，请稍后重试':'';
+  throw Object.assign(Error(detail+(r.status===429&&retryAfter?`（约 ${retryAfter} 秒后可重试）`:'') || `请求失败（${r.status}）`),{status:r.status,retryable:[502,503,504].includes(r.status)&&!data?.detail});
  }
  if(!data)throw Error("未收到有效响应，请刷新后核实");
  return data;
@@ -337,7 +342,7 @@ $('content').onclick=async e=>{
   const next=state.people.page+(action==='next'?1:-1);
   if(next<1||next>Math.ceil(state.people.total/20))return;
   document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
- if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
+ if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active,expected_active:user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword()});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
  if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(10),'保存');
  if(action.startsWith('src-'))sourceAction(action,id,el);
@@ -443,7 +448,7 @@ function loadPlaybackOnce(){if(playbackLoader)playbackLoader()}
 function mountPlayback(){
  const panel=$('playbackPanel');if(!panel)return;
  const platformNames={wy:'网易云',tx:'QQ音乐',kg:'酷狗',kw:'酷我',mg:'咪咕',qs:'汽水'};
- panel.innerHTML=`<div class="between playback-head"><small class="playback-note">源健康 · 成功率与平均耗时</small>${button('playbackRefresh','刷新')}</div>
+ panel.innerHTML=`<div class="between playback-head"><small class="playback-note">源健康 · 成功率与平均耗时（只计真正问过源且验活有结论的尝试，繁忙/缓存命中/验活未确认不计）</small>${button('playbackRefresh','刷新')}</div>
  <div class="playback-summary"></div><div class="playback-list" aria-live="polite">加载中…</div>`;
  const summaryBox=panel.querySelector('.playback-summary');
  const listBox=panel.querySelector('.playback-list');
@@ -493,7 +498,7 @@ function mountPlayback(){
     btn.onclick=()=>{
      const id=btn.dataset.disableSource,name=btn.dataset.sourceName;
      modal('停用音源',`确定停用「${name}」吗？停用后 App 下次同步将不再使用此源，可在音源管理里重新启用。`,
-      async()=>{await api(`audio-sources/${id}/state`,{enabled:false});return `已停用音源「${name}」`},'','停用');
+      async()=>{await api(`audio-sources/${id}/state`,{enabled:false,expected_enabled:true});return `已停用音源「${name}」`},'','停用');
     };
    });
    listBox.innerHTML=(d.items.map(e=>{
@@ -552,11 +557,17 @@ function mountAccounts(){
   // the challenge themselves; nothing is automated.
   let shotTimer=0,shotInFlight=false,verifyOpen=false,pendingEvents=[],flushTimer=0;
   function stopShot(){if(shotTimer){clearTimeout(shotTimer);accountTimers.delete(shotTimer);shotTimer=0}}
+  let flushErrorAt=0;
   function flushEvents(){
    flushTimer=0;
    if(!pendingEvents.length)return;
    const events=pendingEvents;pendingEvents=[];
-   api(`accounts/${p}/verify_input`,{events}).catch(()=>{});
+   // Dropped pointer events used to vanish silently: the slider
+   // simply did not move and nothing said why. Notify at most
+   // once per 5s so a dead connection does not spam.
+   api(`accounts/${p}/verify_input`,{events}).catch(err=>{
+    if(Date.now()-flushErrorAt>5000){flushErrorAt=Date.now();
+     notify('验证操作没送进去（'+err.message+'），请重试')}});
   }
   function queueEvent(e){
    pendingEvents.push(e);
@@ -743,6 +754,8 @@ function repoItemView(item,index){
  const action=item.update?'更新':'导入';
  const meta=item.update
   ?(item.existing_version?`已有 ${versionLabel(item.existing_version)}，更新将覆盖`:'已有同名音源，更新将覆盖')
+   +(item.existing_enabled===false?'（保持停用）':'')
+   +(item.warning?'；'+item.warning:'')
   :item.path;
  return `<div class="src-item" data-repo-index="${index}">
   <div class="src-main">
@@ -924,8 +937,10 @@ async function probeAndImport(prepareBody,enabled,out){
   try{
    saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:'ok',force:false,capabilities:verdict.capabilities||null});
   }catch(err){say('未入库 · '+err.message);throw err}
-  say('检测正常 · '+verdict.message+took+(saved.updated?'，已更新已有音源':'，已入库'));
-  notify(saved.updated?`已更新音源「${prepared.name}」（检测正常）`:`已导入音源「${prepared.name}」（检测正常）`);
+  const warn=saved.warning?'；'+saved.warning:'';
+  const kept=saved.updated&&saved.enabled===false?'（原为停用状态，保持停用）':'';
+  say('检测正常 · '+verdict.message+took+(saved.updated?'，已更新已有音源':'，已入库')+kept+warn);
+  notify((saved.updated?`已更新音源「${prepared.name}」（检测正常）`:`已导入音源「${prepared.name}」（检测正常）`)+kept+warn);
   await refresh();
   return true;
  }
@@ -935,7 +950,9 @@ async function probeAndImport(prepareBody,enabled,out){
   label+'：'+verdict.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
   async()=>{
    const saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
-   return saved.updated?`已强制更新音源「${prepared.name}」`:`已强制导入音源「${prepared.name}」`;
+   return (saved.updated?`已强制更新音源「${prepared.name}」`:`已强制导入音源「${prepared.name}」`)
+    +(saved.updated&&saved.enabled===false?'（原为停用状态，保持停用）':'')
+    +(saved.warning?'；'+saved.warning:'');
   },'','仍要导入');
  return false;
 }
@@ -989,8 +1006,9 @@ async function probeAllRepoItems(){
  notify(`探活${summary.stopped?'已停止':'完成'}：正常 ${summary.ok} · 失败 ${summary.failed} · 未检测 ${summary.skipped}，点「导入」选择性入库`);
 }
 async function confirmRepoImport(item,index,enabled,log,force){
+ let saved=null;
  try{
-  await api('audio-sources/probe-confirm',{token:log.token,enabled,status:log.status,force,capabilities:log.capabilities||null});
+  saved=await api('audio-sources/probe-confirm',{token:log.token,enabled,status:log.status,force,capabilities:log.capabilities||null});
  }catch(err){
   if(err.status!==404)throw err;
   notify('探活结果已过期，正在重新探活…');
@@ -998,15 +1016,17 @@ async function confirmRepoImport(item,index,enabled,log,force){
   if(!fresh.token)throw Error(fresh.message||'重新探活失败，未入库');
   if(fresh.status!=='ok'&&!force)
    throw Error('重新探活未通过：'+fresh.message+'（未入库，可再点导入确认）');
-  await api('audio-sources/probe-confirm',
+  saved=await api('audio-sources/probe-confirm',
    {token:fresh.token,enabled,status:fresh.status,force,capabilities:fresh.capabilities||null});
   log=fresh;
  }
  item.imported=true;
- const saved=state.repoProbeLogs[item.url];
- if(saved)saved.token=null;
- const verb=item.update?'更新':'导入';
- notify(log.status==='ok'?`已${verb}音源「${item.name}」（检测正常）`:`已强制${verb}音源「${item.name}」`);
+ const storedLog=state.repoProbeLogs[item.url];
+ if(storedLog)storedLog.token=null;
+ const verb=(saved?.updated||item.update)?'更新':'导入';
+ const kept=saved?.updated&&saved.enabled===false?'（原为停用状态，保持停用）':'';
+ const warn=saved?.warning?'；'+saved.warning:'';
+ notify((log.status==='ok'?`已${verb}音源「${item.name}」（检测正常）`:`已强制${verb}音源「${item.name}」`)+kept+warn);
  await refresh();
 }
 async function importRepoItem(item,index,el){
@@ -1191,17 +1211,17 @@ async function sourceAction(action,id,el){
  if(action==='src-reprobe'){await reprobeSource(source,el);return}
  if(action==='src-toggle'){
   el.disabled=true;
-  try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled});notify(source.enabled?`已停用音源「${source.name}」`:`已启用音源「${source.name}」`);await refresh()}
+  try{await api(`audio-sources/${id}/state`,{enabled:!source.enabled,expected_enabled:source.enabled});notify(source.enabled?`已停用音源「${source.name}」`:`已启用音源「${source.name}」`);await refresh()}
   catch(err){notify(err.message);if(el.isConnected)el.disabled=false}
  }
  if(action==='src-delete'){
   modal('删除音源',`确定删除「${source.name}」吗？已同步到 App 的副本将在下次同步时移除。`,
-   async()=>{await api(`audio-sources/${id}/delete`,{});return `已删除音源「${source.name}」`},'','删除');
+   async()=>{await api(`audio-sources/${id}/delete`,{expected_updated_at:source.updated_at});return `已删除音源「${source.name}」`},'','删除');
  }
  if(action==='src-edit'){
   modal('编辑音源','保存后，启用的音源将在 App 下次同步时更新。',async()=>{
    if(!$('srcScript').value.trim())throw Error('脚本为空，请粘贴脚本内容');
-   const saved=await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked});
+   const saved=await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked,expected_updated_at:source.updated_at});
    return `已保存音源「${saved.name||source.name}」`;
   },`<label>名称<input id="srcName" maxlength="200" placeholder="可空，默认取脚本头部 @name"></label>
      <label>脚本内容<textarea id="srcScript" required rows="14" spellcheck="false"></textarea></label>

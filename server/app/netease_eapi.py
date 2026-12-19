@@ -6,7 +6,7 @@ and no profile cookies reads as an abnormal device and the scan is blocked.
 Keep every field describing the same desktop client, and reuse one stable
 device identity across restarts (stored next to the saved credentials).
 """
-import hashlib, json, os, random, secrets, time
+import hashlib, json, logging, os, random, secrets, time
 from pathlib import Path
 
 from Crypto.Cipher import AES
@@ -18,6 +18,7 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 '
       'NeteaseMusicDesktop/' + APPVER)
 
+log = logging.getLogger('imun.netease_eapi')
 _identity = None
 
 
@@ -60,7 +61,10 @@ def identity():
         os.replace(tmp, path)
         os.chmod(path, 0o600)
     except OSError:
-        pass  # unwritable state dir: keep the in-process identity
+        # Unwritable state dir: keep the in-process identity, but
+        # say so -- a fresh device per restart trips QR risk checks.
+        log.warning('netease device identity not persisted; '
+                    'next restart mints a new device', exc_info=True)
     return _identity
 
 

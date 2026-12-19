@@ -119,6 +119,10 @@ final class QueuePrefetcher {
         worker = nil
     }
 
+    /// The window currently filling, so the player can tell a
+    /// still-valid paused window from a stale one.
+    var currentRequest: QueuePrefetchRequest? { request }
+
     private func startWorker(_ request: QueuePrefetchRequest) {
         let ticket = generation
         worker = Task { [weak self] in
@@ -278,6 +282,13 @@ final class QueuePrefetcher {
         if http.expectedContentLength > maximumEntryBytes { return nil }
         let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
+        // A cleanly closed but truncated body (proxy cut, dropped
+        // write) otherwise committed as the complete song: the
+        // metadata byte count was measured from the truncated
+        // file itself, so no later size check could tell.
+        if http.expectedContentLength > 0, byteCount != http.expectedContentLength {
+            throw URLError(.networkConnectionLost)
+        }
         guard byteCount <= maximumEntryBytes,
               CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
         // Duration probe: a spoken notice must not enter the cache
@@ -370,6 +381,22 @@ final class QueuePrefetcher {
     static func keepPlaybackData(track: Track, scope: String?) async {
         guard let scope else { return }
         await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: scope)
+        // Lyrics too, in the background: an automatic resolve races
+        // six providers and must not delay the next window download,
+        // but a prefetched song that lands offline should show its
+        // words, not only its cover.
+        let source = await MainActor.run { LyricsSource.saved(for: track.id) }
+        if await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope)?.requestedSource == source {
+            return
+        }
+        Task.detached(priority: .utility) {
+            guard let selection = try? await AlternativeLyricsAPI.resolve(track: track, source: source)
+            else { return }
+            try? await OfflineMetadataStore.shared.saveLyrics(
+                .init(requestedSource: source, resolvedSource: selection.source,
+                      response: selection.response),
+                trackID: track.id, scope: scope)
+        }
     }
 }
 
@@ -431,7 +458,16 @@ private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @
             finish(.failure(URLError(.dataLengthExceedsMaximum)))
             return
         }
-        try? handle?.write(contentsOf: data)
+        // A failed write (disk full, missing handle) used to be
+        // swallowed, leaving a truncated file that committed as
+        // the complete song.
+        do {
+            guard let handle else { throw URLError(.cannotWriteToFile) }
+            try handle.write(contentsOf: data)
+        } catch {
+            dataTask.cancel()
+            finish(.failure(error))
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

@@ -27,6 +27,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -151,10 +152,13 @@ _last_winner_platform = None  # winner boost is same-platform only: a
                               # wy win says nothing about that source's
                               # tx upstream
 _resolved_cache = {}
+_resolved_probe_inflight = {}  # id(entry) -> Task[verdict]
+_retired_sources = {}   # (source_id, script_hash) -> monotonic expiry
 _identity_cache = {}
 _identity_miss_cache = {}    # cache_key -> monotonic expiry (background only)
 _prefetch_inflight = set()
 _prefetch_generation = {}   # user_id -> latest prefetch batch number
+_prefetch_latest_keys = {}  # user_id -> keys of the latest batch
 _prefetch_semaphore = None
 _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
@@ -211,6 +215,72 @@ class ResolveRequest(BaseModel):
     @classmethod
     def _null_is_absent(cls, value):
         return "" if value is None else value
+
+    @field_validator("title", "album", "platform_id", "qq_mid",
+                     "qq_media_mid", "kugou_hash", "kugou_album_audio_id")
+    @classmethod
+    def _no_control_chars(cls, value, info):
+        # Control characters in catalog metadata used to ride into
+        # server logs (a newline in the title forged log lines),
+        # the playback log, and LX musicInfo verbatim. Flatten
+        # them like favorites/playlists already do; a title that
+        # is only control characters is empty, not a song.
+        cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()
+        if info.field_name == "title" and not cleaned:
+            raise ValueError("歌曲名称不能为空")
+        return cleaned
+
+    @field_validator("artists")
+    @classmethod
+    def _clean_artists_control(cls, value):
+        # Each artist was unbounded (16 x ~60KB inside the body
+        # cap): truncate like the log schema does, drop empties.
+        cleaned = []
+        for artist in value:
+            text = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                          str(artist)).strip()[:512]
+            if text:
+                cleaned.append(text)
+        return cleaned
+
+    # Sanitize, don't reject (same rule as favorites/playlist songs):
+    # a track whose catalog title/album/handle runs past the field
+    # cap -- long classical movement titles do -- used to 422 on
+    # every resolve, i.e. the song could never play, and one such
+    # item poisoned a whole prefetch batch. Truncation is applied
+    # identically on the resolve and prefetch paths, so cache
+    # identity stays consistent between warm-up and tap.
+    @field_validator("title", "album", mode="before")
+    @classmethod
+    def _truncate_text(cls, value):
+        return value[:512] if isinstance(value, str) else value
+
+    @field_validator("platform_id", "qq_mid", "qq_media_mid",
+                     "kugou_hash", "kugou_album_audio_id", mode="before")
+    @classmethod
+    def _truncate_handle(cls, value):
+        return value[:256] if isinstance(value, str) else value
+
+    @field_validator("artists", mode="before")
+    @classmethod
+    def _clean_artists(cls, value):
+        if not isinstance(value, list):
+            return value
+        # Blank billings carry no identity (and polluted the LX
+        # singer join); an overlong billing is truncated like the
+        # title. Non-string items pass through to be rejected.
+        return [item[:512] if isinstance(item, str) else item
+                for item in value
+                if not isinstance(item, str) or item.strip()][:16]
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def _duration_is_a_number(cls, value):
+        # Pydantic's lax int would read JSON true as 1ms and "123"
+        # as 123; neither is a duration a client meant to send.
+        if isinstance(value, (bool, str)):
+            raise ValueError("时长格式不正确")
+        return value
     quality: Literal["auto", "128k", "320k", "flac", "flac24bit"] = "auto"
     # "prefetch" = cache-fill download asking for an address, not a
     # play: same race (and dedupe slot) as playback, no playback log.
@@ -257,9 +327,23 @@ def _normalized(text):
 
 def _title_core_raw(raw):
     text = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", raw or "")
-    text = re.sub(r"\s*(feat\.?|ft\.?|featuring)\b.*$", "", text, flags=re.I)
+    # Leading boundary required: without it "Defeat"/"Gift"/"Soft"
+    # lost their tails to the feat/ft inside the word (De/Gi/So),
+    # mangling identity keys and identity-search keywords.
+    text = re.sub(r"(?:^|[\s\(\[（【])(?:feat\.?|ft\.?|featuring)\b.*$",
+                  "", text, flags=re.I)
     text = re.sub(r"\s+-\s*(remaster(ed)?|live|acoustic|demo|instrumental)\b.*$",
                   "", text, flags=re.I)
+    # Bare-suffix discriminators carry their identity in
+    # _version_tag; leaving them in the core made "Song Part 1"
+    # miss the file cached as "Song (Part 1)" (and vice versa).
+    text = re.sub(r"[\s\-\u2013\u2014]+(?:part|pt)\.?\s*\d+\s*$",
+                  "", text, flags=re.I)
+    text = re.sub(
+        r"[\s\-\u2013\u2014]+(?:explicit|clean|intro|outro|interlude)\s*$",
+        "", text, flags=re.I)
+    text = re.sub(r"[\s\-\u2013\u2014]*(?:前奏|尾奏|间奏|上篇|下篇|上集|下集|上部|下部)\s*$",
+                  "", text)
     return text.strip() or (raw or "")
 
 
@@ -410,18 +494,40 @@ def _load_health():
         winner_platform = None
         try:
             data = json.loads(raw)
+            now_wall = time.time()
             for key, entry in (data.get("sources") or {}).items():
-                loaded[int(key)] = {
-                    "s": int(entry.get("s") or 0),
-                    "f": int(entry.get("f") or 0),
-                    "streak": int(entry.get("streak") or 0),
-                    "last_fail": float(entry.get("last_fail") or 0),
-                    "last_ok": float(entry.get("last_ok") or 0),
-                    "ss": float(entry.get("ss") or 0),
-                    "sf": float(entry.get("sf") or 0),
-                    "last_search": float(entry.get("last_search") or 0),
-                    "hash": str(entry.get("hash") or ""),
-                }
+                # Clamp persisted values: a corrupt/hand-edited file
+                # (or a clock jump while it was written) could file
+                # a negative streak, counts past the cap, or a
+                # last_fail years in the future -- the last demoted
+                # the source until that future date + probation.
+                # Non-finite values (JSON 1e999 -> inf) must clamp
+                # too: int(inf) raises OverflowError, which escaped
+                # the corrupt-file handler below and re-raised on
+                # every resolve until the file was hand-fixed. One
+                # bad entry skips alone, not the whole table.
+                def finite(value, cap):
+                    number = float(value or 0)
+                    if not math.isfinite(number):
+                        number = cap if number > 0 else 0.0
+                    return min(max(number, 0.0), cap)
+                def stamp(field):
+                    return finite(entry.get(field), now_wall)
+                try:
+                    loaded[int(key)] = {
+                        "s": int(finite(entry.get("s"), HEALTH_CAP)),
+                        "f": int(finite(entry.get("f"), HEALTH_CAP)),
+                        "streak": int(finite(entry.get("streak"), 1000)),
+                        "last_fail": stamp("last_fail"),
+                        "last_ok": stamp("last_ok"),
+                        "ss": finite(entry.get("ss"), float(HEALTH_CAP)),
+                        "sf": finite(entry.get("sf"), float(HEALTH_CAP)),
+                        "last_search": stamp("last_search"),
+                        "hash": str(entry.get("hash") or ""),
+                    }
+                except (ValueError, TypeError, AttributeError,
+                        OverflowError):
+                    continue
             if isinstance(data.get("last_winner"), int):
                 winner = data["last_winner"]
                 # Legacy files carry no platform: the boost then
@@ -429,7 +535,8 @@ def _load_health():
                 # records one (same-platform rule).
                 if isinstance(data.get("last_winner_platform"), str):
                     winner_platform = data["last_winner_platform"]
-        except (ValueError, TypeError, AttributeError) as exc:
+        except (ValueError, TypeError, AttributeError,
+                OverflowError) as exc:
             # Corrupt file: start fresh, next flush overwrites.
             _warn_persist("health-load",
                           f"corrupt, starting fresh: {exc}")
@@ -522,7 +629,10 @@ def _is_demoted(source_id, now=None, script_hash=None):
     entry = _health_entry(source_id, script_hash)
     if not entry or entry["streak"] < DEMOTE_STREAK:
         return False
-    return (now or time.time()) - entry["last_fail"] < DEMOTE_PROBATION_SECONDS
+    age = (now or time.time()) - entry["last_fail"]
+    # A last_fail far in the future (clock jump) must not demote
+    # until that date + probation; small skew still counts.
+    return -DEMOTE_PROBATION_SECONDS < age < DEMOTE_PROBATION_SECONDS
 
 
 def _health_score(source_id, script_hash=None):
@@ -533,6 +643,17 @@ def _health_score(source_id, script_hash=None):
              - min(entry["f"], HEALTH_CAP))
     if _is_demoted(source_id, script_hash=script_hash):
         score -= DEMOTE_PENALTY
+    elif entry["streak"] >= DEMOTE_STREAK:
+        # Probation expired but the streak never reset: the source
+        # earns a first-wave retry (delay uses _is_demoted), not
+        # its full historical score back. Restoring it whole put
+        # a 9-straight-failures source (s=f=cap, score 20) ahead
+        # of every healthy source on its retry, and a grace-cut
+        # retry recorded nothing, so it jumped the queue on every
+        # race until it happened to complete a call. Half penalty
+        # keeps it behind healthy sources until a win resets the
+        # streak.
+        score -= DEMOTE_PENALTY // 2
     return score
 
 
@@ -585,7 +706,11 @@ def _winner_bonus(source_id, platform, script_hash=None):
         return 0
     if not platform or platform != _last_winner_platform:
         return 0
-    if _is_demoted(source_id, script_hash=script_hash):
+    entry = _health_entry(source_id, script_hash)
+    # The streak, not just the probation window: after probation
+    # the bonus used to resurrect whole for a source whose last
+    # five-plus calls all failed and which had not won since.
+    if entry and entry["streak"] >= DEMOTE_STREAK:
         return 0
     return 1000
 
@@ -670,45 +795,98 @@ def _carried_ids(req):
 
 
 _VERSION_MARKERS = (
-    ("live", ("live", "现场", "演唱会")),
-    ("remix", ("remix", "混音", "dj版")),
-    ("acoustic", ("acoustic", "不插电")),
+    ("live", ("live", "现场", "现场版", "演唱会", "演唱会版")),
+    ("remix", ("remix", "混音", "混音版", "dj版", "dj")),
+    ("acoustic", ("acoustic", "unplugged", "不插电", "不插电版")),
     ("demo", ("demo", "试听版")),
-    ("instrumental", ("instrumental", "伴奏", "纯音乐", "off vocal")),
-    ("cover", ("翻唱", "cover")),
-    ("rerecord", ("重录", "re-record", "rerecord")),
-    ("sped", ("sped up", "nightcore", "加速版")),
-    ("slowed", ("slowed", "降速版")),
+    ("instrumental", ("instrumental", "伴奏", "伴奏版", "纯音乐",
+                      "纯音乐版", "off vocal", "mr版")),
+    ("cover", ("翻唱", "翻唱版", "cover")),
+    ("rerecord", ("重录", "重录版", "re-record", "re-recorded",
+                  "rerecord", "rerecorded")),
+    ("sped", ("sped up", "spedup", "speed up", "nightcore",
+              "加速", "加速版")),
+    ("slowed", ("slowed", "降速", "降速版")),
     # Production 2026-12-19: 天地龙鳞 (王力宏) identity-picked
     # 天地龙鳞 (童声版) by 胡义南&君正樱跃下的我们 -- the parenthetical
     # is stripped from the title core, 童声 was no version marker,
     # and the close duration passed the artist gate. Child-voice /
     # gender-voice / choir / solo-instrument takes are different
     # recordings from the studio cut, exactly like Live.
-    ("child", ("童声", "儿童版", "儿歌版")),
-    ("female", ("女声版", "女版")),
-    ("male", ("男声版", "男版")),
-    ("acapella", ("清唱版",)),
-    ("choir", ("合唱版", "合唱团版")),
+    ("child", ("童声", "童声版", "儿童", "儿童版", "儿歌", "儿歌版")),
+    ("female", ("女声", "女声版", "女版")),
+    ("male", ("男声", "男声版", "男版")),
+    ("acapella", ("清唱", "清唱版")),
+    ("choir", ("合唱", "合唱版", "合唱团", "合唱团版")),
     # Bare instrument names too: "晴天 (钢琴)" / "晴天 吉他" are
     # solo-instrument takes exactly like 钢琴版.
-    ("piano", ("钢琴",)),
-    ("guitar", ("吉他",)),
-    ("violin", ("小提琴",)),
-    ("strings", ("弦乐版",)),
+    ("piano", ("钢琴", "钢琴版")),
+    ("guitar", ("吉他", "吉他版")),
+    ("violin", ("小提琴", "小提琴版")),
+    ("strings", ("弦乐", "弦乐版", "管弦乐", "管弦乐版")),
     # Language takes are different recordings (different singer
     # and lyrics); each language tags separately so a 粤语版
     # never shares identity with the 国语版 either.
     ("cantonese", ("粤语",)),
     ("mandarin", ("国语",)),
-    ("english", ("英文", "英语版")),
+    ("english", ("英文", "英语", "英语版")),
     ("japanese", ("日语", "日文")),
     ("korean", ("韩语", "韩文")),
-    ("ktv", ("ktv", "伴唱版")),
-    ("speed", ("倍速",)),
-    ("ringtone", ("铃声",)),
-    ("clip", ("片段",)),
+    ("minnan", ("闽南语", "台语")),
+    ("hakka", ("客家语", "客语")),
+    ("french", ("法语", "法文")),
+    ("german", ("德语", "德文")),
+    ("russian", ("俄语", "俄文")),
+    ("spanish", ("西班牙语", "西语")),
+    ("thai", ("泰语",)),
+    ("vietnamese", ("越南语",)),
+    ("mongolian", ("蒙古语", "蒙语")),
+    ("tibetan", ("藏语",)),
+    ("uyghur", ("维吾尔语",)),
+    ("ktv", ("ktv", "伴唱", "伴唱版")),
+    ("speed", ("倍速", "倍速版")),
+    ("ringtone", ("铃声", "铃声版")),
+    ("clip", ("片段", "片段版")),
+    ("intro", ("intro", "前奏")),
+    ("outro", ("outro", "尾奏")),
+    ("interlude", ("interlude", "间奏")),
+    ("explicit", ("explicit",)),
+    ("clean", ("clean",)),
+    # Arrangement / production takes that used to share the
+    # studio identity whole: the parenthetical is stripped from
+    # the core and none of these was a marker, so e.g. a
+    # Remastered or Radio Edit pick served for the album cut
+    # (and vice versa) through every cache keyed by this tag.
+    ("remaster", ("remaster", "remastered", "重制", "重制版")),
+    ("edit", ("radio edit", "剪辑版", "编辑版", "删减版", "未删减")),
+    ("extended", ("extended", "加长", "加长版")),
+    ("full", ("完整版",)),
+    ("reverb", ("reverb", "混响", "混响版")),
+    ("eightd", ("8d", "8d版")),
+    ("rock", ("摇滚", "摇滚版")),
+    ("jazz", ("爵士", "爵士版")),
+    ("folk", ("民谣", "民谣版")),
+    ("electronic", ("电音", "电音版")),
+    ("rap", ("说唱", "说唱版", "rap")),
+    ("opera", ("戏腔", "戏腔版")),
+    ("gufeng", ("古风", "古风版")),
+    ("symphony", ("交响", "交响版")),
+    ("newver", ("新版",)),
+    ("oldver", ("旧版",)),
 )
+
+# Markers unambiguous enough to count anywhere in the title.
+# Every other non-ASCII marker counts only in version context
+# (a parenthetical, or a suffix token after the title core):
+# bare substring matching tagged the songs 案发现场 / 记忆片段 /
+# 铃声响起 / 钢琴键上 / 吉他手 as live/clip/ringtone/piano/guitar
+# takes, merging each with its actual version take in every
+# cache. A marker glued to the core without parentheses or a
+# separator (晴天钢琴) needs no tag: the core itself differs.
+_VERSION_ANYWHERE = frozenset({
+    "演唱会", "混音", "不插电", "伴奏", "纯音乐", "翻唱", "重录",
+    "重制", "加长", "未删减",
+})
 
 
 def _version_tag(title):
@@ -716,6 +894,13 @@ def _version_tag(title):
     with the studio cut (a Live take served for the album track is a
     wrong-song hit, worse than a miss)."""
     folded = unicodedata.normalize("NFKC", title or "").casefold()
+    # Version context: parenthetical contents plus suffix tokens
+    # after the first title token ("晴天 吉他", "晴天 - Live").
+    parenthetical = " ".join(re.findall(
+        r"[\(\[（【]([^\)\]）】]*)[\)\]）】]", folded))
+    rest = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", folded)
+    suffix_tokens = re.split(r"[\s\-–—/]+", rest.strip())
+    context = parenthetical + " " + " ".join(suffix_tokens[1:])
 
     def present(marker):
         if marker.isascii():
@@ -728,10 +913,30 @@ def _version_tag(title):
             return re.search(
                 r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])",
                 folded) is not None
-        return marker in folded
+        if marker.endswith("版") or marker in _VERSION_ANYWHERE:
+            return marker in folded
+        return marker in context
 
-    return "+".join(tag for tag, markers in _VERSION_MARKERS
-                    if any(present(marker) for marker in markers))
+    tags = [tag for tag, markers in _VERSION_MARKERS
+            if any(present(marker) for marker in markers)]
+    # Valued discriminators: Part 1 vs Part 2, 上 vs 下 are
+    # different recordings sharing one title core (parentheticals
+    # are stripped), artist and often duration bucket, so they
+    # shared every cache identity and served each other.
+    part = re.search(r"\b(?:part|pt)\.?\s*(\d+)\b", folded) \
+        or re.search(r"第\s*(\d+)\s*(?:部分|段|部|集)", folded)
+    if part:
+        tags.append(f"part{int(part.group(1))}")
+    # A year version (2024版) is a re-recording/reissue take, and
+    # different years are different takes again.
+    year = re.search(r"((?:19|20)\d{2})\s*版", folded)
+    if year:
+        tags.append(f"year{year.group(1)}")
+    half = re.search(r"[（(\[【]\s*(上|下)\s*[）)\]】]", folded) \
+        or re.search(r"(上|下)(?:篇|集|部)", folded)
+    if half:
+        tags.append("upper" if half.group(1) == "上" else "lower")
+    return "+".join(tags)
 
 
 def _artist_key(artists):
@@ -776,7 +981,7 @@ def _identity_key(req, include_duration=True):
 
 class _Candidate:
     __slots__ = ("source", "platform", "token", "info", "delay",
-                 "started", "called", "rank")
+                 "started", "called", "called_at", "rank", "seq")
 
     def __init__(self, source, platform, token, info, rank=0):
         self.source = source
@@ -789,7 +994,9 @@ class _Candidate:
         # launch delay (or cut off before issuing) was never
         # asked and must not record a health failure.
         self.called = False
+        self.called_at = None
         self.rank = rank
+        self.seq = 0   # health order within the race (tie-break)
 
     def attempt(self, result, reason, duration_ms):
         return {
@@ -842,21 +1049,25 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
                             c.source.get("script_hash"))))
         launch = TIER_LAUNCH_DELAYS[min(
             rank - best_rank, len(TIER_LAUNCH_DELAYS) - 1)]
+        demoted = [_is_demoted(c.source["id"],
+                                script_hash=c.source.get("script_hash"))
+                   for c in bucket]
+        any_healthy = not all(demoted)
         for index, candidate in enumerate(bucket):
             # Demoted (consecutive-failure) sources launch only in
             # the second wave: they no longer burn upstream calls in
             # the first wave of every resolve, but still race if the
             # healthy wave has not won by WAVE_DELAY. The two best
-            # candidates always launch at once so a bucket where
-            # everything is demoted is not delayed wholesale.
+            # candidates launch at once only when the whole bucket
+            # is demoted, so it is not delayed wholesale; with even
+            # one healthy candidate present, index<2 used to wave a
+            # demoted source straight back into the first wave
+            # (a 1-healthy + 1-demoted bucket never demoted at all).
             first_wave = (
                 _winner_bonus(candidate.source["id"], candidate.platform,
                               candidate.source.get("script_hash")) > 0
-                or index < 2
-                or (index < FIRST_WAVE
-                    and not _is_demoted(
-                        candidate.source["id"],
-                        script_hash=candidate.source.get("script_hash"))))
+                or (index < 2 and (not demoted[index] or not any_healthy))
+                or (index < FIRST_WAVE and not demoted[index]))
             candidate.delay = launch + (0.0 if first_wave else WAVE_DELAY)
     return buckets
 
@@ -881,10 +1092,16 @@ async def _unwrap_endpoint(url, timeout):
     loop = asyncio.get_running_loop()
 
     def fetch():
+        # HEAD + GET share the caller's budget: each fetch used to
+        # default to its own 10s-per-hop allowance, so an abandoned
+        # unwrap thread held an executor slot for ~80s after the
+        # candidate that asked for it had already timed out.
+        deadline = time.monotonic() + timeout
         try:
             result = audio_sources.fetch_public(
                 url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"},
-                max_bytes=65536)
+                max_bytes=65536,
+                timeout=max(0.1, deadline - time.monotonic()))
             # fetch_public follows redirects; a landed audio URL is the answer.
             if result["url"] != url and 200 <= result["status"] <= 299:
                 return result["url"]
@@ -893,7 +1110,8 @@ async def _unwrap_endpoint(url, timeout):
         try:
             result = audio_sources.fetch_public(
                 url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-65535"},
-                max_bytes=65536)
+                max_bytes=65536,
+                timeout=max(0.1, deadline - time.monotonic()))
         except Exception as exc:
             log.debug("unwrap GET failed: %s", type(exc).__name__)
             return url
@@ -926,17 +1144,24 @@ async def _unwrap_endpoint(url, timeout):
 
 async def _run_candidate(candidate, req, deadline_at, background=False):
     """(kind, url, reason, duration_ms); kind live|unreachable|dead."""
-    started = time.monotonic()
     try:
         if candidate.delay:
             await asyncio.sleep(candidate.delay)
         candidate.started = True
         remaining = max(0.1, deadline_at - time.monotonic())
         candidate.called = True
+        # Attempt duration is measured from the actual call: the
+        # launch stagger / second-wave delay is our scheduling,
+        # not the source's latency, and counting it inflated
+        # demoted sources' average耗时 by the full wave delay
+        # (the log schema documents duration as wave-excluded).
+        candidate.called_at = time.monotonic()
+        started = candidate.called_at
+        call_timeout = min(CANDIDATE_TIMEOUT, remaining)
         reply = await pool.call(
             candidate.source, candidate.platform, "musicUrl",
             {"type": candidate.token, "musicInfo": candidate.info},
-            timeout=min(CANDIDATE_TIMEOUT, remaining),
+            timeout=call_timeout,
             background=background)
         url = reply.get("url") or ""
         remaining = max(0.1, deadline_at - time.monotonic())
@@ -956,7 +1181,12 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
     except asyncio.CancelledError:
         raise
     except LXTimeout:
-        return ("dead", "", "音源请求超时",
+        # A timeout imposed by the race budget truncating the
+        # candidate's own timeout to a sliver (identity race
+        # starting late, follower-capped budget) is our deadline,
+        # not the source failing: attempt row, no health failure.
+        kind = "truncated" if call_timeout < 1.0 else "dead"
+        return (kind, "", "音源请求超时",
                 int((time.monotonic() - started) * 1000))
     except LXError as exc:
         if _is_busy(exc):
@@ -991,17 +1221,25 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     if wait_cap is not None:
         budget_end = min(budget_end, time.monotonic() + wait_cap)
     pending = {}          # task -> candidate
-    live = []             # (rank, finished_at, outcome)
+    live = []             # (rank, finished_at, seq, outcome)
     grace_end = None
     fallback_at = None
+    fallback_key = None   # (rank, batch_at, seq) of the fallback
+    seq = 0
     for rank in sorted(buckets):
         for candidate in buckets[rank]:
+            candidate.seq = seq
+            seq += 1
             task = asyncio.create_task(
                 _run_candidate(candidate, req, budget_end, background))
             pending[task] = candidate
 
     def best_live():
-        return min(live, key=lambda item: (item[0], item[1]))[2] if live else None
+        # Same-batch ties break by health order (seq), not by set
+        # iteration order over the done tasks: the winner becomes
+        # the last-winner boost holder, so it should be the
+        # healthiest of the tied sources, deterministically.
+        return min(live, key=lambda item: item[:3])[3] if live else None
 
     try:
         while pending:
@@ -1028,13 +1266,14 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                 return_when=asyncio.FIRST_COMPLETED)
             if not done:
                 break
+            batch_at = time.monotonic()
             for task in done:
                 candidate = pending.pop(task)
                 if task.cancelled():
                     continue
                 kind, url, reason, ms = task.result()
                 if kind == "live":
-                    live.append((candidate.rank, time.monotonic(),
+                    live.append((candidate.rank, batch_at, candidate.seq,
                                  (candidate, url, True, ms)))
                 elif kind == "unreachable":
                     # Best tier wins among unconfirmed addresses
@@ -1042,21 +1281,35 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     # when a higher-tier unconfirmed address was
                     # already in hand. The grace clock still runs
                     # from the first fallback, bounding latency.
+                    # Same-tier same-batch ties break by health
+                    # order, like live ties.
                     if fallback is None:
                         fallback = (candidate, url, False, ms)
                         fallback_at = time.monotonic()
-                    elif candidate.rank < fallback[0].rank:
+                        fallback_key = (candidate.rank, batch_at,
+                                        candidate.seq)
+                    elif (candidate.rank, batch_at, candidate.seq) < (
+                            fallback_key[0],
+                            fallback_key[1] if candidate.rank
+                            == fallback_key[0] else batch_at,
+                            fallback_key[2]):
+                        # Higher tier always displaces; same tier
+                        # only a same-batch health-order tie does
+                        # (a later same-tier arrival does not).
                         attempts.append(fallback[0].attempt(
                             "fail", "验活未确认", fallback[3]))
                         fallback = (candidate, url, False, ms)
+                        fallback_key = (candidate.rank, batch_at,
+                                        candidate.seq)
                     else:
                         # Losing unconfirmed candidates used to
                         # leave no attempt row at all.
                         attempts.append(
                             candidate.attempt("fail", reason, ms))
-                elif kind == "busy":
-                    # Never asked (worker busy / prefetch yield):
-                    # an attempt for the log, not a health failure.
+                elif kind in ("busy", "truncated"):
+                    # Never asked (worker busy / prefetch yield) or
+                    # cut off by our own budget sliver: an attempt
+                    # for the log, not a health failure.
                     attempts.append(candidate.attempt("fail", reason, ms))
                 else:
                     attempts.append(candidate.attempt("fail", reason, ms))
@@ -1075,19 +1328,36 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         if candidate.called and not won and not grace_cut:
             attempts.append(candidate.attempt(
                 "fail", "超时未响应",
-                int((time.monotonic() - race_started) * 1000)))
-            failed_sources.add((candidate.source["id"],
-                                candidate.source.get("script_hash")))
+                int((time.monotonic()
+                     - (candidate.called_at or race_started)) * 1000)))
+            # A candidate called only a sliver before the budget
+            # ended (late identity race, second wave near the
+            # deadline) never had a fair exposure: log the
+            # timeout, do not count it toward demotion.
+            if candidate.called_at is None or \
+                    budget_end - candidate.called_at >= 1.0:
+                failed_sources.add((candidate.source["id"],
+                                    candidate.source.get("script_hash")))
     _cancel_background(pending)
     if outcome is not None:
         if fallback is not None \
                 and fallback[0].source["id"] != outcome[0].source["id"]:
             attempts.append(fallback[0].attempt(
                 "fail", "验活未确认", fallback[3]))
-        _record_health(outcome[0].source["id"], True,
-                       script_hash=outcome[0].source.get("script_hash"))
+        # Every source that delivered a verified address in this
+        # race earns the success, not just the winner: live losers
+        # used to get no credit (and no attempt row), so a source
+        # at streak 4 that kept delivering live addresses in the
+        # same batch as the winner stayed one failure from
+        # demotion. One credit per source, winner included.
+        live_sources = {(item[3][0].source["id"],
+                         item[3][0].source.get("script_hash"))
+                        for item in live}
+        for source_id, script_hash in live_sources:
+            _record_health(source_id, True, script_hash=script_hash)
         failed_sources = {item for item in failed_sources
-                          if item[0] != outcome[0].source["id"]}
+                          if item[0] not in
+                          {sid for sid, _hash in live_sources}}
         for source_id, script_hash in failed_sources:
             _record_health(source_id, False, script_hash=script_hash)
         return outcome
@@ -1196,9 +1466,19 @@ def _load_identity_cache():
                 return
             now_wall, now_mono = time.time(), time.monotonic()
             for key, entry in (data.get("picks") or {}).items():
-                expires = float(entry.get("expires") or 0)
+                try:
+                    expires = float(entry.get("expires") or 0)
+                except (ValueError, TypeError, AttributeError):
+                    continue
                 pick = entry.get("pick")
-                if expires <= now_wall or not isinstance(pick, dict) \
+                # A non-finite or far-future expiry (corrupt file,
+                # clock jump) filed a pick that never expired and
+                # re-flushed as invalid JSON Infinity. Picks live
+                # 24h; anything beyond that from now is not ours.
+                if not math.isfinite(expires) \
+                        or expires <= now_wall \
+                        or expires > now_wall + 24 * 3600 \
+                        or not isinstance(pick, dict) \
                         or not pick.get("platform") \
                         or not pick.get("id"):
                     continue
@@ -1214,7 +1494,8 @@ def _load_identity_cache():
                                 "key=%s singer=%s", key[:80], singer)
                     continue
                 loaded[key] = (now_mono + (expires - now_wall), pick)
-        except (ValueError, TypeError, AttributeError) as exc:
+        except (ValueError, TypeError, AttributeError,
+                OverflowError) as exc:
             _warn_persist("identity-load",
                           f"corrupt, starting fresh: {exc}")
         # Cap the loaded table at CACHE_LIMIT, longest-lived
@@ -1667,8 +1948,9 @@ async def warm_sources():
 
 # --- endpoint ------------------------------------------------------------------
 
-_sources_cache = {"stamp": None, "rows": []}
+_sources_cache = {"stamp": None, "rows": [], "seq": 0}
 _sources_cache_lock = threading.Lock()
+_sources_load_seq = 0
 
 
 def _load_sources():
@@ -1678,6 +1960,10 @@ def _load_sources():
     query (id/updated_at/script length, no script text) validates
     the cached rows; hashes are precomputed here, in the executor
     thread, once per actual change."""
+    global _sources_load_seq
+    with _sources_cache_lock:
+        _sources_load_seq += 1
+        seq = _sources_load_seq
     with SessionLocal() as db:
         stamp = tuple(db.execute(
             select(AudioSource.id, AudioSource.updated_at,
@@ -1698,8 +1984,16 @@ def _load_sources():
             "capabilities": audio_sources.decode_capabilities(row.capabilities),
         } for row in rows]
         with _sources_cache_lock:
-            _sources_cache["stamp"] = stamp
-            _sources_cache["rows"] = loaded
+            # A loader that started before an admin edit but
+            # finished after a fresher loader must not overwrite
+            # the fresher cache with its stale stamp+rows (the
+            # next resolve would then race a disabled/replaced
+            # script from cache). It still returns its own rows:
+            # that resolve began before the edit.
+            if seq >= _sources_cache["seq"]:
+                _sources_cache["stamp"] = stamp
+                _sources_cache["rows"] = loaded
+                _sources_cache["seq"] = seq
         return loaded
 
 
@@ -1707,7 +2001,22 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
     entries = []
     if winner_attempt is not None:
         entries.append(winner_attempt)
-    entries.extend(attempts[:19 if winner_attempt else 20])
+    # The batch cap is 20 rows. Taking the first 19 attempts let
+    # one source's many tier/platform failures fill the batch and
+    # silently drop another source's only failure, biasing its
+    # health record upward. Keep one attempt per source first
+    # (completion order), then the rest.
+    room = 19 if winner_attempt else 20
+    seen_sources = set()
+    first_per_source, rest = [], []
+    for attempt in attempts:
+        key = (attempt.get("source_id"), attempt.get("source_name"))
+        if key in seen_sources:
+            rest.append(attempt)
+        else:
+            seen_sources.add(key)
+            first_per_source.append(attempt)
+    entries.extend((first_per_source + rest)[:room])
     if not entries:
         entries = [{
             "source_name": "全部音源", "source_id": None, "platform": "",
@@ -1756,7 +2065,9 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
 @router.post("/v1/me/resolve")
 async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     if not runtime.allowed(("resolve", user.id), 60):
-        raise HTTPException(429, "操作频繁，请稍后再试")
+        raise HTTPException(429, "操作频繁，请稍后再试", headers={
+            "Retry-After": str(runtime.retry_after(
+                ("resolve", user.id), 60))})
     # purpose=prefetch is the client's cache-fill download: it must
     # run background on the workers too. It used to only silence the
     # log, so client pre-downloads counted as foreground, held every
@@ -2459,6 +2770,14 @@ def _store_resolved(req, candidate, url, confirmed):
     metadata buckets differently still hits. Unconfirmed entries
     get the short TTL until _confirm_unconfirmed settles them."""
     now = time.monotonic()
+    # A race that was in flight when the admin disabled/replaced/
+    # deleted this exact script must not re-file its address for a
+    # fresh 30-minute TTL after the eviction already ran.
+    retired_until = _retired_sources.get(
+        (candidate.source.get("id"),
+         candidate.source.get("script_hash")), 0.0)
+    if retired_until > now:
+        return None
     entry = {
         "url": url, "source": candidate.source,
         "platform": candidate.platform, "quality": candidate.token,
@@ -2530,19 +2849,29 @@ def _evict_resolved(entry):
             _resolved_cache.pop(key, None)
 
 
-def evict_resolved_for_source(source_id):
+def evict_resolved_for_source(source_id, script_hash=None):
     """Drop every resolved address won by this source; returns the
     number of cache keys dropped. Called by admin when a source is
     disabled, its script is replaced, or it is deleted: without
     this its addresses kept serving for the rest of CACHE_TTL
     (30 min) after the admin action. Other sources' entries (and
     the file cache) are untouched, and the hit path stays DB-free.
-    A race already in flight when the admin acted can still file a
-    fresh entry afterwards; that window is seconds, not the TTL."""
+    With ``script_hash`` (the retired script), that exact script is
+    tombstoned briefly so a race already in flight cannot re-file
+    a fresh entry after the eviction; a replacement script (new
+    hash) or a later re-enable caches normally again."""
     doomed = [key for key, entry in list(_resolved_cache.items())
               if (entry.get("source") or {}).get("id") == source_id]
     for key in doomed:
         _resolved_cache.pop(key, None)
+    if script_hash:
+        now = time.monotonic()
+        for key in [k for k, until in _retired_sources.items()
+                    if until <= now]:
+            del _retired_sources[key]
+        # Longer than any race budget (12s background), far
+        # shorter than the address TTL it guards.
+        _retired_sources[(source_id, script_hash)] = now + 60
     return len(doomed)
 
 
@@ -2678,6 +3007,48 @@ def _resolved_probe_keys(req):
     return list(dict.fromkeys(keys))
 
 
+async def _probe_resolved_entry(cached, req, timeout):
+    """Re-probe one stale resolved entry, deduped across
+    concurrent callers. The per-call probed set only deduped
+    within one _resolved_cache_hit: a tap and a prefetch (or an
+    auto and an explicit-tier resolve, which do not share a
+    dedupe slot) probing the same stale entry at once each paid
+    a CDN probe of the same URL. The shared probe updates /
+    evicts the entry itself; a waiter whose own budget runs out
+    gets a timeout verdict while the probe finishes in the
+    background and still refreshes the entry for the next tap."""
+    key = id(cached)
+    task = _resolved_probe_inflight.get(key)
+    if task is None or task.done():
+        async def run():
+            try:
+                verdict = await _probe(cached["url"], req.duration_ms,
+                                       timeout)
+                if verdict.get("ok"):
+                    now = time.monotonic()
+                    cached["verified_at"] = now
+                    # Just verified: the TTL restarts from
+                    # verification, not from the original store
+                    # (an entry verified at minute 29 used to
+                    # expire at minute 30 anyway).
+                    cached["expires"] = max(cached["expires"],
+                                            now + CACHE_TTL)
+                elif verdict.get("kind") in (
+                        "dead", "not_audio", "placeholder", "invalid"):
+                    _evict_resolved(cached)
+                return verdict
+            finally:
+                if _resolved_probe_inflight.get(key) is task:
+                    _resolved_probe_inflight.pop(key, None)
+        task = asyncio.create_task(run())
+        _resolved_probe_inflight[key] = task
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout)
+    except asyncio.TimeoutError:
+        return {"ok": False, "kind": "timeout",
+                "message": "后端无响应（超时）"}
+
+
 async def _resolved_cache_hit(req, background=False):
     """(candidate, url, confirmed, entry) from the resolved-address
     cache, or None. The confirmed flag travels with the hit: an
@@ -2735,30 +3106,25 @@ async def _resolved_cache_hit(req, background=False):
         if not fresh:
             if id(cached) in probed:
                 continue  # same entry via its other key: probed
+            probed.add(id(cached))
             remaining = probe_deadline - time.monotonic()
             if remaining <= 0:
-                return None  # budget spent; race sources instead
-            probed.add(id(cached))
-            verdict = await _probe(
-                cached["url"], req.duration_ms,
+                # Budget spent on stale higher tiers: keep
+                # scanning -- a fresh or unconfirmed lower tier
+                # needs no probe and must not be skipped into a
+                # full race by the stale entries above it.
+                continue
+            verdict = await _probe_resolved_entry(
+                cached, req,
                 min(BACKGROUND_PROBE_TIMEOUT if background
                     else PROBE_TIMEOUT, remaining))
             if not verdict.get("ok"):
-                # Definitive death evicts; a probe timeout only
-                # skips this hit (the race decides now, the entry
-                # may verify next time). Evicting on timeout threw
-                # away playable addresses on slow CDNs.
-                if verdict.get("kind") in ("dead", "not_audio",
-                                           "placeholder", "invalid"):
-                    _evict_resolved(cached)
+                # Definitive death evicts (in the shared probe);
+                # a probe timeout only skips this hit (the race
+                # decides now, the entry may verify next time).
+                # Evicting on timeout threw away playable
+                # addresses on slow CDNs.
                 continue
-            now = time.monotonic()
-            cached["verified_at"] = now
-            # Just verified: the TTL restarts from verification,
-            # not from the original store (an entry verified at
-            # minute 29 used to expire at minute 30 anyway).
-            cached["expires"] = max(cached["expires"],
-                                    now + CACHE_TTL)
         _touch_resolved(cached)
         return candidate, cached["url"], True, cached
     return None
@@ -2822,8 +3188,14 @@ async def _prefetch_one(req, user_id, generation=0):
     started = time.monotonic()
 
     def stale():
+        # Superseded AND no longer wanted: a rewarm of the same
+        # window bumps the generation too (see prefetch_tracks),
+        # but its queued items are in the latest key set and
+        # must not stale-drop themselves.
         return bool(generation
-                    and _prefetch_generation.get(user_id, 0) > generation)
+                    and _prefetch_generation.get(user_id, 0) > generation
+                    and key not in _prefetch_latest_keys.get(
+                        user_id, ()))
 
     try:
         status = None
@@ -2899,14 +3271,26 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     if not isinstance(items, list) or not items \
             or len(items) > PREFETCH_LIMIT:
         raise HTTPException(422, "预取列表无效")
-    try:
-        requests = [ResolveRequest(**item) if isinstance(item, dict)
-                    else ResolveRequest.model_validate(item)
-                    for item in items]
-    except ValidationError:
+    # Parse per item: one malformed track used to 422 the whole
+    # batch, so the other next-tracks never warmed and the client
+    # retried the same poisoned batch every cooldown. Invalid
+    # items are dropped and reported; only a batch with nothing
+    # usable at all is a 422.
+    requests = []
+    invalid = 0
+    for item in items:
+        try:
+            requests.append(ResolveRequest(**item)
+                            if isinstance(item, dict)
+                            else ResolveRequest.model_validate(item))
+        except ValidationError:
+            invalid += 1
+    if not requests:
         raise HTTPException(422, "预取列表无效")
     if not runtime.allowed(("prefetch", user.id), 30):
-        raise HTTPException(429, "操作频繁，请稍后再试")
+        raise HTTPException(429, "操作频繁，请稍后再试", headers={
+            "Retry-After": str(runtime.retry_after(
+                ("prefetch", user.id), 30))})
     # Cache checks run concurrently off the event loop (file
     # lookup may touch the NAS relay); queueing itself is bounded:
     # repeated prefetch calls used to pile up unbounded tasks
@@ -2926,7 +3310,18 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     cached_flags = await asyncio.gather(
         *(check(req) for req in requests))
     queued = cached = inflight = dropped = 0
-    generation = None
+    # Every batch supersedes: it is the current next-track
+    # window, so queued items outside it are stale whatever this
+    # batch's own outcome. The old rule (bump only when something
+    # queued) meant an all-dropped batch -- queue full of stale
+    # items from rapid skipping -- never stale-dropped them:
+    # they ran to completion warming skipped songs while the
+    # actual next tracks waited for the client's 3-minute rewarm.
+    # Same-window rewarms are safe via _prefetch_latest_keys.
+    generation = _prefetch_generation.get(user.id, 0) + 1
+    _prefetch_generation[user.id] = generation
+    _prefetch_latest_keys[user.id] = {
+        _prefetch_key(req, user.id) for req in requests}
     for req, is_cached in zip(requests, cached_flags):
         key = _prefetch_key(req, user.id)
         if key in _prefetch_inflight or _dedupe_key(req) in _inflight:
@@ -2937,13 +3332,6 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
                 >= PREFETCH_QUEUE_LIMIT:
             dropped += 1
         else:
-            if generation is None:
-                # Only a batch that actually queues supersedes
-                # the previous one: an all-cached (or all-dropped)
-                # batch used to bump the generation and stale-drop
-                # queued prefetches it was not replacing.
-                generation = _prefetch_generation.get(user.id, 0) + 1
-                _prefetch_generation[user.id] = generation
             _prefetch_inflight.add(key)
             _spawn(_prefetch_one(req, user.id, generation))
             queued += 1
@@ -2951,8 +3339,12 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     # reached the server at all, and why items were not queued,
     # used to be invisible when a switch landed cold.
     log.info("prefetch accepted=%d queued=%d cached=%d inflight=%d "
-             "dropped=%d titles=%s", len(requests), queued, cached,
-             inflight, dropped,
+             "dropped=%d invalid=%d titles=%s", len(items), queued,
+             cached, inflight, dropped, invalid,
              "、".join(req.title[:64] for req in requests))
-    return {"accepted": len(requests), "queued": queued,
-            "cached": cached, "inflight": inflight, "dropped": dropped}
+    # invalid rides separately from dropped: dropped means the
+    # queue was full (the client retries sooner on it), while an
+    # invalid item will never become valid on retry.
+    return {"accepted": len(items), "queued": queued,
+            "cached": cached, "inflight": inflight, "dropped": dropped,
+            "invalid": invalid}

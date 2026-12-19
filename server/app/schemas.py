@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import logging
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
@@ -16,7 +17,13 @@ FavoriteKind = Literal["song", "playlist", "album", "artist", "radio"]
 
 
 def clean_url(value: str) -> str:
-    return value if len(value) <= 4096 and value.startswith(("https://", "http://")) else ""
+    # Control characters / spaces / backslashes in a stored cover
+    # URL broke clients and log lines downstream; such a value is
+    # not a usable address, drop it like an overlong one.
+    if (len(value) > 4096 or "\\" in value
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in value)):
+        return ""
+    return value if value.startswith(("https://", "http://")) else ""
 
 
 # --- Shared sanitize-then-store rules for favorites & playlist songs ---
@@ -62,9 +69,39 @@ def clean_metadata(data: dict) -> dict:
             if k in METADATA_KEYS and isinstance(v, str) and v.strip()}
 
 
+def clean_payload(data: dict) -> dict:
+    """Stored favorite payload as the client contract promises:
+    a string-to-string dict. Rows written by older builds (or a
+    hand-edited database) can carry numbers or nested objects;
+    returning those verbatim failed the client's whole favorites
+    decode, so numbers coerce to their string form and anything
+    else unrepresentable is dropped."""
+    cleaned = {}
+    for key, value in data.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, (int, float)):
+            value = str(value)
+        if isinstance(value, str) and value.strip():
+            cleaned[key] = clean_text(value, 1024)
+    return cleaned
+
+
 class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
+
+
+class LoginCredentials(BaseModel):
+    # Login is lenient about length (like it is about surrounding
+    # whitespace): an account created before the 10-character rule
+    # -- or restored from an older database -- must still be able
+    # to sign in and then change its password. Registration and
+    # password change keep enforcing the minimum on the new value.
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=256)
 
 
 class TokenResponse(BaseModel):
@@ -88,6 +125,37 @@ class CatalogItem(BaseModel):
 
     _valid_cover = field_validator("cover_url")(clean_url)
 
+    # Upstream display fields are truncated to the same widths the
+    # favorites store uses: a malformed 1MB title/subtitle/metadata
+    # value otherwise rides into responses and the music index.
+    @field_validator("id", "title", "subtitle", mode="before")
+    @classmethod
+    def _truncate_display(cls, value, info):
+        if isinstance(value, str):
+            limit = {"id": 256, "title": 512}.get(info.field_name, 1024)
+            return clean_text(value, limit)
+        return value
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _truncate_metadata(cls, value):
+        if isinstance(value, dict):
+            return {k: clean_text(v, 1024) for k, v in value.items()
+                    if isinstance(k, str) and isinstance(v, str) and v.strip()}
+        return value
+
+    @field_validator("duration_ms", "play_count", "track_count",
+                     mode="before")
+    @classmethod
+    def _bound_counts(cls, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return value
+        if isinstance(value, float) and not value == value:
+            return value  # NaN: let pydantic reject it as before
+        if value in (float("inf"), float("-inf")):
+            return 10 ** 15 if value > 0 else 0
+        return min(10 ** 15, max(0, int(value)))
+
 
 class CatalogDetail(BaseModel):
     id: str
@@ -99,6 +167,23 @@ class CatalogDetail(BaseModel):
     track_count: int = 0
     items: list[CatalogItem] = Field(default_factory=list)
     metadata: dict[str, str] = Field(default_factory=dict)
+
+    _valid_cover = field_validator("cover_url")(clean_url)
+
+    @field_validator("id", "title", "subtitle", mode="before")
+    @classmethod
+    def _truncate_display(cls, value, info):
+        return CatalogItem._truncate_display.__func__(cls, value, info)
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _truncate_metadata(cls, value):
+        return CatalogItem._truncate_metadata.__func__(cls, value)
+
+    @field_validator("track_count", mode="before")
+    @classmethod
+    def _bound_counts(cls, value):
+        return CatalogItem._bound_counts.__func__(cls, value)
 
 
 class FavoriteCreate(BaseModel):
@@ -136,18 +221,21 @@ class FavoriteResponse(BaseModel):
     title: str
     subtitle: str
     cover_url: str
-    payload: dict[str, Any] = Field(default_factory=dict)
+    payload: dict[str, str] = Field(default_factory=dict)
     created_at: datetime
 
     @field_validator("payload", mode="before")
     @classmethod
-    def decode_payload(cls, value: Any) -> dict[str, Any]:
-        if isinstance(value, dict):
-            return value
+    def decode_payload(cls, value: Any) -> dict[str, str]:
         if isinstance(value, str):
             try:
-                decoded = json.loads(value)
-                return decoded if isinstance(decoded, dict) else {}
+                value = json.loads(value)
             except json.JSONDecodeError:
+                # A corrupt stored payload reads as empty metadata;
+                # the favorite keeps its title but loses its
+                # playback handles, which must not be silent.
+                logging.getLogger('imun.schemas').warning(
+                    'favorite payload undecodable bytes=%d',
+                    len(value))
                 return {}
-        return {}
+        return clean_payload(value) if isinstance(value, dict) else {}

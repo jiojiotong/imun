@@ -5,6 +5,7 @@ from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
 from .schemas import CatalogItem
+from .provider_base import as_list
 from .provider_qishui_data import discover_playlists, qishui_song, track_entity, unwrap
 try:
     from playwright.async_api import async_playwright
@@ -177,8 +178,14 @@ class QishuiAccount:
                     and len(install) == 15 and install.isdigit()
                     and portrait.endswith('.login')):
                 return device, install, portrait
-        except Exception:
+        except FileNotFoundError:
             pass
+        except Exception:
+            # A corrupt identity file silently minting a fresh
+            # device every restart is exactly what passport risk
+            # control flags; leave a trace.
+            log.warning('qishui device identity unreadable; '
+                        'minting a new device', exc_info=True)
         device = str(secrets.randbelow(9_000_000_000_000_000) + 1_000_000_000_000_000)
         install = str(secrets.randbelow(900_000_000_000_000) + 100_000_000_000_000)
         portrait = str(uuid.uuid4()) + '.login'
@@ -189,7 +196,9 @@ class QishuiAccount:
                                         'portrait_id': portrait}))
             os.chmod(path, 0o600)
         except Exception:
-            pass
+            log.warning('qishui device identity not persisted; '
+                        'next restart mints a new device',
+                        exc_info=True)
         return device, install, portrait
 
     def _unpack(self, response):
@@ -971,7 +980,7 @@ class QishuiAccount:
                     found.setdefault(item.id, item)
             if len(found) >= count or len(found) == before:
                 break
-        rows = list(found.values())[:count]
+        rows = list(found.values())[:max(0, min(int(count), 100))]
         if not rows:
             # e.g. status_code 1000006 with no inner_block: the account
             # cookie on the beta-luna.douyin.com host answers exactly
@@ -1096,8 +1105,13 @@ class QishuiAccount:
             self._sign_failed_at = time.monotonic()
             raise
         reply = r.json()
+        if not isinstance(reply, dict):
+            raise RuntimeError("qishui signer incomplete")
         signed = reply.get("headers") or {}
-        signed = {str(k).lower(): str(v) for k, v in signed.items()}
+        if not isinstance(signed, dict):
+            raise RuntimeError("qishui signer incomplete")
+        signed = {str(k).lower(): str(v)[:8192] for k, v in signed.items()
+                  if isinstance(v, (str, int))}
         if not signed.get("x-helios") or not signed.get("x-medusa"):
             raise RuntimeError("qishui signer incomplete")
         result = {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
@@ -1196,10 +1210,12 @@ class QishuiAccount:
                 log.warning("qishui search upstream no result_groups "
                             "status_code=%s", body.get('status_code'))
                 return None
-            for group in groups:
+            for group in groups[:64]:
                 if not isinstance(group, dict):
                     continue
-                for row in group.get('data') or []:
+                # data=123 raised TypeError out of the None-fallback
+                # contract; as_list treats any non-list as empty.
+                for row in as_list(group.get('data'))[:500]:
                     if isinstance(row, dict):
                         item = qishui_song(track_entity(row))
                         if item:
@@ -1207,7 +1223,8 @@ class QishuiAccount:
             page = next((g for g in groups if isinstance(g, dict)
                          and str(g.get('has_more')).lower() in ('true', '1')),
                         groups[0] if groups else {})
-            nxt = str(page.get('next_cursor') or body.get('next_cursor') or '')
+            nxt = page.get('next_cursor') or body.get('next_cursor') or ''
+            nxt = str(nxt)[:512] if isinstance(nxt, (str, int)) else ''
             if str(page.get('has_more')).lower() not in ('true', '1') or not nxt:
                 exhausted = True
                 break
@@ -1301,7 +1318,7 @@ class QishuiAccount:
                         path, data.get('status_code'))
             return None
         songs = {}
-        for row in data.get('items') or []:
+        for row in as_list(data.get('items'))[:500]:
             if isinstance(row, dict):
                 item = qishui_song(track_entity(row))
                 if item:
@@ -1311,7 +1328,8 @@ class QishuiAccount:
         else:
             _note_healthy()
         await self._absorb_response_cookies(r)
-        cursor = str(data.get('next_cursor') or data.get('cursor') or '')
+        cursor = data.get('next_cursor') or data.get('cursor') or ''
+        cursor = str(cursor)[:512] if isinstance(cursor, (str, int)) else ''
         has_more = str(data.get('has_more')).lower() in ('true', '1')
         return list(songs.values()), cursor, has_more
 

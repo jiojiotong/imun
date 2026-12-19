@@ -31,6 +31,7 @@ private final class TrackRowPlaybackState: ObservableObject {
         /// actually playing instead of every duplicate row.
         var currentIndex: Int
         var queueIDs: [Int]
+        var shuffledQueueIDs: [Int]
         var listedOrder: Bool
     }
 
@@ -49,6 +50,7 @@ private final class TrackRowPlaybackState: ObservableObject {
                             showNowPlaying: player.showNowPlaying,
                             currentIndex: player.currentIndex,
                             queueIDs: player.queue.map(\.id),
+                            shuffledQueueIDs: player.shuffledQueue.map(\.id),
                             listedOrder: !player.shuffleEnabled)
         subscription = Publishers.CombineLatest3(
             Publishers.CombineLatest3(
@@ -59,10 +61,11 @@ private final class TrackRowPlaybackState: ObservableObject {
                 player.$currentIndex.removeDuplicates(),
                 player.$queue.map { $0.map(\.id) }.removeDuplicates(),
                 listedOrder.removeDuplicates()),
-            Just(())
+            player.$shuffledQueue.map { $0.map(\.id) }.removeDuplicates()
         )
         .map { Snapshot(trackID: $0.0.0, isPlaying: $0.0.1, showNowPlaying: $0.0.2,
-                        currentIndex: $0.1.0, queueIDs: $0.1.1, listedOrder: $0.1.2) }
+                        currentIndex: $0.1.0, queueIDs: $0.1.1,
+                        shuffledQueueIDs: $0.2, listedOrder: $0.1.2) }
         .removeDuplicates()
         .sink { [weak self] in self?.snapshot = $0 }
     }
@@ -151,13 +154,29 @@ struct TrackRow: View {
     private var isCurrent: Bool {
         let snapshot = playback.snapshot
         // Duplicate rows in the playing list: only the occurrence
-        // at the queue's current index is current. Any other list
-        // (or shuffled order, where the index walks a different
-        // arrangement) falls back to song identity.
-        if let listIndex, let listTrackIDs, snapshot.listedOrder,
+        // at the queue's current index is current (by occurrence
+        // ordinal when shuffled). Any other list falls back to
+        // song identity.
+        if let listIndex, let listTrackIDs,
            listTrackIDs == snapshot.queueIDs,
-           snapshot.queueIDs.indices.contains(snapshot.currentIndex) {
-            return listIndex == snapshot.currentIndex
+           listTrackIDs.indices.contains(listIndex) {
+            if snapshot.listedOrder {
+                return snapshot.queueIDs.indices.contains(snapshot.currentIndex)
+                    && listIndex == snapshot.currentIndex
+            }
+            // Shuffled: the current index walks the shuffled order,
+            // so compare occurrence ordinals -- the nth copy in the
+            // list lights only when the nth copy is the one playing,
+            // instead of every duplicate row lighting at once.
+            let shuffled = snapshot.shuffledQueueIDs
+            if shuffled.count == snapshot.queueIDs.count,
+               shuffled.indices.contains(snapshot.currentIndex),
+               shuffled[snapshot.currentIndex] == track.id,
+               shuffled.sorted() == snapshot.queueIDs.sorted() {
+                let rowOccurrence = listTrackIDs[...listIndex].filter { $0 == track.id }.count
+                let playingOccurrence = shuffled[...snapshot.currentIndex].filter { $0 == track.id }.count
+                return rowOccurrence == playingOccurrence
+            }
         }
         return snapshot.trackID == track.id
     }

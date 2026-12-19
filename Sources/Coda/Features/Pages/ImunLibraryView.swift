@@ -136,6 +136,9 @@ struct ImunPersonalLists: View {
     @State private var message = ""
     @State private var renamingList: ImunPersonalList?
     @State private var renameTitle = ""
+    /// Playlist deletion is server-side and irreversible; swipe and
+    /// context menu used to delete on first tap with no confirm.
+    @State private var pendingDelete: ImunPersonalList?
     @State private var detailList: ImunPersonalList?
     /// Idempotency key for the current create intent (title + song).
     /// A retry after a lost response reuses it, so the server
@@ -228,11 +231,13 @@ struct ImunPersonalLists: View {
                             renameTitle = list.title
                             renamingList = list
                         }
-                        Button("删除歌单", role: .destructive) { delete(list) }
+                        Button("删除歌单", role: .destructive) { pendingDelete = list }
                     }
                 }
                 .onDelete { offsets in
-                    for offset in offsets where lists.indices.contains(offset) { delete(lists[offset]) }
+                    if let offset = offsets.first, lists.indices.contains(offset) {
+                        pendingDelete = lists[offset]
+                    }
                 }
             }.disabled(busy)
         }.padding().frame(minWidth: 280, minHeight: 300)
@@ -241,6 +246,17 @@ struct ImunPersonalLists: View {
         .modifier(ToastOverlay())
         .sheet(item: $detailList) { list in
             ImunPersonalListDetail(list: list)
+        }
+        .confirmationDialog(
+            pendingDelete.map { "删除歌单「\($0.title)」？" } ?? "",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible, presenting: pendingDelete) { list in
+            Button("删除歌单", role: .destructive) { delete(list) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("歌单和其中的歌曲记录会从服务器删除，无法恢复。")
         }
         .alert("重命名歌单", isPresented: Binding(
             get: { renamingList != nil },
@@ -342,7 +358,11 @@ struct ImunPersonalLists: View {
     private func rename(_ list: ImunPersonalList, to rawTitle: String) {
         let name = Self.limitedTitle(
             rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !name.isEmpty, name != list.title else { return }
+        guard !name.isEmpty else {
+            report("歌单名称不能为空")
+            return
+        }
+        guard name != list.title else { return }
         guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
         let revision = api.tokenRevision
         Task { @MainActor in
@@ -456,6 +476,9 @@ struct ImunPersonalListDetail: View {
     /// ends with the last order the user made.
     @State private var reorderTask: Task<Void, Never>?
     @State private var reorderGeneration = 0
+    /// Load generation: the refresh button and the initial task can
+    /// overlap, and the older response must not overwrite the newer.
+    @State private var loadGeneration = 0
 
     var body: some View {
         VStack {
@@ -509,18 +532,22 @@ struct ImunPersonalListDetail: View {
 
     private func load() async {
         let revision = api.tokenRevision
+        loadGeneration += 1
+        let generation = loadGeneration
         loading = true
-        defer { loading = false }
+        defer { if generation == loadGeneration { loading = false } }
         do {
             let rows = try await api.personalSongs(list.id)
-            guard revision == api.tokenRevision else { return }
+            guard revision == api.tokenRevision,
+                  generation == loadGeneration else { return }
             songs = rows
             loaded = true
             message = ""
         } catch is CancellationError {
             return
         } catch {
-            guard revision == api.tokenRevision else { return }
+            guard revision == api.tokenRevision,
+                  generation == loadGeneration else { return }
             message = error.localizedDescription
         }
     }

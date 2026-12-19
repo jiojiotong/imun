@@ -72,7 +72,11 @@ def as_list(value: Any) -> list[Any]:
 
 
 def string(value: Any) -> str:
-    return str(value).strip() if value is not None and not isinstance(value, (dict, list)) else ""
+    # Cap at the source: a malformed upstream title/artist/id of
+    # megabytes otherwise rides into the response, the music index
+    # and the client verbatim. 4096 chars is far past any real
+    # title, nickname or id.
+    return str(value).strip()[:4096] if value is not None and not isinstance(value, (dict, list)) else ""
 
 
 def first_text(*values: Any) -> str:
@@ -98,7 +102,10 @@ def image_url(value: Any) -> str:
 
 
 def bounded_int(value: Any, default: int = 0) -> int:
+    # Cap as well as floor: 1e308 used to become a 309-digit int in
+    # play_count/duration_ms JSON. No real count or duration comes
+    # near 10**15.
     try:
-        return max(0, int(float(value)))
+        return min(10 ** 15, max(0, int(float(value))))
     except (TypeError, ValueError, OverflowError):
         return default

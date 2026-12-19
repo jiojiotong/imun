@@ -83,7 +83,7 @@ location ^~ /imun/admin/ {
     proxy_set_header Cookie "imun_admin_session=$cookie_imun_admin_session";
     proxy_cookie_path /admin/ /imun/admin/;
     proxy_set_header Authorization "";
-    proxy_read_timeout 26s;
+    proxy_read_timeout 40s;  # probe-request forwards script timeouts up to 30s total
 }
 ```
 

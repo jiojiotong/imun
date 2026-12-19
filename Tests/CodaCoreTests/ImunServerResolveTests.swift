@@ -171,8 +171,10 @@ struct ImunServerResolveTests {
         }
     }
 
-    @Test func serverResolveTimeoutIsTenSeconds() {
-        #expect(ImunServerAPI.serverResolveTimeout == 10)
+    @Test func serverResolveTimeoutCoversServerBudget() {
+        // Server race budget is 9s; the client cap sits above it
+        // with margin for mobile-network jitter.
+        #expect(ImunServerAPI.serverResolveTimeout == 14)
     }
 
     @Test func failureMessagesNameTheServerFailure() {

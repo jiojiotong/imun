@@ -4,12 +4,14 @@ Only normalized public metadata is consumed. Platform login sessions are never a
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import logging
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .schemas import CatalogDetail, CatalogItem
 from .ops import runtime, PROVIDERS
 from .providers import PROVIDERS as PUBLIC
 
+log = logging.getLogger('imun.licensed')
 ROOT = Path('/partners')
 _PARTNERS = {}
 
@@ -71,7 +73,11 @@ def reload_exports():
             data=Export.model_validate_json(file.read_bytes())
             if data.provider!=name or not data.expires.tzinfo: raise ValueError('invalid manifest')
             _PARTNERS[name]=LicensedCatalog(name,data)
-        except (OSError,ValueError,ValidationError):
+        except (OSError,ValueError,ValidationError) as exc:
+            # Invalid partner export reads as 'invalid' in the
+            # console; why it was refused belongs in the log.
+            log.warning('partner export refused provider=%s: %s',
+                        name, type(exc).__name__)
             _PARTNERS[name]=None
 
 

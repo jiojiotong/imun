@@ -128,21 +128,33 @@ struct ImunResolveRequest: Encodable, Equatable, Sendable {
     /// Nil for playback, so the field is omitted.
     let purpose: String?
 
+    /// Truncate by unicode scalars, the way the server counts
+    /// length, so a grapheme-heavy title cannot pass here and
+    /// diverge from the server's own truncation there.
+    private static func capped(_ value: String, _ limit: Int) -> String {
+        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(limit))))
+    }
+
     init(query: UnblockQuery, quality: AudioQuality?, purpose: String? = nil) {
         self.purpose = purpose
-        title = query.title
         // Clamped to the server's request limits: a 422 would only
         // waste the round trip on a request that cannot succeed.
-        artists = Array(query.artists.filter { !$0.isEmpty }.prefix(16))
-        album = query.album
+        // Title/album/handles were not clamped, so a track with a
+        // >512-scalar catalog title (long classical movements)
+        // failed every resolve and poisoned its prefetch batch.
+        title = Self.capped(query.title, 512)
+        artists = Array(query.artists.filter { !$0.isEmpty }
+            .prefix(16).map { Self.capped($0, 512) })
+        album = Self.capped(query.album, 512)
         durationMS = min(max(0, query.durationMS), 3_600_000)
         let carried = Self.carriedPlatform(for: query)
         platform = carried.platform
-        platformID = carried.id
-        qqMid = Self.nonEmpty(query.qqMid)
-        qqMediaMid = Self.nonEmpty(query.qqMediaMid)
-        kugouHash = Self.nonEmpty(query.kugouHash)
+        platformID = carried.id.map { Self.capped($0, 256) }
+        qqMid = Self.nonEmpty(query.qqMid).map { Self.capped($0, 256) }
+        qqMediaMid = Self.nonEmpty(query.qqMediaMid).map { Self.capped($0, 256) }
+        kugouHash = Self.nonEmpty(query.kugouHash).map { Self.capped($0, 256) }
         kugouAlbumAudioID = Self.nonEmpty(query.kugouAlbumAudioID)
+            .map { Self.capped($0, 256) }
         self.quality = ImunResolveQuality.token(for: quality)
     }
 
@@ -353,10 +365,12 @@ private struct ImunFavoriteCreate: Encodable {
               !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256,
               remoteID.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
               !title.isEmpty else { return nil }
-        // Album/artist favorites only open for NetEase/Qishui (the
-        // detail route); saving one from QQ/KuGou/Bodian would store
-        // an entry that can never be opened.
-        if item.kind == "album" || item.kind == "artist" {
+        // Only songs favorite from QQ/KuGou/Bodian: playlist, radio,
+        // album and artist favorites only open for NetEase/Qishui
+        // (the detail route), and the server rejects the rest.
+        // The precheck used to block only album/artist, so a QQ
+        // playlist/radio favorite passed here and 422'd there.
+        if item.kind != "song" {
             guard item.provider == "netease" || item.provider == "qishui" else { return nil }
         }
         provider = item.provider
@@ -463,6 +477,21 @@ final class ImunServerAPI: ObservableObject {
         catalogCache[key] = (Date(), value)
         return value
     }
+    /// The server caches a degraded (anonymous/generic) answer for
+    /// only ~60s so recovery shows quickly; storing it here for the
+    /// full client TTL (modes 900s, shelf 300s, detail 600s) pinned
+    /// the generic draw long after the platform account recovered.
+    private func isDegraded(_ response: HTTPURLResponse,
+                            provider: String? = nil) -> Bool {
+        guard let value = response.value(
+            forHTTPHeaderField: "X-Imun-Platform-Degraded") else {
+            return false
+        }
+        let names = value.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        return provider.map { names.contains($0) } ?? !names.isEmpty
+    }
     var email: String? { loginState?.email }
     var userID: Int? { loginState?.userID }
     var isLoggedIn: Bool { loginState != nil }
@@ -516,6 +545,13 @@ final class ImunServerAPI: ObservableObject {
     private func commitSession(_ value: ImunSession) throws {
         guard ProviderCredentialDefaults.shared.set(try JSONEncoder().encode(value), forKey: Self.sessionKey) else {
             throw ImunAPIError.keychain
+        }
+        // A different imun account must not inherit the previous
+        // account's cached shelf/search/detail pages; token renewal
+        // for the same account keeps the cache.
+        if loginState?.userID != value.userID {
+            catalogCache.removeAll()
+            degradedNotice = nil
         }
         loginState = value
     }
@@ -587,6 +623,8 @@ final class ImunServerAPI: ObservableObject {
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
         tokenRevision = UUID()
+        catalogCache.removeAll()
+        degradedNotice = nil
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
         // Revoke the token server-side too, so a copied token dies
@@ -610,35 +648,50 @@ final class ImunServerAPI: ObservableObject {
 
     func modes(force: Bool = false) async throws -> [Mode] {
         if !force, let hit: [Mode] = cached("modes", ttl: 900) { return hit }
-        let (data, _) = try await send("v1/catalog/modes",
+        let (data, response) = try await send("v1/catalog/modes",
             query: force ? [.init(name: "refresh", value: "true")] : [])
-        return store("modes", try decode(data) as [Mode])
+        let modes: [Mode] = try decode(data)
+        return isDegraded(response, provider: "qishui")
+            ? modes : store("modes", modes)
     }
 
     func modeSongs(_ mode: Mode) async throws -> [ImunCatalogItem] {
         guard !mode.id.isEmpty, mode.id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
             throw ImunAPIError.decoding
         }
-        let (data, _) = try await send("v1/catalog/modes/\(mode.id)")
+        // Server budget for list+feed is 25s; the default 28s cap
+        // left almost no margin for the response trip on mobile.
+        let (data, _) = try await send("v1/catalog/modes/\(mode.id)",
+                                       timeout: 32)
         return try decode(data)
     }
 
     func playlists(provider: String, force: Bool = false) async throws -> [ImunCatalogItem] {
         if !force, let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
         if provider == "radio" {
-            let (data, _) = try await send("v1/catalog/radios",
+            let (data, response) = try await send("v1/catalog/radios",
                 query: force ? [.init(name: "refresh", value: "true")] : [])
-            return store("playlists:\(provider)", try decode(data) as [ImunCatalogItem])
+            let items: [ImunCatalogItem] = try decode(data)
+            return isDegraded(response, provider: "qishui")
+                ? items : store("playlists:\(provider)", items)
         }
         var query: [URLQueryItem] = [.init(name: "provider", value: provider)]
         if force { query.append(.init(name: "refresh", value: "true")) }
-        let (data, _) = try await send("v1/catalog/playlists", query: query)
+        let (data, response) = try await send("v1/catalog/playlists", query: query)
         let items: [ImunCatalogItem] = try decode(data)
-        return store("playlists:\(provider)",
-                     items.filter { $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio") })
+        let shelf = items.filter {
+            $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio")
+        }
+        return isDegraded(response, provider: provider)
+            ? shelf : store("playlists:\(provider)", shelf)
     }
 
     func searchSongs(query: String, limit: Int, offset: Int, force: Bool = false) async throws -> ImunSongPage {
+        // The server searches at most 200 scalars; cap here too so
+        // the cache key names the query actually sent (a long paste
+        // used to 422 and the retry button replayed the same 422).
+        let query = String(String.UnicodeScalarView(
+            Array(query.unicodeScalars.prefix(200))))
         let cacheKey = "search:\(query.lowercased()):\(limit):\(offset)"
         if !force, let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
         var queryItems: [URLQueryItem] = [
@@ -646,7 +699,11 @@ final class ImunServerAPI: ObservableObject {
             .init(name: "limit", value: String(limit))
         ]
         if force { queryItems.append(.init(name: "refresh", value: "true")) }
-        let (data, response) = try await send("v1/catalog/search/songs", query: queryItems)
+        // Server search budget is 26s (serial account+corpus legs);
+        // 32s here keeps the partial page reachable on weak networks
+        // instead of timing out at the same instant it answers.
+        let (data, response) = try await send("v1/catalog/search/songs",
+                                              query: queryItems, timeout: 32)
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
         let page = ImunSongPage(items: items.filter { $0.kind == "song" },
@@ -654,23 +711,37 @@ final class ImunServerAPI: ObservableObject {
                             unavailable: partial.split(separator: ",").map { String($0) })
         // A partial page (one provider down) must not be cached: the
         // missing provider would stay missing for the whole TTL.
-        return page.unavailable.isEmpty ? store(cacheKey, page) : page
+        // A degraded page (anonymous/corpus draw) likewise: the
+        // server re-asks after ~60s, this cache would pin it 300s.
+        return page.unavailable.isEmpty && !isDegraded(response)
+            ? store(cacheKey, page) : page
     }
 
     func playlist(_ item: ImunCatalogItem, force: Bool = false) async throws -> ImunCatalogDetail {
         guard ["netease", "qishui"].contains(item.provider), (1...20).contains(item.id.utf8.count),
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
-        if !force, let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
+        if !force, item.kind != "radio",
+           let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
         let route = item.kind == "radio" ? "radios/\(item.id)" : "playlists/\(item.provider)/\(item.id)"
         // force must reach the server too: bypassing only the
         // phone cache still returned the server-cached detail for
         // its whole TTL. (Radio feeds are never server-cached.)
         let query: [URLQueryItem] = force && item.kind != "radio"
             ? [.init(name: "refresh", value: "true")] : []
-        let (data, _) = try await send("v1/catalog/" + route, query: query)
+        // Radio feeds draw for up to 25s server-side; playlist
+        // details cap at 18s and keep the default timeout.
+        let (data, response) = try await send(
+            "v1/catalog/" + route, query: query,
+            timeout: item.kind == "radio" ? 32 : 28)
         let value: ImunCatalogDetail = try decode(data)
         guard value.provider == item.provider, value.id == item.id, value.kind == item.kind else { throw ImunAPIError.decoding }
-        return store("playlist:\(item.key)", value)
+        // Radio details are feed batches, not immutable playlists:
+        // caching one for 600s handed the same batch to every
+        // re-entry/refresh inside the window. Degraded details
+        // (anonymous shell) likewise stay uncached.
+        return item.kind == "radio"
+            || isDegraded(response, provider: item.provider)
+            ? value : store("playlist:\(item.key)", value)
     }
 
     func favorites() async throws -> [ImunFavorite] {
@@ -719,9 +790,15 @@ final class ImunServerAPI: ObservableObject {
         guard isLoggedIn else { throw ImunAPIError.unauthorized }
         let body = try JSONEncoder().encode(
             ImunResolveRequest(query: query, quality: quality, purpose: purpose))
-        let (data, _) = try await send("v1/me/resolve", method: "POST", body: body,
-                                       authenticated: true,
-                                       timeout: Self.serverResolveTimeout)
+        // Cache-fill (purpose=prefetch) runs the server's longer
+        // background budget (12s) and nobody is waiting on it;
+        // playback keeps the tighter cap.
+        let (data, _) = try await send(
+            "v1/me/resolve", method: "POST", body: body,
+            authenticated: true,
+            timeout: purpose == "prefetch"
+                ? Self.serverResolveTimeout + 4
+                : Self.serverResolveTimeout)
         return try decode(data)
     }
 
@@ -743,8 +820,17 @@ final class ImunServerAPI: ObservableObject {
               }))
         else { return false }
         do {
-            _ = try await send("v1/me/prefetch", method: "POST", body: body,
-                               authenticated: true, timeout: 15)
+            let (data, _) = try await send("v1/me/prefetch", method: "POST", body: body,
+                                           authenticated: true, timeout: 15)
+            // 202 with dropped > 0 means the server queue was full
+            // of stale items and these tracks were NOT queued:
+            // reporting success suppressed the 30s retry and left
+            // the next tracks cold until the 3-minute rewarm.
+            struct Counts: Decodable { let dropped: Int }
+            if let counts = try? JSONDecoder().decode(Counts.self, from: data),
+               counts.dropped > 0 {
+                return false
+            }
             return true
         } catch {
             return false
@@ -799,7 +885,8 @@ final class ImunServerAPI: ObservableObject {
                       body: Data? = nil, authenticated: Bool = false,
                       timeout: TimeInterval = 28,
                       extraHeaders: [String: String] = [:],
-                      bearerOverride: String? = nil) async throws -> (Data, HTTPURLResponse) {
+                      bearerOverride: String? = nil,
+                      attempt: Int = 0) async throws -> (Data, HTTPURLResponse) {
         guard let baseURL, var parts = URLComponents(url: baseURL.appendingPathComponent(path),
                                                        resolvingAgainstBaseURL: false) else { throw ImunAPIError.invalidServerURL }
         if !query.isEmpty {
@@ -832,6 +919,22 @@ final class ImunServerAPI: ObservableObject {
             // Transport failures read as raw NSURLError text in
             // toasts otherwise; name the actual problem in Chinese.
             if error.code == .cancelled { throw CancellationError() }
+            // One retry for idempotent GETs on transient transport
+            // failure: a single dropped connection on mobile data
+            // used to blank the shelf/search until a manual retry.
+            // Writes never retry here (login/resolve rate limits,
+            // duplicate creates); 429 is never retried either.
+            if method == "GET", attempt == 0,
+               [.timedOut, .networkConnectionLost,
+                .cannotConnectToHost].contains(error.code) {
+                try await Task.sleep(for: .milliseconds(800))
+                return try await send(path, query: query, method: method,
+                                      body: body, authenticated: authenticated,
+                                      timeout: timeout,
+                                      extraHeaders: extraHeaders,
+                                      bearerOverride: bearerOverride,
+                                      attempt: attempt + 1)
+            }
             throw ImunAPIError.server(Self.transportMessage(for: error.code))
         }
         try Task.checkCancellation()
@@ -854,8 +957,34 @@ final class ImunServerAPI: ObservableObject {
                     ?? "操作太频繁，请稍后重试"
                 throw ImunAPIError.serverStatus(429, wait == nil ? (detail ?? hint) : hint)
             }
+            if method == "GET", attempt == 0,
+               [502, 503, 504].contains(response.statusCode) {
+                // Transient gateway/busy answers retry once,
+                // honouring a short Retry-After when the server
+                // sends one (catalog busy/config-changed).
+                let hinted = response.value(
+                    forHTTPHeaderField: "Retry-After")
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                let wait = min(max(hinted ?? 1, 1), 3)
+                try await Task.sleep(for: .seconds(wait))
+                return try await send(path, query: query, method: method,
+                                      body: body, authenticated: authenticated,
+                                      timeout: timeout,
+                                      extraHeaders: extraHeaders,
+                                      bearerOverride: bearerOverride,
+                                      attempt: attempt + 1)
+            }
+            // A proxy-generated 502/503/504 carries an HTML body, not
+            // our JSON detail: name it instead of a bare status code.
+            let fallback: String
+            switch response.statusCode {
+            case 502, 503: fallback = "imun 服务暂时不可用，请稍后重试"
+            case 504: fallback = "imun 服务响应超时，请稍后重试"
+            case 413: fallback = "请求内容过大"
+            default: fallback = "请求失败（\(response.statusCode)）"
+            }
             throw ImunAPIError.serverStatus(response.statusCode,
-                detail ?? "请求失败（\(response.statusCode)）")
+                detail ?? fallback)
         }
         return (data, response)
     }

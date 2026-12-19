@@ -19,7 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
-from .provider_base import bounded_int, image_url
+from .provider_base import as_dict, as_list, bounded_int, image_url, string
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
 
@@ -245,7 +245,8 @@ async def _profile(client):
     if not isinstance(person, dict):
         return None
     uid = person.get('userId')
-    if not str(uid).isascii() or not str(uid).isdigit() or int(uid) <= 0:
+    if (not str(uid).isascii() or not str(uid).isdigit()
+            or len(str(uid)) > 20 or int(uid) <= 0):
         return None
     return person
 
@@ -360,7 +361,11 @@ async def logout() -> dict:
         if cred:
             async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred.get("cookies", {})) as c:
                 try: await _post(c, "/logout", {})
-                except (ValueError,httpx.HTTPError): pass
+                except (ValueError,httpx.HTTPError):
+                    # Local credentials are deleted either way; the
+                    # upstream session may outlive the logout.
+                    log.warning('netease upstream logout failed',
+                                exc_info=True)
         try: _store_path().unlink()
         except FileNotFoundError: pass
         return {"configured": True, "connected": False, "status": "idle"}
@@ -371,23 +376,25 @@ def _song(row):
     # non-numeric id or no title is not a playable song, and metadata
     # artist is the first artist (artists carries the joined names) —
     # the joined string in `artist` broke identity matching keyed on
-    # the primary singer.
+    # the primary singer. Shapes go through string()/as_list like
+    # the catalog parser: ar=123 raised TypeError, name={} became
+    # the literal title "{'a': 1}", and ids had no length cap.
     if not isinstance(row, dict): return None
-    sid = str(row.get("id") or "")
-    title = str(row.get("name") or "").strip()
-    if not sid.isascii() or not sid.isdigit() or sid.startswith("0") or not title:
+    sid = string(row.get("id"))
+    title = string(row.get("name"))
+    if (not sid.isascii() or not sid.isdigit() or len(sid) > 20
+            or sid.startswith("0") or not title):
         return None
-    album = row.get("al") or row.get("album") or {}
-    if not isinstance(album, dict): album = {}
-    artists = [x for x in (row.get("ar") or row.get("artists") or [])
-               if isinstance(x, dict) and str(x.get("name") or "").strip()]
-    names = " / ".join(str(x["name"]).strip() for x in artists)
+    album = as_dict(row.get("al") or row.get("album"))
+    artists = [x for x in as_list(row.get("ar") or row.get("artists"))[:32]
+               if isinstance(x, dict) and string(x.get("name"))]
+    names = " / ".join(string(x["name"]) for x in artists)
     first = artists[0] if artists else {}
-    metadata = {"artist": str(first.get("name") or "").strip(),
-                "artist_id": str(first.get("id") or "") if str(first.get("id") or "").isdigit() else "",
+    metadata = {"artist": string(first.get("name")),
+                "artist_id": string(first.get("id")) if string(first.get("id")).isdigit() and len(string(first.get("id"))) <= 20 else "",
                 "artists": names,
-                "album": str(album.get("name") or ""),
-                "album_id": str(album.get("id") or "") if str(album.get("id") or "").isdigit() else ""}
+                "album": string(album.get("name")),
+                "album_id": string(album.get("id")) if string(album.get("id")).isdigit() and len(string(album.get("id"))) <= 20 else ""}
     return CatalogItem(id=sid, provider="netease", kind="song", title=title, subtitle=names,
         cover_url=image_url(album.get("picUrl")),
         duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
@@ -452,11 +459,16 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     if data.get("code") != 200:
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
-    songs = (data.get("data") or {}).get("dailySongs") or []
+    # A malformed body (data as a list) used to raise AttributeError
+    # out of the fallback contract: callers expect None, not a crash.
+    body = data.get("data")
+    songs = body.get("dailySongs") if isinstance(body, dict) else None
+    if not isinstance(songs, list):
+        songs = []
     # Parse/dedupe before slicing: slicing first let invalid or
     # duplicate rows eat slots from the daily list.
     found = {}
-    for row in songs:
+    for row in songs[:1000]:
         if (item := _song(row)):
             found.setdefault(item.id, item)
     rows = list(found.values())[:max(0, min(int(count), 100))]
@@ -464,15 +476,18 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
 
 
 def _playlist(row):
-    if not isinstance(row, dict) or not str(row.get("id") or "").isdigit():
+    if not isinstance(row, dict):
+        return None
+    pid = string(row.get("id"))
+    if not pid.isdigit() or len(pid) > 20 or pid.startswith("0"):
         return None
     if row.get("privacy", 0) not in (0, "0"):
         return None
-    creator = row.get("creator") or {}
+    creator = as_dict(row.get("creator"))
     return CatalogItem(
-        id=str(row["id"]), provider="netease", kind="playlist",
-        title=str(row.get("name", "")),
-        subtitle=str(creator.get("nickname", "")) if isinstance(creator, dict) else "",
+        id=pid, provider="netease", kind="playlist",
+        title=string(row.get("name")),
+        subtitle=string(creator.get("nickname")),
         cover_url=image_url(row.get("coverImgUrl") or row.get("picUrl")),
         play_count=bounded_int(row.get("playCount")),
         track_count=bounded_int(row.get("trackCount")))
@@ -505,10 +520,13 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None
     found = {}
-    for row in data.get("result") or []:
+    rows = data.get("result")
+    for row in (rows[:1000] if isinstance(rows, list) else []):
         if (item := _playlist(row)) and item.title:
             found.setdefault(item.id, item)
-    return list(found.values())[:count] or None
+    # Clamp like recommendations(): a negative count sliced
+    # [:-1] and returned nearly the whole shelf.
+    return list(found.values())[:max(0, min(int(count), 100))] or None
 
 
 async def cancel_pending():

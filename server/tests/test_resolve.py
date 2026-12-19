@@ -513,7 +513,7 @@ def exercise():
         assert response.status_code == 202, response.text
         assert response.json() == {'accepted': 1, 'queued': 1,
                                    'cached': 0, 'inflight': 0,
-                                   'dropped': 0}, response.text
+                                   'dropped': 0, 'invalid': 0}, response.text
         prefetch_req = resolve_module.ResolveRequest(**prefetch_song)
         deadline = time.monotonic() + 10
         while resolve_module._cache_key(prefetch_req, quality='flac') \
@@ -1222,7 +1222,7 @@ def exercise():
 
         # Rate limit seam.
         original_runtime = resolve_module.runtime
-        resolve_module.runtime = SimpleNamespace(allowed=lambda key, limit: False)
+        resolve_module.runtime = SimpleNamespace(allowed=lambda key, limit: False, retry_after=lambda key, limit: 7)
         try:
             assert client.post(path, json=song, headers=auth).status_code == 429
         finally:
@@ -1659,9 +1659,13 @@ def exercise():
         try:
             hang_cand = resolve_module._Candidate(
                 {'id': 9407, 'name': 'hang-src'}, 'wy', 'flac', {})
+            # Budget above the 1s truncated-exposure floor: a
+            # candidate that was actually asked and hung records a
+            # health failure (sub-1s budgets are truncated, see
+            # test_deep_audit_r4).
             outcome = _asyncio.run(resolve_module._race_buckets(
                 {0: [hang_cand]}, unc_req2,
-                time.monotonic() + 0.2, []))
+                time.monotonic() + 1.5, []))
             assert outcome is None and hang_cand.called
             assert resolve_module._health.get(9407, {}).get('f', 0) >= 1
         finally:
@@ -1867,6 +1871,82 @@ send(EVENT_NAMES.inited, {sources: {
             _asyncio.run(chain_run())
         finally:
             audio_sources.probe_request = real_probe_request2
+
+        # --- round 4 (20): valued version discriminators and the
+        # feat boundary. Part/Explicit/上-下 takes shared one
+        # identity; Defeat/Gift/Soft lost their tails to feat/ft.
+        def _req(title):
+            return resolve_module.ResolveRequest(
+                title=title, artists=['甲'], duration_ms=200000,
+                platform='wy', platform_id='id1')
+        for left, right in [('Song (Part 1)', 'Song (Part 2)'),
+                            ('Song [Explicit]', 'Song [Clean]'),
+                            ('歌 (上)', '歌 (下)'),
+                            ('Song (Intro)', 'Song'),
+                            ('Song Pt. 2', 'Song')]:
+            assert resolve_module._identity_key(_req(left)) != \
+                resolve_module._identity_key(_req(right)), (left, right)
+        assert resolve_module._identity_key(_req('Song (Part 1)')) == \
+            resolve_module._identity_key(_req('Song Part 1'))
+        for title in ('Defeat', 'Gift', 'Soft'):
+            assert resolve_module._title_core_raw(title) == title
+        assert resolve_module._title_core_raw(
+            'Song feat. 乙') == 'Song'
+
+        # --- round 4 (19): an all-dropped prefetch batch still
+        # supersedes queued stale items; a same-window rewarm
+        # does not stale-drop its own queued items.
+        gen_before = sum(resolve_module._prefetch_generation.values())
+        fakes2 = {f'fake2-{i}' for i in range(
+            resolve_module.PREFETCH_QUEUE_LIMIT)}
+        resolve_module._prefetch_inflight.update(fakes2)
+        try:
+            response = client.post('/v1/me/prefetch', headers=auth,
+                                   json={'items': [{
+                                       'title': '新窗口歌',
+                                       'artists': ['甲'],
+                                       'platform': 'wy',
+                                       'platform_id': 'newwin1'}]})
+            assert response.json()['dropped'] == 1, response.text
+        finally:
+            resolve_module._prefetch_inflight.difference_update(fakes2)
+        assert sum(resolve_module._prefetch_generation.values()) \
+            > gen_before, 'all-dropped batch did not supersede'
+        stale_req = _req('旧窗口歌')
+        resolve_module._prefetch_generation[999001] = 5
+        resolve_module._prefetch_latest_keys[999001] = {
+            resolve_module._prefetch_key(_req('新窗口歌'), 999001)}
+        resolve_calls = []
+
+        async def fake_cached(req):
+            return True
+
+        async def fake_resolve(req, user_id, log=True,
+                               background=False):
+            resolve_calls.append(req.title)
+            return 200, {}
+
+        real_cached = resolve_module._already_cached
+        real_resolve_track = resolve_module._resolve_track
+        resolve_module._already_cached = fake_cached
+        resolve_module._resolve_track = fake_resolve
+        try:
+            # Superseded and no longer in the window: stale-drop
+            # before any cache check or race.
+            _asyncio.run(resolve_module._prefetch_one(
+                stale_req, 999001, generation=4))
+            assert not resolve_calls
+            # Same window, older generation: still wanted, runs
+            # (cached-skip here) instead of stale-dropping.
+            _asyncio.run(resolve_module._prefetch_one(
+                _req('新窗口歌'), 999001, generation=4))
+            assert not resolve_calls  # cached-skip, no race
+        finally:
+            resolve_module._already_cached = real_cached
+            resolve_module._resolve_track = real_resolve_track
+            resolve_module._prefetch_generation.pop(999001, None)
+            resolve_module._prefetch_latest_keys.pop(999001, None)
+
         # Fire-and-forget tasks keep a strong reference.
         async def _spawn_check():
             async def noop():

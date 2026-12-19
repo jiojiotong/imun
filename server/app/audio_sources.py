@@ -37,6 +37,10 @@ class ScriptError(ValueError):
 
 def parse_header(script):
     """Read @name/@version etc. from the leading /* */ block, like the client."""
+    # A pasted script may carry a BOM (fetched ones are utf-8-sig
+    # decoded); it is not whitespace, so it used to hide the header
+    # and the name fell back to "please fill in a name".
+    script = script.lstrip("\ufeff")
     start = script.find("/*")
     if start < 0 or script[:start].strip():
         return {}
@@ -143,6 +147,7 @@ def _http_client():
 def fetch_import_script(url):
     """Download a validated import URL. Module-level so tests can mock it."""
     chunks, total = [], 0
+    deadline = time.monotonic() + IMPORT_TIMEOUT.read
     try:
         with _http_client() as client:
             with client.stream("GET", url) as response:
@@ -167,6 +172,9 @@ def fetch_import_script(url):
                     raise ScriptError(
                         f"下载音源失败（HTTP {code}）", status=502)
                 for chunk in response.iter_bytes(64 * 1024):
+                    if time.monotonic() > deadline:
+                        raise ScriptError(
+                            "下载音源超时，请稍后重试", status=502)
                     total += len(chunk)
                     if total > MAX_SCRIPT_BYTES:
                         raise ScriptError("脚本超过 5 MB")
@@ -315,12 +323,22 @@ def _repo_http_client():
                                  "User-Agent": "imun-server audio-source import"})
 
 
-def _github_json(url):
+def _github_json(url, deadline=None):
     """GET one api.github.com URL as JSON. Redirects are refused outright."""
     chunks, total = [], 0
+    if deadline is None:
+        deadline = time.monotonic() + IMPORT_TIMEOUT.read
     try:
         with _repo_http_client() as client:
-            with client.stream("GET", url) as response:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ScriptError("读取仓库列表超时，请稍后重试",
+                                  status=502)
+            with client.stream(
+                    "GET", url,
+                    timeout=httpx.Timeout(
+                        remaining,
+                        connect=min(5.0, remaining))) as response:
                 if 300 <= response.status_code < 400:
                     raise ScriptError("GitHub 接口发生重定向，已拒绝", status=502)
                 if response.status_code in (403, 429):
@@ -333,6 +351,9 @@ def _github_json(url):
                     raise ScriptError(
                         f"读取仓库列表失败（HTTP {response.status_code}）", status=502)
                 for chunk in response.iter_bytes(64 * 1024):
+                    if time.monotonic() > deadline:
+                        raise ScriptError(
+                            "读取仓库列表超时，请稍后重试", status=502)
                     total += len(chunk)
                     if total > REPO_API_MAX_BYTES:
                         raise ScriptError("仓库列表过大，已拒绝", status=502)
@@ -352,7 +373,11 @@ def _github_json(url):
 
 def fetch_repo_tree(repo):
     """(default_branch, tree) for a public repo via api.github.com. Mockable."""
-    info = _github_json("https://api.github.com/repos/" + repo)
+    # Two serial GitHub calls share one 20s budget (console abort
+    # is 25s): each used to get its own 15s inactivity allowance.
+    deadline = time.monotonic() + 20
+    info = _github_json("https://api.github.com/repos/" + repo,
+                        deadline=deadline)
     branch = info.get("default_branch")
     if (not isinstance(branch, str) or not branch or len(branch) > 255
             or "\\" in branch or branch.startswith(("/", "."))
@@ -361,10 +386,19 @@ def fetch_repo_tree(repo):
             or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in branch)):
         raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
     data = _github_json("https://api.github.com/repos/" + repo + "/git/trees/"
-                        + quote(branch, safe="") + "?recursive=1")
+                        + quote(branch, safe="") + "?recursive=1",
+                        deadline=deadline)
     tree = data.get("tree")
     if not isinstance(tree, list):
         raise ScriptError("仓库列表返回异常，请稍后重试", status=502)
+    if data.get("truncated"):
+        # GitHub caps recursive trees; a truncated listing presented
+        # as complete hid every source past the cap ("没有可导入的
+        # 音源" for a repo that has them). Refuse with the real
+        # reason instead of listing a silent subset.
+        raise ScriptError(
+            "仓库文件太多，GitHub 返回的列表不完整，无法列全音源；"
+            "请改用脚本直链导入", status=502)
     return branch, tree
 
 
@@ -415,18 +449,26 @@ def repo_items_from_tree(tree, repo, branch):
     return items
 
 
+_repo_cache_lock = threading.Lock()
+
+
 def repo_source_list(repo):
     """Cached listing per repo so repeated clicks stay under the rate limit."""
     key = repo.lower()
     now = time.monotonic()
-    cached = _repo_cache.get(key)
-    if cached is not None and now - cached["at"] < REPO_CACHE_SECONDS:
-        return [dict(item) for item in cached["items"]]
+    with _repo_cache_lock:
+        cached = _repo_cache.get(key)
+        if cached is not None and now - cached["at"] < REPO_CACHE_SECONDS:
+            return [dict(item) for item in cached["items"]]
     branch, tree = fetch_repo_tree(repo)
     items = repo_items_from_tree(tree, repo, branch)
-    if len(_repo_cache) >= 64:
-        _repo_cache.pop(next(iter(_repo_cache)), None)
-    _repo_cache[key] = {"at": now, "items": items}
+    with _repo_cache_lock:
+        # Sync routes run in a threadpool: two listings racing the
+        # eviction used to be able to pop each other's entry.
+        if key not in _repo_cache:
+            while len(_repo_cache) >= 64:
+                _repo_cache.pop(next(iter(_repo_cache)), None)
+        _repo_cache[key] = {"at": time.monotonic(), "items": items}
     return [dict(item) for item in items]
 
 
@@ -540,6 +582,10 @@ PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 PROBE_MIN_BITRATE = 96_000
 PROBE_PLACEHOLDER_FLOOR = 300_000
 _pending_probes = {}
+# Prepare/confirm run in the sync threadpool (batch probing prepares
+# two at a time): iterating the dict for expiry while another thread
+# inserts raised "dictionary changed size during iteration".
+_pending_probes_lock = threading.Lock()
 
 
 def create_pending_probe(script, name, version, source_url, source_id=None):
@@ -547,34 +593,39 @@ def create_pending_probe(script, name, version, source_url, source_id=None):
     # then only refreshes that row's capabilities (bound to this exact
     # script hash) instead of importing a new row.
     now = time.monotonic()
-    for token in [t for t, p in _pending_probes.items() if p["expires"] < now]:
-        del _pending_probes[token]
-    # Each pending probe pins a whole script (up to 5MB) for
-    # 10 minutes; repeated prepare clicks must not pin memory
-    # without bound. Oldest probes are dropped first.
-    while len(_pending_probes) >= 32:
-        oldest = min(_pending_probes,
-                     key=lambda t: _pending_probes[t]["expires"])
-        del _pending_probes[oldest]
     token = secrets.token_urlsafe(32)
-    _pending_probes[token] = {
+    entry = {
         "script": script, "name": name, "version": version,
         "source_url": source_url, "source_id": source_id,
         "sha256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
         "expires": now + PROBE_TOKEN_SECONDS,
     }
+    with _pending_probes_lock:
+        for old in [t for t, p in _pending_probes.items()
+                    if p["expires"] < now]:
+            del _pending_probes[old]
+        # Each pending probe pins a whole script (up to 5MB) for
+        # 10 minutes; repeated prepare clicks must not pin memory
+        # without bound. Oldest probes are dropped first.
+        while len(_pending_probes) >= 32:
+            oldest = min(_pending_probes,
+                         key=lambda t: _pending_probes[t]["expires"])
+            del _pending_probes[oldest]
+        _pending_probes[token] = entry
     return token
 
 
 def peek_pending_probe(token):
-    pending = _pending_probes.get(token)
+    with _pending_probes_lock:
+        pending = _pending_probes.get(token)
     if pending is None or pending["expires"] < time.monotonic():
         return None
     return pending
 
 
 def take_pending_probe(token):
-    pending = _pending_probes.pop(token, None)
+    with _pending_probes_lock:
+        pending = _pending_probes.pop(token, None)
     if pending is None or pending["expires"] < time.monotonic():
         return None
     return pending
@@ -723,7 +774,16 @@ def fetch_public(url, method="GET", headers=None, body=None,
     """Fetch a public URL, re-validating every redirect hop against SSRF.
 
     https_only (script direct links) also refuses a redirect that
-    downgrades to http."""
+    downgrades to http.
+
+    The timeout is a TOTAL budget across redirect hops and body
+    drip, not a per-hop inactivity allowance: httpx read timeouts
+    reset on every chunk, so a 30s script timeout used to hold a
+    forward thread for 4 hops x 30s (or unboundedly on a slow
+    drip) long after the race that asked for it was abandoned."""
+    budget = timeout.read if isinstance(timeout, httpx.Timeout) \
+        else timeout
+    deadline = time.monotonic() + (budget or PROBE_TIMEOUT.read)
     current = validate_public_url(url)
     if https_only and urlsplit(current).scheme != "https":
         raise ScriptError("只允许访问 https 地址")
@@ -733,12 +793,17 @@ def fetch_public(url, method="GET", headers=None, body=None,
     headers = dict(headers) if headers else {}
     for _ in range(4):
         chunks, total = [], 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ScriptError("上游请求超时", status=502)
+        hop_timeout = httpx.Timeout(
+            remaining, connect=min(5.0, remaining))
         try:
             client = _probe_http_client(timeout)
             if True:
                 with client.stream(method, current, headers=headers,
                                    content=payload,
-                                   timeout=timeout or PROBE_TIMEOUT) as response:
+                                   timeout=hop_timeout) as response:
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("location")
                         if not location:
@@ -773,6 +838,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
                         continue
                     truncated = False
                     for chunk in response.iter_bytes(64 * 1024):
+                        if time.monotonic() > deadline:
+                            raise ScriptError("上游请求超时", status=502)
                         total += len(chunk)
                         if total > max_bytes:
                             # Keep the head and stop reading: scripts that
@@ -960,12 +1027,17 @@ def probe_media(url, duration_ms=0):
                 "message": "地址不是音频"}
     total = None
     content_range = headers.get("content-range") or ""
+    # Upstream headers are untrusted: a 5000-digit content-length
+    # made int() raise ValueError (Python's digit cap) and turned
+    # the verdict into a 500. Anything past 19 digits is not a real
+    # byte count; treat the size as unknown.
+    def _byte_count(text):
+        text = (text or "").strip()
+        return int(text) if text.isdigit() and len(text) <= 19 else None
     if status == 206 and "/" in content_range:
-        tail = content_range.rsplit("/", 1)[-1]
-        if tail.isdigit():
-            total = int(tail)
-    elif status == 200 and (headers.get("content-length") or "").isdigit():
-        total = int(headers["content-length"])
+        total = _byte_count(content_range.rsplit("/", 1)[-1])
+    elif status == 200:
+        total = _byte_count(headers.get("content-length"))
     if total is not None:
         if duration_ms and duration_ms > 0:
             if total * 8 / (duration_ms / 1000) < PROBE_MIN_BITRATE:

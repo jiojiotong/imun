@@ -223,16 +223,22 @@ class QishuiCatalog(CatalogProvider):
                 if songs or not summary.track_count:
                     break
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
-            for resource in as_list(data.get('media_resources')):
+            for resource in as_list(data.get('media_resources'))[:500]:
                 entity = as_dict(as_dict(resource).get('entity')) or as_dict(resource)
                 if not ('track_wrapper' in entity or 'track' in entity):
                     continue
                 song = qishui_song(track_entity(entity))
                 if song:
                     songs.setdefault(song.id, song)
+            if len(songs) >= 10000:
+                # Same ceiling as a personal playlist; more pages
+                # only grow the response/index without bound.
+                log.warning('qishui playlist song cap playlist=%s '
+                            'songs=%d', remote_id, len(songs))
+                break
             if string(data.get('has_more')).lower() not in ('true', '1'):
                 break
-            cursor = first_text(data.get('next_cursor'))
+            cursor = first_text(data.get('next_cursor'))[:512]
             if not cursor or cursor in visited:
                 # A repeating/missing cursor with songs already in
                 # hand is a truncated playlist, not a failed one:
@@ -367,8 +373,8 @@ class QishuiCatalog(CatalogProvider):
         from .provider_qishui_data import _cover
         from urllib.parse import parse_qs, urlsplit
         stations = {}
-        for block in as_list(result.get('inner_block')):
-            for res in as_list(as_dict(block).get('resources')):
+        for block in as_list(result.get('inner_block'))[:64]:
+            for res in as_list(as_dict(block).get('resources'))[:256]:
                 if as_dict(res).get('type') != 'radio':
                     continue
                 rid = string(res.get('resource_id'))
@@ -389,9 +395,19 @@ class QishuiCatalog(CatalogProvider):
                 # radios that carry their own.
                 query = parse_qs(urlsplit(string(style.get('link'))).query)
                 flow = string((query.get('flow_type') or [''])[0])
+                trigger = string((query.get('trigger_info') or [''])[0])
+                # Merge field-wise, like the station above: a later
+                # bare repeat (no link) used to clobber a rich first
+                # sighting's flow_type/trigger_info back to 2/'' and
+                # draw the wrong stream. flow_type may be negative
+                # (the Swift client parses a signed Int).
+                existing = self._radio_meta.get(rid) or {}
                 self._radio_meta[rid] = {
-                    'flow_type': int(flow) if flow.isdigit() else 2,
-                    'trigger_info': string((query.get('trigger_info') or [''])[0]),
+                    'flow_type': (int(flow)
+                                  if re.fullmatch('-?[0-9]{1,9}', flow)
+                                  else existing.get('flow_type', 2)),
+                    'trigger_info': trigger or existing.get(
+                        'trigger_info', ''),
                 }
                 self._radio_meta.move_to_end(rid)
                 while len(self._radio_meta) > self._RADIO_META_LIMIT:
@@ -449,8 +465,8 @@ class QishuiCatalog(CatalogProvider):
                   'familiar':{'id':'familiar','title':'熟悉模式','scene':''},
                   'fresh':{'id':'fresh','title':'新鲜模式','scene':''}}
         scenes = 0
-        for block in as_list(data.get('feed_mode_block')):
-            for raw in as_list(as_dict(block).get('feed_mode')):
+        for block in as_list(data.get('feed_mode_block'))[:64]:
+            for raw in as_list(as_dict(block).get('feed_mode'))[:128]:
                 entry = as_dict(raw)
                 obj = as_dict(as_dict(entry.get('entity')).get('feed_scene_mode'))
                 key = string(obj.get('sub_queue_type'))
@@ -460,7 +476,11 @@ class QishuiCatalog(CatalogProvider):
                 # overwrite it (熟悉模式 silently becoming a scene).
                 if key in result:
                     continue
-                if re.fullmatch('[a-zA-Z0-9_]{1,64}',key) and title and sid.isdecimal():
+                # Cap the scene id like every other upstream id: an
+                # unbounded decimal string rode into the feed payload
+                # as a giant int (measured: 500-digit sid accepted).
+                if re.fullmatch('[a-zA-Z0-9_]{1,64}',key) and title \
+                        and re.fullmatch('[0-9]{1,20}', sid):
                     result[key] = {'id':key,'title':title,'scene':sid}
                     scenes += 1
         # No scene modes parsed (degraded upstream answer) is not the
@@ -475,7 +495,7 @@ class QishuiCatalog(CatalogProvider):
         data = await self._read('https://api.qishui.com/luna/pc/feed/' + path,
                                 params=self._params, json=payload)
         songs = {}
-        for row in as_list(data.get('items')):
+        for row in as_list(data.get('items'))[:500]:
             song = qishui_song(track_entity(as_dict(row)))
             if song:
                 songs.setdefault(song.id, song)
@@ -512,6 +532,13 @@ class QishuiCatalog(CatalogProvider):
             self._radio_sessions.clear()
             self._last_shelf_ids = set()
             self._radio_meta.clear()
+            # Failure cooldowns belong to the previous account's
+            # signer/session too: a fresh login used to stay on the
+            # anonymous path for up to 60s because the old account's
+            # last page had failed.
+            self._account_page_failed_at = -3600.0
+            self._radio_failed_at = -3600.0
+            self._radio_meta_refill_at.clear()
             log.info('qishui feed sessions reset '
                      '(account identity changed)')
 
@@ -558,8 +585,10 @@ class QishuiCatalog(CatalogProvider):
     def _evict_oldest_half(seen):
         """Seen-ring exhaustion recycle: drop the oldest half so
         those songs become eligible again instead of the feed
-        returning [] forever once upstream's pool is all seen."""
-        for _ in range(len(seen) // 2):
+        returning [] forever once upstream's pool is all seen.
+        At least one: a one-song pool recycled zero entries and
+        returned [] on every refill forever."""
+        for _ in range(max(1, len(seen) // 2) if seen else 0):
             seen.popitem(last=False)
 
     def _session_expired(self, state, now):
@@ -636,14 +665,23 @@ class QishuiCatalog(CatalogProvider):
                                  self._radio_locks, now)
             state = self._radio_sessions.get(radio)
             if state is None or self._session_expired(state, now):
-                state = {'cursor': '', 'seen': OrderedDict(),
+                state = {'cursor': '', 'cursor_source': None,
+                         'seen': OrderedDict(), 'fill_seen': OrderedDict(),
                          'created_at': now, 'last_used': now}
                 self._radio_sessions[radio] = state
             else:
                 self._radio_sessions.move_to_end(radio)
             state['last_used'] = now
             seen: OrderedDict[str, int] = state['seen']
-            had_seen = bool(seen)
+            # Anonymous-fill songs (account page empty) get their own
+            # ring: they must not filter the account stream once it
+            # recovers, but unmarked they were re-served verbatim on
+            # every refill (surplus pages especially), and the
+            # client's refill then filtered the whole batch and
+            # stopped. fill_seen only filters later fill pages.
+            fill_seen: OrderedDict[str, int] = state.setdefault(
+                'fill_seen', OrderedDict())
+            had_seen = bool(seen or fill_seen)
             collected: list[CatalogItem] = []
             collected_ids: set[str] = set()
             degraded = False
@@ -662,18 +700,31 @@ class QishuiCatalog(CatalogProvider):
                     if len(collected) >= self._FEED_TARGET \
                             or remaining <= 0.5:
                         break
-                    payload = {'radio_id': radio,
-                               'cursor': state['cursor'],
-                               'flow_type': meta.get('flow_type', 2),
-                               'trigger_info': meta.get('trigger_info', ''),
-                               'played_media': self._played(seen)}
+                    # A cursor belongs to the stream that issued it:
+                    # sending the account cursor to the anonymous
+                    # endpoint (or an anonymous-fill cursor back to
+                    # the account) draws an error/empty page and can
+                    # pin the radio degraded. Each source resumes
+                    # only its own cursor, else starts at the top
+                    # and the seen rings filter what was served.
+                    def payload_for(source):
+                        return {'radio_id': radio,
+                                'cursor': (state['cursor']
+                                           if state.get('cursor_source')
+                                           == source else ''),
+                                'flow_type': meta.get('flow_type', 2),
+                                'trigger_info': meta.get(
+                                    'trigger_info', ''),
+                                'played_media': self._played(seen)}
                     page = None
+                    page_source = None
                     account_empty = False
                     if time.monotonic() - self._radio_failed_at >= 60:
                         try:
                             from . import account_qishui
                             async with asyncio.timeout(min(8, remaining)):
-                                page = await account_qishui.radio_feed_page_full(payload)
+                                page = await account_qishui.radio_feed_page_full(
+                                    payload_for('account'))
                         except Exception:
                             self._radio_failed_at = time.monotonic()
                             log.warning('qishui radio account page failed '
@@ -685,6 +736,7 @@ class QishuiCatalog(CatalogProvider):
                             # before the anonymous draw.
                             self._radio_failed_at = time.monotonic()
                     if page is not None and page[0]:
+                        page_source = 'account'
                         log.info('qishui radio via account radio=%s '
                                  'songs=%d', radio, len(page[0]))
                     else:
@@ -708,13 +760,15 @@ class QishuiCatalog(CatalogProvider):
                             async with asyncio.timeout(
                                     max(0.5, deadline - time.monotonic())):
                                 page = await self._feed_page_full(
-                                    'radio/tracks', payload)
+                                    'radio/tracks', payload_for('anon'))
+                            page_source = 'anon'
                         except (TimeoutError, UpstreamProviderError):
                             if collected:
                                 break
                             raise
                         if account_empty and not page[0] and account_cursor:
                             page = (page[0], account_cursor, page[2])
+                            page_source = 'account'
                     songs, cursor, has_more = page
                     consumed = True
                     for song in songs:
@@ -725,18 +779,21 @@ class QishuiCatalog(CatalogProvider):
                             # past the cursor.
                             consumed = False
                             break
-                        if song.id in seen or song.id in collected_ids:
+                        if song.id in seen or song.id in collected_ids \
+                                or (page_source == 'anon'
+                                    and song.id in fill_seen):
                             continue
                         collected.append(song)
                         collected_ids.add(song.id)
-                        if not account_empty:
-                            seen[song.id] = song.duration_ms or 30000
-                            while len(seen) > self._FEED_SEEN_LIMIT:
-                                seen.popitem(last=False)
+                        ring = fill_seen if account_empty else seen
+                        ring[song.id] = song.duration_ms or 30000
+                        while len(ring) > self._FEED_SEEN_LIMIT:
+                            ring.popitem(last=False)
                     if not consumed:
                         break
                     if has_more and cursor and cursor != state['cursor']:
                         state['cursor'] = cursor
+                        state['cursor_source'] = page_source
                     elif not wrapped \
                             and len(collected) < self._FEED_TARGET:
                         # Cursor exhausted (or stalled): wrap to the
@@ -744,10 +801,12 @@ class QishuiCatalog(CatalogProvider):
                         # served.
                         wrapped = True
                         state['cursor'] = ''
+                        state['cursor_source'] = None
                         if not songs and had_seen:
                             break
                     else:
                         state['cursor'] = ''
+                        state['cursor_source'] = None
                         break
                 if collected or not had_seen or recycle_round:
                     break
@@ -755,7 +814,9 @@ class QishuiCatalog(CatalogProvider):
                          'seen=%d; recycling oldest half',
                          radio, len(seen))
                 self._evict_oldest_half(seen)
+                self._evict_oldest_half(fill_seen)
                 state['cursor'] = ''
+                state['cursor_source'] = None
             if not collected and not had_seen:
                 raise UpstreamProviderError(
                     self.name, 'Public feed unavailable')
@@ -805,17 +866,30 @@ class QishuiCatalog(CatalogProvider):
             self._sweep_sessions(self._feed_sessions,
                                  self._feed_locks, now)
             state = self._feed_sessions.get(mode['id'])
-            if state is None or self._session_expired(state, now):
+            # The session belongs to (mode id, scene id): upstream
+            # remapping a scene key to a new scene_mode_id used to
+            # inherit the old scene's seen ring/request_count, so
+            # the new scene opened with repeat-filtering and a
+            # mid-session count (measured: 4 repeat pages, then a
+            # recycle of the old scene's songs).
+            if state is None or self._session_expired(state, now) \
+                    or state.get('scene', '') != mode.get('scene', ''):
                 state = {'request_count': 0,
                          'started_at': int(time.time()),
-                         'seen': OrderedDict(),
+                         'seen': OrderedDict(), 'fill_seen': OrderedDict(),
+                         'scene': mode.get('scene', ''),
                          'created_at': now, 'last_used': now}
                 self._feed_sessions[mode['id']] = state
             else:
                 self._feed_sessions.move_to_end(mode['id'])
             state['last_used'] = now
             seen: OrderedDict[str, int] = state['seen']
-            had_seen = bool(seen)
+            # Anonymous-fill ring, as in _radio_feed: fill songs do
+            # not filter the account stream, but must not repeat
+            # verbatim on every refill while the account is empty.
+            fill_seen: OrderedDict[str, int] = state.setdefault(
+                'fill_seen', OrderedDict())
+            had_seen = bool(seen or fill_seen)
             collected: list[CatalogItem] = []
             collected_ids: set[str] = set()
             degraded = False
@@ -851,6 +925,7 @@ class QishuiCatalog(CatalogProvider):
                                'played_media': self._played(seen),
                                **self._mode_preference(mode)}
                     account_empty = False
+                    page_source = 'account'
                     try:
                         page = await self.account_feed_page(
                             mode, payload, timeout=min(8, remaining))
@@ -873,6 +948,7 @@ class QishuiCatalog(CatalogProvider):
                                         deadline - time.monotonic())):
                                 page = await self._feed_page(
                                     'song-tab', payload)
+                            page_source = 'anon'
                     except (TimeoutError, UpstreamProviderError):
                         # A later page failing must not 502 away
                         # fresh songs already assembled (and already
@@ -896,14 +972,16 @@ class QishuiCatalog(CatalogProvider):
                             # serve them instead of burning them into
                             # the ring unheard.
                             break
-                        if song.id in seen or song.id in collected_ids:
+                        if song.id in seen or song.id in collected_ids \
+                                or (page_source == 'anon'
+                                    and song.id in fill_seen):
                             continue
                         collected.append(song)
                         collected_ids.add(song.id)
-                        if not account_empty:
-                            seen[song.id] = song.duration_ms or 30000
-                            while len(seen) > self._FEED_SEEN_LIMIT:
-                                seen.popitem(last=False)
+                        ring = fill_seen if account_empty else seen
+                        ring[song.id] = song.duration_ms or 30000
+                        while len(ring) > self._FEED_SEEN_LIMIT:
+                            ring.popitem(last=False)
                     # A page of pure repeats is not the end: the
                     # session count and played_media just advanced,
                     # so the next page is a different draw. Keep
@@ -921,6 +999,7 @@ class QishuiCatalog(CatalogProvider):
                          'recycling oldest half',
                          mode['id'], len(seen))
                 self._evict_oldest_half(seen)
+                self._evict_oldest_half(fill_seen)
                 state['request_count'] = 0
                 state['started_at'] = int(time.time())
                 base_count = 0

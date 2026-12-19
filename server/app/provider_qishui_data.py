@@ -4,7 +4,12 @@ from .provider_base import as_dict, as_list, bounded_int, first_text, image_url
 from .schemas import CatalogItem
 
 
-def unwrap(body: dict[str, Any]) -> dict[str, Any]:
+def unwrap(body: Any) -> dict[str, Any]:
+    # Upstream (or a proxy error page parsed as JSON) can answer a
+    # list/string/number body; .get on it raised AttributeError out
+    # of every caller that only expected a dict shape.
+    if not isinstance(body, dict):
+        return {}
     return as_dict(body.get('data')) or body
 
 
@@ -41,8 +46,10 @@ def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
     reroll and dedupe to fill a shelf.
     """
     found: dict[str, CatalogItem] = {}
-    for block in as_list(unwrap(body).get('inner_block')):
-        for resource in as_list(as_dict(block).get('resources')):
+    # A shelf page carries ~10 playlists; caps keep a malformed or
+    # hostile body from turning into 200k parsed items (measured).
+    for block in as_list(unwrap(body).get('inner_block'))[:64]:
+        for resource in as_list(as_dict(block).get('resources'))[:256]:
             entity = as_dict(as_dict(resource).get('entity'))
             item = qishui_playlist(as_dict(entity.get('playlist')))
             if item:
@@ -58,9 +65,12 @@ def track_entity(resource: dict[str, Any]) -> dict[str, Any]:
 def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
     sid = first_text(raw.get('id'), raw.get('track_id'))
     title = first_text(raw.get('name'), raw.get('title'))
-    if not sid or not title:
+    # A 100k-char or punctuation id is not a track the client can
+    # resolve, favorite or queue (real luna ids are short numerics).
+    if not re.fullmatch('[A-Za-z0-9_-]{1,64}', sid) or not title:
         return None
-    artists = [a for a in as_list(raw.get('artists')) if isinstance(a, dict)]
+    artists = [a for a in as_list(raw.get('artists'))[:32]
+               if isinstance(a, dict)]
     names = [first_text(a.get('name'), a.get('simple_display_name'), as_dict(a.get('user_info')).get('nickname')) for a in artists]
     album = as_dict(raw.get('album'))
     meta = {'artist': names[0] if names else '', 'artist_id': first_text(artists[0].get('id')) if artists else '',

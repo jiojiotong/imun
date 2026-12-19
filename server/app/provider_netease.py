@@ -31,7 +31,7 @@ def _song(row: dict) -> CatalogItem | None:
     sid, title = _id(row.get("id")), string(row.get("name"))
     if not sid or not title:
         return None
-    artists = [a for a in as_list(row.get("ar") or row.get("artists"))
+    artists = [a for a in as_list(row.get("ar") or row.get("artists"))[:32]
                if isinstance(a, dict) and string(a.get("name"))]
     first = artists[0] if artists else {}
     names = " / ".join(string(a["name"]) for a in artists)
@@ -148,7 +148,7 @@ class NeteaseCatalog(CatalogProvider):
         log.warning("netease shelf anonymous hot fallback")
         data = await self._get("/playlist/list", cat="全部", order="hot", limit=limit, offset=0)
         found = {}
-        for row in _rows(data.get("playlists")):
+        for row in _rows(data.get("playlists"))[:1000]:
             if (item := _summary(as_dict(row))):
                 found.setdefault(item.id, item)
         return list(found.values())[:limit], True
@@ -218,7 +218,8 @@ class NeteaseCatalog(CatalogProvider):
             raise UpstreamProviderError(
                 self.name, "Missing public catalogue results")
         found = {}
-        for row in _rows(result.get("songs")) if result.get("songs") else []:
+        for row in (_rows(result.get("songs"))[:1000]
+                    if result.get("songs") else []):
             if (item := _song(as_dict(row))):
                 found.setdefault(item.id, item)
         items = list(found.values())[:limit]
@@ -307,8 +308,10 @@ class NeteaseCatalog(CatalogProvider):
         # and trackCount drift in real playlists; one dead entry used
         # to blank the whole playlist. Serve the songs that resolve,
         # in playlist order, and only fail when none do.
-        preview = as_list(row.get("tracks"))
-        ids = [i for t in _rows(row.get("trackIds", preview))
+        preview = as_list(row.get("tracks"))[:10000]
+        # Cap membership: a malformed trackIds of a million entries
+        # otherwise becomes 20000 batch tasks under the semaphore.
+        ids = [i for t in _rows(row.get("trackIds", preview))[:10000]
                if (i := _id(as_dict(t).get("id")))]
         if summary.track_count and not ids:
             raise UpstreamProviderError(

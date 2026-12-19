@@ -14,8 +14,8 @@ private final class DeferredImageProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() { Self.state.set(self) }
     override func stopLoading() {}
-    func finish(_ data: Data) {
-        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+    func finish(_ data: Data, statusCode: Int = 200) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
@@ -146,5 +146,24 @@ struct ImageCacheClearTests {
         let evicted = Task { await lastCache.image(for: urls[1]) }
         try await pendingRequest().finish(png)
         #expect(await evicted.value != nil)
+    }
+    @Test func definitiveFailureIsNotRefetchedOnEveryAppearance() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("coda-image-negative-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DeferredImageProtocol.self]
+        let cache = ImageCache(directory: root, session: URLSession(configuration: config), offlineArtwork: { _ in nil })
+        let url = URL(string: "https://example.test/missing.png")!
+        let first = Task { await cache.image(for: url) }
+        try await pendingRequest().finish(Data(), statusCode: 404)
+        #expect(await first.value == nil)
+        // No second request is started for the known-broken cover.
+        #expect(await cache.image(for: url) == nil)
+        #expect(DeferredImageProtocol.state.get() == nil)
+        // Clearing the cache also clears the negative entry.
+        try await cache.clear()
+        let retry = Task { await cache.image(for: url) }
+        try await pendingRequest().finish(png)
+        #expect(await retry.value != nil)
     }
 }

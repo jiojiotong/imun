@@ -3,7 +3,7 @@
 import Foundation
 import zlib
 
-enum LyricsSource: String, CaseIterable, Identifiable {
+enum LyricsSource: String, CaseIterable, Identifiable, Codable {
     case automatic, netease, qqMusic, kugou, qishui, bodian, lrclib
     static let providers: [Self] = [.netease, .qqMusic, .kugou, .qishui, .bodian, .lrclib]
     var id: String { rawValue }

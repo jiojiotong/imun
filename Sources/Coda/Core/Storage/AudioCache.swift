@@ -55,8 +55,9 @@ enum AudioCacheCommitResult: Sendable {
     case rejectedForCurrentLimit
 }
 
-enum AudioCacheError: LocalizedError {
+enum AudioCacheError: LocalizedError, Equatable {
     case emptyFile
+    case incompleteFile
     case invalidFileName
     case missingWriteSession
     case writeFileCreationFailed(URL)
@@ -65,6 +66,8 @@ enum AudioCacheError: LocalizedError {
         switch self {
         case .emptyFile:
             return "Audio cache rejected an empty response."
+        case .incompleteFile:
+            return "Audio cache rejected a file whose size does not match its byte count."
         case .invalidFileName:
             return "Audio cache metadata contains an invalid file name."
         case .missingWriteSession:
@@ -83,9 +86,14 @@ actor AudioCache {
 
     /// Tier order for served-vs-requested comparisons; unknown
     /// labels rank below every known tier, so an unrecognised
-    /// served quality never meets a known request.
+    /// served quality never meets a known request. Master/surround
+    /// tiers rank as the unified highest tier: "always highest"
+    /// asks for jymaster but sources serve at most hires
+    /// (flac24bit), so ranking jymaster above hires made every
+    /// hires entry written under another request miss forever.
     nonisolated static func qualityRank(_ quality: String) -> Int {
-        AudioQuality.allCases.firstIndex { $0.rawValue == quality } ?? -1
+        guard let tier = AudioQuality(rawValue: quality) else { return -1 }
+        return AudioQuality.allCases.firstIndex(of: tier.unifiedTier) ?? -1
     }
     /// Automatic playback buffering is deliberately small. Manual downloads use
     /// their own storage and are not governed by this limit.
@@ -141,33 +149,28 @@ actor AudioCache {
         requiresServedQuality: Bool = false
     ) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
-        // Key match, or the stored file already meets the requested
+        // Key match, or the stored file is exactly the requested
         // tier by served rank (written under a lower request, served
-        // higher): either is the song at an acceptable quality.
+        // higher -- asking for that tier now must not re-download
+        // it). Served *above* the request is not a hit: after a
+        // quality downgrade the cached lossless file kept playing
+        // while the menu showed the lower tier checked.
         let keyMatches = entry.metadata.requestedQuality == requestedQuality
         let servedMeetsRequest = entry.metadata.servedQuality.map {
-            Self.qualityRank($0) >= Self.qualityRank(requestedQuality)
+            Self.qualityRank($0) >= 0
+                && Self.qualityRank($0) == Self.qualityRank(requestedQuality)
         } ?? false
         guard keyMatches || servedMeetsRequest else { return nil }
-        if requiresServedQuality {
-            // At-or-above the requested tier serves: the server
-            // race/file cache may legitimately win a better tier
-            // than asked (flac file for a 320k request), and exact
-            // equality made the player reject that local file on
-            // every play while the prefetcher counted it cached
-            // and never refilled. Below the requested tier still
-            // rejects online, so a fresh resolve can do better.
-            // An entry written for this exact request is the best
-            // tier that request produced (always-highest asks for
-            // jymaster and may legitimately be served lossless);
-            // rejecting it re-resolved the same song on every play
-            // and the cache never hit. Entries from other requests
-            // must still meet the tier by served rank.
-            guard let served = entry.metadata.servedQuality,
-                  Self.qualityRank(served) >= Self.qualityRank(requestedQuality)
-                    || keyMatches
-            else { return nil }
-        }
+        // requiresServedQuality needs no extra gate beyond the
+        // key/exact-tier match above: an entry written for this
+        // exact request is the best tier that request produced
+        // (always-highest asks for jymaster and may legitimately
+        // be served lossless, or no tier token at all), and
+        // rejecting it re-resolved the same song on every play
+        // while the prefetcher counted it cached and never
+        // refilled. An entry from another request only hits when
+        // its served tier is exactly the requested tier.
+        _ = requiresServedQuality
         try touch(entry.fileURL)
         return entry
     }
@@ -304,6 +307,15 @@ actor AudioCache {
         guard byteCount <= session.maximumBytes,
               byteCount <= Int64(maximumSizeMB) * 1_000_000 else {
             return .rejectedForCurrentLimit
+        }
+        // The metadata byte count is what loadEntry later trusts;
+        // a caller measuring a truncated transfer (or a write that
+        // silently dropped bytes) must not publish it as complete.
+        guard (try? fileSize(of: session.partialFileURL)) == byteCount else {
+            activeWrites.removeValue(forKey: session.id)
+            clearAfterWrite.remove(session.id)
+            try removePartialFile(at: session.partialFileURL)
+            throw AudioCacheError.incompleteFile
         }
         activeWrites.removeValue(forKey: session.id)
         clearAfterWrite.remove(session.id)

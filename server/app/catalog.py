@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from collections import OrderedDict
 from itertools import zip_longest
 import time
@@ -18,14 +19,19 @@ router = APIRouter(prefix='/v1/catalog')
 log = logging.getLogger('imun.catalog')
 _cache = OrderedDict()
 _pending = {}
+_refresh_failed = {}
 _permits = asyncio.Semaphore(8)
 _qishui_search_failed_at = -3600.0
 # Search legs run serially for qishui (account, then corpus
 # fallback) inside the _cached budget: the legs must sum to less
-# than the budget or the fallback is truncated mid-flight.
+# than the budget or the fallback is truncated mid-flight. The
+# budget also stays under the client's search timeout (32s) with
+# margin for the response trip: at 28s == the old client cap the
+# phone gave up at the same instant the server answered, losing
+# even the partial page the other platform had ready.
 _SEARCH_ACCOUNT_TIMEOUT = 12
 _SEARCH_UPSTREAM_TIMEOUT = 12
-_SEARCH_BUDGET = 28
+_SEARCH_BUDGET = 26
 
 
 def _adapter(name):
@@ -71,6 +77,12 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     epoch = runtime.version
     key = (epoch, *key)
     hit = _cache.get(key)
+    if refresh and not (hit and hit[0] > time.monotonic()) \
+            and time.monotonic() - _refresh_failed.get(key, -3600.0) < 30:
+        # No usable entry and the last refresh just failed: fail
+        # fast instead of re-hammering the upstream per tap.
+        # Ordinary (non-refresh) requests still retry.
+        raise HTTPException(502, '该平台的公开目录暂时无法访问')
     if hit and hit[0] > time.monotonic():
         # An explicit client refresh bypasses the TTL, but with a
         # 30s per-key cooldown: tapping refresh repeatedly (or many
@@ -79,20 +91,39 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
         # own cache and the server handed back the same shelf/detail
         # for the whole shelf_seconds/detail_seconds window.
         age = time.monotonic() - hit[2] if len(hit) > 2 else 999
-        if not refresh or age < 30:
+        if not refresh or age < 30 or (
+                time.monotonic() - _refresh_failed.get(key, -3600.0)
+                < 30):
+            # The last clause is the negative side of the refresh
+            # cooldown: a refresh that just failed upstream must
+            # not re-hammer it on every tap while a usable entry
+            # is still in hand.
             _cache.move_to_end(key)
             return hit[1]
-    # Playlist details are immutable enough for a stale-if-error fallback:
-    # one transient Qishui 502 must not blank an already loaded shelf.
-    stale = hit[1] if hit and len(key) >= 3 and key[1:3] == ('qishui', 'detail') else None
-    if stale is not None and not (isinstance(stale, tuple)
-                                  and len(stale) == 2):
-        # Pre-(rows,degraded) cache shape: serving it is degraded.
-        stale = (stale, True)
+    # Stale-if-error fallback: playlist details are immutable
+    # enough, and the radio/mode shelves are lists the client
+    # already rendered -- one transient upstream 502 must not
+    # blank them. A still-valid entry whose explicit refresh
+    # fails is stale for every kind (the refresh used to 502 away
+    # a shelf that was inside its TTL). Serving stale is always
+    # degraded, whatever the original draw was.
+    stale = None
+    if hit and (hit[0] > time.monotonic()
+                or (len(key) >= 3 and (key[2] == 'detail'
+                                       or key[1:3] in (('qishui', 'radios'),
+                                                       ('qishui', 'modes'))))):
+        stale = hit[1]
+        if isinstance(stale, tuple) and len(stale) >= 2 \
+                and isinstance(stale[-1], bool):
+            stale = (*stale[:-1], True)
+        elif not isinstance(stale, tuple):
+            # Pre-(rows,degraded) cache shape.
+            stale = (stale, True)
     if key in _pending:
         return await asyncio.shield(_pending[key])
     if len(_pending) >= 32:
-        raise HTTPException(503, '目录繁忙，请稍后再试')
+        raise HTTPException(503, '目录繁忙，请稍后再试',
+                            headers={'Retry-After': '2'})
 
     async def perform():
         try:
@@ -100,12 +131,14 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                 async with _permits:
                     result = await fetch()
             if epoch != runtime.version:
-                raise HTTPException(503, '目录配置已更新，请重试')
+                raise HTTPException(503, '目录配置已更新，请重试',
+                                    headers={'Retry-After': '1'})
             # seconds may be a callable of the result: a degraded
             # answer (anonymous shelf, corpus search) is cached only
             # briefly, so one account hiccup does not pin generic
             # content for the full TTL.
             ttl = seconds(result) if callable(seconds) else seconds
+            _refresh_failed.pop(key, None)
             _cache[key] = time.monotonic() + ttl, result, time.monotonic()
             _cache.move_to_end(key)
             while len(_cache) > 128:
@@ -114,9 +147,22 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
         except (TimeoutError, UpstreamProviderError) as exc:
             if (stale is not None and epoch == runtime.version and _cache.get(key) is hit
                     and time.monotonic() < hit[0] + 3600
-                    and (isinstance(exc, TimeoutError) or exc.status_code is None or exc.status_code >= 500)):
-                # Keep the original expiry; errors must not renew stale entries.
+                    and (hit[0] > time.monotonic()
+                         or isinstance(exc, TimeoutError)
+                         or exc.status_code is None
+                         or exc.status_code >= 500)):
+                # Keep the original expiry; errors must not renew
+                # stale entries. Stamp the failed refresh so the
+                # next tap inside 30s serves this entry instead of
+                # re-hammering the upstream.
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
                 return stale
+            if refresh:
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
             raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, '目录数据无效') from exc
@@ -198,11 +244,13 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
         if previous:
             return previous, True
     if value if kind=='list' else value.items:
-        # A degraded (anonymous/generic) shelf must not overwrite
-        # the account shelf snapshot: it is the stale-if-error
-        # fallback, and one account hiccup would pin generic
-        # playlists there for the snapshot's whole life.
-        if not (kind=='list' and degraded):
+        # A degraded (anonymous/generic) answer must not overwrite
+        # the account snapshot: it is the stale-if-error fallback,
+        # and one account hiccup would pin generic playlists there
+        # for the snapshot's whole life. Details too: an anonymous
+        # shell detail (fewer tracks) used to replace the complete
+        # account detail snapshot, so the fallback itself degraded.
+        if not degraded:
             _store_later(name,kind,value,limit)
     return value, degraded
 
@@ -254,14 +302,27 @@ async def playlist(response: Response, provider: str, remote_id: str,
     return detail
 
 
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]+')
+
+
+def _clean_search_text(q: str) -> str:
+    # Control characters (a pasted NUL/newline) used to ride into
+    # the upstream query and the local-index token match verbatim;
+    # an overlong paste 422'd instead of searching its head. Clean
+    # and truncate like every other client-supplied text field.
+    return _CONTROL_CHARS.sub(' ', q).strip()[:200]
+
+
 @router.get('/search/songs', response_model=list[CatalogItem])
-async def search(response: Response, q: str = Query(min_length=1, max_length=200),
+async def search(response: Response, q: str = Query(min_length=1),
                  provider: str | None = None, limit: int = Query(30, ge=1, le=100),
                  offset: int = Query(0, ge=0, le=100000),
                  refresh: bool = False):
-    text = q.strip()
+    text = _clean_search_text(q)
     if not text:
         raise HTTPException(422, '请输入关键词')
+    if provider is not None:
+        provider = provider.strip().lower() or None
     count = min(limit, settings.catalog_max_limit)
     adapters = []
     disabled = []
@@ -328,7 +389,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
             try:
                 # Budget: account search (12s) + this upstream leg
                 # (12s) run serially for qishui inside _cached's
-                # 28s search budget, so the corpus/local fallback
+                # 26s search budget, so the corpus/local fallback
                 # is actually reachable. The old 12+16 inside an
                 # 18s outer timeout truncated the fallback leg
                 # mid-flight and 502'd the whole search.
@@ -416,15 +477,32 @@ async def radio(response: Response, remote_id: str):
                          items=results, track_count=len(results))
 
 
+_BUILTIN_MODES = [{'id': 'default', 'title': '默认推荐', 'scene': ''},
+                  {'id': 'familiar', 'title': '熟悉模式', 'scene': ''},
+                  {'id': 'fresh', 'title': '新鲜模式', 'scene': ''}]
+
+
 @router.get('/modes')
 async def modes(response: Response = None, refresh: bool = False):
     feeds = public_feeds()
-    rows, degraded = await _cached(
-        ('qishui', 'modes'),
-        # A degraded mode list (no scene modes parsed) must not pin
-        # the scene modes away for the full 30 minutes.
-        lambda pair: 120 if pair[1] else 1800,
-        lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
+    try:
+        rows, degraded = await _cached(
+            ('qishui', 'modes'),
+            # A degraded mode list (no scene modes parsed) must not pin
+            # the scene modes away for the full 30 minutes.
+            lambda pair: 120 if pair[1] else 1800,
+            lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
+    except HTTPException as exc:
+        if exc.status_code != 502:
+            raise
+        # The three built-in modes need no upstream list: a
+        # feed/mode outage used to blank the whole mode row (and
+        # 502 every mode feed, which validates against this list)
+        # even though 熟悉/新鲜/默认推荐 are hardcoded. Scene modes
+        # return when the list endpoint recovers; stale scene
+        # lists are already served by _cached before this point.
+        log.warning('qishui modes list unavailable; builtin modes only')
+        rows, degraded = [dict(m) for m in _BUILTIN_MODES], True
     if degraded and response is not None:
         _degraded_header(response, ['qishui'])
     return rows
@@ -432,10 +510,25 @@ async def modes(response: Response = None, refresh: bool = False):
 
 @router.get('/modes/{mode_id}', response_model=list[CatalogItem])
 async def mode_feed(response: Response, mode_id: str):
-    mode_rows = await modes()
-    if isinstance(mode_rows, tuple):
-        mode_rows = mode_rows[0]
-    mode = next((m for m in mode_rows if m['id'] == mode_id), None)
+    # One 25s budget for list + feed together: the list fetch alone
+    # may take _cached's 18s, and stacking the feed's own 25s after
+    # it put the answer past the client's timeout, so the phone
+    # gave up and the drawn batch was wasted. Built-in modes skip
+    # the list entirely (they need no upstream validation).
+    deadline = time.monotonic() + 25
+    mode = next((dict(m) for m in _BUILTIN_MODES
+                 if m['id'] == mode_id), None)
+    if mode is None:
+        try:
+            async with asyncio.timeout(
+                    max(0.1, deadline - time.monotonic())):
+                mode_rows = await modes()
+        except TimeoutError as exc:
+            raise HTTPException(
+                502, '该平台的公开目录暂时无法访问') from exc
+        if isinstance(mode_rows, tuple):
+            mode_rows = mode_rows[0]
+        mode = next((m for m in mode_rows if m['id'] == mode_id), None)
     if not mode:
         raise HTTPException(404, '此模式已下线')
     # No shared cache here: a mode feed is a stateful session (request
@@ -444,7 +537,8 @@ async def mode_feed(response: Response, mode_id: str):
     # the first tap and every queue refill inside the window, which the
     # client then replayed shuffled (熟悉模式重复, 2026-12-18).
     try:
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(
+                max(0.1, deadline - time.monotonic())):
             async with _permits:
                 rows, degraded = await _fetch_status(
                     public_feeds(), 'feed', mode=mode)

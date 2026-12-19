@@ -20,14 +20,17 @@ final class NowPlayingManager {
         playbackStateCancellables.removeAll()
         let center = MPRemoteCommandCenter.shared()
 
+        // Explicit intent, not toggle: during an interruption or a
+        // foreground load `isPlaying` does not reflect the intent,
+        // so conditioning a toggle on it inverted play/pause.
         center.playCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
-            if !player.isPlaying { player.togglePlayPause() }
+            player.setPlaybackIntent(true)
             return .success
         }
         center.pauseCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
-            if player.isPlaying { player.togglePlayPause() }
+            player.setPlaybackIntent(false)
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak player] _ in

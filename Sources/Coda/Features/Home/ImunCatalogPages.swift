@@ -5,24 +5,36 @@ import Combine
 
 @MainActor
 struct ImunHomePage: View {
+    /// Pull-to-refresh token: sections/modes reload forced when it
+    /// changes. The home page had no refreshable at all, and modes
+    /// had no refresh entry once loaded.
+    @State private var refreshID = UUID()
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
-                ImunPublicModes()
-                ImunRecommendationSection(provider: "qishui")
-                ImunRecommendationSection(provider: "netease")
-                ImunRecommendationSection(provider: "radio")
+                ImunPublicModes(refreshID: refreshID)
+                ImunRecommendationSection(provider: "qishui", refreshID: refreshID)
+                ImunRecommendationSection(provider: "netease", refreshID: refreshID)
+                ImunRecommendationSection(provider: "radio", refreshID: refreshID)
                 PlayerClearanceSpacer()
             }
             .padding(.top, 12)
         }
         .appRootNavigationTitle(String(localized: "推荐"))
+        .refreshable {
+            refreshID = UUID()
+            // Sections load independently; keep the spinner up
+            // briefly so the gesture reads as accepted.
+            try? await Task.sleep(nanoseconds: 600_000_000)
+        }
     }
 }
 
 @MainActor
 struct ImunRecommendationSection: View {
     let provider: String
+    var refreshID: UUID? = nil
     @State private var items: [ImunCatalogItem] = []
     @State private var error: String?
     @State private var request = UUID()
@@ -58,6 +70,10 @@ struct ImunRecommendationSection: View {
             }
             if !items.isEmpty { ImunCardRow(items: items) }
             else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
+        }
+        .onChange(of: refreshID) { _ in
+            forceRefresh = true
+            request = UUID()
         }
         .task(id: request) {
             let id = request
@@ -327,6 +343,7 @@ struct ImunPlaylistView: View {
 
 @MainActor
 private struct ImunPublicModes: View {
+    var refreshID: UUID? = nil
     @State private var modes: [ImunServerAPI.Mode] = []
     @State private var selected: String?
     @State private var pending: String?
@@ -364,6 +381,10 @@ private struct ImunPublicModes: View {
                     }.padding(.horizontal, Theme.Layout.contentInset)
                 }
             }
+        }
+        .onChange(of: refreshID) { _ in
+            forceRefresh = true
+            reload = UUID()
         }
         .task(id: reload) {
             let force = forceRefresh

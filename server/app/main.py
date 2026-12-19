@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Annotated
 from .admin_auth import router as auth_routes
 from .admin import router as admin_routes
-from .ops import TokenSession, runtime
+from .ops import AUTH_WRITE_LOCK, TokenSession, runtime
 from .licensed import reload_exports
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
@@ -35,12 +35,33 @@ from .db import (AudioSource, Favorite, Playlist, PlaylistIdempotency,
                  PlaylistSong, SessionLocal, User, db_session, engine,
                  init_db)
 from .schemas import (CatalogItem, Credentials, FavoriteCreate,
-                      FavoriteResponse, TokenResponse, clean_metadata,
-                      clean_remote_id, clean_subtitle, clean_text,
-                      clean_title)
+                      FavoriteResponse, LoginCredentials, TokenResponse,
+                      clean_metadata, clean_payload, clean_remote_id,
+                      clean_subtitle, clean_text, clean_title)
 from .security import current_user, hash_password, issue_token, verify_password
 
 log = logging.getLogger("imun.main")
+
+# Repetitive abuse-path warnings (429s, oversized bodies) are
+# attacker-paced: one line per request lets a flood fill docker
+# logs and bury real errors. One line per key per minute, with
+# the suppressed count folded into the next line.
+_log_throttle: dict[str, list] = {}
+
+
+def _log_throttled(key: str, message: str, *args) -> None:
+    now = _time.monotonic()
+    state = _log_throttle.get(key)
+    if state is not None and now - state[0] < 60:
+        state[1] += 1
+        return
+    suppressed = state[1] if state is not None else 0
+    _log_throttle[key] = [now, 0]
+    if suppressed:
+        log.warning(message + " (suppressed %d similar)",
+                    *args, suppressed)
+    else:
+        log.warning(message, *args)
 
 # Path ids bounded to SQLite int64: bigger values fail validation
 # (422) instead of overflowing the driver into a 500.
@@ -60,15 +81,29 @@ async def lifespan(app: FastAPI):
     runtime.boot()
     reload_exports()
     worker = asyncio.create_task(runtime.persist_metrics())
-    asyncio.create_task(warm_sources())
-    asyncio.get_running_loop().run_in_executor(
+    # Startup warm-up/sync failures used to die as unretrieved
+    # task/future exceptions: the service looked healthy while
+    # sources stayed cold and the NAS catch-up never ran.
+    def _startup_done(label):
+        def done(task):
+            if not task.cancelled() and task.exception() is not None:
+                log.warning('startup %s failed', label,
+                            exc_info=task.exception())
+        return done
+    warm = asyncio.create_task(warm_sources())
+    warm.add_done_callback(_startup_done('warm_sources'))
+    sync = asyncio.get_running_loop().run_in_executor(
         None, song_cache.sync_missing_to_nas)
+    sync.add_done_callback(_startup_done('song cache NAS sync'))
     try:
         yield
     finally:
         worker.cancel()
+        warm.cancel()
         with suppress(asyncio.CancelledError):
             await worker
+        with suppress(asyncio.CancelledError):
+            await warm
         runtime.flush()
         await lx_pool.shutdown()
 
@@ -110,11 +145,24 @@ class _BodyLimit:
     def __init__(self, app):
         self.app = app
 
-    @staticmethod
-    def _limit(path: str) -> int:
-        if path.startswith("/admin/api/audio-sources"):
+    _SCRIPT_PATHS = frozenset({
+        "/admin/api/audio-sources",
+        "/admin/api/audio-sources/probe",
+        "/admin/api/audio-sources/test",
+    })
+    _ORDER_PATH = re.compile(r"^/v1/me/playlists/\d+/songs/order$")
+    _SOURCE_UPDATE_PATH = re.compile(r"^/admin/api/audio-sources/\d+$")
+
+    @classmethod
+    def _limit(cls, path: str) -> int:
+        if path in cls._SCRIPT_PATHS \
+                or cls._SOURCE_UPDATE_PATH.match(path):
             return settings.script_body_limit_bytes
-        if path.endswith("/songs/order"):
+        if path == "/admin/api/audio-sources/probe-request":
+            # lx.request bodies are capped at 256KB downstream;
+            # the JSON envelope around one needs headroom, not 6MB.
+            return 1024 * 1024
+        if cls._ORDER_PATH.match(path):
             return 1024 * 1024
         return settings.body_limit_bytes
 
@@ -132,7 +180,7 @@ class _BodyLimit:
                 except ValueError:
                     declared = None
         if declared is not None and declared > limit:
-            await self._reject(send, limit)
+            await self._reject(send, limit, scope.get("path", ""))
             return
         chunks, total = [], 0
         while True:
@@ -144,7 +192,7 @@ class _BodyLimit:
             body = message.get("body", b"")
             total += len(body)
             if total > limit:
-                await self._reject(send, limit)
+                await self._reject(send, limit, scope.get("path", ""))
                 return
             chunks.append(body)
             if not message.get("more_body"):
@@ -163,8 +211,10 @@ class _BodyLimit:
         await self.app(scope, replay, send)
 
     @staticmethod
-    async def _reject(send, limit):
-        log.warning("request body over limit bytes>%d", limit)
+    async def _reject(send, limit, path=""):
+        _log_throttled("body-limit",
+                       "request body over limit path=%s bytes>%d",
+                       path, limit)
         payload = json.dumps(
             {"detail": f"请求内容过大（上限 {limit // 1024} KB）"},
             ensure_ascii=False).encode()
@@ -219,10 +269,11 @@ async def controls(request, call_next):
                 in runtime.revoked_tokens):
             reply = JSONResponse({'detail':'登录已退出，请重新登录'},
                                  status_code=401)
-        elif key and not runtime.allowed((key,client), {'console-auth':10,'console':90,'console-probe':600,'auth':12}.get(key,runtime.controls.per_minute)):
-            log.warning('rate limited bucket=%s path=%s client=%s',
-                        key, path, client)
-            reply = JSONResponse({'detail':'操作频繁，请稍后再试'},status_code=429,headers={'Retry-After':'60'})
+        elif key and not runtime.allowed((key,client), _limit := {'console-auth':10,'console':90,'console-probe':600,'auth':12}.get(key,runtime.controls.per_minute)):
+            _log_throttled('rate-limit:' + key,
+                           'rate limited bucket=%s path=%s client=%s',
+                           key, path, client)
+            reply = JSONResponse({'detail':'操作频繁，请稍后再试'},status_code=429,headers={'Retry-After':str(runtime.retry_after((key,client),_limit))})
         else:
             reply = await call_next(request)
     except Exception:
@@ -241,6 +292,17 @@ async def controls(request, call_next):
             reply.headers['Content-Security-Policy'] = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; worker-src 'self'; style-src 'self'; img-src 'self' data:"
         reply.headers['X-Frame-Options']='DENY'
         reply.headers['Referrer-Policy']='no-referrer'
+    # Slow-request visibility: access logs are off and only 5xx
+    # were logged, so a catalog/resolve path degrading to 10s+
+    # successes was invisible in docker logs. Cache streams are
+    # long by design and excluded.
+    _dur = _time.monotonic() - _started
+    if _dur > 5 and not path.startswith('/v1/me/cache/'):
+        _log_throttled('slow:' + ('v1' if path.startswith('/v1/')
+                                  else 'admin' if path.startswith('/admin')
+                                  else 'other'),
+                       'slow request path=%s status=%d dur=%.1fs',
+                       path, reply.status_code, _dur)
     reply.headers['Cache-Control']='private, no-store'
     reply.headers['Server-Timing']=f'app;dur={(_time.monotonic()-_started)*1000:.0f}'
     reply.headers['X-Content-Type-Options']='nosniff'
@@ -256,6 +318,21 @@ _FIELD_LABELS = {
     "uid": "用户编号", "source_id": "音源编号", "page": "页码",
     "q": "搜索词", "url": "地址", "script": "脚本", "name": "名称",
     "code": "激活码", "changes": "修改项", "expected": "修改项",
+    "artists": "歌手", "album": "专辑", "duration_ms": "时长",
+    "platform": "平台", "platform_id": "歌曲编号", "quality": "音质",
+    "purpose": "用途", "qq_mid": "QQ 歌曲编号",
+    "qq_media_mid": "QQ 媒体编号", "kugou_hash": "酷狗歌曲编号",
+    "kugou_album_audio_id": "酷狗专辑编号", "items": "列表",
+    "song": "歌曲", "enabled": "启用状态", "force": "强制导入",
+    "status": "探活结论", "token": "探活凭证",
+    "capabilities": "能力声明", "repo": "仓库地址",
+    "method": "请求方法", "headers": "请求头", "body": "请求体",
+    "form": "表单", "form_data": "表单", "binary": "二进制标记",
+    "timeout_ms": "超时", "day": "日期", "limit": "数量",
+    "offset": "偏移量", "refresh": "刷新标记", "exp": "过期时间",
+    "sig": "签名", "filename": "文件名", "mode_id": "模式编号",
+    "action": "操作", "play_count": "播放量", "track_count": "歌曲数",
+    "payload": "附加信息", "active": "启用状态",
 }
 
 
@@ -265,10 +342,21 @@ def _validation_detail(exc) -> str:
     Chinese messages; pydantic's stock messages are mapped by type."""
     reasons = []
     for error in exc.errors()[:4]:
+        kind = error.get("type", "")
+        if kind == "json_invalid":
+            reasons.append("请求内容不是有效的 JSON")
+            continue
         loc = [str(part) for part in error.get("loc", ())
                if part not in ("body", "query", "path", "header")]
-        label = _FIELD_LABELS.get(loc[-1], loc[-1]) if loc else "参数"
-        kind = error.get("type", "")
+        # A trailing index (items.0, songs.3.1, a JSON error
+        # position) is not a field name: label by the nearest
+        # named ancestor instead of echoing the bare number.
+        named = [part for part in loc if not part.isdigit()]
+        label = (_FIELD_LABELS.get(named[-1], "参数")
+                 if named else "参数")
+        if named and named[-1] == "songs" and loc[-1].isdigit():
+            # songs.<i>.0 is the provider, .1 the remote id.
+            label = "平台" if loc[-1] == "0" else "歌曲编号"
         ctx = error.get("ctx") or {}
         if kind == "missing":
             reasons.append(f"缺少{label}")
@@ -282,10 +370,17 @@ def _validation_detail(exc) -> str:
         elif kind == "literal_error":
             reasons.append(f"{label}取值无效")
         elif kind == "extra_forbidden":
-            reasons.append(f"不认识的字段「{loc[-1] if loc else ''}」")
-        elif kind in ("int_parsing", "int_type", "float_parsing",
-                      "bool_parsing", "bool_type", "string_type",
-                      "list_type", "dict_type", "tuple_type"):
+            # The field name is attacker-controlled: flatten
+            # control characters and cap it before echoing.
+            field = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                           loc[-1] if loc else "")[:64]
+            reasons.append(f"不认识的字段「{field}」")
+        elif kind in ("int_parsing", "int_type", "int_from_float",
+                      "float_parsing", "float_type", "bool_parsing",
+                      "bool_type", "string_type", "list_type",
+                      "dict_type", "tuple_type", "model_type",
+                      "string_pattern_mismatch", "date_parsing",
+                      "date_type", "datetime_parsing", "enum"):
             reasons.append(f"{label}格式不正确")
         elif "email" in kind or label == "邮箱":
             reasons.append("邮箱格式不正确")
@@ -351,21 +446,36 @@ async def unhandled_error(request, exc):
 
 @app.get("/healthz")
 def healthz():
-    # Real check, still light: one indexed lookup against the schema
-    # table proves the DB file opens and answers. A wedged/corrupt DB
-    # must read as unhealthy, not as a green constant.
+    # Real check, still light. Counting sqlite_master was not
+    # enough: if the DB file is lost, SQLite recreates an empty
+    # one on connect and the count succeeds -- green health over
+    # an empty database. Require the core tables to exist.
+    # Cache-dir writability and uptime ride along as observability
+    # only: a full cache disk must not restart-loop the container.
+    import os
+    checks = {"database": "error"}
     try:
         with engine.connect() as connection:
             if engine.dialect.name == "sqlite":
-                connection.execute(sql_text(
-                    "SELECT count(*) FROM sqlite_master LIMIT 1"))
+                names = {row[0] for row in connection.execute(sql_text(
+                    "SELECT name FROM sqlite_master WHERE type='table'"))}
+                missing = {"users", "favorites", "playlists",
+                           "audio_sources"} - names
+                if missing:
+                    raise RuntimeError(
+                        f"missing tables: {sorted(missing)}")
             else:
-                connection.execute(sql_text("SELECT 1"))
+                connection.execute(sql_text("SELECT 1 FROM users LIMIT 1"))
+        checks["database"] = "ok"
     except Exception:
         log.warning("healthz database check failed", exc_info=True)
         return JSONResponse({"ok": False, "service": "imun-server",
-                             "database": "error"}, status_code=503)
-    return {"ok": True, "service": "imun-server", "database": "ok"}
+                             **checks}, status_code=503)
+    checks["song_cache_writable"] = os.access(
+        settings.song_cache_dir, os.W_OK)
+    return {"ok": True, "service": "imun-server", **checks,
+            "uptime_seconds": max(
+                0, int(_time.time()) - runtime.started)}
 
 def _token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
@@ -390,37 +500,70 @@ def _token_claims(token: str) -> dict:
 
 def auth_result(user: User, db: Session | None = None,
                 origin: int | None = None,
-                chain: str | None = None) -> TokenResponse:
-    token = issue_token(user)
-    now = int(_time.time())
-    if db is not None:
-        # Record the issuance so refresh can enforce the absolute cap
-        # and logout can revoke this exact token (see ops.TokenSession).
-        # Tokens carry no jti, so two logins inside one second mint the
-        # identical JWT string and share one row: a fresh login
-        # re-anchors it (new chain/origin), a refresh carries its
-        # chain/origin over explicitly.
-        digest = _token_digest(token)
-        existing = db.get(TokenSession, digest)
-        if existing is not None:
-            existing.chain = chain or secrets.token_hex(16)
-            existing.origin = origin if origin is not None else now
-            existing.expires = now + settings.access_token_minutes * 60
-            existing.revoked = False
-            runtime.revoked_tokens.discard(digest)
-        else:
-            db.add(TokenSession(
-                digest=digest,
-                chain=chain or secrets.token_hex(16),
-                user_id=user.id,
-                origin=origin if origin is not None else now,
-                expires=now + settings.access_token_minutes * 60,
-                revoked=False))
-        db.commit()
-    return TokenResponse(
-        access_token=token,
-        expires_in=settings.access_token_minutes * 60,
-        user_id=user.id)
+                chain: str | None = None,
+                expected_hash: str | None = None,
+                presented_digest: str | None = None) -> TokenResponse:
+    # Issuance + session recording under the auth lock, with the
+    # account state re-read inside it: verification (pbkdf2) happens
+    # before the lock, so a password change / disable / logout that
+    # landed while it ran must not be overwritten by a token bound
+    # to the pre-change state. expected_hash is the hash the caller
+    # verified against; presented_digest (refresh) must not have
+    # been revoked by a logout that raced this renewal.
+    with AUTH_WRITE_LOCK:
+        if db is not None:
+            fresh = db.get(User, user.id, populate_existing=True)
+            if (fresh is None or not fresh.is_active
+                    or (expected_hash is not None
+                        and fresh.password_hash != expected_hash)):
+                raise HTTPException(401, "账号不可用，请重新登录")
+            user = fresh
+            if presented_digest is not None:
+                presented = db.get(TokenSession, presented_digest,
+                                   populate_existing=True)
+                if (presented_digest in runtime.revoked_tokens
+                        or (presented is not None and presented.revoked)):
+                    raise HTTPException(401, "登录已退出，请重新登录")
+        issued = issue_token(user)
+        now = int(_time.time())
+        if db is not None:
+            # Record the issuance so refresh can enforce the absolute
+            # cap and logout can revoke this exact token (see
+            # ops.TokenSession). Tokens carry no jti, so two logins
+            # inside one second mint the identical JWT string and
+            # share one row: a fresh login re-anchors it (new
+            # chain/origin), a refresh carries its chain/origin
+            # over explicitly.
+            digest = _token_digest(issued)
+            for _attempt in range(2):
+                existing = db.get(TokenSession, digest)
+                if existing is not None:
+                    existing.chain = chain or secrets.token_hex(16)
+                    existing.origin = origin if origin is not None else now
+                    existing.expires = (
+                        now + settings.access_token_minutes * 60)
+                    existing.revoked = False
+                    runtime.revoked_tokens.discard(digest)
+                else:
+                    db.add(TokenSession(
+                        digest=digest,
+                        chain=chain or secrets.token_hex(16),
+                        user_id=user.id,
+                        origin=origin if origin is not None else now,
+                        expires=now + settings.access_token_minutes * 60,
+                        revoked=False))
+                try:
+                    db.commit()
+                    break
+                except IntegrityError:
+                    # Belt and braces behind the lock (a second
+                    # process sharing the DB): re-read the winner's
+                    # row instead of 500ing the login.
+                    db.rollback()
+        return TokenResponse(
+            access_token=issued,
+            expires_in=settings.access_token_minutes * 60,
+            user_id=user.id)
 
 
 def create_user(credentials: Credentials, db: Session) -> User:
@@ -461,7 +604,7 @@ _DUMMY_HASH = hash_password("imun-login-timing-equalizer")
 
 
 @app.post("/v1/auth/login", response_model=TokenResponse)
-def login(request: Request, credentials: Credentials,
+def login(request: Request, credentials: LoginCredentials,
           db: Session = Depends(db_session)):
     user = db.scalar(select(User).where(User.email == credentials.email.lower()))
     encoded = user.password_hash if user is not None and user.is_active else _DUMMY_HASH
@@ -472,7 +615,7 @@ def login(request: Request, credentials: Credentials,
         raise HTTPException(401, "邮箱或密码错误")
     log.info("login ok user=%s client=%s", user.id,
              request.client.host if request.client else "unknown")
-    return auth_result(user, db)
+    return auth_result(user, db, expected_hash=encoded)
 
 
 @app.post("/v1/auth/refresh", response_model=TokenResponse)
@@ -500,7 +643,10 @@ def refresh_token(request: Request, user: User = Depends(current_user),
                     int((_time.time() - origin) // 86400))
         raise HTTPException(
             401, f"登录已超过 {settings.refresh_absolute_days} 天，请重新登录")
-    return auth_result(user, db, origin=origin, chain=chain)
+    return auth_result(user, db, origin=origin, chain=chain,
+                       expected_hash=user.password_hash,
+                       presented_digest=_token_digest(token) if token
+                       else None)
 
 
 @app.post("/v1/auth/logout")
@@ -510,50 +656,69 @@ def logout(request: Request, user: User = Depends(current_user),
     # belongs to (earlier tokens in the chain are still inside their
     # 14-day JWT lifetime), effective immediately via the middleware
     # digest set. Other devices have their own chains and stay in.
-    token = _presented_token(request)
-    digest = _token_digest(token)
-    session = db.get(TokenSession, digest)
-    now = int(_time.time())
-    if session is not None:
-        rows = list(db.scalars(select(TokenSession).where(
-            TokenSession.chain == session.chain)))
-    else:
-        claims = _token_claims(token)
-        rows = [TokenSession(
-            digest=digest, chain=secrets.token_hex(16), user_id=user.id,
-            origin=int(claims.get("iat") or now),
-            expires=int(claims.get("exp") or now + 86400), revoked=True)]
-        db.add(rows[0])
-    for row in rows:
-        row.revoked = True
-        runtime.revoked_tokens.add(row.digest)
-    db.commit()
+    # Under the auth lock so a refresh racing this logout either
+    # records its new token first (and is revoked here with the
+    # chain) or rechecks afterwards and is refused.
+    presented = _presented_token(request)
+    digest = _token_digest(presented)
+    with AUTH_WRITE_LOCK:
+        session = db.get(TokenSession, digest, populate_existing=True)
+        now = int(_time.time())
+        if session is not None:
+            rows = list(db.scalars(select(TokenSession).where(
+                TokenSession.chain == session.chain)))
+        else:
+            claims = _token_claims(presented)
+            rows = [TokenSession(
+                digest=digest, chain=secrets.token_hex(16),
+                user_id=user.id,
+                origin=int(claims.get("iat") or now),
+                expires=int(claims.get("exp") or now + 86400),
+                revoked=True)]
+            db.add(rows[0])
+        for row in rows:
+            row.revoked = True
+            runtime.revoked_tokens.add(row.digest)
+        db.commit()
     log.info("logout user=%s revoked_tokens=%d", user.id, len(rows))
     return {"ok": True}
 
 
 class PasswordChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    current: str = Field(min_length=10, max_length=256)
+    current: str = Field(min_length=1, max_length=256)
     password: str = Field(min_length=10, max_length=256)
 
 
 @app.post("/v1/me/password", response_model=TokenResponse)
 def change_password(value: PasswordChange, user: User = Depends(current_user),
                     db: Session = Depends(db_session)):
-    if not verify_password(value.current, user.password_hash):
+    snapshot = user.password_hash
+    if not verify_password(value.current, snapshot):
         raise HTTPException(403, "原密码不正确")
     if value.password == value.current:
         raise HTTPException(422, "新密码须与原密码不同")
     if value.password != value.password.strip():
         raise HTTPException(422, "新密码不要带首尾空格")
-    # The token binding hashes the password hash, so rotating it
-    # revokes every other device; this device gets a fresh token.
-    user.password_hash = hash_password(value.password)
-    db.commit()
-    db.refresh(user)
-    log.info("password changed user=%s", user.id)
-    return auth_result(user, db)
+    # Hash outside the lock (pbkdf2 is the slow part); commit inside
+    # it after re-reading the row. Concurrent changes used to all
+    # return 200 with fresh tokens while only the last hash
+    # survived -- the other callers' new passwords and tokens were
+    # dead on arrival. Now the first commit wins and the rest are
+    # refused as a stale current password. The token binding hashes
+    # the password hash, so rotating it revokes every other device;
+    # this device gets a fresh token.
+    new_hash = hash_password(value.password)
+    with AUTH_WRITE_LOCK:
+        fresh = db.get(User, user.id, populate_existing=True)
+        if (fresh is None or not fresh.is_active
+                or fresh.password_hash != snapshot):
+            raise HTTPException(403, "原密码不正确")
+        fresh.password_hash = new_hash
+        db.commit()
+        log.info("password changed user=%s", fresh.id)
+        return auth_result(fresh, db, expected_hash=new_hash)
+
 
 @app.get("/v1/me/favorites", response_model=list[FavoriteResponse])
 def favorites(user: User = Depends(current_user), db: Session = Depends(db_session)):
@@ -580,6 +745,7 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
             merged = {}
     except ValueError:
         merged = {}
+    merged = clean_payload(merged)
     merged.update({k: v for k, v in value.metadata.items() if v})
     existing.payload = json.dumps(merged, ensure_ascii=False)
     db.commit()
@@ -698,6 +864,15 @@ class SongCreate(CatalogItem):
     _clean_title = field_validator("title")(clean_title)
     _clean_subtitle = field_validator("subtitle")(clean_subtitle)
     _clean_metadata = field_validator("metadata")(clean_metadata)
+
+    @field_validator("duration_ms", "play_count", "track_count",
+                     mode="before")
+    @classmethod
+    def _reject_bool_counts(cls, value):
+        # bool is an int subclass: duration_ms=true stored as 1ms.
+        if isinstance(value, bool):
+            raise ValueError("数量格式不正确")
+        return value
 
     @field_validator("duration_ms", mode="after")
     @classmethod
@@ -957,7 +1132,12 @@ class PlaylistOrder(BaseModel):
     # keep their relative order after the listed ones; listed songs
     # that no longer exist are ignored, so a stale client can
     # neither resurrect nor drop songs by reordering.
-    songs: list[tuple[str, str]] = Field(max_length=10000)
+    # Provider is a closed set, like every other song surface: an
+    # unbounded provider string per pair was stored nowhere but
+    # still parsed/compared 10000 times, and a typo'd provider
+    # silently matched nothing instead of failing validation.
+    songs: list[tuple[Literal["netease", "qishui", "qq", "kugou",
+                               "bodian"], str]] = Field(max_length=10000)
 
     @field_validator("songs", mode="after")
     @classmethod

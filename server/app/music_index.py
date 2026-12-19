@@ -4,7 +4,7 @@ import unicodedata
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from sqlalchemy import String, Text, Integer, JSON, select, func, case
+from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select, func, case
 from sqlalchemy.orm import mapped_column, Mapped
 from sqlalchemy.exc import SQLAlchemyError
 from .db import Base, SessionLocal
@@ -43,6 +43,25 @@ def clean(item):
     return data
 
 
+_last_prune = 0.0
+
+
+def _prune(db, now):
+    """Bound the index tables. Entries/snapshots were insert-only:
+    every song/playlist ever sighted stayed forever (search already
+    ignores entries older than 90 days, stale-if-error snapshots
+    older than 30), so rows past those horizons are dead weight.
+    Throttled to once a day per process; store() is the write path
+    that already holds a transaction."""
+    global _last_prune
+    if now - _last_prune < 86400:
+        return
+    _last_prune = now
+    db.execute(sql_delete(Entry).where(Entry.updated < now - 180 * 86400))
+    db.execute(sql_delete(Snapshot).where(
+        Snapshot.updated < now - 90 * 86400))
+
+
 def store(provider,kind,value,limit=0):
     detail=kind=='detail'
     rows=value.items if detail else value
@@ -54,6 +73,7 @@ def store(provider,kind,value,limit=0):
         return
     now=int(time.time())
     with SessionLocal.begin() as db:
+        _prune(db, now)
         if detail:
             if not value.title.strip() or value.provider!=provider or any(('song',i.id) not in data for i in rows):
                 return
@@ -158,8 +178,9 @@ def matches(provider,kind,text,limit,offset,admin=False):
         # matched words stored as "晴天 周杰伦 ..." in title order.
         query=query.where(Entry.words.contains(token,autoescape=True))
     if not admin:
-        # The index never prunes; without a freshness bound, search
-        # fill/fallback resurrects songs deleted upstream long ago.
+        # Pruning only drops entries past 180 days; without this
+        # freshness bound, search fill/fallback resurrects songs
+        # deleted upstream long ago.
         query=query.where(Entry.updated>int(time.time())-90*86400)
     with SessionLocal() as db:
         if admin:

@@ -14,6 +14,7 @@ struct ImunSearchPage: View {
     /// load-more instead of advancing past the failed platform's
     /// first page of results.
     @State private var partialOffset: Int?
+    @State private var recommendationRefreshID = UUID()
     @Binding private var focusRequested: Bool
     @FocusState private var focused: Bool
     private let limit = 24
@@ -43,8 +44,8 @@ struct ImunSearchPage: View {
                 Text("网易云 · 汽水音乐")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
                 if keyword.isEmpty {
-                    ImunRecommendationSection(provider: "qishui").padding(.top, 12)
-                    ImunRecommendationSection(provider: "netease").padding(.top, 16)
+                    ImunRecommendationSection(provider: "qishui", refreshID: recommendationRefreshID).padding(.top, 12)
+                    ImunRecommendationSection(provider: "netease", refreshID: recommendationRefreshID).padding(.top, 16)
                 } else {
                     if !partial.isEmpty {
                         HStack(spacing: 12) {
@@ -76,7 +77,14 @@ struct ImunSearchPage: View {
         }
         .appRootNavigationTitle(String(localized: "探索"))
         .refreshable {
-            if !keyword.isEmpty { await load(reset: true, force: true) }
+            if keyword.isEmpty {
+                // The recommendation shelves are the page content
+                // here; pull-to-refresh used to do nothing.
+                recommendationRefreshID = UUID()
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            } else {
+                await load(reset: true, force: true)
+            }
         }
         .onChange(of: focusRequested) { value in
             if value { focused = true; focusRequested = false }

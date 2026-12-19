@@ -6,6 +6,8 @@ failed a song. Reports carry names and verdicts only — the schema
 forbids extra fields, so a playback URL, token, or script body can
 never be stored here.
 """
+import re
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -38,6 +40,17 @@ class PlaybackLogEntry(BaseModel):
     duration_ms: int | None = Field(default=None, ge=0, le=120000)
     resolve_ms: int | None = Field(default=None, ge=0, le=120000)
 
+    @field_validator("title", "artist", "source_name", "reason")
+    @classmethod
+    def no_control_chars(cls, value: str, info) -> str:
+        # Titles/reasons land in the admin console and server logs;
+        # a newline/NUL from catalog metadata used to ride through
+        # verbatim (log-line forgery, invisible console rows).
+        cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()
+        if info.field_name in ("title", "source_name") and not cleaned:
+            raise ValueError("不能为空")
+        return cleaned
+
     @field_validator("reason")
     @classmethod
     def no_urls(cls, value: str) -> str:
@@ -54,12 +67,21 @@ class PlaybackLogBatch(BaseModel):
     items: list[PlaybackLogEntry] = Field(min_length=1, max_length=MAX_BATCH)
 
 
+# record() runs on executor threads (one per play, fire-and-forget):
+# insert+prune is check-then-write against the MAX_ROWS cap, and
+# concurrent records could both prune against the same count and
+# leave the table over cap (or contend the SQLite writer into the
+# busy timeout). Serialize the write; it is one small batch.
+_record_lock = threading.Lock()
+
+
 def record(db: Session, user_id: int, batch: PlaybackLogBatch) -> int:
-    for entry in batch.items:
-        db.add(PlaybackLog(user_id=user_id, **entry.model_dump()))
-    db.flush()
-    prune(db)
-    db.commit()
+    with _record_lock:
+        for entry in batch.items:
+            db.add(PlaybackLog(user_id=user_id, **entry.model_dump()))
+        db.flush()
+        prune(db)
+        db.commit()
     return len(batch.items)
 
 
@@ -114,6 +136,17 @@ POOR_RATE_MAX = 0.50
 # A later replay of the same song is a fresh attempt and counts again.
 DEDUPE_WINDOW_SECONDS = 120
 
+# Rows that are not a verdict on the source and must not enter the
+# health denominator: 音源繁忙 (worker busy, the source was never
+# asked -- counting it could suggest disabling a healthy source
+# after a busy spell), 缓存命中 (a cached address/file served the
+# play; the source was not asked, and crediting it masked a source
+# that had since died), 验活未确认 (probe timed out: playable or
+# not is unknown, neither success nor failure). They stay in the
+# raw log rows and the recent list; only source_health excludes
+# them.
+NON_VERDICT_REASONS = ("音源繁忙", "缓存命中", "验活未确认")
+
 
 def source_health(db: Session) -> list[dict]:
     """Per-source success/fail/average-latency over the retained logs.
@@ -136,6 +169,7 @@ def source_health(db: Session) -> list[dict]:
                PlaybackLog.created_at, PlaybackLog.user_id,
                PlaybackLog.title, PlaybackLog.artist,
                PlaybackLog.platform)
+        .where(PlaybackLog.reason.notin_(NON_VERDICT_REASONS))
         .order_by(PlaybackLog.id.desc()).limit(MAX_ROWS)).all()
     groups: dict = {}
     for (managed_id, name, result, duration_ms, created_at,
@@ -250,28 +284,47 @@ def source_health(db: Session) -> list[dict]:
 
 
 def recent(db: Session, page: int, size: int = 20) -> dict:
-    total = db.scalar(select(func.count(PlaybackLog.id))) or 0
+    # Every number in this payload describes the same retained
+    # window (newest MAX_ROWS rows). total/by_source used to scan
+    # the whole table while source_health read only the newest
+    # MAX_ROWS, so on a legacy never-pruned database the raw and
+    # attempt totals described different windows side by side.
+    window = (select(PlaybackLog.id).order_by(PlaybackLog.id.desc())
+              .limit(MAX_ROWS).subquery())
+    in_window = PlaybackLog.id.in_(select(window.c.id))
+    total = db.scalar(select(func.count(PlaybackLog.id))
+                      .where(in_window)) or 0
     pages = max(1, (total + size - 1) // size)
     page = min(page, pages)
-    rows = db.scalars(select(PlaybackLog).order_by(PlaybackLog.id.desc())
+    rows = db.scalars(select(PlaybackLog).where(in_window)
+                      .order_by(PlaybackLog.id.desc())
                       .offset((page - 1) * size).limit(size))
     success = db.scalar(select(func.count(PlaybackLog.id)).where(
-        PlaybackLog.result == "success")) or 0
+        in_window, PlaybackLog.result == "success")) or 0
     durations = {}
-    for name, ms in db.execute(select(PlaybackLog.source_name, PlaybackLog.duration_ms)
-            .where(PlaybackLog.result == "success", PlaybackLog.duration_ms.is_not(None))):
-        durations.setdefault(name, []).append(ms)
+    for managed_id, name, ms in db.execute(
+            select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
+                   PlaybackLog.duration_ms)
+            .where(in_window, PlaybackLog.result == "success",
+                   PlaybackLog.duration_ms.is_not(None),
+                   PlaybackLog.reason.notin_(NON_VERDICT_REASONS))):
+        durations.setdefault((managed_id, name), []).append(ms)
     def p50(values):
         if not values: return None
         values = sorted(values); return values[len(values) // 2]
+    # Grouped by managed id + name, like source_health: grouping by
+    # name alone merged two different sources that share a name
+    # (and split a renamed source without saying so).
     by_source = [
-        {"source_name": name, "success": ok, "fail": total_for_source - ok,
-         "success_p50_ms": p50(durations.get(name, []))}
-        for name, total_for_source, ok in db.execute(
-            select(PlaybackLog.source_name,
+        {"source_name": name, "source_managed_id": managed_id,
+         "success": ok, "fail": total_for_source - ok,
+         "success_p50_ms": p50(durations.get((managed_id, name), []))}
+        for managed_id, name, total_for_source, ok in db.execute(
+            select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
                    func.count(PlaybackLog.id),
                    func.sum(case((PlaybackLog.result == "success", 1), else_=0)))
-            .group_by(PlaybackLog.source_name)
+            .where(in_window)
+            .group_by(PlaybackLog.source_managed_id, PlaybackLog.source_name)
             .order_by(func.count(PlaybackLog.id).desc(), PlaybackLog.source_name))
     ]
     health = source_health(db)
@@ -285,10 +338,10 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
         # song's tiers into one attempt. The labels say which is
         # which instead of silently mixing them.
         "counting": {
-            "total": "原始日志行数（每个音质档位一行）",
-            "by_source": "按原始日志行数统计",
-            "source_health": "按歌曲尝试统计（同歌多档位合并为一次）",
-            "attempt_total": "按歌曲尝试统计（同歌多档位合并为一次）",
+            "total": "最近保留的原始日志行数（每个音质档位一行，含繁忙/缓存命中/验活未确认）",
+            "by_source": "按原始日志行数统计（同上窗口）",
+            "source_health": "按歌曲尝试统计（同歌多档位合并为一次；繁忙/缓存命中/验活未确认不计）",
+            "attempt_total": "按歌曲尝试统计（同歌多档位合并为一次；繁忙/缓存命中/验活未确认不计）",
         },
         "total": total,
         "success": success,

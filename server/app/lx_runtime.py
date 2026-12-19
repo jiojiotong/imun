@@ -173,6 +173,7 @@ class _Worker:
         self.dead = False
         self.calls = {}              # call id -> Future
         self.call_background = {}    # call id -> background flag
+        self._recent_calls = {}      # call id -> (background, expiry)
         self.requests = {}           # reqId -> Task (lx.request forwards)
         self.request_calls = {}      # reqId -> owning call id
         self.pongs = {}              # ping id -> Future
@@ -209,8 +210,15 @@ class _Worker:
         _debug(f"spawn source={self.source_id} pid={self.proc.pid}")
         self._reader = asyncio.create_task(self._read_loop())
         self._stderr_drain = asyncio.create_task(self._drain_stderr())
-        await self._send({"type": "load", "script": self.script,
-                          "info": script_info(self.name, self.version, self.script)})
+        try:
+            await self._send({"type": "load", "script": self.script,
+                              "info": script_info(self.name, self.version,
+                                                  self.script)})
+        except BaseException:
+            # A failed load send used to leak the spawned process:
+            # _start forgets the worker, so no reaper ever saw it.
+            await asyncio.shield(self.kill())
+            raise
         try:
             await asyncio.wait_for(self.ready.wait(), INIT_TIMEOUT)
         except asyncio.CancelledError:
@@ -360,7 +368,17 @@ class _Worker:
         if not req_id or req_id in self.requests:
             return False
         owner = message.get("callId")
-        background = bool(self.call_background.get(owner, False))
+        # A chained request issued from a timer after its call
+        # already replied still belongs to that call: without the
+        # recent-call record it was attributed foreground, so a
+        # background prefetch's orphan chain could take the
+        # foreground forward reserve.
+        if owner in self.call_background:
+            background = bool(self.call_background[owner])
+        else:
+            recent = self._recent_calls.get(owner)
+            background = bool(recent and recent[1] > time.monotonic()
+                              and recent[0])
         limit = MAX_PENDING_FORWARDS - (
             FOREGROUND_FORWARD_RESERVE if background else 0)
         if len(self.requests) >= MAX_PENDING_REQUESTS_PER_WORKER \
@@ -406,11 +424,32 @@ class _Worker:
                     raise audio_sources.ScriptError("请求体无效")
                 if len(body) > 256 * 1024:
                     raise audio_sources.ScriptError("请求体过大")
-            result = await asyncio.get_running_loop().run_in_executor(
-                FORWARD_EXECUTOR, lambda: audio_sources.probe_request(
-                    message.get("url"), message.get("method"), message.get("headers"),
-                    body, message.get("form"), message.get("formData"),
-                    bool(message.get("binary")), message.get("timeout") or 0))
+            # The counted slot is released when the fetch THREAD
+            # finishes, not when this task is cancelled: cancelling
+            # a race loser freed the slot while its thread ran on
+            # for up to the script timeout, so new forwards were
+            # admitted past the bound and queued unboundedly in
+            # the executor behind dead fetches.
+            def fetch():
+                return audio_sources.probe_request(
+                    message.get("url"), message.get("method"),
+                    message.get("headers"), body, message.get("form"),
+                    message.get("formData"), bool(message.get("binary")),
+                    message.get("timeout") or 0)
+            try:
+                concurrent = FORWARD_EXECUTOR.submit(fetch)
+            except RuntimeError:
+                if counted:
+                    _forward_pending = max(0, _forward_pending - 1)
+                    counted = False
+                raise
+            if counted:
+                def release(_future):
+                    global _forward_pending
+                    _forward_pending = max(0, _forward_pending - 1)
+                concurrent.add_done_callback(release)
+                counted = False   # release() owns the decrement now
+            result = await asyncio.wrap_future(concurrent)
             response = {
                 "statusCode": result["status"],
                 "statusMessage": result.get("statusMessage") or "",
@@ -460,6 +499,11 @@ class _Worker:
                    background=False):
         if self.dead:
             raise LXError("音源脚本进程已退出")
+        # One deadline for the whole call: the background yield
+        # wait and the stdin send used to sit outside the timeout,
+        # so a call could run yield (up to 4s) + send drain (up
+        # to 5s) + the full reply timeout past its budget.
+        deadline = time.monotonic() + timeout
         if background and self._fg_calls >= BACKGROUND_YIELD_AT:
             # Prefetch yields to playback — but by WAITING, not by
             # dying. Fail-fast here was the prefetch killer: one
@@ -474,13 +518,15 @@ class _Worker:
             # A foreground race normally crowns a winner in 1-2s and
             # _fg_calls collapses; wait for that, bounded by most of
             # the call's own timeout, and only then give up.
-            wait_deadline = time.monotonic() + min(timeout * 0.7, 4.0)
+            wait_deadline = min(
+                deadline, time.monotonic() + min(timeout * 0.7, 4.0))
             while self._fg_calls >= BACKGROUND_YIELD_AT:
                 if self.dead:
                     raise LXError("音源脚本进程已退出")
-                if time.monotonic() >= wait_deadline:
+                remaining = wait_deadline - time.monotonic()
+                if remaining <= 0:
                     raise LXError("音源繁忙")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(min(0.1, remaining))
         # Background calls may not take the foreground reserve:
         # a prefetch fan-out filling every pending slot made the
         # tap itself fail busy on a healthy source.
@@ -496,9 +542,18 @@ class _Worker:
         self.calls[call_id] = future
         self.call_background[call_id] = background
         try:
-            await self._send({"type": "call", "id": call_id, "source": platform,
-                              "action": action, "info": info})
-            return await asyncio.wait_for(asyncio.shield(future), timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LXError("音源繁忙")
+            await asyncio.wait_for(
+                self._send({"type": "call", "id": call_id,
+                            "source": platform, "action": action,
+                            "info": info}), remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            return await asyncio.wait_for(asyncio.shield(future),
+                                          remaining)
         except asyncio.TimeoutError:
             await self._cancel_call(call_id)
             raise LXTimeout("音源请求超时")
@@ -508,6 +563,16 @@ class _Worker:
         finally:
             self.calls.pop(call_id, None)
             self.call_background.pop(call_id, None)
+            # Remember the attribution briefly for chained
+            # requests issued after the reply (timer callbacks).
+            now = time.monotonic()
+            self._recent_calls[call_id] = (background, now + 600)
+            for old_id in [k for k, (_bg, until)
+                           in self._recent_calls.items()
+                           if until <= now]:
+                del self._recent_calls[old_id]
+            while len(self._recent_calls) > 4096:
+                self._recent_calls.pop(next(iter(self._recent_calls)))
             if not background:
                 self._fg_calls -= 1
             self.last_used = time.monotonic()
@@ -523,7 +588,14 @@ class _Worker:
                     task.cancel()
         if self.dead:
             return
-        await self._send_quiet({"type": "cancel", "id": call_id})
+        # Bounded: a stuck worker's stdin drain (5s cap in _send)
+        # must not hold the cancelled call's slots that long; the
+        # ping check below restarts a worker that cannot answer.
+        try:
+            await asyncio.wait_for(
+                self._send_quiet({"type": "cancel", "id": call_id}), 1.0)
+        except asyncio.TimeoutError:
+            pass
         asyncio.create_task(self._check_alive())
 
     async def _check_alive(self):
@@ -640,6 +712,11 @@ class LXPool:
             if failed is not None and failed[0] == worker.script_hash:
                 self._load_failures.pop(worker.source_id, None)
         except LXError as exc:
+            # Keyed by source id; deleted sources never clear their
+            # entry, so cap the table like every other cache here.
+            while len(self._load_failures) >= 512:
+                self._load_failures.pop(
+                    next(iter(self._load_failures)), None)
             self._load_failures[worker.source_id] = (
                 worker.script_hash,
                 time.monotonic() + LOAD_FAILURE_TTL, str(exc))
@@ -666,8 +743,22 @@ class LXPool:
 
     async def call(self, source, platform, action, info, timeout=CALL_TIMEOUT,
                    background=False):
-        worker = await self.worker_for(source)
-        return await worker.call(platform, action, info, timeout=timeout,
+        # The timeout covers worker start too: it used to arm
+        # only inside worker.call, so a cold worker added up to
+        # INIT_TIMEOUT (12s) in front of the caller's budget.
+        # Start continues in the background (shielded); the
+        # caller gets busy -- never asked, no health failure.
+        deadline = time.monotonic() + timeout
+        try:
+            worker = await asyncio.wait_for(
+                asyncio.shield(self.worker_for(source)), timeout)
+        except asyncio.TimeoutError:
+            raise LXError("音源繁忙") from None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LXError("音源繁忙")
+        return await worker.call(platform, action, info,
+                                 timeout=remaining,
                                  background=background)
 
     def _ensure_reaper(self):

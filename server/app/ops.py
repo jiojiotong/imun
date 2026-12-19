@@ -3,6 +3,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timedelta, timezone
 import logging
+import threading
 import time
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,6 +14,16 @@ from .config import settings
 
 LOCAL = timezone(timedelta(hours=8))
 PROVIDERS = ('netease', 'qishui')
+
+# Serializes account-state transitions (token issuance/recording,
+# logout revocation, password change, admin disable/reset) in the
+# sync threadpool. Without it, concurrent password changes all
+# returned 200 while only the last hash survived (the other fresh
+# tokens were dead on arrival), and a refresh racing a logout could
+# record a live token in the chain the logout had just revoked.
+# Password verification/hashing stays outside the lock; only the
+# recheck-and-commit step runs inside it.
+AUTH_WRITE_LOCK = threading.RLock()
 
 
 class Operator(Base):
@@ -175,6 +186,13 @@ class ServiceState:
     def __init__(self):
         self.controls = Controls(registration=settings.register_enabled)
         self.pending = {}
+        # count() runs on the event loop, flush() on executor
+        # threads (persist timer + overview): without a lock a
+        # count landing mid-flush was either lost by the clear()
+        # or raised "dictionary changed size", and two flushes
+        # racing double-counted the same chunk.
+        self._pending_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self.hits = {}
         self.checks = {}
         self.started = int(time.time())
@@ -182,6 +200,8 @@ class ServiceState:
         # Digests of logged-out tokens still inside their JWT lifetime;
         # middleware checks this set, boot reloads it from the table.
         self.revoked_tokens = set()
+        self._last_session_prune = 0.0
+        self._last_persist_warn = 0.0
 
     def boot(self):
         now = int(time.time())
@@ -220,23 +240,68 @@ class ServiceState:
         hits.append(now)
         return True
 
+    def retry_after(self, key, limit):
+        """Seconds until the oldest hit in a full bucket ages out.
+
+        429s used to carry a flat Retry-After: 60 (or none at all
+        on resolve/prefetch), so the client told the user to wait
+        a minute for a bucket that freed in two seconds -- or gave
+        no wait at all and the retry hammered the same bucket."""
+        hits = self.hits.get(key)
+        if not hits or len(hits) < limit:
+            return 1
+        wait = hits[0] + 60 - time.monotonic()
+        return max(1, min(60, int(wait) + 1))
+
     def count(self, request, code):
         day = today()
-        row = self.pending.setdefault(day, {'total':0, 'errors':0, 'failures':{}})
-        row['total'] += 1
-        if code >= 400:
-            row['errors'] += 1
-            template = getattr(request.scope.get('route'), 'path', '/v1/*')
-            key = f'{code} {template}'
-            item = row['failures'].setdefault(key, [0,0])
-            item[0] += 1
-            item[1] = int(time.time())
+        with self._pending_lock:
+            row = self.pending.setdefault(
+                day, {'total':0, 'errors':0, 'failures':{}})
+            row['total'] += 1
+            if code >= 400:
+                row['errors'] += 1
+                template = getattr(request.scope.get('route'),
+                                   'path', '/v1/*')
+                key = f'{code} {template}'
+                item = row['failures'].setdefault(key, [0,0])
+                item[0] += 1
+                item[1] = int(time.time())
 
     def flush(self):
-        if not self.pending:
+        with self._flush_lock:
+            self._flush_locked()
+
+    def _flush_locked(self):
+        # Swap the pending dict out first: counts landing during
+        # the SQLite write go into the fresh dict, never into a
+        # chunk that is about to be cleared (lost) or already
+        # committed (double-counted on the next flush).
+        with self._pending_lock:
+            pending, self.pending = self.pending, {}
+        if not pending:
             return
+        try:
+            self._write_pending(pending)
+        except Exception:
+            # Put the chunk back so a transient DB failure does
+            # not silently drop the counts; merge, since new
+            # counts may have landed meanwhile.
+            with self._pending_lock:
+                for day, chunk in pending.items():
+                    row = self.pending.setdefault(
+                        day, {'total':0, 'errors':0, 'failures':{}})
+                    row['total'] += chunk['total']
+                    row['errors'] += chunk['errors']
+                    for key, (amount, last) in chunk['failures'].items():
+                        item = row['failures'].setdefault(key, [0,0])
+                        item[0] += amount
+                        item[1] = max(item[1], last)
+            raise
+
+    def _write_pending(self, pending):
         with SessionLocal() as db:
-            for day, chunk in self.pending.items():
+            for day, chunk in pending.items():
                 row = db.get(Traffic, day)
                 if row is None:
                     row = Traffic(day=day,total=0,errors=0,failures={})
@@ -249,7 +314,23 @@ class ServiceState:
                 row.failures = failures
             db.execute(delete(Traffic).where(Traffic.day < (datetime.now(LOCAL).date()-timedelta(days=30)).isoformat()))
             db.commit()
-        self.pending.clear()
+
+    def prune_sessions(self):
+        """Drop expired token/admin sessions and rebuild the
+        in-memory revoked set. Boot was the only prune point, so a
+        long-running process accumulated every logout digest (and
+        its row) for the token's whole 14-day life and beyond."""
+        now = int(time.time())
+        with SessionLocal() as db:
+            db.execute(delete(AdminSession).where(
+                AdminSession.expires <= now))
+            db.execute(delete(TokenSession).where(
+                TokenSession.expires <= now))
+            revoked = {r.digest for r in db.scalars(
+                select(TokenSession).where(
+                    TokenSession.revoked.is_(True)))}
+            db.commit()
+        self.revoked_tokens = revoked
 
     async def persist_metrics(self):
         while True:
@@ -258,8 +339,17 @@ class ServiceState:
                 # flush() is sync SQLite; on the event loop a locked
                 # database stalled every request for the busy timeout.
                 await asyncio.to_thread(self.flush)
+                if time.monotonic() - self._last_session_prune >= 3600:
+                    self._last_session_prune = time.monotonic()
+                    await asyncio.to_thread(self.prune_sessions)
             except Exception:
-                logging.warning('Traffic summary not saved yet')
+                # Throttled, with the traceback: the bare warning
+                # every 30s said neither why nor how long, and
+                # flooded docker logs during a DB outage.
+                if time.monotonic() - self._last_persist_warn >= 3600:
+                    self._last_persist_warn = time.monotonic()
+                    logging.getLogger('imun.ops').warning(
+                        'traffic/session persist failed', exc_info=True)
 
 
 runtime = ServiceState()

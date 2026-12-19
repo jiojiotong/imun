@@ -60,6 +60,8 @@ const bridge = (action, payload) => {
       if (['inited', 'updateAlert', 'reply', 'cancelRequest'].includes(msg.type)) send(msg)
       return ''
     }
+    case 'callId':
+      return als.getStore() || ''
     case 'request': {
       const msg = JSON.parse(payload)
       msg.callId = als.getStore() || null
@@ -276,13 +278,41 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         message.bodyBase64 = b64Encode(bytes)
       }
     }
+    // Refuse a cancelled call's chained request BEFORE sending
+    // it: the old order sent the request to the parent first and
+    // only then checked, so the parent still fetched it (a real
+    // upstream call for a call already abandoned) and the
+    // response was dropped here.
+    const ownerCallId = hostCall('callId', '')
+    if (ownerCallId && cancelledCalls.has(ownerCallId)) {
+      return failSoon('cancelled')
+    }
     // The host stamps the owning call id (AsyncLocalStorage) and returns
     // it, so cancel can abandon exactly this call's requests.
     const callId = hostCall('request', JSON.stringify(message))
     if (callId && cancelledCalls.has(callId)) return failSoon('cancelled')
-    pendingRequests.set(message.reqId, { callback, callId })
+    const pending = { callback, callId, timer: null }
+    pendingRequests.set(message.reqId, pending)
+    // Worker-side request timeout: a request the parent drops
+    // (forward-limit error replies are bounded, excess is
+    // silently dropped) used to leak its pending slot forever;
+    // 64 such leaks wedged every later request on this worker
+    // into 'Too many pending requests' while ping stayed fine,
+    // so the worker was never restarted. The parent caps the
+    // script timeout at 30s per hop; grace covers redirect hops.
+    const timeoutMs = message.timeout > 0
+      ? Math.min(message.timeout, 30000) + 5000 : 35000
+    try {
+      pending.timer = armTimer(() => {
+        if (pendingRequests.delete(message.reqId)) {
+          forward({ type: 'cancelRequest', reqId: message.reqId })
+          callback(new Error('request timeout'), null, null)
+        }
+      }, timeoutMs, false, [])
+    } catch (e) { pending.timer = null }
     return () => {
       if (pendingRequests.delete(message.reqId)) {
+        if (pending.timer !== null) clearTimer(pending.timer)
         forward({ type: 'cancelRequest', reqId: message.reqId })
       }
     }
@@ -299,6 +329,9 @@ globalThis.__lx_setup__ = (key, infoJson) => {
   const handleResponse = (data) => {
     const pending = pendingRequests.get(data.reqId)
     if (!pending || !pendingRequests.delete(data.reqId)) return
+    if (pending.timer !== null && pending.timer !== undefined) {
+      clearTimer(pending.timer)
+    }
     if (data.error) return pending.callback(new Error(String(data.error).slice(0, 300)), null, null)
     const response = data.response || {}
     if (response.bodyBase64 != null) {
@@ -309,10 +342,19 @@ globalThis.__lx_setup__ = (key, infoJson) => {
   }
   const handleCancel = (id) => {
     cancelledCalls.add(id)
-    if (cancelledCalls.size > 4096) cancelledCalls.clear()
+    // Evict oldest, never clear whole: clearing forgot every
+    // recently cancelled call at once, and a timer callback
+    // (up to 10 minutes out) from one of them could then issue
+    // a chained request that was no longer refused.
+    while (cancelledCalls.size > 4096) {
+      cancelledCalls.delete(cancelledCalls.values().next().value)
+    }
     for (const entry of Array.from(pendingRequests)) {
       if (entry[1].callId !== id) continue
       pendingRequests.delete(entry[0])
+      if (entry[1].timer !== null && entry[1].timer !== undefined) {
+        clearTimer(entry[1].timer)
+      }
       try { entry[1].callback(new Error('cancelled'), null, null) } catch (e) {}
     }
   }

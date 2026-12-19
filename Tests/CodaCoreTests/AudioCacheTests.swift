@@ -36,11 +36,14 @@ struct AudioCacheTests {
 
         #expect(entry?.metadata.servedQuality == "exhigh")
         #expect(entry?.metadata.source == .netease)
+        // Written for this exact request: the best tier that
+        // request produced, so it hits instead of re-resolving
+        // the same song on every play.
         #expect(try await cache.entry(
             for: 1,
             requestedQuality: "lossless",
             requiresServedQuality: true
-        ) == nil)
+        ) != nil)
         #expect(try await cache.entry(
             for: 1,
             requestedQuality: "standard"
@@ -61,6 +64,63 @@ struct AudioCacheTests {
             requestedQuality: "exhigh",
             requiresServedQuality: true
         ) != nil)
+        // Asking for the served tier now hits the same file...
+        #expect(try await cache.entry(
+            for: 11,
+            requestedQuality: "lossless",
+            requiresServedQuality: true
+        ) != nil)
+        // ...but a downgrade below the served tier does not: the
+        // menu would show the lower tier while lossless played.
+        #expect(try await cache.entry(
+            for: 11,
+            requestedQuality: "standard",
+            requiresServedQuality: true
+        ) == nil)
+
+        // No served tier token at all: the exact-request entry
+        // still hits (the prefetcher counted it cached by key).
+        try await write(
+            trackID: 12,
+            requestedQuality: "exhigh",
+            servedQuality: nil,
+            source: .unblock("自定义音源"),
+            into: cache
+        )
+        #expect(try await cache.entry(
+            for: 12,
+            requestedQuality: "exhigh",
+            requiresServedQuality: true
+        ) != nil)
+
+        // Always-highest asks for jymaster; a hires file written
+        // under a hires request is that same unified tier.
+        try await write(
+            trackID: 13,
+            requestedQuality: "hires",
+            servedQuality: "hires",
+            source: .unblock("自定义音源"),
+            into: cache
+        )
+        #expect(try await cache.entry(
+            for: 13,
+            requestedQuality: "jymaster",
+            requiresServedQuality: true
+        ) != nil)
+    }
+
+    @Test func commitRejectsTruncatedFile() async throws {
+        let (cache, directory) = makeCache()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = try await cache.beginWrite(
+            trackID: 21, requestedQuality: "exhigh", servedQuality: "exhigh",
+            source: .unblock("自定义音源"), fileExtension: "mp3",
+            maximumSizeMB: AudioCache.defaultMaximumSizeMB)
+        try Data(repeating: 1, count: 100).write(to: session.partialFileURL)
+        await #expect(throws: AudioCacheError.incompleteFile) {
+            _ = try await cache.commitAndRetain(session, byteCount: 200, contentType: "audio/mpeg")
+        }
+        #expect(try await cache.entry(for: 21, requestedQuality: "exhigh") == nil)
     }
 
     @Test func reportedBitrateIsKeptAndOlderMetadataStillDecodes() throws {

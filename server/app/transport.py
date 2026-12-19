@@ -39,6 +39,10 @@ async def request_json(
                 raise UpstreamProviderError(
                     provider, f"{provider} upstream returned HTTP {response.status_code}", response.status_code
                 )
+            if len(response.content) > 64 * 1024 * 1024:
+                raise UpstreamProviderError(
+                    provider,
+                    f"{provider} upstream returned an oversized body")
             try:
                 # A fat playlist detail is MBs of JSON; parsing it
                 # inline stalls the loop for every other request.

@@ -29,6 +29,11 @@ def _account_identity(p, module=None):
         identity = module.account_identity()
         return str(identity) if identity else None
     except Exception:
+        # Identity unknown reads as plain connected, so an A->B
+        # account switch would keep serving A's personalized
+        # caches; that must at least be visible in the log.
+        log.warning('account identity read failed provider=%s', p,
+                    exc_info=True)
         return None
 
 
