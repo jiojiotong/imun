@@ -136,7 +136,7 @@ struct ImunPersonalLists: View {
     @State private var message = ""
     @State private var renamingList: ImunPersonalList?
     @State private var renameTitle = ""
-    @State private var detailList: ImunPersonalList?""
+    @State private var detailList: ImunPersonalList?
 
     /// The server caps playlist titles at 512 characters
     /// (PlaylistCreate/PlaylistWithSongCreate); count unicode
@@ -426,7 +426,7 @@ struct ImunPersonalListDetail: View {
     @State private var loaded = false
     @State private var loading = false
     @State private var message = ""
-    @State private var editing = false""
+    @State private var editing = false
 
     var body: some View {
         VStack {
