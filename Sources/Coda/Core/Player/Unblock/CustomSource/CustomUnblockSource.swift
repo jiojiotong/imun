@@ -136,7 +136,13 @@ struct CustomUnblockSource: UnblockSource {
                 }
                 return detail.isEmpty ? "服务器解析失败" : detail
             case .server(let message):
-                return message
+                // send() reduces a transport timeout to this
+                // generic wording; the resolve toast names the
+                // layer that timed out, matching the resolver's
+                // own bound, instead of two wordings for one
+                // failure depending on which cap fired first.
+                return message == "请求超时，请稍后重试"
+                    ? "服务器解析超时" : message
             case .invalidServerURL:
                 return "imun 服务地址无效"
             case .keychain, .decoding:
@@ -154,6 +160,19 @@ struct CustomUnblockSource: UnblockSource {
             }
         }
         return "服务器解析失败"
+    }
+
+    /// Whether a recorded failure may feed the 60-second failure
+    /// memory: only the server's definitive "every source was
+    /// asked and none has this song" answers. Everything else --
+    /// timeout, no network, expired login, no sources configured
+    /// yet, rate limit, server error, an unusable address -- is a
+    /// state the listener or an admin can change inside that
+    /// minute, and remembering it short-circuited the retry the
+    /// failure toast promised, with the stale cause.
+    static func failureIsRememberable(_ reason: String?) -> Bool {
+        reason == "全部音源都没有返回可播地址"
+            || reason == "音乐源里没找到这首歌"
     }
 
     /// The most recent resolve failure per purpose, for the

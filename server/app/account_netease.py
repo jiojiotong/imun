@@ -10,7 +10,7 @@ triggered the phone-side device-environment block. Profile, logout and
 recommendations stay on weapi. Credential format
 {cookies, user_id, nickname} is unchanged.
 """
-import asyncio, base64, json, logging, os, time
+import asyncio, base64, json, logging, os, threading, time, uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,6 +29,14 @@ _SECRET = "kumone2026abcDEF"
 _ENCSEC = ("38cef2efdbcc1cfd6a44d81620dae5d23091f50ef27e01a1b1bb7e998e0fde2d" + "7ab6002a9e79a3c195f661cbde80e21e6245997b11b54d28407115822f95d447" + "7cc06b5a77de46fab6568410abf1229abef81b4c8588f386149010d190bb0b04" + "f064be330bd877a4d4b99514febbdb4335b10744b13d9f7ee24d314d6e62cdc9")
 _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
 _lock = asyncio.Lock()
+# Serializes credential-file read-modify-write (absorb_cookies),
+# _save and logout's unlink. absorb runs on catalog paths that do
+# not hold _lock, so without this an absorb that read the file
+# before logout could write the old credential back after the
+# unlink -- resurrecting a logged-out account. RLock: absorb
+# holds it across its _save call. Held only for sync file work,
+# never across an await.
+_store_lock = threading.RLock()
 log = logging.getLogger('imun.netease_account')
 _flow = None
 # Session freshness for catalog calls that ride the saved cookie
@@ -55,11 +63,18 @@ def _store_path():
 
 
 def _save(obj):
-    path = _store_path(); path.parent.mkdir(mode=0o700, parents=True, exist_ok=True); os.chmod(path.parent, 0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f: json.dump(obj, f, ensure_ascii=False)
-    os.chmod(tmp, 0o600); os.replace(tmp, path); os.chmod(path, 0o600)
+    with _store_lock:
+        path = _store_path(); path.parent.mkdir(mode=0o700, parents=True, exist_ok=True); os.chmod(path.parent, 0o700)
+        # Unique tmp per save: a shared name let concurrent saves
+        # truncate/replace each other's half-written file.
+        tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f: json.dump(obj, f, ensure_ascii=False)
+            os.chmod(tmp, 0o600); os.replace(tmp, path); os.chmod(path, 0o600)
+        finally:
+            try: tmp.unlink()
+            except FileNotFoundError: pass
 
 
 def _read():
@@ -125,24 +140,29 @@ def absorb_cookies(cookies) -> bool:
     account exists to attach them to."""
     if not cookies:
         return False
-    cred = _read()
-    if not cred or not cred.get('user_id'):
-        return False
-    merged = dict(cred.get('cookies') or {})
-    changed = False
-    for name, value in dict(cookies).items():
-        if name in _ROTATING_COOKIES and value \
-                and merged.get(name) != value:
-            merged[name] = value
-            changed = True
-    if not changed:
-        return False
-    try:
-        _save({**cred, 'cookies': merged})
-    except OSError:
-        log.warning('netease rotated cookie persist failed', exc_info=True)
-        return False
-    return True
+    # Whole read-merge-write under _store_lock: logout's unlink
+    # takes the same lock, so absorb either lands before the
+    # unlink (and is deleted with it) or reads after it (no
+    # credential, no write-back of the logged-out session).
+    with _store_lock:
+        cred = _read()
+        if not cred or not cred.get('user_id'):
+            return False
+        merged = dict(cred.get('cookies') or {})
+        changed = False
+        for name, value in dict(cookies).items():
+            if name in _ROTATING_COOKIES and value \
+                    and merged.get(name) != value:
+                merged[name] = value
+                changed = True
+        if not changed:
+            return False
+        try:
+            _save({**cred, 'cookies': merged})
+        except OSError:
+            log.warning('netease rotated cookie persist failed', exc_info=True)
+            return False
+        return True
 
 
 def note_degraded():
@@ -407,9 +427,12 @@ async def logout() -> dict:
                                 exc_info=True)
         finally:
             # Unconditional: a malformed credential file must
-            # still be removable by logging out.
-            try: _store_path().unlink()
-            except FileNotFoundError: pass
+            # still be removable by logging out. Under
+            # _store_lock so a concurrent absorb_cookies cannot
+            # write the credential back after the unlink.
+            with _store_lock:
+                try: _store_path().unlink()
+                except FileNotFoundError: pass
         return {"configured": True, "connected": False, "status": "idle"}
 
 

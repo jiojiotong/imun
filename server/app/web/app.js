@@ -222,7 +222,7 @@ function settings(d){
   row('管理员密码','修改后其他设备将退出登录',button('password','修改'))
  +row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))
  +'<div id="songCachePanel"></div>'
- +row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')
+ +row('数据库备份',d.backup_supported?'保存在服务器，保留最近 10 份；含音源与设置，不含网易/汽水平台登录态（恢复到新机器后需重新扫码）':'请使用数据库托管服务提供的备份功能',d.backup_supported?button('backup','立即备份'):'')
  +d.backups.map(b=>row(stamp(b.at)+' · '+Math.ceil(b.bytes/1024)+' KB',b.name)).join(''))
  +fold('library','本地歌单',state.librarySummary,'<div id="libraryPanel"></div>')
  +fold('playback','播放日志',state.playbackSummary,'<div id="playbackPanel"></div>')
@@ -480,6 +480,9 @@ function mountPlayback(){
     success_rate:s.success+s.fail?s.success/(s.success+s.fail):0,
     avg_ms:s.success_p50_ms,success_avg_ms:s.success_p50_ms,level:'insufficient'}));
    const levelBadge=s=>{
+    // Deleted from the library: enabled is null, so the dead
+    // branch below used to badge it 疑似失效 with nothing to act on.
+    if(s.in_library===false)return '<span class="badge gray">已删除</span>';
     if(s.suggest_disable)return '<span class="badge red">建议停用</span>';
     if(s.level==='dead'&&s.enabled===false)return '<span class="badge gray">已停用</span>';
     if(s.level==='dead')return '<span class="badge red">疑似失效</span>';
@@ -697,7 +700,17 @@ function mountAccounts(){
     }else if(r.verify&&r.status==='verification_required'){
      showVerify();
     }else if(connected||!active.has(r.status)){hideVerify();body.replaceChildren()}
-    if(!until&&active.has(r.status)&&(r.qr||r.expires_in>0))until=Date.now()+Math.min(600,Number(r.expires_in)||180)*1000;
+    // An active status always keeps polling: a page reload mid-QR
+    // gets waiting/scanned with no qr and no expires_in, which
+    // used to leave the card stuck on 等待扫码 forever (until stayed
+    // 0, so no poll was scheduled and the scan never landed).
+    // expires_in also extends the deadline -- verification grants
+    // more time server-side, and the old set-once deadline called
+    // 确认超时 while the server flow was still alive.
+    if(active.has(r.status)){
+     if(r.expires_in>0)until=Math.max(until,Date.now()+Math.min(600,Number(r.expires_in))*1000);
+     else if(!until)until=Date.now()+180*1000;
+    }
     const label=connected?'已登录':(labels[r.status]||'未登录');
     state.accountStatus[p]=label;
     const sum=$('accountsSummary');if(sum)sum.textContent=accountsSummary();
@@ -763,7 +776,8 @@ function repoItemView(item,index){
  const probing=state.repoProbeLogs[item.url]?.status==='probing';
  const action=item.update?'更新':'导入';
  const meta=item.update
-  ?(item.existing_version?`已有 ${versionLabel(item.existing_version)}，更新将覆盖`:'已有同名音源，更新将覆盖')
+  ?(item.ambiguous?'库中已有多个同类音源，导入将覆盖其中一个'
+   :item.existing_version?`已有 ${versionLabel(item.existing_version)}，更新将覆盖`:'已有同名音源，更新将覆盖')
    +(item.existing_enabled===false?'（保持停用）':'')
    +(item.warning?'；'+item.warning:'')
   :item.path;

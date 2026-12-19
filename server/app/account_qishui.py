@@ -137,6 +137,15 @@ class QishuiAccount:
         self._logged_in = False
         self._account_id = None
         self._last_persist_at = -3600.0
+        # Serializes storage_state dumps + replace (and logout's
+        # unlink): concurrent _save calls shared one .tmp name
+        # and truncated/replaced each other's state, and a save
+        # in flight during logout could replace STATE back after
+        # the unlink, resurrecting the logged-out session.
+        # _state_revoked is set by logout before it waits on the
+        # lock, so a save queued behind logout refuses to write.
+        self._save_lock = asyncio.Lock()
+        self._state_revoked = False
         self._sign_failed_at = -3600.0
         # query -> (expires, rows, exhausted): one upstream ranking
         # snapshot per query, so page 2 slices the same list page 1
@@ -298,12 +307,34 @@ class QishuiAccount:
         return self.has_session_cookie
 
     async def _save(self):
+        async with self._save_lock:
+            await self._save_locked()
+
+    async def _save_locked(self):
+        # Caller holds _save_lock.
+        if self._state_revoked:
+            raise RuntimeError('qishui session logged out; '
+                               'refusing to persist state')
         STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp=STATE.with_suffix(".tmp")
-        tmp.touch(mode=0o600,exist_ok=True)
-        await self.context.storage_state(path=str(tmp))
-        tmp.replace(STATE)
-        os.chmod(STATE, 0o600)
+        # Unique tmp per save: the shared state.tmp let
+        # concurrent saves overwrite each other's dump, and the
+        # loser's replace could land the older snapshot last.
+        tmp = STATE.with_name(
+            STATE.name + '.' + uuid.uuid4().hex + '.tmp')
+        try:
+            tmp.touch(mode=0o600)
+            await self.context.storage_state(path=str(tmp))
+            if self._state_revoked:
+                # Logout began while the dump was in flight; it
+                # is waiting on _save_lock to unlink, and this
+                # replace would resurrect the session after it.
+                raise RuntimeError('qishui session logged out; '
+                                   'refusing to persist state')
+            tmp.replace(STATE)
+            os.chmod(STATE, 0o600)
+        finally:
+            try: tmp.unlink()
+            except FileNotFoundError: pass
 
     async def _persist_throttled(self):
         """Save rotated session cookies after account API calls.
@@ -316,15 +347,23 @@ class QishuiAccount:
             return
         if not hasattr(self.context, 'storage_state'):
             return
-        now = time.monotonic()
-        if now - self._last_persist_at < 300:
+        if time.monotonic() - self._last_persist_at < 300:
             return
-        self._last_persist_at = now
-        try:
-            await self._save()
-        except Exception:
-            log.warning('qishui rotated session persist failed',
-                        exc_info=True)
+        # Recheck + stamp inside the save lock, stamp only after
+        # a successful save: stamping first meant one failed
+        # dump suppressed rotation persist for the whole 300s
+        # window, and concurrent callers all passed the check
+        # and dumped back to back.
+        async with self._save_lock:
+            if time.monotonic() - self._last_persist_at < 300:
+                return
+            try:
+                await self._save_locked()
+            except Exception:
+                log.warning('qishui rotated session persist failed',
+                            exc_info=True)
+                return
+            self._last_persist_at = time.monotonic()
 
     async def _absorb_response_cookies(self, response):
         """Signed feed goes through httpx, not the browser jar, so
@@ -403,6 +442,10 @@ class QishuiAccount:
         return await self._passport(address, method, headers, body)
 
     async def start(self) -> dict[str, Any]:
+        # A fresh login supersedes an earlier logout on this
+        # object; without this the verified session could never
+        # persist again.
+        self._state_revoked = False
         await self._open()
         self.token = self.last_http = self.last_error_code = None
         self.scanned = self.confirmed = False
@@ -919,6 +962,12 @@ class QishuiAccount:
             self._last_persist_at = time.monotonic()
         except Exception:
             log.warning('qishui session persist failed', exc_info=True)
+            if self._state_revoked:
+                # Logout raced this verify: do not fall through
+                # to _logged_in=True over a deleted STATE.
+                self._logged_in = False
+                self._account_id = None
+                raise
             if not restoring and not soft:
                 raise
         if not restoring:
@@ -929,19 +978,29 @@ class QishuiAccount:
 
     async def restore(self) -> dict[str, Any]:
         self.restoring = True
+        self._state_revoked = False
         self._logged_in = False
         self._account_id = None
         await self._open()
         return await self._verify(restoring=True)
 
     async def logout(self) -> dict[str, Any]:
+        # Revoke first, synchronously: a _save already queued on
+        # _save_lock (or mid-dump) must refuse its replace, and
+        # the unlink below waits out any save already writing.
+        self._state_revoked = True
         self._search_cache.clear()
         self._logged_in = False
         self._account_id = None
-        if self.context:
-            await self.context.clear_cookies()
+        try:
+            if self.context:
+                await self.context.clear_cookies()
+        except Exception:
+            log.warning('qishui cookie clear on logout failed',
+                        exc_info=True)
         self.token = None; self.scanned = False
-        if STATE.exists(): STATE.unlink()
+        async with self._save_lock:
+            STATE.unlink(missing_ok=True)
         return {"configured": True, "connected": False}
 
     async def recommendations(self, count) -> list[CatalogItem] | None:
@@ -1558,8 +1617,24 @@ async def verify_cancel():
 async def logout():
     global _restore_failed_at
     _restore_failed_at = -3600.0
-    STATE.unlink(missing_ok=True)
-    await close_account()
+    # Go through the account object when there is one: it
+    # revokes state persistence and unlinks under the save
+    # lock, so an in-flight rotation save cannot replace STATE
+    # back after this unlink. Bare unlink only when no account
+    # object exists to have a save in flight.
+    account = _default
+    logout_method = getattr(account, 'logout', None)
+    try:
+        if callable(logout_method):
+            await logout_method()
+        else:
+            STATE.unlink(missing_ok=True)
+    finally:
+        # Even if clearing cookies throws, the saved state must
+        # not survive a logout. The account is revoked by then,
+        # so no queued save can write it back after this.
+        STATE.unlink(missing_ok=True)
+        await close_account()
     return dict(configured=True,connected=False,status='idle')
 
 

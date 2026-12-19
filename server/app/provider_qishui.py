@@ -24,6 +24,28 @@ def _term(s: str) -> str:
     return ''.join(unicodedata.normalize('NFKC', s).casefold().split())
 
 
+def _cursor_text(value) -> str:
+    """Upstream cursor as a bounded string, or '' if unusable.
+
+    A float cursor stringified to "123.0" and an unbounded
+    5000-char cursor were stored and sent back verbatim on the
+    next page (measured), drawing an error/empty page that could
+    pin the feed degraded. An integral float is the same cursor;
+    an overlong one is discarded (wrap/stall handling) rather
+    than truncated into a different cursor."""
+    if isinstance(value, bool) or value is None \
+            or isinstance(value, (dict, list)):
+        return ''
+    if isinstance(value, float):
+        return (str(int(value))
+                if value.is_integer() and 0 <= value < 10 ** 20
+                else '')
+    text = first_text(value)
+    if re.fullmatch('[0-9]+[.]0+', text):
+        text = text.split('.')[0]
+    return text if len(text) <= 512 else ''
+
+
 class QishuiCatalog(CatalogProvider):
     name = 'qishui'
     _referer = 'https://api.qishui.com/'
@@ -68,6 +90,7 @@ class QishuiCatalog(CatalogProvider):
         self._radio_sessions: OrderedDict[str, dict] = OrderedDict()
         self._radio_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._radio_meta: OrderedDict[str, dict] = OrderedDict()
+        self._radio_meta_at: OrderedDict[str, float] = OrderedDict()
         self._radio_meta_refill_at: OrderedDict[str, float] = OrderedDict()
         self._seed_task: asyncio.Task | None = None
         self._account_page_failed_at = -3600.0
@@ -98,6 +121,7 @@ class QishuiCatalog(CatalogProvider):
 
     async def playlists_with_status(
             self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
+        limit = max(1, min(int(limit), 100))
         self._check_account_flag()
         # 推荐歌单 shelf: logged-in account first. The anonymous
         # beta-luna page cannot attribute the request to anyone, and
@@ -120,7 +144,14 @@ class QishuiCatalog(CatalogProvider):
                         exc_info=True)
             rows = None
         if rows:
-            rows = sorted(rows, key=lambda r: r.id in self._last_shelf_ids)
+            # Duplicate ids counted toward a "full" shelf:
+            # [1,1,2,2,3] at limit=5 read healthy (long TTL)
+            # while showing three playlists twice.
+            deduped = {}
+            for row in rows:
+                deduped.setdefault(row.id, row)
+            rows = sorted(deduped.values(),
+                          key=lambda r: r.id in self._last_shelf_ids)
             rows = rows[:limit]
             self._last_shelf_ids = {r.id for r in rows}
             # A short account page (shell draw that still yielded a
@@ -248,15 +279,18 @@ class QishuiCatalog(CatalogProvider):
                         break
                     item = None
                 media = data.get('media_resources')
+                if isinstance(media, dict):
+                    media = list(media.values())
                 page_songs = {}
                 if isinstance(media, list):
                     for resource in media[:500]:
-                        entity = (as_dict(as_dict(resource).get('entity'))
-                                  or as_dict(resource))
-                        if not ('track_wrapper' in entity
-                                or 'track' in entity):
-                            continue
-                        song = qishui_song(track_entity(entity))
+                        # Pass the whole resource: an entity dict
+                        # with unrelated keys used to shadow a
+                        # resource.track beside it, and the
+                        # track-key pre-check skipped the song
+                        # before track_entity could fall back.
+                        song = qishui_song(
+                            track_entity(as_dict(resource)))
                         if song:
                             page_songs.setdefault(song.id, song)
                 effective = item or summary
@@ -284,12 +318,17 @@ class QishuiCatalog(CatalogProvider):
                 summary = item
             if not summary:
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
-            if not isinstance(data.get('media_resources'), list):
+            if not isinstance(data.get('media_resources'),
+                              (list, dict)):
                 # Upstream answers later pages with media_resources=null
                 # (measured 2026-12-18: page 1 has 3 tracks + has_more,
                 # page 2 null). The Swift client returns what it has;
                 # raising here turned every such playlist into a 502.
+                # Truncated is degraded (short TTL): it used to pin
+                # the partial list for the full detail TTL.
                 if songs or not summary.track_count:
+                    if songs and summary.track_count > len(songs):
+                        degraded = True
                     break
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
             for song in page_songs.values():
@@ -299,19 +338,23 @@ class QishuiCatalog(CatalogProvider):
                 # only grow the response/index without bound.
                 log.warning('qishui playlist song cap playlist=%s '
                             'songs=%d', remote_id, len(songs))
+                degraded = True
                 break
             if not is_true(data.get('has_more')):
                 break
-            cursor = first_text(data.get('next_cursor'))[:512]
+            cursor = _cursor_text(data.get('next_cursor'))
             if not cursor or cursor in visited:
                 # A repeating/missing cursor with songs already in
                 # hand is a truncated playlist, not a failed one:
                 # raising here blanked the whole detail (same class
-                # as the media_resources=null page above).
+                # as the media_resources=null page above). Marked
+                # degraded so the partial list is not pinned for
+                # the full detail TTL.
                 if songs:
                     log.warning('qishui playlist cursor stalled '
                                 'playlist=%s songs=%d', remote_id,
                                 len(songs))
+                    degraded = True
                     break
                 raise UpstreamProviderError(self.name, 'Invalid playlist cursor')
             visited.add(cursor)
@@ -322,6 +365,7 @@ class QishuiCatalog(CatalogProvider):
                 raise UpstreamProviderError(self.name, 'Playlist exceeds page limit')
             log.warning('qishui playlist page limit playlist=%s songs=%d',
                         remote_id, len(songs))
+            degraded = True
         if summary is None or (summary.track_count and not songs):
             raise UpstreamProviderError(self.name, 'No available public tracks')
         now = time.monotonic()
@@ -338,7 +382,12 @@ class QishuiCatalog(CatalogProvider):
                              # must describe the list actually served,
                              # not the upstream total incl. unavailable.
                              track_count=len(songs) or summary.track_count,
-                             items=list(songs.values())), degraded
+                             # Copies: the same objects live in the
+                             # search corpus, and a caller mutating
+                             # a detail item rewrote the corpus
+                             # entry search later served.
+                             items=[s.model_copy(deep=True)
+                                    for s in songs.values()]), degraded
 
     async def _seed_corpus(self) -> None:
         async with self._lock:
@@ -404,6 +453,14 @@ class QishuiCatalog(CatalogProvider):
     async def search_songs_with_status(
             self, query: str, limit: int = 50,
             offset: int = 0) -> tuple[list[CatalogItem], bool]:
+        # Clamp/blank-guard before slicing: limit=-1 returned
+        # almost the whole corpus, a blank query's empty needle
+        # matched every song, and negative offset sliced from
+        # the wrong end.
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, min(int(offset), 100000))
+        if not _term(query or ''):
+            return [], True
         self._check_account_flag()
         # Only the public playlist corpus. Never return user favorites as search results.
         if not self._songs:
@@ -438,8 +495,12 @@ class QishuiCatalog(CatalogProvider):
             not _term(song.title).startswith(needle),
             song.id))
         # Corpus search is the degraded fallback by construction
-        # (account search is tried first in catalog.py).
-        return hits[offset:offset + limit], True
+        # (account search is tried first in catalog.py). Copies,
+        # not the corpus objects themselves: a caller mutating a
+        # search row (cover fill does) rewrote the corpus entry
+        # every later search/detail served.
+        return [s.model_copy(deep=True)
+                for s in hits[offset:offset + limit]], True
 
     _params = {'aid': 386088, 'app_name': 'luna_pc', 'region': 'cn'}
 
@@ -484,8 +545,11 @@ class QishuiCatalog(CatalogProvider):
                         'trigger_info', ''),
                 }
                 self._radio_meta.move_to_end(rid)
+                self._radio_meta_at[rid] = time.monotonic()
+                self._radio_meta_at.move_to_end(rid)
                 while len(self._radio_meta) > self._RADIO_META_LIMIT:
-                    self._radio_meta.popitem(last=False)
+                    evicted, _ = self._radio_meta.popitem(last=False)
+                    self._radio_meta_at.pop(evicted, None)
         return stations
 
     async def radios(self, limit: int = 100) -> list[CatalogItem]:
@@ -569,11 +633,15 @@ class QishuiCatalog(CatalogProvider):
         data = await self._read('https://api.qishui.com/luna/pc/feed/' + path,
                                 params=self._params, json=payload)
         songs = {}
-        for row in as_list(data.get('items'))[:500]:
+        items = data.get('items')
+        if isinstance(items, dict):
+            items = list(items.values())
+        for row in as_list(items)[:500]:
             song = qishui_song(track_entity(as_dict(row)))
             if song:
                 songs.setdefault(song.id, song)
-        cursor = first_text(data.get('next_cursor'), data.get('cursor'))
+        cursor = (_cursor_text(data.get('next_cursor'))
+                  or _cursor_text(data.get('cursor')))
         has_more = is_true(data.get('has_more'))
         return list(songs.values()), cursor, has_more
 
@@ -602,10 +670,25 @@ class QishuiCatalog(CatalogProvider):
             flag = None
         if self._feed_account_flag != flag:
             self._feed_account_flag = flag
-            self._feed_sessions.clear()
-            self._radio_sessions.clear()
+            # Sessions assembling right now (another mode/radio
+            # holds their lock) must not be cleared under their
+            # owner: the owner kept marking seen in an orphaned
+            # state, the next request started a fresh session,
+            # and the batch just served repeated verbatim
+            # (measured with a mid-flight A->B switch). Locked
+            # sessions stay, stamped with the old account_flag;
+            # their next request sees the stamp mismatch and
+            # resets then.
+            for sessions, locks in (
+                    (self._feed_sessions, self._feed_locks),
+                    (self._radio_sessions, self._radio_locks)):
+                for key in list(sessions):
+                    lock = locks.get(key)
+                    if lock is None or not lock.locked():
+                        sessions.pop(key, None)
             self._last_shelf_ids = set()
             self._radio_meta.clear()
+            self._radio_meta_at.clear()
             # Failure cooldowns belong to the previous account's
             # signer/session too: a fresh login used to stay on the
             # anonymous path for up to 60s because the old account's
@@ -704,10 +787,17 @@ class QishuiCatalog(CatalogProvider):
         flow_type=2/trigger_info='' and drew the wrong stream.
         Refill from the radio shelf once (60s per-radio cooldown),
         bounded by the feed deadline."""
-        if radio in self._radio_meta:
+        now = time.monotonic()
+        if radio in self._radio_meta and now \
+                - self._radio_meta_at.get(radio, now) \
+                <= self._SESSION_IDLE:
             self._radio_meta.move_to_end(radio)
             return
-        now = time.monotonic()
+        # Missing OR stale: meta had no expiry at all, so a radio
+        # resumed after a long pause (session already reset by
+        # idle) still drew with a flow_type/trigger_info from a
+        # previous listening day. A failed refill keeps the stale
+        # meta (better than the default) under the same cooldown.
         if now - self._radio_meta_refill_at.get(radio, -3600.0) < 60:
             return
         self._radio_meta_refill_at[radio] = now
@@ -738,9 +828,13 @@ class QishuiCatalog(CatalogProvider):
             self._sweep_sessions(self._radio_sessions,
                                  self._radio_locks, now)
             state = self._radio_sessions.get(radio)
-            if state is None or self._session_expired(state, now):
+            if state is None or self._session_expired(state, now) \
+                    or state.get('account_flag',
+                                 self._feed_account_flag) \
+                    != self._feed_account_flag:
                 state = {'cursor': '', 'cursor_source': None,
                          'seen': OrderedDict(), 'fill_seen': OrderedDict(),
+                         'account_flag': self._feed_account_flag,
                          'created_at': now, 'last_used': now}
                 self._radio_sessions[radio] = state
             else:
@@ -748,11 +842,11 @@ class QishuiCatalog(CatalogProvider):
             state['last_used'] = now
             seen: OrderedDict[str, int] = state['seen']
             # Anonymous-fill songs (account page empty) get their own
-            # ring: they must not filter the account stream once it
-            # recovers, but unmarked they were re-served verbatim on
-            # every refill (surplus pages especially), and the
-            # client's refill then filtered the whole batch and
-            # stopped. fill_seen only filters later fill pages.
+            # ring: they must not pollute the account seen ring, but
+            # unmarked they were re-served verbatim on every refill
+            # (surplus pages especially), and the client's refill
+            # then filtered the whole batch and stopped. fill_seen
+            # filters later pages from any source (see below).
             fill_seen: OrderedDict[str, int] = state.setdefault(
                 'fill_seen', OrderedDict())
             had_seen = bool(seen or fill_seen)
@@ -772,140 +866,178 @@ class QishuiCatalog(CatalogProvider):
             # and discarding the cursor for a second round that
             # had no time left to run.
             deadline_hit = False
-            for recycle_round in range(2):
-                wrapped = False
-                for _ in range(self._FEED_MAX_PAGES):
-                    remaining = deadline - time.monotonic()
-                    if len(collected) >= self._FEED_TARGET:
+            cursor_snapshot = (state['cursor'],
+                               state.get('cursor_source'))
+            try:
+                for recycle_round in range(2):
+                    wrapped = False
+                    for _ in range(self._FEED_MAX_PAGES):
+                        remaining = deadline - time.monotonic()
+                        if len(collected) >= self._FEED_TARGET:
+                            break
+                        if remaining <= 0.5:
+                            deadline_hit = True
+                            break
+                        # A cursor belongs to the stream that issued it:
+                        # sending the account cursor to the anonymous
+                        # endpoint (or an anonymous-fill cursor back to
+                        # the account) draws an error/empty page and can
+                        # pin the radio degraded. Each source resumes
+                        # only its own cursor, else starts at the top
+                        # and the seen rings filter what was served.
+                        def payload_for(source):
+                            return {'radio_id': radio,
+                                    'cursor': (state['cursor']
+                                               if state.get('cursor_source')
+                                               == source else ''),
+                                    'flow_type': meta.get('flow_type', 2),
+                                    'trigger_info': meta.get(
+                                        'trigger_info', ''),
+                                    'played_media': self._played(seen)}
+                        page = None
+                        page_source = None
+                        account_empty = False
+                        if time.monotonic() - self._radio_failed_at >= 60:
+                            try:
+                                from . import account_qishui
+                                async with asyncio.timeout(min(8, remaining)):
+                                    page = await account_qishui.radio_feed_page_full(
+                                        payload_for('account'))
+                            except Exception:
+                                self._radio_failed_at = time.monotonic()
+                                log.warning('qishui radio account page failed '
+                                            'radio=%s', radio, exc_info=True)
+                                page = None
+                            if page is None:
+                                # Not logged in / signer down: cool down so
+                                # every refill does not re-pay the failure
+                                # before the anonymous draw.
+                                self._radio_failed_at = time.monotonic()
+                        if page is not None and page[0]:
+                            page_source = 'account'
+                            log.info('qishui radio via account radio=%s '
+                                     'songs=%d', radio, len(page[0]))
+                        else:
+                            if page is not None:
+                                # Account page succeeded but empty (stale
+                                # session shell / exhausted account pool):
+                                # fall back anonymous for this page, but
+                                # do not mark those generic songs seen --
+                                # they must not filter the account stream
+                                # once it recovers.
+                                account_empty = True
+                                account_cursor = _cursor_text(page[1])
+                                page = None
+                            if not degraded:
+                                from . import account_qishui
+                                account_qishui.note_degraded()
+                            degraded = True
+                            log.warning('qishui radio anonymous fallback '
+                                        'radio=%s', radio)
+                            try:
+                                async with asyncio.timeout(
+                                        max(0.5, deadline - time.monotonic())):
+                                    page = await self._feed_page_full(
+                                        'radio/tracks', payload_for('anon'))
+                                page_source = 'anon'
+                            except Exception:
+                                # Any page failure (not just timeout /
+                                # upstream) must not 502 away fresh
+                                # songs already assembled and marked
+                                # seen.
+                                if collected:
+                                    log.warning(
+                                        'qishui radio page failed after '
+                                        'collecting radio=%s songs=%d',
+                                        radio, len(collected),
+                                        exc_info=True)
+                                    break
+                                if had_seen and deadline \
+                                        - time.monotonic() <= 0.5:
+                                    # Timed out against a seen ring:
+                                    # deadline, not exhaustion -- keep
+                                    # cursor/seen, answer degraded.
+                                    deadline_hit = True
+                                    break
+                                raise
+                            if account_empty and not page[0] and account_cursor:
+                                page = (page[0], account_cursor, page[2])
+                                page_source = 'account'
+                        songs, cursor, has_more = page
+                        cursor = _cursor_text(cursor)
+                        consumed = True
+                        for song in songs:
+                            if len(collected) >= self._FEED_TARGET:
+                                # Surplus stays unseen and the cursor stays
+                                # put, so the next request redraws this page
+                                # and serves the surplus instead of losing it
+                                # past the cursor.
+                                consumed = False
+                                break
+                            # fill_seen filters every source, not just
+                            # later fill pages: when the account
+                            # recovered it re-served the fill batch
+                            # verbatim (measured 30/30 repeat), because
+                            # fill songs were deliberately kept out of
+                            # the account seen ring. They still are —
+                            # they just cannot be heard twice in a row.
+                            if song.id in seen or song.id in collected_ids \
+                                    or song.id in fill_seen:
+                                continue
+                            collected.append(song)
+                            collected_ids.add(song.id)
+                            ring = fill_seen if account_empty else seen
+                            ring[song.id] = song.duration_ms or 30000
+                            while len(ring) > self._FEED_SEEN_LIMIT:
+                                ring.popitem(last=False)
+                        if not consumed:
+                            break
+                        if has_more and cursor and cursor != state['cursor']:
+                            state['cursor'] = cursor
+                            state['cursor_source'] = page_source
+                        elif not wrapped \
+                                and len(collected) < self._FEED_TARGET:
+                            # Cursor exhausted (or stalled): wrap to the
+                            # top once; the seen ring filters what was
+                            # served.
+                            wrapped = True
+                            state['cursor'] = ''
+                            state['cursor_source'] = None
+                            if not songs and had_seen:
+                                break
+                        else:
+                            state['cursor'] = ''
+                            state['cursor_source'] = None
+                            break
+                    if collected or not had_seen or recycle_round \
+                            or deadline_hit:
                         break
-                    if remaining <= 0.5:
+                    if deadline - time.monotonic() <= 0.5:
+                        # Four slow repeat pages can finish inside the
+                        # deadline yet leave no time for the recycle
+                        # round: evicting anyway halved the ring and
+                        # discarded the cursor for a round that never
+                        # ran (measured seen 30->15, empty answer).
                         deadline_hit = True
                         break
-                    # A cursor belongs to the stream that issued it:
-                    # sending the account cursor to the anonymous
-                    # endpoint (or an anonymous-fill cursor back to
-                    # the account) draws an error/empty page and can
-                    # pin the radio degraded. Each source resumes
-                    # only its own cursor, else starts at the top
-                    # and the seen rings filter what was served.
-                    def payload_for(source):
-                        return {'radio_id': radio,
-                                'cursor': (state['cursor']
-                                           if state.get('cursor_source')
-                                           == source else ''),
-                                'flow_type': meta.get('flow_type', 2),
-                                'trigger_info': meta.get(
-                                    'trigger_info', ''),
-                                'played_media': self._played(seen)}
-                    page = None
-                    page_source = None
-                    account_empty = False
-                    if time.monotonic() - self._radio_failed_at >= 60:
-                        try:
-                            from . import account_qishui
-                            async with asyncio.timeout(min(8, remaining)):
-                                page = await account_qishui.radio_feed_page_full(
-                                    payload_for('account'))
-                        except Exception:
-                            self._radio_failed_at = time.monotonic()
-                            log.warning('qishui radio account page failed '
-                                        'radio=%s', radio, exc_info=True)
-                            page = None
-                        if page is None:
-                            # Not logged in / signer down: cool down so
-                            # every refill does not re-pay the failure
-                            # before the anonymous draw.
-                            self._radio_failed_at = time.monotonic()
-                    if page is not None and page[0]:
-                        page_source = 'account'
-                        log.info('qishui radio via account radio=%s '
-                                 'songs=%d', radio, len(page[0]))
-                    else:
-                        if page is not None:
-                            # Account page succeeded but empty (stale
-                            # session shell / exhausted account pool):
-                            # fall back anonymous for this page, but
-                            # do not mark those generic songs seen --
-                            # they must not filter the account stream
-                            # once it recovers.
-                            account_empty = True
-                            account_cursor = page[1]
-                            page = None
-                        if not degraded:
-                            from . import account_qishui
-                            account_qishui.note_degraded()
-                        degraded = True
-                        log.warning('qishui radio anonymous fallback '
-                                    'radio=%s', radio)
-                        try:
-                            async with asyncio.timeout(
-                                    max(0.5, deadline - time.monotonic())):
-                                page = await self._feed_page_full(
-                                    'radio/tracks', payload_for('anon'))
-                            page_source = 'anon'
-                        except (TimeoutError, UpstreamProviderError):
-                            if collected:
-                                break
-                            if had_seen and deadline \
-                                    - time.monotonic() <= 0.5:
-                                # Timed out against a seen ring:
-                                # deadline, not exhaustion -- keep
-                                # cursor/seen, answer degraded.
-                                deadline_hit = True
-                                break
-                            raise
-                        if account_empty and not page[0] and account_cursor:
-                            page = (page[0], account_cursor, page[2])
-                            page_source = 'account'
-                    songs, cursor, has_more = page
-                    consumed = True
-                    for song in songs:
-                        if len(collected) >= self._FEED_TARGET:
-                            # Surplus stays unseen and the cursor stays
-                            # put, so the next request redraws this page
-                            # and serves the surplus instead of losing it
-                            # past the cursor.
-                            consumed = False
-                            break
-                        if song.id in seen or song.id in collected_ids \
-                                or (page_source == 'anon'
-                                    and song.id in fill_seen):
-                            continue
-                        collected.append(song)
-                        collected_ids.add(song.id)
-                        ring = fill_seen if account_empty else seen
-                        ring[song.id] = song.duration_ms or 30000
-                        while len(ring) > self._FEED_SEEN_LIMIT:
-                            ring.popitem(last=False)
-                    if not consumed:
-                        break
-                    if has_more and cursor and cursor != state['cursor']:
-                        state['cursor'] = cursor
-                        state['cursor_source'] = page_source
-                    elif not wrapped \
-                            and len(collected) < self._FEED_TARGET:
-                        # Cursor exhausted (or stalled): wrap to the
-                        # top once; the seen ring filters what was
-                        # served.
-                        wrapped = True
-                        state['cursor'] = ''
-                        state['cursor_source'] = None
-                        if not songs and had_seen:
-                            break
-                    else:
-                        state['cursor'] = ''
-                        state['cursor_source'] = None
-                        break
-                if collected or not had_seen or recycle_round \
-                        or deadline_hit:
-                    break
-                log.info('qishui radio seen exhausted radio=%s '
-                         'seen=%d; recycling oldest half',
-                         radio, len(seen))
-                self._evict_oldest_half(seen)
-                self._evict_oldest_half(fill_seen)
-                state['cursor'] = ''
-                state['cursor_source'] = None
+                    log.info('qishui radio seen exhausted radio=%s '
+                             'seen=%d; recycling oldest half',
+                             radio, len(seen))
+                    self._evict_oldest_half(seen)
+                    self._evict_oldest_half(fill_seen)
+                    state['cursor'] = ''
+                    state['cursor_source'] = None
+            except asyncio.CancelledError:
+                # Client disconnect / outer timeout mid-assembly:
+                # songs collected but never served must not stay
+                # burned in the rings, and the cursor must not
+                # advance past a batch nobody heard.
+                for song_id in collected_ids:
+                    seen.pop(song_id, None)
+                    fill_seen.pop(song_id, None)
+                state['cursor'], state['cursor_source'] = \
+                    cursor_snapshot
+                raise
             if deadline_hit and len(collected) < self._FEED_TARGET:
                 # Short/empty because time ran out, not because
                 # the pool is exhausted: keep seen + cursor for
@@ -970,11 +1102,15 @@ class QishuiCatalog(CatalogProvider):
             # mid-session count (measured: 4 repeat pages, then a
             # recycle of the old scene's songs).
             if state is None or self._session_expired(state, now) \
-                    or state.get('scene', '') != mode.get('scene', ''):
+                    or state.get('scene', '') != mode.get('scene', '') \
+                    or state.get('account_flag',
+                                 self._feed_account_flag) \
+                    != self._feed_account_flag:
                 state = {'request_count': 0,
                          'started_at': int(time.time()),
                          'seen': OrderedDict(), 'fill_seen': OrderedDict(),
                          'scene': mode.get('scene', ''),
+                         'account_flag': self._feed_account_flag,
                          'created_at': now, 'last_used': now}
                 self._feed_sessions[mode['id']] = state
             else:
@@ -1007,117 +1143,144 @@ class QishuiCatalog(CatalogProvider):
             # a recycle round with no time left, then return the
             # empty page as healthy (degraded=False).
             deadline_hit = False
-            for recycle_round in range(2):
-                for _ in range(self._FEED_MAX_PAGES):
-                    remaining = deadline - time.monotonic()
-                    if len(collected) >= self._FEED_TARGET:
-                        break
-                    if remaining <= 0.5:
-                        deadline_hit = True
-                        break
-                    first = state['request_count'] == 0
-                    state['request_count'] += 1
-                    # Most recently served first, like the client's
-                    # own feed history; served songs are reported
-                    # fully played so the upstream moves past them.
-                    payload = {'is_first_request': first,
-                               'is_did_first_request': first,
-                               'did_first_use_time': state['started_at'],
-                               'feed_counts': {
-                                   'mix_session_count':
-                                       state['request_count']},
-                               'played_media': self._played(seen),
-                               **self._mode_preference(mode)}
-                    account_empty = False
-                    page_source = 'account'
-                    try:
-                        page = await self.account_feed_page(
-                            mode, payload, timeout=min(8, remaining))
-                        if page is not None and not page:
-                            # Account page succeeded but empty: the
-                            # anonymous fill below keeps the mode
-                            # playable, but its generic songs are not
-                            # marked seen -- they must not filter the
-                            # account stream once it recovers.
-                            account_empty = True
-                        if not page:
-                            if not degraded:
-                                from . import account_qishui
-                                account_qishui.note_degraded()
-                            degraded = True
-                            log.warning('qishui mode feed anonymous '
-                                        'fallback mode=%s', mode['id'])
-                            async with asyncio.timeout(
-                                    max(0.5,
-                                        deadline - time.monotonic())):
-                                page = await self._feed_page(
-                                    'song-tab', payload)
-                            page_source = 'anon'
-                    except (TimeoutError, UpstreamProviderError):
-                        # A later page failing must not 502 away
-                        # fresh songs already assembled (and already
-                        # marked seen); the failed page's count is
-                        # rolled back either way.
-                        state['request_count'] -= 1
-                        if collected:
-                            return collected, True
-                        if had_seen and deadline \
-                                - time.monotonic() <= 0.5:
-                            log.warning('qishui mode feed deadline '
-                                        'mode=%s; seen/count kept',
-                                        mode['id'])
-                            return collected, True
-                        state['request_count'] = base_count
-                        raise
-                    if not page:
-                        if collected:
-                            break
-                        # Both pages empty: not a served request.
-                        state['request_count'] = base_count
-                        break
-                    for song in page:
+            try:
+                for recycle_round in range(2):
+                    for _ in range(self._FEED_MAX_PAGES):
+                        remaining = deadline - time.monotonic()
                         if len(collected) >= self._FEED_TARGET:
-                            # Surplus fresh songs stay unseen on
-                            # purpose: the next request can still
-                            # serve them instead of burning them into
-                            # the ring unheard.
                             break
-                        if song.id in seen or song.id in collected_ids \
-                                or (page_source == 'anon'
-                                    and song.id in fill_seen):
-                            continue
-                        collected.append(song)
-                        collected_ids.add(song.id)
-                        ring = fill_seen if account_empty else seen
-                        ring[song.id] = song.duration_ms or 30000
-                        while len(ring) > self._FEED_SEEN_LIMIT:
-                            ring.popitem(last=False)
-                    # A page of pure repeats is not the end: the
-                    # session count and played_media just advanced,
-                    # so the next page is a different draw. Keep
-                    # paging until the target is met or the page
-                    # budget runs out.
-                if collected:
-                    if deadline_hit and \
-                            len(collected) < self._FEED_TARGET:
-                        degraded = True
-                    return collected, degraded
-                if deadline_hit:
-                    log.warning('qishui mode feed deadline mode=%s; '
-                                'seen/count kept', mode['id'])
-                    return collected, True
-                if not had_seen:
-                    state['request_count'] = base_count
-                    raise UpstreamProviderError(
-                        self.name, 'Public feed unavailable')
-                if recycle_round:
-                    break
-                log.info('qishui mode seen exhausted mode=%s seen=%d; '
-                         'recycling oldest half',
-                         mode['id'], len(seen))
-                self._evict_oldest_half(seen)
-                self._evict_oldest_half(fill_seen)
-                state['request_count'] = 0
-                state['started_at'] = int(time.time())
-                base_count = 0
+                        if remaining <= 0.5:
+                            deadline_hit = True
+                            break
+                        first = state['request_count'] == 0
+                        state['request_count'] += 1
+                        # Most recently served first, like the client's
+                        # own feed history; served songs are reported
+                        # fully played so the upstream moves past them.
+                        payload = {'is_first_request': first,
+                                   'is_did_first_request': first,
+                                   'did_first_use_time': state['started_at'],
+                                   'feed_counts': {
+                                       'mix_session_count':
+                                           state['request_count']},
+                                   'played_media': self._played(seen),
+                                   **self._mode_preference(mode)}
+                        account_empty = False
+                        page_source = 'account'
+                        try:
+                            page = await self.account_feed_page(
+                                mode, payload, timeout=min(8, remaining))
+                            if page is not None and not page:
+                                # Account page succeeded but empty: the
+                                # anonymous fill below keeps the mode
+                                # playable, but its generic songs are not
+                                # marked seen -- they must not filter the
+                                # account stream once it recovers.
+                                account_empty = True
+                            if not page:
+                                if not degraded:
+                                    from . import account_qishui
+                                    account_qishui.note_degraded()
+                                degraded = True
+                                log.warning('qishui mode feed anonymous '
+                                            'fallback mode=%s', mode['id'])
+                                async with asyncio.timeout(
+                                        max(0.5,
+                                            deadline - time.monotonic())):
+                                    page = await self._feed_page(
+                                        'song-tab', payload)
+                                page_source = 'anon'
+                        except Exception:
+                            # A later page failing (any failure, not
+                            # just timeout/upstream) must not 502
+                            # away fresh songs already assembled
+                            # (and already marked seen); the failed
+                            # page's count is rolled back either way.
+                            state['request_count'] -= 1
+                            if collected:
+                                return collected, True
+                            if had_seen and deadline \
+                                    - time.monotonic() <= 0.5:
+                                log.warning('qishui mode feed deadline '
+                                            'mode=%s; seen/count kept',
+                                            mode['id'])
+                                return collected, True
+                            state['request_count'] = base_count
+                            raise
+                        if not page:
+                            if collected:
+                                break
+                            # Both pages empty: not a served request.
+                            state['request_count'] = base_count
+                            break
+                        for song in page:
+                            if len(collected) >= self._FEED_TARGET:
+                                # Surplus fresh songs stay unseen on
+                                # purpose: the next request can still
+                                # serve them instead of burning them into
+                                # the ring unheard.
+                                break
+                            # fill_seen filters every source: the
+                            # recovered account re-served the fill
+                            # batch verbatim (30/30 repeat measured)
+                            # when only later fill pages were
+                            # filtered. Fill songs still stay out of
+                            # the account seen ring.
+                            if song.id in seen or song.id in collected_ids \
+                                    or song.id in fill_seen:
+                                continue
+                            collected.append(song)
+                            collected_ids.add(song.id)
+                            ring = fill_seen if account_empty else seen
+                            ring[song.id] = song.duration_ms or 30000
+                            while len(ring) > self._FEED_SEEN_LIMIT:
+                                ring.popitem(last=False)
+                        # A page of pure repeats is not the end: the
+                        # session count and played_media just advanced,
+                        # so the next page is a different draw. Keep
+                        # paging until the target is met or the page
+                        # budget runs out.
+                    if collected:
+                        if deadline_hit and \
+                                len(collected) < self._FEED_TARGET:
+                            degraded = True
+                        return collected, degraded
+                    if deadline_hit:
+                        log.warning('qishui mode feed deadline mode=%s; '
+                                    'seen/count kept', mode['id'])
+                        return collected, True
+                    if not had_seen:
+                        state['request_count'] = base_count
+                        raise UpstreamProviderError(
+                            self.name, 'Public feed unavailable')
+                    if recycle_round:
+                        break
+                    if deadline - time.monotonic() <= 0.5:
+                        # Slow repeat pages finished inside the
+                        # deadline but left no time to recycle:
+                        # evicting anyway halved the ring and
+                        # zeroed the count for a round that never
+                        # ran (measured seen 30->15, count 1->0).
+                        log.warning('qishui mode feed deadline '
+                                    'mode=%s; seen/count kept',
+                                    mode['id'])
+                        return collected, True
+                    log.info('qishui mode seen exhausted mode=%s seen=%d; '
+                             'recycling oldest half',
+                             mode['id'], len(seen))
+                    self._evict_oldest_half(seen)
+                    self._evict_oldest_half(fill_seen)
+                    state['request_count'] = 0
+                    state['started_at'] = int(time.time())
+                    base_count = 0
+            except asyncio.CancelledError:
+                # As in _radio_feed: unserved collected songs
+                # leave the rings and the request count rolls
+                # back, so the retry is not a later request in
+                # a session that served nothing.
+                for song_id in collected_ids:
+                    seen.pop(song_id, None)
+                    fill_seen.pop(song_id, None)
+                state['request_count'] = base_count
+                raise
             return collected, degraded

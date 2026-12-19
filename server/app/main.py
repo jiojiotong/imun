@@ -20,13 +20,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 import time as _time
 from .catalog import router
-from sqlalchemy import and_, delete as sql_delete, select, func, text as sql_text
+from sqlalchemy import and_, delete as sql_delete, or_, select, func, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 from .config import settings
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (BaseModel, ConfigDict, Field, field_validator,
+                      model_validator)
 from . import audio_sources
 from .lx_runtime import pool as lx_pool
 from .resolve import router as resolve_routes, warm_sources
@@ -77,6 +78,34 @@ IdPath = Annotated[int, Path(ge=1, le=2**63 - 1)]
 # the insert one atomic step; the unique constraints remain the
 # backstop, not the mechanism.
 _write_lock = threading.RLock()
+
+# Providers whose remote ids are plain integers upstream. A variant
+# copy of the same id with leading zeros ("0123" from an import or
+# an older client vs "123" from the catalog) used to store as a
+# second favorite / playlist song that neither deduped nor deleted
+# with the first. QQ mids and KuGou hashes are alphanumeric and
+# case-sensitive, so they are never rewritten.
+_NUMERIC_ID_PROVIDERS = frozenset({"netease", "qishui", "bodian"})
+
+
+def _normalize_remote_id(provider: str, remote_id: str) -> str:
+    if provider in _NUMERIC_ID_PROVIDERS and remote_id.isdigit():
+        return remote_id.lstrip("0") or "0"
+    return remote_id
+
+
+def _remote_id_match(column, provider: str, normalized: str):
+    """Column predicate matching a normalized id and any legacy
+    leading-zero variant row stored before normalization existed,
+    so those rows still merge/delete instead of becoming
+    undeletable duplicates beside the normalized copy."""
+    if provider not in _NUMERIC_ID_PROVIDERS \
+            or not normalized.isdigit():
+        return column == normalized
+    stripped = func.ltrim(column, "0")
+    return or_(column == normalized, stripped == normalized,
+               and_(normalized == "0", stripped == ""))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -300,9 +329,18 @@ async def controls(request, call_next):
         # Password change verifies the current password (pbkdf2):
         # it belongs in the tight auth bucket, not the roomy api
         # one where it could be used to guess passwords at
-        # 240/min.
-        key = 'auth' if (path.startswith('/v1/auth/')
-                         or path == '/v1/me/password') else 'api'
+        # 240/min. Refresh/logout get their own buckets: they
+        # shared the 12/min auth bucket, so a failed-login flood
+        # from the same NAT address 429'd a legitimate logout --
+        # and the token the user meant to kill stayed valid --
+        # and starved refresh into a forced re-login. Neither
+        # endpoint verifies a password; both still require a
+        # genuinely signed token before doing any DB work.
+        key = ('auth-refresh' if path == '/v1/auth/refresh'
+               else 'auth-logout' if path == '/v1/auth/logout'
+               else 'auth' if (path.startswith('/v1/auth/')
+                               or path == '/v1/me/password')
+               else 'api')
     else:
         key = 'other'
     try:
@@ -318,7 +356,7 @@ async def controls(request, call_next):
                 in runtime.revoked_tokens):
             reply = JSONResponse({'detail':'登录已退出，请重新登录'},
                                  status_code=401)
-        elif key and not runtime.allowed((key,client), _limit := {'console-auth':10,'console':90,'console-probe':600,'auth':12,'console-get':600,'healthz':120,'other':300}.get(key,runtime.controls.per_minute)):
+        elif key and not runtime.allowed((key,client), _limit := {'console-auth':10,'console':90,'console-probe':600,'auth':12,'auth-refresh':30,'auth-logout':30,'console-get':600,'healthz':120,'other':300}.get(key,runtime.controls.per_minute)):
             _log_throttled('rate-limit:' + key,
                            'rate limited bucket=%s path=%s client=%s',
                            key, path, client)
@@ -507,6 +545,15 @@ def healthz():
     # not restart-loop the container.
     import os
     checks = {"database": "error"}
+    # Observability only, like song_cache_writable below: a
+    # missing Node/worker must be visible here (it used to boot
+    # green while every resolve failed), but must not 503 --
+    # restarting cannot install Node and would loop.
+    try:
+        from .lx_runtime import node_available
+        checks["lx_node_available"] = bool(node_available())
+    except Exception:
+        checks["lx_node_available"] = False
     try:
         with engine.connect() as connection:
             if engine.dialect.name == "sqlite":
@@ -677,7 +724,10 @@ def register(request: Request, credentials: Credentials,
     user = create_user(credentials, db)
     log.info("user registered id=%s client=%s", user.id,
              request.client.host if request.client else "unknown")
-    return auth_result(user, db)
+    # expected_hash like login/refresh: an admin reset/disable that
+    # landed between the create commit and issuance must not mint
+    # a token bound to the new state for the registrant.
+    return auth_result(user, db, expected_hash=user.password_hash)
 
 # Verified against when the email is unknown/disabled so login
 # latency does not reveal whether an account exists (pbkdf2 at
@@ -815,11 +865,25 @@ def change_password(value: PasswordChange, user: User = Depends(current_user),
         return auth_result(fresh, db, expected_hash=new_hash)
 
 
+def _favorite_response(row: Favorite) -> FavoriteResponse:
+    # Legacy variant rows ("0123") read back under the normalized
+    # id, so the client's provider/kind/id key matches the catalog
+    # item it came from instead of lighting up as a second song.
+    return FavoriteResponse(
+        id=row.id, kind=row.kind, provider=row.provider,
+        remote_id=_normalize_remote_id(row.provider, row.remote_id),
+        title=row.title, subtitle=row.subtitle,
+        cover_url=row.cover_url, payload=row.payload,
+        created_at=row.created_at)
+
+
 @app.get("/v1/me/favorites", response_model=list[FavoriteResponse])
 def favorites(user: User = Depends(current_user), db: Session = Depends(db_session)):
-    return list(db.scalars(select(Favorite).where(Favorite.user_id == user.id).order_by(Favorite.created_at.desc(), Favorite.id.desc())))
+    return [_favorite_response(row) for row in db.scalars(
+        select(Favorite).where(Favorite.user_id == user.id)
+        .order_by(Favorite.created_at.desc(), Favorite.id.desc()))]
 
-def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) -> Favorite:
+def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) -> FavoriteResponse:
     """Re-adding a favorite refreshes its display data in place.
 
     Another device (or an older client) may have stored a stale
@@ -859,7 +923,7 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
         db.rollback()
         raise HTTPException(404, "收藏不存在")
     db.refresh(existing)
-    return existing
+    return _favorite_response(existing)
 
 
 @app.post("/v1/me/favorites", response_model=FavoriteResponse)
@@ -871,8 +935,11 @@ def add_favorite(value: FavoriteCreate, user: User = Depends(current_user), db: 
 
 
 def _add_favorite(value, user, db):
+    value.remote_id = _normalize_remote_id(value.provider,
+                                           value.remote_id)
     existing = db.scalar(select(Favorite).where(and_(Favorite.user_id == user.id, Favorite.provider == value.provider,
-                                                     Favorite.kind == value.kind, Favorite.remote_id == value.remote_id)))
+                                                     Favorite.kind == value.kind,
+                                                     _remote_id_match(Favorite.remote_id, value.provider, value.remote_id))))
     if existing: return _refresh_favorite(existing, value, db)
     count = db.scalar(select(func.count(Favorite.id)).where(Favorite.user_id == user.id))
     if count >= settings.max_favorites_per_user: raise HTTPException(413, "收藏数量已达到上限")
@@ -896,14 +963,26 @@ def _add_favorite(value, user, db):
     db.refresh(favorite)
     log.info("favorite added user=%s id=%s provider=%s kind=%s",
              user.id, favorite.id, value.provider, value.kind)
-    return favorite
+    return _favorite_response(favorite)
 
 @app.delete("/v1/me/favorites/{favorite_id}", status_code=204)
 def delete_favorite(favorite_id: IdPath, user: User = Depends(current_user), db: Session = Depends(db_session)):
     with _write_lock:
         favorite = db.scalar(select(Favorite).where(and_(Favorite.id == favorite_id, Favorite.user_id == user.id)))
         if favorite is None: raise HTTPException(404, "收藏不存在")
-        db.delete(favorite); db.commit()
+        # Legacy variant rows of the same song ("0123" beside
+        # "123") read back as one favorite; deleting only the
+        # named row let the variant reappear on the next refresh
+        # as if the unlike never happened.
+        db.execute(sql_delete(Favorite).where(
+            Favorite.user_id == user.id,
+            Favorite.provider == favorite.provider,
+            Favorite.kind == favorite.kind,
+            _remote_id_match(
+                Favorite.remote_id, favorite.provider,
+                _normalize_remote_id(favorite.provider,
+                                     favorite.remote_id))))
+        db.commit()
     log.info("favorite deleted user=%s id=%s", user.id, favorite_id)
 
 
@@ -990,6 +1069,13 @@ class SongCreate(CatalogItem):
 
     _clean_id = field_validator("id")(clean_remote_id)
     _clean_title = field_validator("title")(clean_title)
+
+    @model_validator(mode="after")
+    def _normalize_id(self):
+        # Same variant-id rule as favorites (see
+        # _normalize_remote_id): "0123" and "123" are one song.
+        self.id = _normalize_remote_id(self.provider, self.id)
+        return self
     _clean_subtitle = field_validator("subtitle")(clean_subtitle)
 
     @field_validator("metadata")
@@ -1196,7 +1282,8 @@ def rename_playlist(value: PlaylistCreate, playlist: Playlist = Depends(owned_pl
     return current
 
 
-def _decode_song(payload: str) -> SongCreate | None:
+def _decode_song(payload: str, row: PlaylistSong | None = None
+                 ) -> SongCreate | None:
     try:
         # Strip unknown keys before validating: SongCreate forbids
         # extras on input, but a row stored by an older build (or
@@ -1206,8 +1293,23 @@ def _decode_song(payload: str) -> SongCreate | None:
         if isinstance(data, dict):
             data = {k: v for k, v in data.items()
                     if k in SongCreate.model_fields}
-            return SongCreate.model_validate(data)
-        return SongCreate.model_validate_json(payload)
+            song = SongCreate.model_validate(data)
+        else:
+            song = SongCreate.model_validate_json(payload)
+        if row is not None:
+            # The row key is the identity delete/reorder match on.
+            # A payload whose provider/id drifted from its row
+            # (legacy write, hand edit) read back under the payload
+            # key, so the client could neither delete nor reorder
+            # that song: both silently matched nothing. The row
+            # wins; display fields still come from the payload.
+            if row.provider in ("netease", "qishui", "qq",
+                                "kugou", "bodian") \
+                    and row.remote_id and len(row.remote_id) <= 256:
+                song.provider = row.provider
+                song.id = _normalize_remote_id(row.provider,
+                                               row.remote_id)
+        return song
     except Exception:
         # One corrupt/legacy row must not brick the whole playlist
         # read (500 on every open); skip it and leave a trace.
@@ -1219,11 +1321,11 @@ def _decode_song(payload: str) -> SongCreate | None:
 @app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
 def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     _fresh_playlist(db, playlist.id)
-    query = (select(PlaylistSong.payload)
+    query = (select(PlaylistSong)
              .where(PlaylistSong.playlist_id == playlist.id)
              .order_by(PlaylistSong.position, PlaylistSong.id))
-    return [song for payload in db.scalars(query)
-            if (song := _decode_song(payload)) is not None]
+    return [song for row in db.scalars(query)
+            if (song := _decode_song(row.payload, row)) is not None]
 
 
 def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongCreate:
@@ -1231,7 +1333,7 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
     position): non-empty incoming fields win and metadata merges
     key-wise, so a copy carrying playback handles is never
     downgraded by a poorer one, and a stale cover/title heals."""
-    old = _decode_song(existing.payload)
+    old = _decode_song(existing.payload, existing)
     if old is None:
         existing.payload = value.model_dump_json()
         _commit_song_merge(db)
@@ -1271,7 +1373,11 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
 
 def _add_playlist_song(value, playlist, db):
     key = dict(playlist_id=playlist.id, provider=value.provider, remote_id=value.id)
-    existing = db.scalar(select(PlaylistSong).filter_by(**key))
+    existing = db.scalar(select(PlaylistSong).where(
+        PlaylistSong.playlist_id == playlist.id,
+        PlaylistSong.provider == value.provider,
+        _remote_id_match(PlaylistSong.remote_id, value.provider,
+                         value.id)))
     if existing is not None:
         return _merge_song(existing, value, db)
     count = db.scalar(select(func.count(PlaylistSong.id))
@@ -1321,8 +1427,9 @@ class PlaylistOrder(BaseModel):
         if len(value) > settings.max_songs_per_playlist:
             raise ValueError(
                 f"排序列表太长（最多 {settings.max_songs_per_playlist} 首）")
-        # Match the stored (cleaned) ids.
-        return [(provider, clean_remote_id(remote_id))
+        # Match the stored (cleaned, normalized) ids.
+        return [(provider, _normalize_remote_id(
+                    provider, clean_remote_id(remote_id)))
                 for provider, remote_id in value]
 
 
@@ -1338,7 +1445,17 @@ def _reorder_playlist_songs(value, playlist, db):
     rows = list(db.scalars(select(PlaylistSong)
                            .where(PlaylistSong.playlist_id == playlist.id)
                            .order_by(PlaylistSong.position, PlaylistSong.id)))
-    by_key = {(row.provider, row.remote_id): row for row in rows}
+    # Keyed by the normalized row identity the read path reports,
+    # so a legacy variant row ("0123") is reorderable by the id
+    # the client actually saw ("123"). If both variants somehow
+    # exist, the first keeps the listed slot and the other stays
+    # in the unlisted tail instead of being dropped or doubled.
+    def row_key(row):
+        return (row.provider, _normalize_remote_id(row.provider,
+                                                   row.remote_id))
+    by_key = {}
+    for row in rows:
+        by_key.setdefault(row_key(row), row)
     seen: set[tuple[str, str]] = set()
     ordered: list[PlaylistSong] = []
     for pair in value.songs:
@@ -1349,8 +1466,8 @@ def _reorder_playlist_songs(value, playlist, db):
         row = by_key.get(key)
         if row is not None:
             ordered.append(row)
-    ordered.extend(row for row in rows
-                   if (row.provider, row.remote_id) not in seen)
+    ordered_ids = {row.id for row in ordered}
+    ordered.extend(row for row in rows if row.id not in ordered_ids)
     for index, row in enumerate(ordered):
         row.position = index
     try:
@@ -1359,7 +1476,7 @@ def _reorder_playlist_songs(value, playlist, db):
         db.rollback()
         raise HTTPException(404, "歌单不存在")
     return [song for row in ordered
-            if (song := _decode_song(row.payload)) is not None]
+            if (song := _decode_song(row.payload, row)) is not None]
 
 
 @app.delete("/v1/me/playlists/{playlist_id}/songs", status_code=204)
@@ -1370,7 +1487,8 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
     # Idempotent: deleting a song another device already removed
     # is still success, so sync retries converge.
     try:
-        remote_id = clean_remote_id(remote_id)
+        remote_id = _normalize_remote_id(
+            provider, clean_remote_id(remote_id))
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     with _write_lock:
@@ -1378,7 +1496,8 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
         db.execute(sql_delete(PlaylistSong).where(
             PlaylistSong.playlist_id == playlist.id,
             PlaylistSong.provider == provider,
-            PlaylistSong.remote_id == remote_id))
+            _remote_id_match(PlaylistSong.remote_id, provider,
+                             remote_id)))
         db.commit()
     log.info("playlist song deleted playlist=%s provider=%s",
              playlist.id, provider)

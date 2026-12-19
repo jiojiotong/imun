@@ -131,6 +131,7 @@ final class AccountStore: ObservableObject {
         ImunLikedTracks.shared.activate(scope: offlineScope ?? "\(provider.rawValue):pending")
         libraryRefresh.invalidate(); sublistsRefresh.invalidate()
         SidebarResources.resetAccount()
+        Task { await ImageCache.shared.accountDidChange() }
         PlayerService.shared.activateAccount(scope: offlineScope)
         DownloadManager.shared.activate(accountScope: offlineScope)
         await bootstrap()
@@ -294,6 +295,11 @@ final class AccountStore: ObservableObject {
 
     func imunSessionChanged() {
         guard ImunServerAPI.isConfigured else { return }
+        // Login, logout and account switch: the previous account's
+        // catalog snapshot and resident covers must not seed or
+        // show for the next account.
+        ImunCatalogSnapshotStore.clearAll()
+        Task { await ImageCache.shared.accountDidChange() }
         likeTasks.values.forEach { $0.cancel() }
         likeTasks.removeAll()
         likeTaskTokens.removeAll()
@@ -612,17 +618,49 @@ final class ToastCenter: ObservableObject {
     static let shared = ToastCenter()
 
     @Published var current: Toast?
+    /// Bounded queue behind the visible toast. Rapid successive
+    /// messages used to replace each other instantly, so the
+    /// first (often the actual error) was never readable; an
+    /// unbounded queue would replay stale messages long after
+    /// they mattered, so pending is capped and the oldest
+    /// pending message is dropped first.
+    private var pending: [Toast] = []
     private var dismissTask: Task<Void, Never>?
 
     private init() {}
 
     func show(_ message: String) {
-        current = Toast(message: message)
+        let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return }
+        // The same failure reported by several layers at once is
+        // one toast, not three queued copies.
+        if current?.message == message {
+            // Re-reporting the visible message restarts its clock
+            // instead of letting it vanish a moment later.
+            if let current { present(current) }
+            return
+        }
+        if pending.last?.message == message { return }
+        let toast = Toast(message: message)
+        guard current != nil else {
+            present(toast)
+            return
+        }
+        pending.append(toast)
+        if pending.count > 2 { pending.removeFirst() }
+    }
+
+    private func present(_ toast: Toast) {
+        current = toast
         dismissTask?.cancel()
         dismissTask = Task {
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            current = nil
+            if pending.isEmpty {
+                current = nil
+            } else {
+                present(pending.removeFirst())
+            }
         }
     }
 }

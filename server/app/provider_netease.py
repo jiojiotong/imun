@@ -3,6 +3,7 @@ account is logged in, public anonymous endpoints as fallback."""
 import asyncio
 import json
 import logging
+import re
 
 
 from .config import settings
@@ -17,8 +18,64 @@ _BATCH = 50
 
 
 def _id(value: object) -> str:
+    # A JSON float id (123456.0) or its string form ("123456.0")
+    # is the same identity, not a missing one: string() turned the
+    # float into "123456.0", isdigit failed, and the song/trackId
+    # silently dropped. Integral floats below 10**20 convert back
+    # exactly; anything larger (or fractional/bool/huge-int) is
+    # not an identity we can trust.
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, float):
+        return (str(int(value))
+                if value.is_integer() and 0 < value < 10 ** 20 else "")
     text = string(value)
+    if re.fullmatch(r"[0-9]+[.]0+", text):
+        text = text.split(".")[0]
     return text if text.isascii() and text.isdigit() and len(text) <= 20 and text[0] != "0" else ""
+
+
+def _first_positive(*values) -> int:
+    """First usable count/duration among spellings: a malformed
+    but truthy first spelling (dt="-5"/"abc") must not shadow a
+    valid duration beside it via `a or b`."""
+    for value in values:
+        if (number := bounded_int(value)) > 0:
+            return number
+    return 0
+
+
+def _cover_text(value) -> str:
+    """Normalize one cover candidate: protocol-relative
+    //p1.music.126.net/… and an upper-case scheme are the same
+    https cover, not a missing one. Whitespace/control/backslash
+    anywhere makes it unusable (schema clean_url bar)."""
+    if isinstance(value, dict):
+        value = (value.get("url") or value.get("picUrl")
+                 or value.get("uri"))
+    if isinstance(value, list):
+        for entry in value:
+            if text := _cover_text(entry):
+                return text
+        return ""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or "\\" in text or any(
+            ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in text):
+        return ""
+    if text.startswith("//"):
+        if not re.match(r"//[A-Za-z0-9.-]+(?::[0-9]+)?/", text):
+            return ""
+        return "https:" + text
+    match = re.match(r"(https?)://", text, re.IGNORECASE)
+    if match:
+        return match.group(1).lower() + text[match.end(1):]
+    return text
+
+
+def _covers(*values) -> str:
+    return cover_url(*(_cover_text(value) for value in values))
 
 
 def _code(value: object) -> int | None:
@@ -40,26 +97,62 @@ def _code(value: object) -> int | None:
 
 
 def _rows(value: object) -> list:
+    # A songs map ({id: row}) is a nesting variant of the list
+    # shape, not a missing result: raising here discarded a whole
+    # search/detail page the upstream did answer.
+    if isinstance(value, dict):
+        return list(value.values())
     if not isinstance(value, list):
         raise UpstreamProviderError("netease", "Missing public catalogue results")
     return value
 
 
 def _song(row: dict) -> CatalogItem | None:
+    row = as_dict(row)
+    # Nested-row variant ({song: {...}} / {track: {...}}): the
+    # wrapper has no id/name of its own, so the old parse dropped
+    # a song the page carried. Only unwrap when the outer row is
+    # not itself a song, so a real row never swaps identity.
+    if not (_id(row.get("id")) and string(row.get("name"))):
+        for key in ("song", "track"):
+            nested = as_dict(row.get(key))
+            if _id(nested.get("id")) and string(nested.get("name")):
+                row = nested
+                break
     sid, title = _id(row.get("id")), string(row.get("name"))
     if not sid or not title:
         return None
-    artists = [a for a in as_list(row.get("ar") or row.get("artists"))[:32]
-               if isinstance(a, dict) and string(a.get("name"))]
+
+    def named_artists(value):
+        if isinstance(value, dict):
+            value = [value]
+        return [a for a in as_list(value)[:32]
+                if isinstance(a, dict) and string(a.get("name"))]
+
+    # ar=[null, {name: null}] is truthy, so `ar or artists` never
+    # reached a valid artists list beside it — the song lost its
+    # singer for identity matching. Same for a shell al={picUrl:
+    # null} shadowing a full album: merge field-wise.
+    artists = named_artists(row.get("ar")) \
+        or named_artists(row.get("artists"))
     first = artists[0] if artists else {}
     names = " / ".join(string(a["name"]) for a in artists)
-    album = as_dict(row.get("al") or row.get("album"))
+    album = as_dict(row.get("al"))
+    album_alt = as_dict(row.get("album"))
     metadata = {"artist": string(first.get("name")), "artist_id": _id(first.get("id")),
-                "artists": names, "album": string(album.get("name")), "album_id": _id(album.get("id"))}
+                "artists": names,
+                "album": string(album.get("name"))
+                or string(album_alt.get("name")),
+                "album_id": _id(album.get("id"))
+                or _id(album_alt.get("id"))}
     return CatalogItem(
         id=sid, provider="netease", kind="song", title=title, subtitle=names or metadata["album"],
-        cover_url=cover_url(album.get("picUrl"), row.get("picUrl")), play_count=bounded_int(row.get("playCount")),
-        duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
+        cover_url=_covers(album.get("picUrl"), album_alt.get("picUrl"),
+                          row.get("picUrl")),
+        play_count=_first_positive(row.get("playCount"),
+                                   row.get("play_count")),
+        duration_ms=_first_positive(row.get("dt"),
+                                    row.get("duration")) or None,
         metadata={k: v for k, v in metadata.items() if v},
     )
 
@@ -71,8 +164,11 @@ def _summary(row: dict) -> CatalogItem | None:
     return CatalogItem(
         id=pid, provider="netease", kind="playlist", title=title,
         subtitle=string(as_dict(row.get("creator")).get("nickname")),
-        cover_url=cover_url(row.get("coverImgUrl"), row.get("picUrl")), play_count=bounded_int(row.get("playCount")),
-        track_count=bounded_int(row.get("trackCount")),
+        cover_url=_covers(row.get("coverImgUrl"), row.get("picUrl")),
+        play_count=_first_positive(row.get("playCount"),
+                                   row.get("play_count")),
+        track_count=_first_positive(row.get("trackCount"),
+                                    row.get("track_count")),
     )
 
 
@@ -142,6 +238,7 @@ class NeteaseCatalog(CatalogProvider):
 
     async def playlists_with_status(
             self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
+        limit = max(1, min(int(limit), 100))
         self._check_account_key()
         # 推荐歌单 shelf: the logged-in account's personalized playlists
         # first (profile-verified in account_netease; anonymous/bogus
@@ -157,7 +254,13 @@ class NeteaseCatalog(CatalogProvider):
             log.warning("netease personalized shelf failed", exc_info=True)
             rows = None
         if rows:
-            rows = rows[:limit]
+            # Duplicate ids in the personalized draw counted toward
+            # a "full" shelf: [1,1,2,2,3] at limit=5 read healthy
+            # (long TTL) while showing three playlists twice.
+            deduped = {}
+            for row in rows:
+                deduped.setdefault(row.id, row)
+            rows = list(deduped.values())[:limit]
             # Short personalized page != healthy full shelf: it
             # used to pin the short list for shelf_seconds.
             short = len(rows) < limit
@@ -186,6 +289,11 @@ class NeteaseCatalog(CatalogProvider):
     async def search_songs_with_status(
             self, query: str, limit: int = 50,
             offset: int = 0) -> tuple[list[CatalogItem], bool]:
+        # Clamp before anything reaches the upstream or a slice:
+        # limit=-5/offset=-2 rode into the cloudsearch body
+        # verbatim and [:limit] then trimmed from the wrong end.
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, min(int(offset), 100000))
         self._check_account_key()
         # Anonymous /search/get silently degrades: it answers 10
         # generic, unrelated songs for most queries (晴天/周杰伦/稻香
@@ -222,6 +330,9 @@ class NeteaseCatalog(CatalogProvider):
                 raise UpstreamProviderError(
                     self.name, "Missing public catalogue results")
             songs = result.get("songs")
+            if isinstance(songs, dict):
+                # {id: row} map variant of the list shape.
+                songs = list(songs.values())
             if not isinstance(songs, list):
                 if songs is None and _code(result.get("songCount")) == 0:
                     return []
@@ -349,18 +460,36 @@ class NeteaseCatalog(CatalogProvider):
         # and trackCount drift in real playlists; one dead entry used
         # to blank the whole playlist. Serve the songs that resolve,
         # in playlist order, and only fail when none do.
-        preview = as_list(row.get("tracks"))[:10000]
+        preview = row.get("tracks")
+        if isinstance(preview, dict):
+            preview = list(preview.values())
+        preview = as_list(preview)[:10000]
         # Cap membership: a malformed trackIds of a million entries
         # otherwise becomes 20000 batch tasks under the semaphore.
         # trackIds=null/[] (shell-ish detail) must not discard the
         # preview tracks that did arrive: fall back to their ids.
         raw_ids = row.get("trackIds")
+        if isinstance(raw_ids, dict):
+            raw_ids = list(raw_ids.values())
+
+        def track_id(entry):
+            # Bare ids (1, "2", 3.0) and nested spellings
+            # ({track: {id}}, {trackId}) are membership too: the
+            # old as_dict(entry).get("id") dropped every one, so a
+            # variant-shaped trackIds served 1 of 6 tracks as a
+            # healthy (long-TTL) detail.
+            if isinstance(entry, dict):
+                return (_id(entry.get("id"))
+                        or _id(entry.get("trackId"))
+                        or _id(as_dict(entry.get("track")).get("id"))
+                        or _id(as_dict(entry.get("song")).get("id")))
+            return _id(entry)
+
         ids = [i for t in (raw_ids[:10000]
                            if isinstance(raw_ids, list) else [])
-               if (i := _id(as_dict(t).get("id")))]
+               if (i := track_id(t))]
         if not ids:
-            ids = [i for t in preview
-                   if (i := _id(as_dict(t).get("id")))]
+            ids = [i for t in preview if (i := track_id(t))]
         if summary.track_count and not ids:
             raise UpstreamProviderError(
                 self.name, "Incomplete public playlist index")

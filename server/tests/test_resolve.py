@@ -199,7 +199,7 @@ def exercise():
     probe_case = {}
     real_fetch_public = audio_sources.fetch_public
     audio_sources.fetch_public = lambda url, **kw: {
-        'status': 200, 'url': url, 'truncated': False,
+        'status': 200, 'url': url, 'truncated': True,
         'headers': {'content-type': probe_case['mime'],
                     'content-length': '10000000'},
         'body': probe_case['body']}

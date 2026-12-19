@@ -647,6 +647,15 @@ final class ImunServerAPI: ObservableObject {
             email: email, userID: token.userID, token: token.accessToken,
             expiry: Date().addingTimeInterval(Double(token.expiresIn)),
             origin: baseURL.absoluteString))
+        // The token rotated: requests still in flight under the old
+        // one must not commit over the new session (the refresh race
+        // `refreshSessionIfNeeded` guards on this revision), and
+        // revision-keyed views reload. Same account, so deliberately
+        // no `imunSessionChanged()`: that path resets the player
+        // queue, clears the catalog snapshot and cancels like tasks,
+        // none of which a password change should do. Favorites keep
+        // their snapshot, so hearts do not flicker.
+        tokenRevision = UUID()
     }
 
     func logout() {

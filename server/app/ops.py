@@ -210,7 +210,11 @@ def sanitize_failures(value):
             last = int(last)
         except (TypeError, ValueError, OverflowError):
             continue
-        if count < 0 or last < 0:
+        if count <= 0 or last < 0:
+            # Zero-count entries (hand edits, older writers) are
+            # not failures: they surfaced in the console as
+            # "500 /v1/x · 0 次", sorted ahead of real failures
+            # by their timestamp.
             continue
         cleaned[key[:200]] = [min(count, 10 ** 9),
                               min(last, 253402300799)]

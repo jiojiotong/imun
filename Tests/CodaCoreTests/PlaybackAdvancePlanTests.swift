@@ -87,6 +87,94 @@ struct PlaybackAdvancePlanTests {
             wantsPlayback: false) == .stopRetryable)
     }
 
+    @Test func failurePlanVariantsStayBounded() {
+        // Repeat-one / repeat-all over one dead song and a last
+        // song with nowhere to skip: the plan itself never loops.
+        // Skipping is bounded by the streak, and every terminal
+        // state is a named stop, whatever the queue shape -- the
+        // player maps skip-at-the-tail to its no-next toast.
+        var streak = 0
+        var actions: [PlaybackFailurePlan.Action] = []
+        for _ in 0..<20 {
+            streak += 1
+            let action = PlaybackFailurePlan.action(
+                consecutiveFailures: streak, wantsPlayback: true)
+            actions.append(action)
+            if action != .skipToNext { break }
+        }
+        #expect(actions.count == PlaybackFailurePlan.maxConsecutiveFailures)
+        #expect(actions.last == .stopAfterStreak)
+        // A success (streak reset by actually playing) re-arms
+        // skipping; a pause (intent off) stops retryable at once.
+        #expect(PlaybackFailurePlan.action(consecutiveFailures: 1, wantsPlayback: true) == .skipToNext)
+        #expect(PlaybackFailurePlan.action(consecutiveFailures: 1, wantsPlayback: false) == .stopRetryable)
+    }
+
+    @Test func stallPlanFailsOnlyNoProgressBuffering() {
+        // Weak network still delivering, or a short buffering
+        // episode that recovers: never a failure. One full
+        // no-progress window: fail through the ordinary paths.
+        #expect(!PlaybackStallPlan.shouldFail(
+            bufferingFor: PlaybackStallPlan.timeout - 1, positionAdvanced: false))
+        #expect(!PlaybackStallPlan.shouldFail(
+            bufferingFor: PlaybackStallPlan.timeout + 60, positionAdvanced: true))
+        #expect(PlaybackStallPlan.shouldFail(
+            bufferingFor: PlaybackStallPlan.timeout, positionAdvanced: false))
+        // Above the deck's 15s load timeout, so an initial load
+        // still settles or fails there first.
+        #expect(PlaybackStallPlan.timeout > 15)
+    }
+
+    @Test func playedSecondsCountsSoundNotPosition() {
+        // Resumed/seeked deep into a song and dying a second
+        // later must not end a failure streak: only actually
+        // sounded seconds count.
+        var tracker = PlayedSecondsTracker()
+        #expect(!tracker.sample(position: 299, advancing: true))
+        #expect(!tracker.sample(position: 300, advancing: true))
+        #expect(tracker.playedSeconds == 1)
+        // Buffering/paused samples and seek jumps do not count.
+        #expect(!tracker.sample(position: 300, advancing: false))
+        #expect(!tracker.sample(position: 10, advancing: true))
+        #expect(tracker.playedSeconds == 1)
+        // Four more sounded seconds reach the reset bound.
+        var reached = false
+        for step in 1...8 {
+            reached = tracker.sample(position: 10 + Double(step) * 0.5, advancing: true)
+        }
+        #expect(reached)
+        #expect(tracker.playedSeconds == 5)
+        tracker.reset()
+        #expect(tracker.playedSeconds == 0)
+        #expect(!tracker.sample(position: 100, advancing: true))
+    }
+
+    @Test func reshuffledCycleKeepsEverySongAndAvoidsTheFinishedHead() throws {
+        let queue = try (0..<8).map { try advanceTrack($0) }
+        for _ in 0..<200 {
+            let cycle = PlaybackQueuePlan.reshuffledCycle(queue, avoidingFirstID: 7)
+            #expect(cycle.map(\.id).sorted() == Array(0..<8))
+            #expect(cycle.first?.id != 7)
+        }
+        // A single song (or only copies of it) still cycles to itself.
+        let one = try [advanceTrack(7)]
+        #expect(PlaybackQueuePlan.reshuffledCycle(one, avoidingFirstID: 7).map(\.id) == [7])
+        let copies = try [advanceTrack(7), advanceTrack(7)]
+        #expect(PlaybackQueuePlan.reshuffledCycle(copies, avoidingFirstID: 7).map(\.id) == [7, 7])
+        #expect(PlaybackQueuePlan.reshuffledCycle([], avoidingFirstID: 7).isEmpty)
+    }
+
+    @Test func reshuffledCycleKeepingFirstHeadsWithThePickedSong() throws {
+        let queue = try (0..<6).map { try advanceTrack($0) }
+        for _ in 0..<50 {
+            let cycle = PlaybackQueuePlan.reshuffledCycle(keepingFirstAt: 2, in: queue)
+            #expect(cycle.first?.id == 2)
+            #expect(cycle.map(\.id).sorted() == Array(0..<6))
+        }
+        #expect(PlaybackQueuePlan.reshuffledCycle(keepingFirstAt: 99, in: queue).map(\.id)
+            == Array(0..<6))
+    }
+
     @MainActor @Test func fmRefillRetriesThenReportsFailure() async throws {
         var calls = 0
         let failed = await PersonalFMRefill.load(fetch: { calls += 1; return [] },

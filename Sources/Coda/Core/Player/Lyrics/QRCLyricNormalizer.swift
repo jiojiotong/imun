@@ -22,24 +22,46 @@ enum QRCLyricNormalizer {
             return nil
         }
         let content = String(line[contentRange])
+        let storage = content as NSString
         let matches = wordExpression.matches(
             in: content,
             range: NSRange(content.startIndex..., in: content)
         )
         guard !matches.isEmpty else { return line }
 
-        let words = matches.compactMap { match -> String? in
+        // Untimed text around the timed words -- a parenthesised
+        // backing vocal before the first timing, a trailing shout
+        // after the last -- used to be dropped entirely. Attach it
+        // to the neighbouring timed word so no sung text is lost.
+        var words: [(start: String, duration: String, text: String)] = []
+        var cursor = 0
+        for match in matches {
             guard let textRange = Range(match.range(at: 1), in: content),
                   let startRange = Range(match.range(at: 2), in: content),
                   let durationRange = Range(match.range(at: 3), in: content) else {
-                return nil
+                continue
             }
-            let text = String(content[textRange])
-            guard !text.isEmpty else { return nil }
-            return "(\(content[startRange]),\(content[durationRange]),0)\(text)"
-        }.joined()
-        guard !words.isEmpty else { return nil }
-        return "[\(line[startRange]),\(line[durationRange])]\(words)"
+            let gap = match.range.location > cursor
+                ? storage.substring(with: NSRange(location: cursor,
+                    length: match.range.location - cursor))
+                : ""
+            let text = gap + String(content[textRange])
+            cursor = NSMaxRange(match.range)
+            if text.isEmpty, !words.isEmpty {
+                continue
+            }
+            words.append((String(content[startRange]),
+                          String(content[durationRange]), text))
+        }
+        if cursor < storage.length, !words.isEmpty {
+            words[words.count - 1].text += storage.substring(from: cursor)
+        }
+        let joined = words
+            .filter { !$0.text.isEmpty }
+            .map { "(\($0.start),\($0.duration),0)\($0.text)" }
+            .joined()
+        guard !joined.isEmpty else { return nil }
+        return "[\(line[startRange]),\(line[durationRange])]\(joined)"
     }
 
     private static let lineExpression = try! NSRegularExpression(

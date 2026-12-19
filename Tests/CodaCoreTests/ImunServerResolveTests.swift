@@ -179,6 +179,12 @@ struct ImunServerResolveTests {
         // below it, a late server answer was cancelled away and
         // the timeout reached the player with no recorded reason.
         #expect(UnblockResolver.musicSourceTimeout > ImunServerAPI.serverResolveTimeout)
+        // Cache-fill requests cap at serverResolveTimeout + 4
+        // (the server's background budget); the attempt bound
+        // around them must sit above that cap too, or a 16-18s
+        // answer is cancelled away and the tap re-resolves cold.
+        #expect(UnblockResolver.prefetchMusicSourceTimeout
+                > ImunServerAPI.serverResolveTimeout + 4)
     }
 
     @Test func failureMessagesNameTheServerFailure() {
@@ -199,6 +205,70 @@ struct ImunServerResolveTests {
                 == "无网络，服务器解析失败")
         #expect(CustomUnblockSource.failureMessage(for: ImunAPIError.decoding)
                 == "服务器解析失败")
+        // send() reduces a transport timeout to a generic
+        // wording; the resolve toast names the layer, matching
+        // the resolver's own bound.
+        #expect(CustomUnblockSource.failureMessage(
+                    for: ImunAPIError.server("请求超时，请稍后重试"))
+                == "服务器解析超时")
+    }
+
+    @Test func onlyDefinitiveMissesAreRemembered() {
+        // The 60-second failure memory may only hold "every
+        // source was asked and none has this song". Transient or
+        // fixable states resolve for real on the retry the toast
+        // promised.
+        #expect(CustomUnblockSource.failureIsRememberable("全部音源都没有返回可播地址"))
+        #expect(CustomUnblockSource.failureIsRememberable("音乐源里没找到这首歌"))
+        for transient in ["服务器解析超时", "无网络，服务器解析失败",
+                          "请先登录 imun 账号", "没有可用的音源",
+                          "操作太频繁，请稍后再试", "服务器解析失败",
+                          "服务器返回的播放地址无效", "imun 服务暂时不可用，请稍后重试"] {
+            #expect(!CustomUnblockSource.failureIsRememberable(transient))
+        }
+        #expect(!CustomUnblockSource.failureIsRememberable(nil))
+    }
+
+    @Test func failureMemoryIsScopedAndExpires() async {
+        let memory = UnblockFailureMemory()
+        let query = UnblockQuery(origin: .netease, title: "记忆测试歌",
+                                 artists: ["歌手"], album: "", durationMS: 1000)
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        await memory.rememberMiss(.custom, query, quality: .lossless,
+                                  purpose: .playback, accountID: 7,
+                                  reason: "全部音源都没有返回可播地址", now: start)
+        // Same song+tier+account inside the minute: remembered,
+        // with its reason for the toast.
+        let hit = await memory.rememberedMiss(
+            .custom, query, quality: .lossless, purpose: .playback,
+            accountID: 7, now: start.addingTimeInterval(59))
+        #expect(hit == .some("全部音源都没有返回可播地址"))
+        // Another tier, another account, or a quality switch is
+        // not blocked by this miss.
+        #expect(await memory.rememberedMiss(
+            .custom, query, quality: .standard, purpose: .playback,
+            accountID: 7, now: start) == nil)
+        #expect(await memory.rememberedMiss(
+            .custom, query, quality: .lossless, purpose: .playback,
+            accountID: 8, now: start) == nil)
+        #expect(await memory.rememberedMiss(
+            .custom, query, quality: .lossless, purpose: .qualitySwitch,
+            accountID: 7, now: start) == nil)
+        // Past the lifetime it resolves for real again (and a
+        // relaunch starts empty: the memory is in-process only).
+        #expect(await memory.rememberedMiss(
+            .custom, query, quality: .lossless, purpose: .playback,
+            accountID: 7,
+            now: start.addingTimeInterval(UnblockFailureMemory.lifetime + 1)) == nil)
+        // A success forgets the miss at once.
+        await memory.rememberMiss(.custom, query, quality: .lossless,
+                                  purpose: .playback, accountID: 7,
+                                  reason: "全部音源都没有返回可播地址", now: start)
+        await memory.forgetMiss(.custom, query, quality: .lossless,
+                                purpose: .playback, accountID: 7)
+        #expect(await memory.rememberedMiss(
+            .custom, query, quality: .lossless, purpose: .playback,
+            accountID: 7, now: start) == nil)
     }
 
     @Test func lastFailureReasonIsTakenOnceForItsTitle() {

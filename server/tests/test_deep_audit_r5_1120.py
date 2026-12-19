@@ -135,6 +135,7 @@ class NeteaseCodeAndSearchTest(unittest.TestCase):
                     jar = []
                 async def __aenter__(self): return self
                 async def __aexit__(self, *a): return False
+                async def aclose(self): pass
             return Client()
 
         async def fake_post(client, endpoint, payload):

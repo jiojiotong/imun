@@ -179,6 +179,13 @@ final class PlayerService: ObservableObject {
     /// next/trash that arrived while it runs.
     private var fmRefillInFlight = false
     private var fmAdvancePendingRefill = false
+    /// Manual intent (next/trash) that arrived while an FM refill
+    /// was loading: it belongs to the advance the load is already
+    /// performing, or to the remembered extra advance, and must
+    /// reach that start as `userInitiated` so it bypasses the
+    /// failure memory and clears the failure streak like any
+    /// other manual start.
+    private var fmAdvancePendingUserInitiated = false
     @Published private(set) var pendingQishuiScene: QishuiListeningScene?
     @Published private var fmLoadID: UUID?
 
@@ -265,6 +272,12 @@ final class PlayerService: ObservableObject {
     private func enterFMPreferences() {
         guard !isFMMode else { return }
         preFMLoopPreference = (repeatMode, shuffleEnabled)
+        // Persisted too: FM forces both switches off (their didSets
+        // overwrite the standing preference), so a kill inside FM
+        // restored the FM session with the preference only in the
+        // dead process's memory and leaving FM lost it for good.
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.preFM.repeat")
+        UserDefaults.standard.set(shuffleEnabled, forKey: "player.preFM.shuffle")
     }
 
     private func leaveFMPreferences() {
@@ -275,6 +288,8 @@ final class PlayerService: ObservableObject {
             shuffleEnabled = saved.shuffle
             preFMLoopPreference = nil
         }
+        UserDefaults.standard.removeObject(forKey: "player.preFM.repeat")
+        UserDefaults.standard.removeObject(forKey: "player.preFM.shuffle")
     }
 
     private func recordPlayNextHistory(for inserted: Track) {
@@ -365,6 +380,21 @@ final class PlayerService: ObservableObject {
     private var resolveGeneration = 0
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Bool, Never>)?
     private var consecutiveFailures = 0
+    /// Actually-sounded seconds of the current song; ends the
+    /// failure streak (see `PlayedSecondsTracker`).
+    private var playedSeconds = PlayedSecondsTracker()
+    /// The buffering episode the stall watchdog is timing: which
+    /// install, the frozen position, and since when. Reset by
+    /// recovery, position progress, pause and interruption, so
+    /// only one uninterrupted no-progress stretch can fail a
+    /// stream (see `PlaybackStallPlan`).
+    private var bufferingStall: (installationID: UUID, position: TimeInterval, since: Date)?
+    /// Whether this song start already spent its one local-copy
+    /// recovery after a mid-play failure, so a cache/download that
+    /// loads but dies at the same point cannot loop recovery
+    /// forever (connectivity recovery bumps the generation, so a
+    /// generation key would not bound it).
+    private var localRecoverySpent = false
     private var attemptedUnblockSources: Set<AudioSourceID> = []
     /// The resolve generation that already spent its one custom-source
     /// re-admission after an engine failure (see
@@ -453,6 +483,10 @@ final class PlayerService: ObservableObject {
 
     private init() {
         sleepTimer.onDeadlineReached = { [weak self] in
+            // A terminal pause, like the listener's own: a failure
+            // skip it interrupted must not make the next manual
+            // start inherit the streak.
+            self?.advancingAfterFailure = false
             self?.pause()
         }
         // The iPad uses the system volume control; avoid a second persisted
@@ -508,6 +542,7 @@ final class PlayerService: ObservableObject {
                     return
                 }
                 guard self.isPlaying else { return }
+                self.advancingAfterFailure = false
                 self.pause()
             }
         }
@@ -665,7 +700,7 @@ final class PlayerService: ObservableObject {
         } else {
             currentIndex = startIndex
         }
-        startPlaying(activeQueue[currentIndex])
+        startPlaying(activeQueue[currentIndex], userInitiated: true)
         if let artist = startTrack.artists.first?.name {
             ImunListeningHistory.record(artists: [artist])
         }
@@ -698,7 +733,7 @@ final class PlayerService: ObservableObject {
         } else {
             currentIndex = startIndex
         }
-        startPlaying(activeQueue[currentIndex])
+        startPlaying(activeQueue[currentIndex], userInitiated: true)
         resetQishuiContinuation()
         prefetchQishuiContinuationIfNeeded()
     }
@@ -781,7 +816,7 @@ final class PlayerService: ObservableObject {
             }
             advancingAfterFailure = false
             currentIndex = idx
-            startPlaying(activeQueue[idx])
+            startPlaying(activeQueue[idx], userInitiated: true)
         } else {
             play(tracks: [track], source: .none)
         }
@@ -795,7 +830,9 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show(String(localized: "私人漫游中不能添加下一首"))
             return
         }
-        playNextList.append(track)
+        // "Play now" means this song, not the head of an earlier
+        // play-next list it was appended behind.
+        if playNow { playNextList.insert(track, at: 0) } else { playNextList.append(track) }
         if playNow || currentTrack == nil {
             advanceToNext(userInitiated: true)
         } else {
@@ -835,7 +872,7 @@ final class PlayerService: ObservableObject {
         } else if !engine.hasCurrentItem {
             zzTrace("toggle restart resumeAt=\(progress)")
             // Restored session: re-resolve the source.
-            startPlaying(track, resumeAt: progress)
+            startPlaying(track, resumeAt: progress, userInitiated: true)
             return
         } else {
             // Replaying an item that already ended (queue end, then
@@ -844,6 +881,14 @@ final class PlayerService: ObservableObject {
             if engine.endedNaturally {
                 endedItemID = nil
                 endOfTrackClock = nil
+                // A fresh cycle of the same item: the one-shot
+                // failure retries spent in the last cycle must
+                // not make this cycle's first transient failure
+                // skip instead of re-resolving.
+                customUnblockRetryGeneration = nil
+                itemRetryGeneration = nil
+                localRecoverySpent = false
+                playedSeconds.reset()
             }
             engine.play()
             zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
@@ -881,6 +926,7 @@ final class PlayerService: ObservableObject {
         wasPlayingBeforeInterruption = false
         fmLoadID = nil
         fmAdvancePendingRefill = false
+        fmAdvancePendingUserInitiated = false
         pendingUserAdvance = false
         qishuiAdvanceRetryID = UUID()
         cancelQishuiFeedLoad()
@@ -932,12 +978,12 @@ final class PlayerService: ObservableObject {
                 if activeQueue.indices.contains(last.queueIndex),
                    activeQueue[last.queueIndex].id == last.track.id {
                     currentIndex = last.queueIndex
-                    startPlaying(last.track)
+                    startPlaying(last.track, userInitiated: true)
                     return
                 }
                 if let idx = activeQueue.firstIndex(where: { $0.id == last.track.id }) {
                     currentIndex = idx
-                    startPlaying(last.track)
+                    startPlaying(last.track, userInitiated: true)
                     return
                 }
                 // The interrupted song left the queue meanwhile;
@@ -953,7 +999,7 @@ final class PlayerService: ObservableObject {
             return
         }
         currentIndex = idx
-        startPlaying(activeQueue[idx])
+        startPlaying(activeQueue[idx], userInitiated: true)
     }
 
     /// Recomputes the current lyric line, publishing only on a change.
@@ -1016,6 +1062,15 @@ final class PlayerService: ObservableObject {
         // the end) must let the next EOF advance instead of being
         // swallowed as the already-consumed one.
         endedItemID = nil
+        // Seeking is choosing this song again: re-arm the one-shot
+        // failure retries, or a stream that recovered once and is
+        // seeked back would skip on its next transient failure
+        // instead of re-resolving. (Repeat-one replay seeks to 0
+        // through here too.)
+        customUnblockRetryGeneration = nil
+        itemRetryGeneration = nil
+        localRecoverySpent = false
+        playedSeconds.reset()
         qishuiFeedDrained = false
         cloudHistoryReporter.discontinuity()
         kugouReporter.willSeek(position: engine.currentPlaybackTime ?? progress)
@@ -1239,14 +1294,22 @@ final class PlayerService: ObservableObject {
     }
 
     private func samplePlaybackClock() {
+        // Before the seek/scrub guard: a seek into an unbuffered
+        // region that never arrives is exactly a stall, and the
+        // pending seek must not disable its watchdog.
+        checkBufferingStall()
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         let engineState = engine.state
-        // The failure streak ends once a song has actually played,
-        // not when its asset merely loaded: resetting on load let a
-        // queue of streams that each die seconds in skip forever
-        // (repeat-all never reached the five-failure stop).
-        if isPlaying, engineState == .playing, !isBuffering, seconds >= 5,
+        // The failure streak ends once a song has actually played
+        // for a few seconds, not when its asset merely loaded and
+        // not because its position is past five seconds: resetting
+        // on load (or on a resume/seek landing deep in the song)
+        // let a queue of streams that each die seconds in skip
+        // forever (repeat-all never reached the five-failure stop).
+        if playedSeconds.sample(
+            position: seconds,
+            advancing: isPlaying && engineState == .playing && !isBuffering),
            consecutiveFailures != 0 {
             consecutiveFailures = 0
         }
@@ -1314,6 +1377,52 @@ final class PlayerService: ObservableObject {
             endOfTrackClock = nil
         }
         if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
+    }
+
+    /// The mid-play stall watchdog (see `PlaybackStallPlan`): a
+    /// loaded stream whose buffering makes no position progress
+    /// for the whole window is failed through the ordinary engine
+    /// failure paths -- one fresh-address retry resuming where it
+    /// stalled, then the counted skip/stop -- instead of spinning
+    /// forever. Paused, interrupted and quality-replacement
+    /// buffering never counts, and recovery or any position
+    /// progress resets the episode, so a weak network that is
+    /// still delivering is left alone.
+    private func checkBufferingStall() {
+        guard isPlaying, !interruptionActive, isBuffering,
+              engine.state == .loading, engine.hasCurrentItem,
+              !isReplacingQualityStream,
+              let track = currentTrack else {
+            bufferingStall = nil
+            return
+        }
+        let position = livePlaybackTime
+        guard let episode = bufferingStall,
+              episode.installationID == engineInstallationID else {
+            bufferingStall = (engineInstallationID, position, Date())
+            return
+        }
+        // Any real movement re-anchors: forward is delivery, a
+        // jump either way is a new seek target with its own window.
+        let advanced = abs(position - episode.position) > 0.25
+        guard PlaybackStallPlan.shouldFail(
+            bufferingFor: Date().timeIntervalSince(episode.since),
+            positionAdvanced: advanced) else {
+            if advanced {
+                bufferingStall = (engineInstallationID, position, Date())
+            }
+            return
+        }
+        bufferingStall = nil
+        let generation = resolveGeneration
+        lastStreamFailureReason = "播放缓冲超时"
+        if let sourceID = currentUnblockSourceID {
+            handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
+        } else {
+            handleItemFailure(track: track, generation: generation,
+                              remoteURL: engine.sourceURL, durationMS: nil,
+                              error: URLError(.timedOut))
+        }
     }
 
     func toggleShuffle() {
@@ -1433,7 +1542,7 @@ final class PlayerService: ObservableObject {
             }
             advancingAfterFailure = false
             currentIndex = idx
-            startPlaying(activeQueue[idx])
+            startPlaying(activeQueue[idx], userInitiated: true)
         }
     }
 
@@ -1469,7 +1578,7 @@ final class PlayerService: ObservableObject {
         case .fm(let offset):
             fmUpcoming.removeSubrange(0...offset)
         }
-        startPlaying(candidate.track)
+        startPlaying(candidate.track, userInitiated: true)
     }
 
     private func removeUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
@@ -1600,18 +1709,18 @@ final class PlayerService: ObservableObject {
         playNextList = []
         currentIndex = -1
         source = .none
-        Task { await fmAdvance() }
+        Task { await fmAdvance(userInitiated: true) }
     }
 
     func fmNext() {
         guard isFMMode else { return }
-        Task { await fmAdvance(extraAdvanceIfLoading: true) }
+        Task { await fmAdvance(extraAdvanceIfLoading: true, userInitiated: true) }
     }
 
     func fmTrash() {
         guard isFMMode, let track = currentTrack else { return }
         Task {
-            await fmAdvance()
+            await fmAdvance(userInitiated: true)
             try? await NeteaseAPI.fmTrash(id: track.id)
         }
     }
@@ -1621,14 +1730,22 @@ final class PlayerService: ObservableObject {
     ///   skip on top of the one the load is already performing, so
     ///   remember it instead of swallowing it. Trash/start/auto
     ///   advances pass false: the load's own advance is theirs.
-    private func fmAdvance(extraAdvanceIfLoading: Bool = false) async {
+    /// - Parameter userInitiated: a manual next/trash (or starting
+    ///   FM) is a manual start for the song it lands on: it bypasses
+    ///   the 60-second failure memory and clears the failure streak.
+    ///   Automatic advances (EOF, failure skip, refill continuation)
+    ///   pass false and keep both.
+    private func fmAdvance(extraAdvanceIfLoading: Bool = false, userInitiated: Bool = false) async {
         guard isFMMode else { return }
         if fmLoadID != nil {
             if extraAdvanceIfLoading { fmAdvancePendingRefill = true }
+            // Even when the load's own advance is this tap's (trash),
+            // its start must still count as manual.
+            if userInitiated { fmAdvancePendingUserInitiated = true }
             return
         }
         if usesOfflineQueue {
-            advanceOffline()
+            advanceOffline(userInitiated: userInitiated)
             return
         }
         // The top-up fetch is still running and nothing is queued yet:
@@ -1636,6 +1753,7 @@ final class PlayerService: ObservableObject {
         // (which paused playback and raced the first fetch).
         if fmUpcoming.isEmpty, fmRefillInFlight {
             fmAdvancePendingRefill = true
+            if userInitiated { fmAdvancePendingUserInitiated = true }
             return
         }
         if fmUpcoming.isEmpty {
@@ -1649,17 +1767,25 @@ final class PlayerService: ObservableObject {
         }
         guard !fmUpcoming.isEmpty else {
             fmAdvancePendingRefill = false
+            fmAdvancePendingUserInitiated = false
             advancingAfterFailure = false
             return
         }
         let track = fmUpcoming.removeFirst()
         pendingAutoAdvance = true
-        startPlaying(track)
+        // A manual tap that arrived during the refill belongs to
+        // this start; when an extra advance is also remembered, the
+        // same flag carries its manual intent to the recursive call.
+        let manual = userInitiated || fmAdvancePendingUserInitiated
+        if !fmAdvancePendingRefill { fmAdvancePendingUserInitiated = false }
+        startPlaying(track, userInitiated: manual)
         // A remembered extra "next" lands now when songs remain;
         // when none do, the top-up below carries it.
         if fmAdvancePendingRefill, !fmUpcoming.isEmpty {
             fmAdvancePendingRefill = false
-            await fmAdvance()
+            let rememberedManual = fmAdvancePendingUserInitiated
+            fmAdvancePendingUserInitiated = false
+            await fmAdvance(userInitiated: rememberedManual)
             return
         }
         if fmUpcoming.isEmpty, !fmRefillInFlight {
@@ -1677,7 +1803,9 @@ final class PlayerService: ObservableObject {
             }
             if fmAdvancePendingRefill {
                 fmAdvancePendingRefill = false
-                if isFMMode { await fmAdvance() }
+                let rememberedManual = fmAdvancePendingUserInitiated
+                fmAdvancePendingUserInitiated = false
+                if isFMMode { await fmAdvance(userInitiated: rememberedManual) }
             }
         }
     }
@@ -1708,9 +1836,9 @@ final class PlayerService: ObservableObject {
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
-            advanceOffline()
+            advanceOffline(userInitiated: userInitiated)
         case .personalFM:
-            Task { await fmAdvance(extraAdvanceIfLoading: userInitiated) }
+            Task { await fmAdvance(extraAdvanceIfLoading: userInitiated, userInitiated: userInitiated) }
         case .playNext:
             if userInitiated, let head = playNextList.first, !canStartPlaying(head) {
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
@@ -1719,15 +1847,28 @@ final class PlayerService: ObservableObject {
             let track = playNextList.removeFirst()
             recordPlayNextHistory(for: track)
             pendingAutoAdvance = !userInitiated
-            startPlaying(track)
+            startPlaying(track, userInitiated: userInitiated)
         case .queue(let idx):
-            if userInitiated, !canStartPlaying(activeQueue[idx]) {
+            // Repeat-all + shuffle wrapping past the tail starts a
+            // new cycle: re-shuffle instead of replaying the same
+            // order every lap, keeping the song that just finished
+            // out of the head slot. The new head is what the
+            // provider check must judge; a rejected head leaves the
+            // old order untouched.
+            let wrapsCycle = idx == 0 && shuffleEnabled && repeatMode == .all
+                && activeQueue.count > 1 && currentIndex == activeQueue.count - 1
+            let newCycle = wrapsCycle
+                ? PlaybackQueuePlan.reshuffledCycle(shuffledQueue, avoidingFirstID: currentTrack?.id)
+                : nil
+            let target = newCycle?.first ?? activeQueue[idx]
+            if userInitiated, !canStartPlaying(target) {
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
                 return
             }
+            if let newCycle { shuffledQueue = newCycle }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            startPlaying(activeQueue[idx])
+            startPlaying(target, userInitiated: userInitiated)
             prefetchQishuiContinuationIfNeeded()
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
@@ -1971,8 +2112,16 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Source resolution
 
+    /// - Parameter userInitiated: the listener chose this song
+    ///   (tap, manual next/previous/jump, play after a failure
+    ///   stop). A manual start is a fresh start for the failure
+    ///   streak and bypasses the 60-second failure memory, so the
+    ///   retry a failure toast promised actually re-resolves;
+    ///   automatic starts (failure skip, EOF, feed/FM advance)
+    ///   keep both, so dead queues still reach the streak stop.
     private func startPlaying(_ track: Track,
-                              localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
+                              localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0,
+                              userInitiated: Bool = false) {
         // Source-only tracks (found through custom-source search) carry no
         // platform account and may mix LX platforms; their audio resolves
         // through the unblock chain only.
@@ -2051,9 +2200,20 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
-        if advancingAfterFailure {
+        playedSeconds.reset()
+        bufferingStall = nil
+        localRecoverySpent = false
+        if advancingAfterFailure, !userInitiated {
+            // A failure skip keeps counting toward the streak stop.
             advancingAfterFailure = false
         } else {
+            // Manual start, EOF advance, feed advance: fresh
+            // streak. The manual case matters even with the flag
+            // still set -- a sleep-timer/route pause or an
+            // end-of-queue stop can leave it behind, and the
+            // listener's next tap must not inherit the old streak
+            // and stop after one more failure.
+            advancingAfterFailure = false
             consecutiveFailures = 0
         }
 
@@ -2065,7 +2225,8 @@ final class PlayerService: ObservableObject {
             defer {
                 if trackResolution?.generation == generation { trackResolution = nil }
             }
-            await resolveAndLoad(track, generation: generation, localLease: localLease, resumeAt: resumeAt)
+            await resolveAndLoad(track, generation: generation, localLease: localLease,
+                                 resumeAt: resumeAt, bypassesFailureMemory: userInitiated)
         }
         trackResolution = (generation, resolution)
         Task {
@@ -2082,7 +2243,8 @@ final class PlayerService: ObservableObject {
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil,
                                 skipsLocalCopies: Bool = false,
-                                resumeAt: TimeInterval = 0) async {
+                                resumeAt: TimeInterval = 0,
+                                bypassesFailureMemory: Bool = false) async {
         let settings = SettingsManager.shared
         // Platform APIs only provide catalog metadata. Network playback is
         // resolved by the imported music sources below.
@@ -2158,7 +2320,8 @@ final class PlayerService: ObservableObject {
 
         // Platform APIs provide catalog metadata only. Every network stream,
         // including NetEase/VIP and Qishui tracks, comes from the music source.
-        if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
+        if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt,
+                                         bypassesFailureMemory: bypassesFailureMemory) { return }
         guard generation == resolveGeneration else { return }
         if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
         guard generation == resolveGeneration else { return }
@@ -2173,10 +2336,18 @@ final class PlayerService: ObservableObject {
         _ track: Track,
         generation: Int,
         requiresActivePlayback: Bool = false,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        bypassesFailureMemory: Bool = false
     ) async -> Bool {
+        // An interruption with resume intent is still active
+        // playback: a failure retry that started before the call
+        // must land paused-ready, not be discarded into a skip
+        // chain during the call. A listener pause clears the
+        // intent, so it still stops the retry.
+        let wantsPlayback = isPlaying
+            || (interruptionActive && wasPlayingBeforeInterruption)
         guard generation == resolveGeneration,
-              !requiresActivePlayback || isPlaying
+              !requiresActivePlayback || wantsPlayback
         else { return false }
 
         // A winner whose stream turns out to be a spoken notice or
@@ -2188,12 +2359,21 @@ final class PlayerService: ObservableObject {
                 track,
                 quality: SettingsManager.shared.preferredPlaybackQuality,
                 excluding: attemptedUnblockSources,
-                purpose: .playback
+                purpose: .playback,
+                bypassesFailureMemory: bypassesFailureMemory
             )
+            // Generation first: a late answer for a song the
+            // listener already skipped must not write into the
+            // new song's state. Unioning attempted sources before
+            // this guard excluded the server source from the new
+            // song's own resolve (instant causeless failure), or
+            // from its one re-resolve after a dead address.
+            guard generation == resolveGeneration else { return false }
             attemptedUnblockSources.formUnion(resolution.attemptedSources)
             guard let unblocked = resolution.source else { return false }
-            guard generation == resolveGeneration,
-                  !requiresActivePlayback || isPlaying
+            let stillWantsPlayback = isPlaying
+                || (interruptionActive && wasPlayingBeforeInterruption)
+            guard !requiresActivePlayback || stillWantsPlayback
             else { return false }
 
             currentUnblockSourceID = unblocked.id
@@ -2538,6 +2718,39 @@ final class PlayerService: ObservableObject {
         return .loaded
     }
 
+    /// A mid-play stream failure whose fresh-address retry also
+    /// failed: a local copy (song cache, then a download at any
+    /// tier) resumes the song before it is counted and skipped.
+    /// The initial resolve already fell back to the cache, but
+    /// the mid-play retry paths went straight to
+    /// `handleUnplayable` -- network gone mid-song skipped a song
+    /// that was sitting on the device. Once per song start: a
+    /// local copy that loads but dies at the same point must not
+    /// loop recovery. Returns true when the outcome is handled
+    /// here (playing, or `playOfflineFile`'s own failure path).
+    private func recoverFromLocalCopy(track: Track, generation: Int,
+                                      resumeAt: TimeInterval) async -> Bool {
+        // No playback-intent gate: a local copy loaded while
+        // paused/interrupted simply stays paused on its engine
+        // item (install autoplay follows intent), ready for the
+        // play button or the interruption end.
+        guard generation == resolveGeneration, !localRecoverySpent
+        else { return false }
+        localRecoverySpent = true
+        isBuffering = true
+        if SettingsManager.shared.enableAudioCache,
+           await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) {
+            return true
+        }
+        guard generation == resolveGeneration else { return true }
+        if let lease = await acquireOfflineLease(for: track, generation: generation,
+                                                 anyQuality: true) {
+            await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
+            return true
+        }
+        return false
+    }
+
     private func handleUnblockItemFailure(
         track: Track,
         generation: Int,
@@ -2576,11 +2789,16 @@ final class PlayerService: ObservableObject {
         // retry asks it for a fresh (re-signed) address. Re-admitting
         // .custom unconditionally used to be the rule, but when another
         // source won the first race that is useless: Custom already
-        // returned nil there and its miss is remembered for 10 minutes.
+        // returned nil there and its miss is remembered for a minute.
         // One-shot per generation: if the fresh address fails in the
         // engine too, the song is skipped instead of retried forever.
         if customUnblockRetryGeneration == generation {
-            handleUnplayable(track)
+            Task {
+                if await recoverFromLocalCopy(track: track, generation: generation,
+                                              resumeAt: resumeAt > 1 ? resumeAt : 0) { return }
+                guard generation == resolveGeneration else { return }
+                handleUnplayable(track)
+            }
             return
         }
         customUnblockRetryGeneration = generation
@@ -2598,6 +2816,9 @@ final class PlayerService: ObservableObject {
             // skipping when playback intent is off, and a loaded
             // retry simply stays paused on its engine item.
             guard loaded else {
+                guard generation == resolveGeneration else { return }
+                if await recoverFromLocalCopy(track: track, generation: generation,
+                                              resumeAt: resumeAt > 1 ? resumeAt : 0) { return }
                 guard generation == resolveGeneration else { return }
                 handleUnplayable(track)
                 return
@@ -2636,6 +2857,9 @@ final class PlayerService: ObservableObject {
             }
             Task {
                 guard await resolveAndLoadUnblocked(track, generation: generation) else {
+                    guard generation == resolveGeneration else { return }
+                    if await recoverFromLocalCopy(track: track, generation: generation,
+                                                  resumeAt: progress > 1 ? progress : 0) { return }
                     guard generation == resolveGeneration else { return }
                     handleUnplayable(track)
                     return
@@ -2753,13 +2977,16 @@ final class PlayerService: ObservableObject {
         return loaded
     }
 
-    /// Stored lyrics for a cached/downloaded song, when they answer
-    /// the requested source (an automatic response answers any
-    /// automatic load; a manual source only itself).
+    /// Stored lyrics for a cached/downloaded song, when they may
+    /// answer the requested source offline: an exact match, stored
+    /// automatic words for a manual request, or stored manual words
+    /// for an automatic one -- never a different manual source
+    /// silently standing in for the picked one (see
+    /// `StoredLyrics.canServeOffline`).
     private func storedLyrics(for track: Track, source: LyricsSource, scope: String?) async -> OfflineMetadataStore.StoredLyrics? {
         guard let scope,
               let stored = await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope),
-              stored.requestedSource == source else { return nil }
+              stored.canServeOffline(source) else { return nil }
         return stored
     }
 
@@ -3074,10 +3301,14 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         Task {
-            if let lease = await acquireOfflineLease(for: track, generation: recovery, anyQuality: true) {
-                await playOfflineFile(lease, for: track, generation: recovery, resumeAt: position)
-                return
-            }
+            // Cache copy first, then a download: this path used to
+            // look only for a download, so a song held by the song
+            // cache was reported/skipped when the network died
+            // mid-play. `recoverFromLocalCopy` is once per song
+            // start, so a local copy dying at the same point
+            // cannot loop through here.
+            if await recoverFromLocalCopy(track: track, generation: recovery,
+                                          resumeAt: position) { return }
             guard recovery == resolveGeneration else { return }
             unavailableOffline(track, generation: recovery, autoAdvance: currentWasAdvanced && position < 0.5)
         }
@@ -3108,11 +3339,15 @@ final class PlayerService: ObservableObject {
 
     func playNextAvailableOffline() {
         offlineIssue = nil
-        advanceOffline()
+        advanceOffline(userInitiated: true)
     }
 
     /// Walks the upcoming list for the first song that is on this device.
-    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false) {
+    /// A manual entry (next button, the offline alert's button, FM
+    /// next/trash while offline) lands as a manual start; the
+    /// failure-skip entry keeps the streak and failure memory.
+    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false,
+                                userInitiated: Bool = false) {
         offlineScan?.cancel()
         let requestID = UUID()
         offlineScanID = requestID
@@ -3146,7 +3381,8 @@ final class PlayerService: ObservableObject {
             // The queue may have been edited while the scan ran.
             guard self.stillHolds(selected.candidate) else {
                 if let lease = selected.lease { try? await OfflineStore.shared.release(lease) }
-                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent)
+                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent,
+                                    userInitiated: userInitiated)
                 return
             }
             switch selected.candidate.origin {
@@ -3155,12 +3391,23 @@ final class PlayerService: ObservableObject {
                 self.playNextList.removeSubrange(0...index)
             case .queue(let index):
                 if !self.playNextList.isEmpty { self.playNextList.removeAll() }
-                self.currentIndex = index
+                // Picked from the repeat-all wrap rows under
+                // shuffle: this song heads a re-shuffled cycle
+                // instead of the old order replaying.
+                if self.shuffleEnabled, self.repeatMode == .all,
+                   self.shuffledQueue.count > 1, index <= self.currentIndex {
+                    self.shuffledQueue = PlaybackQueuePlan.reshuffledCycle(
+                        keepingFirstAt: index, in: self.shuffledQueue)
+                    self.currentIndex = 0
+                } else {
+                    self.currentIndex = index
+                }
             case .fm(let index): self.fmUpcoming.removeSubrange(0...index)
             }
             let skipped = initialSkipped + selected.skipped
             self.pendingAutoAdvance = true
-            self.startPlaying(selected.candidate.track, localLease: selected.lease)
+            self.startPlaying(selected.candidate.track, localLease: selected.lease,
+                              userInitiated: userInitiated)
             if skipped > 0 { ToastCenter.shared.show(String(localized: "已跳过 \(skipped) 首未下载歌曲")) }
         }
     }
@@ -3344,10 +3591,23 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         pause()
         applyPlaybackSession(session)
-        startPlaying(session.currentTrack, resumeAt: session.progress)
+        startPlaying(session.currentTrack, resumeAt: session.progress, userInitiated: true)
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
+        if session.isFM, preFMLoopPreference == nil {
+            // Restored into FM (kill inside FM, or a synced FM
+            // session): the preference FM forced off survives in
+            // the preFM keys, or is the standing preference this
+            // session is about to override. Captured before the
+            // session's own switches land below.
+            if let raw = UserDefaults.standard.string(forKey: "player.preFM.repeat"),
+               let mode = RepeatMode(rawValue: raw) {
+                preFMLoopPreference = (mode, UserDefaults.standard.bool(forKey: "player.preFM.shuffle"))
+            } else {
+                preFMLoopPreference = (repeatMode, shuffleEnabled)
+            }
+        }
         // Materialize a Mac AutoMix order on iOS, which has no AutoMix engine.
         queue = session.automaticOrder ? session.orderedQueue : session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
@@ -3361,6 +3621,7 @@ final class PlayerService: ObservableObject {
         // the queue this session replaced.
         playNextHistory.removeAll()
         fmAdvancePendingRefill = false
+        fmAdvancePendingUserInitiated = false
         resetQishuiContinuation()
         qishuiFeedDrained = false
         source = PlatformMusicAPI.shared.restoredPlaySource(session.source)

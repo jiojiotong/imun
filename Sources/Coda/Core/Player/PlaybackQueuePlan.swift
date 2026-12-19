@@ -95,6 +95,32 @@ enum PlaybackQueuePlan {
             + Array(others.prefix(others.count - currentIndex))
     }
 
+    /// A fresh shuffle cycle: the whole queue re-shuffled, with the
+    /// song that just finished kept out of the head slot when any
+    /// other song exists, so repeat-all + shuffle neither replays
+    /// the same order every cycle nor repeats the last song across
+    /// the seam. Duplicate copies of the finished song may still
+    /// appear later in the cycle.
+    static func reshuffledCycle(_ queue: [Track], avoidingFirstID: Int?) -> [Track] {
+        var cycle = queue.shuffled()
+        if let avoidingFirstID, cycle.count > 1, cycle[0].id == avoidingFirstID,
+           let swap = cycle.indices.dropFirst().first(where: { cycle[$0].id != avoidingFirstID }) {
+            cycle.swapAt(0, swap)
+        }
+        return cycle
+    }
+
+    /// The offline wrap picked its first song from the wrap rows;
+    /// that song heads a re-shuffled cycle of the rest, so the new
+    /// cycle is not the old order replayed.
+    static func reshuffledCycle(keepingFirstAt index: Int, in queue: [Track]) -> [Track] {
+        guard queue.indices.contains(index) else { return queue }
+        var rest = queue
+        let first = rest.remove(at: index)
+        rest.shuffle()
+        return [first] + rest
+    }
+
     /// One bounded pass through the actual order. The original queue is never
     /// sorted or filtered to produce an offline view of it.
     static func next(queue: [Track], currentIndex: Int, inserted: [Track], fm: [Track],
@@ -317,6 +343,66 @@ enum PlaybackFailurePlan {
     static func action(consecutiveFailures: Int, wantsPlayback: Bool) -> Action {
         guard wantsPlayback else { return .stopRetryable }
         return consecutiveFailures < maxConsecutiveFailures ? .skipToNext : .stopAfterStreak
+    }
+}
+
+/// Mid-play buffering that never recovers. The deck's load timeout
+/// only covers a load that never settles; a stream that loaded, then
+/// stalls (dead CDN connection, network gone without an error, a
+/// seek into an unbuffered region that never arrives) sat in the
+/// buffering state forever -- spinner up, position frozen, no
+/// failure path ever ran. One episode of buffering with no position
+/// progress for this long is a stream failure and goes through the
+/// same retry/skip/stop paths as an engine error. Above the deck's
+/// 15-second load timeout so a slow initial load still settles (or
+/// fails) there first, and long enough that a weak network that is
+/// still delivering -- position advancing, or buffering that ends --
+/// never trips it. Paused and interrupted playback never counts:
+/// the caller resets the episode instead of arming it.
+enum PlaybackStallPlan {
+    static let timeout: TimeInterval = 20
+
+    /// Whether this buffering episode has stalled long enough to
+    /// fail the stream. `positionAdvanced` re-anchors the episode:
+    /// a stream still delivering audio is slow, not dead.
+    static func shouldFail(bufferingFor elapsed: TimeInterval,
+                           positionAdvanced: Bool) -> Bool {
+        !positionAdvanced && elapsed >= timeout
+    }
+}
+
+/// How much of the current song has actually sounded, for ending a
+/// failure streak. Position alone is not proof: a song resumed or
+/// seeked to 4:59 and dying a second later cleared the streak on
+/// its first clock sample, so a queue of streams that each die
+/// seconds in could skip forever under repeat-all. Only small
+/// forward steps while advancing count; seeks, resumes and clock
+/// gaps (background suspension) move the anchor without counting.
+struct PlayedSecondsTracker {
+    static let streakResetSeconds: TimeInterval = 5
+
+    private(set) var playedSeconds: TimeInterval = 0
+    private var lastPosition: TimeInterval?
+
+    mutating func reset() {
+        playedSeconds = 0
+        lastPosition = nil
+    }
+
+    /// Feeds one clock sample; returns true once the song has
+    /// actually played long enough to end a failure streak.
+    mutating func sample(position: TimeInterval, advancing: Bool) -> Bool {
+        defer { lastPosition = position }
+        guard advancing, position.isFinite, let lastPosition else {
+            return playedSeconds >= Self.streakResetSeconds
+        }
+        let delta = position - lastPosition
+        // Clock samples arrive every ~33ms; a step over a second is
+        // a seek or a suspension gap, not a second of audio.
+        if delta > 0, delta <= 1 {
+            playedSeconds += delta
+        }
+        return playedSeconds >= Self.streakResetSeconds
     }
 }
 

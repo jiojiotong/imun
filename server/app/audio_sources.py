@@ -27,9 +27,14 @@ IMPORT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 class ScriptError(ValueError):
     """Validation/import failure with a client-safe message (no script echo)."""
 
-    def __init__(self, message, status=422):
+    def __init__(self, message, status=422, kind=None):
         super().__init__(message)
         self.status = status
+        # Definitive-vs-transient classification for probe_media:
+        # "dead" failures (NXDOMAIN, refused, bad cert, redirect
+        # loop) must never become the race's unconfirmed fallback;
+        # "network"/"timeout" may still play on the phone.
+        self.kind = kind
 
     def http(self):
         return HTTPException(self.status, str(self))
@@ -140,6 +145,7 @@ def _http_client():
     # Redirects are refused outright: a 3xx must never bounce the fetch to
     # another host/path than the one that passed validate_import_url.
     return httpx.Client(follow_redirects=False, trust_env=False, timeout=IMPORT_TIMEOUT,
+                        transport=_pinned_transport(),
                         headers={"Accept": "text/plain",
                                  "User-Agent": "imun-server audio-source import"})
 
@@ -319,6 +325,7 @@ def parse_repo_address(value):
 
 def _repo_http_client():
     return httpx.Client(follow_redirects=False, trust_env=False, timeout=IMPORT_TIMEOUT,
+                        transport=_pinned_transport(),
                         headers={"Accept": "application/vnd.github+json",
                                  "User-Agent": "imun-server audio-source import"})
 
@@ -715,7 +722,20 @@ def _dns_definitive(error):
         socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5))
 
 
+def _dns_key(host):
+    # One cache entry per name however it was spelled: case,
+    # trailing dot and IDNA-vs-unicode used to split the cache, so
+    # validate (unicode host) and the pinned backend (punycode
+    # origin) resolved -- and could be rebound -- separately.
+    key = str(host).strip().rstrip(".").lower()
+    try:
+        return key.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return key
+
+
 def _resolve_host(host):
+    host = _dns_key(host)
     # Cached: validate_public_url runs per lx.request and per redirect
     # hop; uncached getaddrinfo added visible latency to every fetch.
     # Failures are cached briefly too: a dead host otherwise pays a
@@ -761,7 +781,18 @@ def _resolve_host(host):
         if isinstance(error, OSError):
             raise error
         raise OSError("DNS resolution timed out")
-    addresses = outcome["addresses"]
+    addresses = list(dict.fromkeys(outcome["addresses"]))
+    if not addresses:
+        # An empty answer is NODATA, not a success: it used to be
+        # cached as one for 120s and probe_media classified the
+        # resulting "地址无法解析" as network, so an address with
+        # no A/AAAA at all could win as unconfirmed fallback.
+        with _dns_lock:
+            if len(_dns_failures) >= 512:
+                _dns_failures.clear()
+            _dns_failures[host] = (time.monotonic()
+                                   + _DNS_FAILURE_SECONDS, True)
+        raise _DnsDead("DNS answer contained no addresses")
     with _dns_lock:
         if len(_dns_cache) >= 512:
             _dns_cache.clear()
@@ -794,11 +825,11 @@ def validate_public_url(url):
         try:
             addresses = _resolve_host(host)
         except _DnsDead:
-            raise ScriptError("地址域名不存在", status=502)
+            raise ScriptError("地址域名不存在", status=502, kind="dead")
         except (OSError, UnicodeError):
             raise ScriptError("地址无法解析", status=502)
     if not addresses:
-        raise ScriptError("地址无法解析", status=502)
+        raise ScriptError("地址域名不存在", status=502, kind="dead")
     for address in addresses:
         try:
             ip = ipaddress.ip_address(address)
@@ -819,11 +850,20 @@ def validate_public_url(url):
 # addresses are judged by the embedded IPv4 for the same reason.
 _NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"),
                    ipaddress.ip_network("64:ff9b:1::/48"))
+# The deprecated IPv4-compatible ::/96 and IPv4-translated
+# ::ffff:0:0:0/96 embed an IPv4 the same way, and ipaddress calls
+# ::7f00:1 / ::a9fe:a9fe global -- validate_public_url waved
+# http://[::127.0.0.1]/ and the metadata spelling straight
+# through (round 6 probe). Refuse both prefixes outright.
+_EMBEDDED_V4_NETWORKS = (ipaddress.ip_network("::/96"),
+                         ipaddress.ip_network("::ffff:0:0:0/96"))
 
 
 def _is_public_ip(ip):
     if isinstance(ip, ipaddress.IPv6Address):
         if any(ip in network for network in _NAT64_NETWORKS):
+            return False
+        if any(ip in network for network in _EMBEDDED_V4_NETWORKS):
             return False
         mapped = ip.ipv4_mapped
         if mapped is not None:
@@ -856,6 +896,128 @@ def _probe_headers(headers, extra=None):
     return cleaned
 
 
+# --- DNS-rebinding pin -----------------------------------------------------
+# validate_public_url resolves and checks every address, but httpx
+# used to resolve AGAIN at connect time: a TTL-0 rebinding answer
+# (public for validation, private for connect) walked straight
+# into the LAN. Pinning by rewriting the URL host to the validated
+# IP would break SNI/cert checks and httpcore's origin-keyed pool
+# would reuse one vhost's TLS connection for another host on the
+# same IP. Instead the connect itself is pinned: the backend
+# resolves through the same cached _resolve_host, re-checks every
+# address is public, and dials the IP directly, while the URL
+# keeps the hostname -- so Host, SNI, certificate verification
+# and pool keying all stay hostname-shaped.
+try:
+    import httpcore as _httpcore
+    from httpcore._backends.sync import SyncBackend as _SyncBackend
+    from httpcore._backends.sync import SyncStream as _SyncStream
+except Exception:  # pragma: no cover - httpcore ships with httpx
+    _httpcore = None
+
+
+class _NonPublicAddress(OSError):
+    """Connect-time resolution landed on a non-public address."""
+
+
+if _httpcore is not None:
+    class _PinnedBackend(_SyncBackend):
+        def connect_tcp(self, host, port, timeout=None,
+                        local_address=None, socket_options=None):
+            deadline = (time.monotonic() + timeout
+                        if timeout is not None else None)
+            try:
+                addresses = [str(ipaddress.ip_address(host))]
+                hostname = None
+            except ValueError:
+                hostname = host
+                try:
+                    addresses = _resolve_host(host)
+                except OSError as exc:
+                    raise _httpcore.ConnectError(str(exc)) from exc
+            tried = set()
+            last_error = None
+            for round_ in range(2):
+                for address in addresses:
+                    try:
+                        parsed = ipaddress.ip_address(address)
+                    except ValueError:
+                        parsed = None
+                    if parsed is None or not _is_public_ip(parsed):
+                        # One private answer poisons the name, same
+                        # as validate_public_url: never dial the
+                        # public siblings of a rebinding answer.
+                        raise _httpcore.ConnectError(
+                            "refused non-public address") from \
+                            _NonPublicAddress(address)
+                for address in addresses:
+                    if address in tried:
+                        continue
+                    tried.add(address)
+                    remaining = (deadline - time.monotonic()
+                                 if deadline is not None else None)
+                    if remaining is not None and remaining <= 0:
+                        raise _httpcore.ConnectTimeout(
+                            "connect timed out") from last_error
+                    # Split the budget across untried addresses so
+                    # one blackholed A record cannot eat the whole
+                    # connect timeout ahead of a working sibling
+                    # (IPv6-only/broken-v6 hosts included).
+                    untried = sum(1 for a in addresses
+                                  if a not in tried) + 1
+                    per_try = (remaining / untried
+                               if remaining is not None else None)
+                    source = ((local_address, 0)
+                              if local_address else None)
+                    try:
+                        sock = socket.create_connection(
+                            (address, port), per_try,
+                            source_address=source)
+                    except OSError as exc:
+                        last_error = exc
+                        continue
+                    try:
+                        for option in socket_options or []:
+                            sock.setsockopt(*option)
+                        sock.setsockopt(socket.IPPROTO_TCP,
+                                        socket.TCP_NODELAY, 1)
+                    except OSError:
+                        sock.close()
+                        raise
+                    return _SyncStream(sock)
+                if hostname is None or round_:
+                    break
+                # Every cached address refused/timed out: the CDN
+                # may have rotated since the 120s cache entry.
+                # Evict and re-resolve once; only genuinely new
+                # addresses are retried, still inside the budget.
+                with _dns_lock:
+                    _dns_cache.pop(_dns_key(hostname), None)
+                try:
+                    fresh = _resolve_host(hostname)
+                except OSError as exc:
+                    raise _httpcore.ConnectError(str(exc)) from exc
+                if not [a for a in fresh if a not in tried]:
+                    break
+                addresses = fresh
+            if isinstance(last_error, (socket.timeout, TimeoutError)):
+                raise _httpcore.ConnectTimeout(
+                    "connect timed out") from last_error
+            raise _httpcore.ConnectError(
+                str(last_error or "connect failed")) from last_error
+
+
+def _pinned_transport(**kwargs):
+    """httpx transport whose connects dial validated addresses only."""
+    kwargs.setdefault("trust_env", False)
+    transport = httpx.HTTPTransport(**kwargs)
+    if _httpcore is not None:
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and hasattr(pool, "_network_backend"):
+            pool._network_backend = _PinnedBackend()
+    return transport
+
+
 _shared_probe_client = None
 _probe_client_lock = threading.Lock()
 
@@ -873,8 +1035,10 @@ def _probe_http_client(timeout=None):
                 _shared_probe_client = httpx.Client(
                     follow_redirects=False, trust_env=False,
                     timeout=PROBE_TIMEOUT,
-                    limits=httpx.Limits(max_connections=64,
-                                        max_keepalive_connections=32))
+                    transport=_pinned_transport(
+                        limits=httpx.Limits(
+                            max_connections=64,
+                            max_keepalive_connections=32)))
     return _shared_probe_client
 
 
@@ -905,7 +1069,7 @@ def fetch_public(url, method="GET", headers=None, body=None,
         chunks, total = [], 0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ScriptError("上游请求超时", status=502)
+            raise ScriptError("上游请求超时", status=502, kind="timeout")
         hop_timeout = httpx.Timeout(
             remaining, connect=min(5.0, remaining))
         try:
@@ -917,7 +1081,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("location")
                         if not location:
-                            raise ScriptError("上游重定向无效", status=502)
+                            raise ScriptError("上游重定向无效", status=502,
+                                              kind="dead")
                         target = validate_public_url(urljoin(current, location))
                         if https_only and urlsplit(target).scheme != "https":
                             raise ScriptError("脚本直链重定向到非 https 地址，已拒绝")
@@ -957,7 +1122,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
                     truncated = False
                     for chunk in response.iter_bytes(64 * 1024):
                         if time.monotonic() > deadline:
-                            raise ScriptError("上游请求超时", status=502)
+                            raise ScriptError("上游请求超时", status=502,
+                                              kind="timeout")
                         total += len(chunk)
                         if total > max_bytes:
                             # Keep the head and stop reading: scripts that
@@ -978,10 +1144,46 @@ def fetch_public(url, method="GET", headers=None, body=None,
         except ScriptError:
             raise
         except httpx.TimeoutException:
-            raise ScriptError("上游请求超时", status=502)
-        except httpx.HTTPError:
-            raise ScriptError("上游请求失败", status=502)
-    raise ScriptError("上游重定向过多", status=502)
+            raise ScriptError("上游请求超时", status=502, kind="timeout")
+        except httpx.HTTPError as exc:
+            # Definitive connect failures are dead addresses, not
+            # server-network hiccups: a refused port / bad cert /
+            # NXDOMAIN at connect time answers instantly, so as
+            # "network" it stole the race's unconfirmed-fallback
+            # slot from slower real sources exactly like the
+            # NXDOMAIN bug. SERVFAIL/unreachable stay network --
+            # the phone's resolver/route may genuinely differ.
+            import errno as _errno
+            import ssl as _ssl
+            cause, seen = exc, set()
+            while cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                if isinstance(cause, _DnsDead) or _dns_definitive(cause):
+                    raise ScriptError("地址域名不存在", status=502,
+                                      kind="dead")
+                if isinstance(cause, _NonPublicAddress):
+                    raise ScriptError("拒绝访问内网或保留地址",
+                                      status=422, kind="dead")
+                if isinstance(cause, _ssl.SSLCertVerificationError):
+                    raise ScriptError("上游证书校验失败", status=502,
+                                      kind="dead")
+                if "without sending complete message body" in str(cause):
+                    # Content-Length promised megabytes, the peer
+                    # closed after a placeholder-sized body: as
+                    # "network" the lying placeholder became the
+                    # unconfirmed fallback winner.
+                    raise ScriptError("上游响应不完整", status=502,
+                                      kind="dead")
+                if (isinstance(cause, ConnectionRefusedError)
+                        or getattr(cause, "errno", None)
+                        == _errno.ECONNREFUSED):
+                    raise ScriptError("上游连接被拒绝", status=502,
+                                      kind="dead")
+                cause = cause.__cause__ or cause.__context__
+            raise ScriptError("上游请求失败", status=502, kind="network")
+    # A redirect loop is definitive on any network; as "network"
+    # it became the unconfirmed fallback winner.
+    raise ScriptError("上游重定向过多", status=502, kind="dead")
 
 
 def probe_request(url, method, headers, body, form, form_data=None,
@@ -1120,14 +1322,17 @@ def probe_media(url, duration_ms=0):
                               max_bytes=PROBE_MEDIA_MAX_BYTES,
                               timeout=httpx.Timeout(6.0, connect=5.0))
     except ScriptError as exc:
-        if exc.status == 502 and "超时" in str(exc):
+        if exc.kind == "timeout" or (exc.status == 502
+                                     and "超时" in str(exc)):
             return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
-        if "域名不存在" in str(exc):
-            # NXDOMAIN is definitive on any network; classifying
-            # it "network" made the instant dead address the
-            # race's unconfirmed fallback winner (2026-12-19).
+        if exc.kind == "dead" or "域名不存在" in str(exc):
+            # NXDOMAIN/refused/bad-cert/redirect-loop are
+            # definitive on any network; classifying them
+            # "network" made the instant dead address the race's
+            # unconfirmed fallback winner (2026-12-19, round 6).
+            detail = str(exc).removeprefix("地址").removeprefix("上游")
             return {"ok": False, "kind": "dead",
-                    "message": "播放地址已失效（域名不存在）"}
+                    "message": f"播放地址已失效（{detail}）"}
         if exc.status == 502:
             return {"ok": False, "kind": "network", "message": "网络错误"}
         return {"ok": False, "kind": "invalid", "message": "音源没有返回有效地址"}
@@ -1167,15 +1372,35 @@ def probe_media(url, duration_ms=0):
     def _byte_count(text):
         text = (text or "").strip()
         return int(text) if text.isdigit() and len(text) <= 19 else None
-    if status == 206 and "/" in content_range:
-        total = _byte_count(content_range.rsplit("/", 1)[-1])
-    elif status == 200:
-        total = _byte_count(headers.get("content-length"))
     body = result.get("body") or b""
-    if total is None and status == 200 and not result.get("truncated"):
-        # Chunked 200 with no declared length, read to the end:
-        # the body we hold IS the whole file.
+    if status == 206:
+        # Only a well-formed range starting where we asked
+        # (bytes=0-41) proves a total: "bytes abc/5000000" and
+        # offset slices used to lend their claimed total to a
+        # head that was never served.
+        match = re.fullmatch(
+            r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)",
+            content_range.strip())
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            claimed = _byte_count(match.group(3))
+            if start == 0 and end >= start and (
+                    claimed is None or end < claimed):
+                total = claimed
+    elif not result.get("truncated"):
+        # A 2xx body read to the end IS the whole file, whatever
+        # Content-Length claimed: a placeholder declaring 99 MB
+        # and serving 350 KB whole used to pass as playable, and
+        # a real file declaring 100 bytes read as placeholder.
         total = len(body)
+    else:
+        total = _byte_count(headers.get("content-length"))
+    if total is not None and total < len(body):
+        # Declared total contradicted by bytes already in hand
+        # (206 total=42 with a truncated 384 KB head): the header
+        # is lying, so the size is unknown again -- proven bytes
+        # or a HEAD decide, not the lie.
+        total = None
     # Evidence floor: bytes already in hand. A truncated read
     # proves the file is larger than the head cap; a 206 slice
     # proves only its own length.
@@ -1200,8 +1425,10 @@ def probe_media(url, duration_ms=0):
                     timeout=httpx.Timeout(remaining,
                                           connect=min(5.0, remaining)))
                 if 200 <= head["status"] <= 299:
-                    total = _byte_count(
+                    claimed = _byte_count(
                         head["headers"].get("content-length"))
+                    if claimed is not None and claimed >= len(body):
+                        total = claimed
             except ScriptError:
                 pass
     if total is not None:

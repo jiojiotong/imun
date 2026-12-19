@@ -9,6 +9,7 @@ pulled back to local disk. Local capacity is LRU-pruned; the NAS copy
 is never pruned. Every failure here degrades to the plain resolve
 race: caching must never break playback.
 """
+import errno
 import hashlib
 import hmac
 import json
@@ -135,8 +136,24 @@ _SYNC_OK_SECONDS = 3600.0
 _sync_failed = {}            # (kind, filename) -> retry-after monotonic
 _sync_ok = {}                # filename -> last verified-sync monotonic
 _MAX_PENDING_DOWNLOADS = 12
-_download_futures = {}       # schedule key -> Future (queued eviction)
+_download_futures = {}       # schedule key -> (Future, queued_at)
+# A download still QUEUED this long after scheduling is warming a
+# window the queue has moved past (rapid skipping): running it
+# whole-song occupies a worker ahead of the actual next track for
+# a song nobody is about to hear. Dropped at start, no failure
+# backoff -- a tap / prefetch rewarm re-ensures it if still wanted.
+_DOWNLOAD_QUEUE_STALE_SECONDS = 240.0
 _MAX_PENDING_SYNCS = 64
+# Syncs refused only because the sync queue was full used to be
+# dropped for good (healed only by a later play of that song or a
+# restart): a backlog over 64 while the NAS relay was slow left
+# the archive silently behind local disk. They now wait in a
+# bounded deferred set that a feeder thread drains as slots free
+# (same shape as the startup-sync worker).
+_MAX_DEFERRED_SYNCS = 4096
+_sync_deferred = set()       # filenames waiting for a sync slot
+_sync_deferred_running = False
+_SYNC_DEFERRED_POLL_SECONDS = 2.0
 # Directory index: digest -> [info]. lookup() used to listdir both
 # the local dir and the NAS relay mount on every resolve; with a
 # growing archive that scan sits on the playback path. Production
@@ -230,13 +247,20 @@ def _warn_not_ready(directory, label, why):
     log.warning("song cache %s dir %s not usable: %s", label, directory, why)
 
 
-def _ready(directory, create=True, label="local"):
+def _ready(directory, create=True, label="local", write=True):
     """Usable cache dir? Only the local dir may be created: the NAS
     dir is a mount, and mkdir-ing it while the mount is down
     fabricates a look-alike directory on the server disk -- songs
     "synced" there vanish behind the real mount when it returns,
     splitting the archive. A missing/unwritable NAS dir is a
-    logged degradation, never a silent fake."""
+    logged degradation, never a silent fake.
+
+    write=False asks only for readability: a NAS mount that came
+    back read-only (or with write permission lost) used to fail
+    the writable check for EVERY path, so the whole archive went
+    invisible -- NAS-only songs re-raced sources while the file
+    sat readable on the mount. Reads (lookup, pull-back, stream)
+    need only read; sync/alias writes keep the writable check."""
     # The NAS dir (create=False) is CIFS: is_dir+access on every
     # lookup -- up to three digests per resolve, hit or miss -- was
     # the same class of stall as the original listdir bug, just
@@ -244,13 +268,16 @@ def _ready(directory, create=True, label="local"):
     # positive window still degrades via stat-verified picks, and
     # recovery is noticed within the negative window. The local
     # dir stays uncached (mkdir must heal a deleted dir at once).
-    cache_key = str(directory)
+    # Read and write verdicts cache separately: one shared slot
+    # let a read-only mount's readable verdict admit sync writes
+    # (and vice versa) for the cache spell.
+    cache_key = f"{directory}|{'w' if write else 'r'}"
     if not create:
         with _lock:
             cached = _ready_cache.get(cache_key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-    usable = _ready_uncached(directory, create, label)
+    usable = _ready_uncached(directory, create, label, write)
     if not create:
         with _lock:
             _ready_cache[cache_key] = (
@@ -258,7 +285,7 @@ def _ready(directory, create=True, label="local"):
     return usable
 
 
-def _ready_uncached(directory, create, label):
+def _ready_uncached(directory, create, label, write=True):
     try:
         if create:
             directory.mkdir(parents=True, exist_ok=True)
@@ -266,8 +293,11 @@ def _ready_uncached(directory, create, label):
             _warn_not_ready(directory, label, "missing (mount down?)"
                             if not create else "not a directory")
             return False
-        if not os.access(directory, os.W_OK):
+        if write and not os.access(directory, os.W_OK):
             _warn_not_ready(directory, label, "not writable")
+            return False
+        if not write and not os.access(directory, os.R_OK | os.X_OK):
+            _warn_not_ready(directory, label, "not readable")
             return False
         return True
     except OSError as exc:
@@ -275,9 +305,14 @@ def _ready_uncached(directory, create, label):
         return False
 
 
-def _nas_ready():
+def _nas_ready(write=True):
     nas = _nas_dir()
-    return nas is not None and _ready(nas, create=False, label="NAS")
+    return nas is not None and _ready(
+        nas, create=False, label="NAS", write=write)
+
+
+def _nas_readable():
+    return _nas_ready(write=False)
 
 
 def request_digest(cache_key):
@@ -537,7 +572,7 @@ def _nas_better_pick(digest, quality, local_hit):
     a ~2s listdir and must not land on a local hit), and the
     candidate is stat-verified before it is served."""
     nas = _nas_dir()
-    if nas is None or not _nas_ready():
+    if nas is None or not _nas_readable():
         return None
     with _lock:
         cached = _index.get(str(nas))
@@ -571,6 +606,76 @@ def _nas_better_pick(digest, quality, local_hit):
     return _pick(candidates, quality)
 
 
+def _patch_sidecar_quality(path, quality):
+    """Alias sidecars copy the source's, whose quality field names
+    the actual tier; the alias filename claims the requested
+    tier, so keep the sidecar from contradicting its own name."""
+    try:
+        sidecar = path.with_suffix(".json")
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("quality") != quality:
+            data["quality"] = quality
+            sidecar.write_text(json.dumps(data, ensure_ascii=False),
+                               encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _tier_alias_filename(info, quality):
+    return (f"{info['platform']}_{info['song_id']}_{quality}_"
+            f"{info['digest']}.{info['ext']}")
+
+
+def _ensure_tier_alias_local(info, quality):
+    """Hardlink an above-ceiling local file under the requested
+    explicit tier's name and return the alias info, or None.
+
+    Claimed-vs-actual mismatch pins a song: a source claiming
+    320k/flac whose bytes are really flac/flac24bit lands under
+    the actual tier, the explicit ceiling then refuses the only
+    file on disk, and every tap re-races sources while
+    schedule_download's exact-or-better check refuses to
+    re-download -- a dead file that is never served and never
+    replaced (same pin after prune deletes the real low-tier
+    copy and leaves only the high one). The race that won those
+    bytes streamed them labelled as the claimed tier anyway, and
+    serving the disk copy costs no network data, so the alias
+    name is the truthful-enough label. Hardlink only: a copy on
+    the playback path would stall the tap; link failure falls
+    back to the async tier alias and this tap races."""
+    local = _local_dir()
+    filename = _tier_alias_filename(info, quality)
+    if filename == info["filename"]:
+        return info
+    target = local / filename
+    try:
+        if target.stat().st_size > 0:
+            if _same_file_verified(info["path"], target):
+                _index_add(local, filename)
+                return {**info, "quality": quality,
+                        "filename": filename, "path": target}
+            # A different file already wears the claimed name
+            # (torn/stale): never serve it unverified; the async
+            # alias replaces it off the playback path.
+            schedule_tier_alias(info, quality)
+            return None
+    except OSError:
+        pass
+    try:
+        os.link(info["path"], target)
+    except OSError:
+        schedule_tier_alias(info, quality)
+        return None
+    _ensure_sidecar(info["path"], target)
+    _patch_sidecar_quality(target, quality)
+    _index_add(local, filename)
+    schedule_sync(filename)
+    log.info("song cache tier alias file=%s from=%s",
+             filename, info["filename"])
+    return {**info, "quality": quality,
+            "filename": filename, "path": target}
+
+
 def lookup(digest, quality):
     """(info, where) for a cached song, local before NAS, else None.
 
@@ -579,6 +684,22 @@ def lookup(digest, quality):
     local = _local_dir()
     if _ready(local):
         hit = _indexed_pick(local, digest, quality)
+        if quality != "auto" and (
+                hit is None
+                or TOKEN_RANK.get(hit["quality"], 0)
+                < TOKEN_RANK.get(quality, 0)):
+            # No at-tier file, but an above-ceiling one may be
+            # the pinned dead file described in
+            # _ensure_tier_alias_local: alias it to the requested
+            # tier instead of serving the low copy (and triggering
+            # a wasteful upgrade race) or missing outright.
+            above = _indexed_pick(local, digest, quality,
+                                  exact_or_better=True)
+            if above is not None and TOKEN_RANK.get(
+                    above["quality"], 0) > TOKEN_RANK.get(quality, 0):
+                alias = _ensure_tier_alias_local(above, quality)
+                if alias is not None:
+                    hit = alias
         if hit:
             nas_better = _nas_better_pick(digest, quality, hit)
             if nas_better is not None:
@@ -599,11 +720,20 @@ def lookup(digest, quality):
             schedule_sync(hit["filename"])
             return hit, "local"
     nas = _nas_dir()
-    if nas is not None and _nas_ready():
+    if nas is not None and _nas_readable():
         hit = _indexed_pick(nas, digest, quality)
         if hit:
             schedule_pull_back(hit["filename"])
             return hit, "nas"
+        if quality != "auto":
+            # NAS-only pinned file (above the explicit ceiling,
+            # nothing at/below): alias it on the archive in the
+            # background; this tap races, the next one hits.
+            above = _indexed_pick(nas, digest, quality,
+                                  exact_or_better=True)
+            if above is not None and TOKEN_RANK.get(
+                    above["quality"], 0) > TOKEN_RANK.get(quality, 0):
+                schedule_tier_alias(above, quality)
     return None
 
 
@@ -683,7 +813,7 @@ def _schedule(fn, *args, executor=None, max_pending=None):
         # in flight used to swallow the flac upgrade download
         # for the same song (reported scheduled, never ran).
         first = first.get("digest", "")
-        if fn.__name__ in ("_download", "_alias") \
+        if fn.__name__ in ("_download", "_alias", "_tier_alias") \
                 and args[0].get("quality"):
             # Alias dedupe per quality too: a queued 128k alias
             # used to swallow the flac alias for the same digest
@@ -697,7 +827,8 @@ def _schedule(fn, *args, executor=None, max_pending=None):
         if fn.__name__ == "_download":
             # Lazily drop finished futures (a done-callback would
             # run in the cancelling thread and re-take _lock).
-            for done_key in [k for k, f in _download_futures.items()
+            for done_key in [k for k, (f, _at)
+                             in _download_futures.items()
                              if f.done()]:
                 _download_futures.pop(done_key, None)
         if max_pending is not None and sum(
@@ -712,7 +843,7 @@ def _schedule(fn, *args, executor=None, max_pending=None):
             # minutes later. Running downloads never cancel.
             evicted = False
             if fn.__name__ == "_download":
-                for old_key, future in list(
+                for old_key, (future, _at) in list(
                         _download_futures.items()):
                     if future.cancel():
                         _download_futures.pop(old_key, None)
@@ -726,7 +857,22 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                 return False
         _inflight.add(key)
 
+    queued_at = time.monotonic()
+
     def run():
+        if fn.__name__ == "_download" and time.monotonic() \
+                - queued_at > _DOWNLOAD_QUEUE_STALE_SECONDS:
+            # Still queued minutes after scheduling: the prefetch
+            # window slid past this song while workers were busy.
+            # Downloading it whole now only delays the actual
+            # next track; no failure backoff, so a tap/rewarm
+            # that still wants it re-ensures at once.
+            log.info("song download stale-queued drop key=%s "
+                     "queued_s=%d", key[1],
+                     int(time.monotonic() - queued_at))
+            with _lock:
+                _inflight.discard(key)
+            return
         try:
             fn(*args)
         except Exception:
@@ -743,7 +889,7 @@ def _schedule(fn, *args, executor=None, max_pending=None):
         future = (executor or _sync_executor).submit(run)
         if fn.__name__ == "_download":
             with _lock:
-                _download_futures[key] = future
+                _download_futures[key] = (future, queued_at)
     except RuntimeError:
         # Executor shut down (process exiting): the inflight key
         # must not stay claimed, or this digest/filename could
@@ -759,6 +905,34 @@ def _schedule(fn, *args, executor=None, max_pending=None):
 def _pending_count(fn_name):
     with _lock:
         return sum(1 for name, _ in _inflight if name == fn_name)
+
+
+def cancel_queued_downloads(keep_digests=()):
+    """Cancel QUEUED downloads whose digest is not in keep_digests;
+    returns how many were cancelled. Running downloads are never
+    touched (cancelling one mid-body would only waste the bytes
+    already fetched, and its part file cleanup is the download's
+    own finally). For the caller whose prefetch window just slid:
+    resolve stale-drops queued prefetch RESOLVES on a new batch,
+    but downloads those resolves already scheduled kept warming
+    skipped songs whole-song ahead of the new window -- this is
+    the download-side half of that drop. Cancelled digests carry
+    no failure backoff, so re-ensuring one is immediate."""
+    keep = set(keep_digests or ())
+    cancelled = 0
+    with _lock:
+        for key, (future, _at) in list(_download_futures.items()):
+            digest = key[1].split("|", 1)[0]
+            if digest in keep:
+                continue
+            if future.cancel():
+                _download_futures.pop(key, None)
+                _inflight.discard(key)
+                cancelled += 1
+    if cancelled:
+        log.info("song download cancelled %d queued stale "
+                 "downloads", cancelled)
+    return cancelled
 
 
 def _sync_backed_off(kind, filename):
@@ -777,10 +951,102 @@ def _mark_sync_failed(kind, filename, reason):
                 kind, filename, reason)
 
 
+def _defer_sync(filename):
+    """Park a sync the full queue refused; the feeder retries it
+    as slots free. Returns False only past the deferred bound."""
+    global _sync_deferred_running
+    with _lock:
+        if filename in _sync_deferred:
+            return True
+        if len(_sync_deferred) >= _MAX_DEFERRED_SYNCS:
+            log.warning("song cache deferred sync full, dropped "
+                        "file=%s", filename)
+            return False
+        _sync_deferred.add(filename)
+        spawn = not _sync_deferred_running
+        if spawn:
+            _sync_deferred_running = True
+    if spawn:
+        try:
+            threading.Thread(target=_deferred_sync_worker,
+                             name="song-cache-sync-deferred",
+                             daemon=True).start()
+        except RuntimeError:
+            with _lock:
+                _sync_deferred_running = False
+            log.warning("song cache deferred sync spawn failed")
+            return False
+    return True
+
+
+def _deferred_sync_worker():
+    """Drain deferred syncs under the pending cap (the startup
+    worker's shape): a name schedule_sync refuses for a real
+    reason (verified, backed off, in flight, NAS unwritable) is
+    done, not retried -- lookup/restart healing covers those."""
+    global _sync_deferred_running
+    try:
+        while not _shutdown.is_set():
+            with _lock:
+                if not _sync_deferred:
+                    return
+                filename = next(iter(_sync_deferred))
+            if _nas_dir() is None:
+                with _lock:
+                    _sync_deferred.clear()
+                return
+            if not _nas_ready():
+                # NAS down/read-only spell: keep the whole
+                # backlog parked instead of popping names into
+                # schedule_sync refusals and losing them.
+                time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
+                continue
+            if _pending_count("_sync_to_nas") >= _MAX_PENDING_SYNCS:
+                time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
+                continue
+            # Pop before scheduling so schedule_sync's own
+            # queue-full path re-defers instead of seeing the
+            # name already parked and reporting success.
+            with _lock:
+                _sync_deferred.discard(filename)
+            if schedule_sync(filename):
+                continue
+            with _lock:
+                parked = filename in _sync_deferred
+            if parked:
+                # Lost the race for the last slot and re-deferred;
+                # wait for the queue to drain a little.
+                time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
+            # else: refused for a real reason, done with it.
+    finally:
+        with _lock:
+            _sync_deferred_running = False
+            # A defer that raced the empty-check above must not
+            # sit parked with no feeder: restart if work remains.
+            restart = bool(_sync_deferred) \
+                and not _shutdown.is_set()
+            if restart:
+                _sync_deferred_running = True
+        if restart:
+            try:
+                threading.Thread(target=_deferred_sync_worker,
+                                 name="song-cache-sync-deferred",
+                                 daemon=True).start()
+            except RuntimeError:
+                with _lock:
+                    _sync_deferred_running = False
+
+
 def schedule_sync(filename):
     """Queue a NAS sync unless one is in flight, recently
-    verified, recently failed, or the sync queue is full."""
-    if _nas_dir() is None:
+    verified, recently failed, or the NAS is not writable. A
+    full sync queue defers instead of dropping (see
+    _defer_sync); the return value is True when the sync is
+    queued OR parked, False when it will not run."""
+    if _nas_dir() is None or not _nas_ready():
+        # Read-only/down NAS: do not queue work that can only
+        # fail-and-backoff; lookup re-ensures on every play, so
+        # recovery is noticed within the ready-cache spell.
         return False
     with _lock:
         ok_at = _sync_ok.get(filename)
@@ -790,16 +1056,20 @@ def schedule_sync(filename):
     if _sync_backed_off("sync", filename):
         return False
     if _pending_count("_sync_to_nas") >= _MAX_PENDING_SYNCS:
-        log.info("song cache sync queue full, dropped file=%s",
-                 filename)
-        return False
-    return _schedule(_sync_to_nas, filename,
-                     executor=_sync_executor,
-                     max_pending=_MAX_PENDING_SYNCS)
+        return _defer_sync(filename)
+    if _schedule(_sync_to_nas, filename,
+                 executor=_sync_executor,
+                 max_pending=_MAX_PENDING_SYNCS):
+        return True
+    # Lost the cap race between the count and the schedule:
+    # defer rather than drop, unless it is simply in flight.
+    with _lock:
+        inflight = ("_sync_to_nas", filename) in _inflight
+    return False if inflight else _defer_sync(filename)
 
 
 def schedule_pull_back(filename):
-    if _nas_dir() is None:
+    if _nas_dir() is None or not _nas_readable():
         return False
     if _sync_backed_off("pull", filename):
         return False
@@ -942,6 +1212,84 @@ def _actual_quality(claimed, ext, head, total, duration_ms):
     return claimed if claimed in TOKEN_RANK else "128k"
 
 
+def _sidecar_data(path):
+    try:
+        data = json.loads(path.with_suffix(".json").read_text(
+            encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _duration_compatible(path, duration_ms):
+    """Sidecar duration vs a request's: unknown on either side is
+    compatible; a far-off duration is a different take that
+    happens to share an ID/title, not metadata jitter."""
+    if not duration_ms:
+        return True
+    try:
+        known = int(_sidecar_data(path).get("duration_ms") or 0)
+    except (TypeError, ValueError):
+        return True
+    return not known or abs(known - duration_ms) <= 15000
+
+
+def _same_id_entries(local, platform, safe_id):
+    """Local index entries for one platform track ID, any digest.
+    The same recording carries two identity digests when it is
+    queued once as the official catalog track and once as a
+    source-only track whose metadata splits the identity key
+    (artist missing on one side, title variant): each digest
+    then downloaded and archived its own copy. Platform+ID is a
+    stronger identity than the title/artist key -- the winning
+    source was asked for exactly that track -- so same-ID files
+    alias across digests instead of duplicating."""
+    found = []
+    for entries in list(_index_for(local).values()):
+        for info in list(entries):
+            if info["platform"] != platform \
+                    or info["song_id"] != safe_id \
+                    or info["ext"] not in PLAYABLE_EXTS:
+                continue
+            try:
+                size = info["path"].stat().st_size
+            except OSError:
+                _index_drop(local, info["filename"], info["digest"])
+                continue
+            if size > 0:
+                found.append({**info, "size": size})
+    return found
+
+
+def _link_alias_local(info, target_filename):
+    """Hardlink info's local file under target_filename; True when
+    the alias name now holds the bytes. Never overwrites an
+    existing different file (a real low-tier copy under the
+    claimed name must not be replaced by high-tier bytes wearing
+    its name/ext)."""
+    local = _local_dir()
+    target = local / target_filename
+    if target_filename == info["filename"]:
+        return True
+    try:
+        if target.stat().st_size > 0:
+            if _same_file_verified(info["path"], target):
+                _index_add(local, target_filename)
+                schedule_sync(target_filename)
+                return True
+            return False
+    except OSError:
+        pass
+    try:
+        os.link(info["path"], target)
+    except OSError:
+        return False
+    _ensure_sidecar(info["path"], target)
+    _index_add(local, target_filename)
+    schedule_sync(target_filename)
+    return True
+
+
 def _download(meta):
     """Download one song into the local cache. Every exit is
     logged: landed (title/bytes/ms) or failed (title/reason), so
@@ -950,12 +1298,14 @@ def _download(meta):
     started = time.monotonic()
     title = str(meta.get("title") or "")[:64]
 
-    def fail(reason):
-        with _lock:
-            if len(_download_failed) >= 500:
-                _download_failed.pop(next(iter(_download_failed)), None)
-            _download_failed[(meta["digest"], meta["url"])] = (
-                time.monotonic() + _DOWNLOAD_BACKOFF_SECONDS)
+    def fail(reason, backoff=True):
+        if backoff:
+            with _lock:
+                if len(_download_failed) >= 500:
+                    _download_failed.pop(
+                        next(iter(_download_failed)), None)
+                _download_failed[(meta["digest"], meta["url"])] = (
+                    time.monotonic() + _DOWNLOAD_BACKOFF_SECONDS)
         log.warning("song download failed title=%s reason=%s ms=%d",
                     title, reason,
                     int((time.monotonic() - started) * 1000))
@@ -984,6 +1334,37 @@ def _download(meta):
             schedule_sync(landed["filename"])
             return True
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta["song_id"] or "song"))[:80]
+    # Same platform track ID already on disk under another
+    # identity digest (official vs source-only queueing): alias
+    # it to this digest instead of downloading a second copy.
+    same_id = [entry for entry in _same_id_entries(
+        local, meta["platform"], safe_id)
+        if entry["digest"] != meta["digest"]
+        and TOKEN_RANK.get(entry["quality"], -1)
+        >= TOKEN_RANK.get(meta["quality"], 0)
+        and _duration_compatible(entry["path"], meta["duration_ms"])]
+    if same_id:
+        same_id.sort(key=lambda e: QUALITY_RANK.get(e["quality"], 9))
+        candidate = same_id[0]
+        alias_name = (f"{meta['platform']}_{safe_id}_"
+                      f"{candidate['quality']}_{meta['digest']}."
+                      f"{candidate['ext']}")
+        if _link_alias_local(candidate, alias_name):
+            log.info("song download same-id alias title=%s "
+                     "from=%s to=%s", title,
+                     candidate["filename"], alias_name)
+            schedule_sync(candidate["filename"])
+            return True
+    # Prune BEFORE writing when free space is tight: prune only
+    # ran after a landing, so a disk filled by the cache itself
+    # made every download fail ENOSPC, nothing ever landed, and
+    # prune never ran again -- a chicken-and-egg full disk.
+    try:
+        free = shutil.disk_usage(local).free
+    except OSError:
+        free = None
+    if free is not None and free < MAX_SONG_BYTES:
+        _prune_local(force=True)
     stem = f"{meta['platform']}_{safe_id}_{meta['quality']}_{meta['digest']}"
     # Unique part name: a fixed one let a concurrent copy of the
     # same filename (alias vs pull-back, startup sync vs scheduled
@@ -1133,6 +1514,37 @@ def _download(meta):
             log.warning("song download sidecar failed title=%s: %s",
                         title, exc)
         _index_add(local, filename)
+        if TOKEN_RANK.get(quality, 0) \
+                > TOKEN_RANK.get(meta["quality"], 0):
+            # Bytes are a higher tier than claimed: also file
+            # them under the claimed tier's name, or the explicit
+            # ceiling pins the song (see _ensure_tier_alias_local)
+            # until a lookup happens to alias it. An existing
+            # claimed-tier file is never overwritten.
+            claimed_name = (f"{meta['platform']}_{safe_id}_"
+                            f"{meta['quality']}_{meta['digest']}.{ext}")
+            if _link_alias_local(
+                    {"filename": filename, "path": local / filename},
+                    claimed_name):
+                _patch_sidecar_quality(local / claimed_name,
+                                       meta["quality"])
+        # Unify the other identity digests this platform ID is
+        # filed under (official vs source-only): alias the fresh
+        # file to each, so the next queueing under either
+        # identity hits instead of downloading its own copy.
+        landed_info = {"platform": meta["platform"],
+                       "song_id": safe_id, "quality": quality,
+                       "digest": meta["digest"], "ext": ext,
+                       "filename": filename}
+        for entry in _same_id_entries(local, meta["platform"],
+                                      safe_id):
+            if entry["digest"] == meta["digest"] \
+                    or TOKEN_RANK.get(entry["quality"], -1) \
+                    > TOKEN_RANK.get(quality, 0) \
+                    or not _duration_compatible(
+                        entry["path"], meta["duration_ms"]):
+                continue
+            schedule_alias(landed_info, entry["digest"])
         _prune_local(keep=filename, force=False)
         log.info("song download landed title=%s quality=%s bytes=%d ms=%d",
                  title, quality, total,
@@ -1141,6 +1553,16 @@ def _download(meta):
         # for the next prefetched song as soon as the file lands.
         schedule_sync(filename)
         return True
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            # Our own cache filled the disk: prune now and do
+            # not back off -- the address is fine, and the next
+            # tap/prefetch should retry into the freed space
+            # instead of waiting out a failure spell meant for
+            # dead CDNs.
+            _prune_local(force=True)
+            return fail("disk-full", backoff=False)
+        return fail(f"{type(exc).__name__}:{exc}"[:96])
     except Exception as exc:
         # Name alone ("ScriptError") hid why every download of a
         # dead-host address failed instantly (2026-12-19).
@@ -1192,12 +1614,28 @@ def _copy_verified(source, target, deadline_seconds=None):
 
 def _sidecar_sha(path):
     """sha256 recorded in the file's .json sidecar, or ""."""
+    return str(_sidecar_data(path).get("sha256") or "")
+
+
+def _target_is_newer(source, target):
+    """Target sidecar proves a newer landing than source's, with
+    different bytes. Same filename, different takes: a stale
+    local copy's heal-sync used to clobber a newer archive copy
+    (another instance sharing the NAS archive, a re-download
+    while this server was down), and a pull-back likewise
+    overwrote a newer local landing with the archive's older
+    bytes -- whichever direction ran last won, not the newest.
+    cached_at is the landing clock both sidecars carry; missing
+    or equal stamps keep the old source-wins behaviour."""
     try:
-        data = json.loads(path.with_suffix(".json").read_text(
-            encoding="utf-8"))
-        return str(data.get("sha256") or "")
-    except Exception:
-        return ""
+        source_at = int(_sidecar_data(source).get("cached_at") or 0)
+        target_at = int(_sidecar_data(target).get("cached_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not source_at or target_at <= source_at:
+        return False
+    source_sha, target_sha = _sidecar_sha(source), _sidecar_sha(target)
+    return bool(source_sha and target_sha and source_sha != target_sha)
 
 
 def _same_file_verified(source, target):
@@ -1268,7 +1706,14 @@ def _sync_to_nas(filename):
     source = _local_dir() / filename
     target = nas / filename
     try:
-        if _same_file_verified(source, target):
+        if _target_is_newer(source, target):
+            # Archive holds the newer take: converge local to it
+            # instead of clobbering it with the stale copy.
+            log.info("song cache sync kept newer NAS copy "
+                     "file=%s", filename)
+            _index_add(nas, filename)
+            schedule_pull_back(filename)
+        elif _same_file_verified(source, target):
             _index_add(nas, filename)
             _ensure_sidecar(source, target)
         else:
@@ -1290,11 +1735,21 @@ def _pull_back(filename):
     local, nas = _local_dir(), _nas_dir()
     if nas is None:
         return
-    if not _ready(local) or not _nas_ready():
+    if not _ready(local) or not _nas_readable():
         _mark_sync_failed("pull", filename, "dir-not-ready")
         return
     source, target = nas / filename, local / filename
     try:
+        if _target_is_newer(source, target):
+            # Local holds the newer take: push it to the archive
+            # instead of overwriting it with the older copy.
+            log.info("song cache pull kept newer local copy "
+                     "file=%s", filename)
+            _index_add(local, filename)
+            schedule_sync(filename)
+            with _lock:
+                _sync_failed.pop(("pull", filename), None)
+            return
         if _same_file_verified(source, target):
             _index_add(local, filename)
             _ensure_sidecar(source, target)
@@ -1353,7 +1808,13 @@ def _prune_local(keep="", force=True):
             path = local / name
             if name.endswith(".part"):
                 try:
-                    if now - path.stat().st_mtime > 3600:
+                    # 600s, not an hour: downloads and copies both
+                    # deadline at 300s and an active part's mtime
+                    # advances per chunk, so a part untouched for
+                    # 600s is a crashed process's leftover, never
+                    # live work. At 3600 those bytes sat invisible
+                    # to cap accounting for an hour after a crash.
+                    if now - path.stat().st_mtime > 600:
                         path.unlink()
                         log.info("song cache swept stale part "
                                  "file=%s", name)
@@ -1404,6 +1865,25 @@ def _prune_local(keep="", force=True):
                     synced = ok_at is not None and \
                         time.monotonic() - ok_at \
                         < _SYNC_OK_SECONDS
+                if synced and _nas_readable():
+                    # A fresh ok stamp is still only a memory: the
+                    # archive file may have been removed since
+                    # (operator cleanup, another instance). One
+                    # size stat on a readable NAS before deleting
+                    # the last local copy; an unreadable NAS keeps
+                    # trusting the fresh stamp, since offline is
+                    # not evidence of deletion and sparing
+                    # everything would fill the local disk.
+                    try:
+                        synced = (nas / name).stat().st_size == size
+                    except OSError:
+                        synced = False
+                    if not synced:
+                        # The stamp lied: clear it, or schedule_sync
+                        # below refuses the heal sync as "recently
+                        # verified" and the archive stays missing.
+                        with _lock:
+                            _sync_ok.pop(name, None)
                 if not synced:
                     # Same size is not proof the archive holds
                     # these bytes (sidecar sha must agree too),
@@ -1457,13 +1937,42 @@ def schedule_alias(info, new_digest):
                      max_pending=_MAX_PENDING_SYNCS)
 
 
+def schedule_tier_alias(info, quality):
+    """Alias an above-ceiling file under an explicit tier's name
+    in both dirs (the async half of _ensure_tier_alias_local, for
+    NAS-only files and hardlink failures)."""
+    if not info or info.get("quality") == quality:
+        return False
+    if _pending_count("_tier_alias") >= _MAX_PENDING_SYNCS:
+        log.info("song cache tier alias queue full, dropped "
+                 "digest=%s", info.get("digest"))
+        return False
+    return _schedule(
+        _tier_alias,
+        {**info, "quality": quality,
+         "from_digest": info["digest"],
+         "target_filename": _tier_alias_filename(info, quality)},
+        max_pending=_MAX_PENDING_SYNCS)
+
+
+def _tier_alias(meta):
+    _alias(meta)
+    _patch_sidecar_quality(_local_dir() / meta["target_filename"],
+                           meta["quality"])
+
+
 def _alias(meta):
-    filename = (f"{meta['platform']}_{meta['song_id']}_{meta['quality']}_"
-                f"{meta['digest']}.{meta['ext']}")
+    filename = meta.get("target_filename") or (
+        f"{meta['platform']}_{meta['song_id']}_{meta['quality']}_"
+        f"{meta['digest']}.{meta['ext']}")
     for directory, create in ((_local_dir(), True), (_nas_dir(), False)):
+        # NAS aliasing needs only readability to check an existing
+        # target; the link/copy itself fails (logged) on a
+        # read-only mount, and the local copy below still lands.
         if directory is None or not _ready(
                 directory, create=create,
-                label="local" if create else "NAS"):
+                label="local" if create else "NAS",
+                write=create):
             continue
         source, target = directory / meta["filename"], directory / filename
         try:
@@ -1498,6 +2007,22 @@ def _alias(meta):
     if nas is not None and not local_file.is_file() \
             and (nas / filename).is_file():
         schedule_pull_back(filename)
+    elif nas is not None and not local_file.is_file() \
+            and (nas / meta["filename"]).is_file() \
+            and _ready(_local_dir()):
+        # Source only in the archive and the alias name could not
+        # land there (read-only NAS): copy the archive source
+        # straight to the local alias name instead of scheduling
+        # a sync of a local file that does not exist.
+        try:
+            _copy_verified(nas / meta["filename"], local_file)
+            _ensure_sidecar(nas / meta["filename"], local_file,
+                            force=True)
+            _index_add(_local_dir(), filename)
+        except OSError as exc:
+            log.warning("song cache alias pull failed file=%s: %s",
+                        filename, exc)
+        schedule_sync(filename)
     else:
         schedule_sync(filename)
 
@@ -1569,6 +2094,24 @@ def sync_missing_to_nas():
         log.warning("song cache startup sync skipped: NAS not "
                     "ready (lookup-triggered sync will heal)")
         return
+    # Sweep crashed syncs' part files from the archive: prune
+    # only scans the local dir, so NAS parts leaked forever,
+    # invisible to the index and to cap accounting. Startup is
+    # the one place a NAS listdir is already acceptable.
+    try:
+        now = time.time()
+        for name in os.listdir(nas):
+            if not name.endswith(".part"):
+                continue
+            try:
+                if now - (nas / name).stat().st_mtime > 600:
+                    (nas / name).unlink()
+                    log.info("song cache swept stale NAS part "
+                             "file=%s", name)
+            except OSError:
+                pass
+    except OSError as exc:
+        log.warning("song cache NAS part sweep failed: %s", exc)
     try:
         names = [name for name in os.listdir(local) if _parse(name)]
     except OSError as exc:

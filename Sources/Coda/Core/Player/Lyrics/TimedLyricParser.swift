@@ -46,13 +46,71 @@ enum TimedLyricParser {
     }
 
     static func parseLRC(_ source: String) -> [TimedLyricLine] {
+        let offset = lrcOffset(in: source)
         let lines = source
             .split(whereSeparator: \Character.isNewline)
-            .flatMap { parseLRCLines($0) }
+            .flatMap { parseLRCLines($0, offset: offset) }
             .sorted { $0.time < $1.time }
         return inferringDurations(
-            in: assigningStableIDs(to: lines, kind: "lrc")
+            in: assigningStableIDs(to: sanitized(lines), kind: "lrc")
         )
+    }
+
+    /// `[offset:+/-milliseconds]`: a positive offset shifts lyrics
+    /// earlier. It used to be ignored, so offset-tagged files (a
+    /// common LRCLIB/community variant) played systematically late
+    /// or early by the tagged amount. Bounded to a sane shift so a
+    /// corrupt tag cannot move every line off the song.
+    private static func lrcOffset(in source: String) -> TimeInterval {
+        let range = NSRange(source.startIndex..., in: source)
+        guard let match = lrcOffsetExpression.firstMatch(in: source, range: range),
+              let valueRange = Range(match.range(at: 1), in: source),
+              let milliseconds = Double(source[valueRange]) else { return 0 }
+        return min(max(milliseconds / 1_000, -30), 30)
+    }
+
+    /// Provider text is untrusted layout input: a corrupt or
+    /// hostile line (100k characters, timestamps past any song)
+    /// must not hang lyric layout or pin a line active for hours.
+    private static func sanitized(_ lines: [TimedLyricLine]) -> [TimedLyricLine] {
+        lines.prefix(10_000).compactMap { line in
+            guard line.time.isFinite else { return nil }
+            let time = min(max(line.time, 0), 6 * 3_600)
+            let duration = line.duration.flatMap {
+                $0.isFinite && $0 > 0 ? min($0, 180) : nil
+            }
+            var remaining = 2_000
+            var syllables: [LyricSyllable] = []
+            var previousStart = 0.0
+            for syllable in line.syllables {
+                guard remaining > 0 else { break }
+                let text = String(syllable.text.prefix(remaining))
+                guard !text.isEmpty else { continue }
+                remaining -= text.count
+                // Out-of-order word timings keep their reading
+                // order; starts only move forward so the karaoke
+                // front never jumps backwards mid-line.
+                let start = min(max(syllable.startTime.isFinite ? syllable.startTime : previousStart,
+                                    previousStart), 6 * 3_600)
+                let end = syllable.endTime.isFinite
+                    ? min(max(syllable.endTime, start), start + 60)
+                    : start
+                syllables.append(LyricSyllable(text: text, startTime: start, endTime: end))
+                previousStart = start
+            }
+            let text = syllables.isEmpty
+                ? String(line.text.prefix(2_000))
+                : syllables.map(\.text).joined()
+            guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return TimedLyricLine(
+                id: line.id, time: time, duration: duration,
+                timingKind: line.timingKind, text: text,
+                syllables: syllables,
+                romanization: line.romanization.map { String($0.prefix(2_000)) },
+                romanizationSyllables: line.romanizationSyllables,
+                translation: line.translation.map { String($0.prefix(2_000)) },
+                agent: line.agent, backgroundVocal: line.backgroundVocal)
+        }
     }
 
     static func parseYRC(_ source: String) -> [TimedLyricLine] {
@@ -66,7 +124,7 @@ enum TimedLyricParser {
                 return parseYRCSyllableLine(line)
             }
             .sorted { $0.time < $1.time }
-        return assigningStableIDs(to: lines, kind: "yrc")
+        return assigningStableIDs(to: sanitized(lines), kind: "yrc")
     }
 
     private static func assigningStableIDs(
@@ -89,7 +147,7 @@ enum TimedLyricParser {
         TimedLyricLine.stableTextHash(text)
     }
 
-    private static func parseLRCLines(_ rawLine: Substring) -> [TimedLyricLine] {
+    private static func parseLRCLines(_ rawLine: Substring, offset: TimeInterval = 0) -> [TimedLyricLine] {
         let line = String(rawLine)
         let storage = line as NSString
         let matches = lrcTimestampExpression.matches(
@@ -99,7 +157,12 @@ enum TimedLyricParser {
         guard let lastMatch = matches.last else { return [] }
 
         let textStart = NSMaxRange(lastMatch.range)
+        // Enhanced LRC embeds per-word `<mm:ss.xx>` tags in the
+        // text; shown literally they read as garbage between words.
         let text = storage.substring(from: textStart)
+            .replacingOccurrences(
+                of: #"<\d+:\d+(?:[\.:]\d+)?>"#, with: "",
+                options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return [] }
 
@@ -111,7 +174,7 @@ enum TimedLyricParser {
                 .replacingOccurrences(of: ":", with: ".")
             guard let seconds = Double(rawSeconds) else { return nil }
             return TimedLyricLine(
-                time: Double(minutes) * 60 + seconds,
+                time: max(Double(minutes) * 60 + seconds - offset, 0),
                 timingKind: .lineSynchronized,
                 text: text
             )
@@ -125,7 +188,10 @@ enum TimedLyricParser {
                 : nil
             let inferredDuration = nextLineTime.flatMap { nextTime in
                 let duration = nextTime - line.time
-                return duration > 0 ? duration : nil
+                // A long instrumental gap is not sung content:
+                // uncapped, pseudo-syllable karaoke stretched one
+                // line's highlight across the whole break.
+                return duration > 0 ? min(duration, 30) : nil
             } ?? estimatedLastLineDuration(for: line.text)
 
             return TimedLyricLine(
@@ -478,6 +544,10 @@ enum TimedLyricParser {
 
     private static let lrcTimestampExpression = try! NSRegularExpression(
         pattern: #"\[(\d+):(\d+(?:[\.:]\d+)?)\]"#
+    )
+
+    private static let lrcOffsetExpression = try! NSRegularExpression(
+        pattern: #"(?im)^\s*\[offset:\s*([+-]?\d+(?:\.\d+)?)\s*\]"#
     )
 
     /// Secondary lyric tracks occasionally differ from the YRC line header by

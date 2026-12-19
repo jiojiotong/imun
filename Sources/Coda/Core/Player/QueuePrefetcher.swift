@@ -399,16 +399,31 @@ final class QueuePrefetcher {
         // but a prefetched song that lands offline should show its
         // words, not only its cover.
         let source = await MainActor.run { LyricsSource.saved(for: track.id) }
-        if await OfflineMetadataStore.shared.lyrics(trackID: track.id, scope: scope)?.requestedSource == source {
+        let existingRequested = await OfflineMetadataStore.shared
+            .lyrics(trackID: track.id, scope: scope)?.requestedSource
+        if existingRequested == source {
             return
         }
         Task.detached(priority: .utility) {
             guard let selection = try? await AlternativeLyricsAPI.resolve(track: track, source: source)
             else { return }
-            try? await OfflineMetadataStore.shared.saveLyrics(
+            // The resolve is slow and detached: by the time it
+            // lands the account may have switched (writing into the
+            // old account's scope) or the listener may have picked
+            // a different lyrics source for this song. Either way
+            // this answer is stale and must not be stored.
+            let stillCurrent = await MainActor.run {
+                AccountStore.shared.offlineScope == scope
+                    && LyricsSource.saved(for: track.id) == source
+            }
+            guard stillCurrent else { return }
+            // And a manual switch that already saved its words
+            // during the resolve wins over this background copy.
+            try? await OfflineMetadataStore.shared.saveLyricsIfUnchanged(
                 .init(requestedSource: source, resolvedSource: selection.source,
                       response: selection.response),
-                trackID: track.id, scope: scope)
+                trackID: track.id, scope: scope,
+                replacingRequestedSource: existingRequested)
         }
     }
 }

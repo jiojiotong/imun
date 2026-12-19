@@ -19,6 +19,10 @@ import json
 import logging
 import os
 import sys
+try:
+    import resource
+except ImportError:  # non-Unix dev hosts; workers run uncapped there
+    resource = None
 import shutil
 import subprocess
 import threading
@@ -46,6 +50,12 @@ MAX_PENDING_FORWARDS = 128     # forwards across all workers; the
 FOREGROUND_FORWARD_RESERVE = 32  # forward slots background-owned
                               # requests may never take
 LOAD_FAILURE_TTL = 60.0      # broken script is not respawned every resolve
+CRASH_LOOP_DEATHS = 3        # unexpected deaths inside the window...
+CRASH_LOOP_WINDOW = 60.0
+CRASH_LOOP_COOLDOWN = 60.0   # ...pause respawns (busy, no health hit)
+IDLE_PING_SECONDS = 120.0    # ping idle workers: a timer-callback
+                             # sync loop wedges a worker with no call
+                             # in flight, else found by the next tap
 BACKGROUND_YIELD_AT = 4      # prefetch calls wait past this many fg calls
 # probe_request/probe_media are blocking httpx; dedicated pools keep
 # abandoned (cancelled-race) fetches from starving the default executor.
@@ -135,6 +145,73 @@ def _probe_permission_flags(node):
     return []
 
 
+# --max-old-space-size caps only the V8 heap: ArrayBuffer /
+# TypedArray / WASM memory is external and uncapped, so a script
+# allocating 32MB ArrayBuffers in a loop held 1.3GB RSS in a warm
+# worker (measured) despite the 128MB heap cap -- 32 warm workers
+# of that is a container OOM. RLIMIT_AS bounds total address
+# space, but V8 reserves >1GB of it at startup, so the limit must
+# be probed per Node build: the smallest candidate that still
+# starts Node wins (1536MiB on Node 24 leaves ~96MiB of external
+# allocation headroom); if none starts, workers run without the
+# cap and the log says so instead of every source dying.
+_MEMORY_LIMIT_CANDIDATES = (1536, 2048, 3072)  # MiB of address space
+_memory_limit = None
+_memory_limit_probed = False
+
+
+def _apply_worker_limits(limit_bytes):
+    def apply():
+        if resource is None:
+            return
+        for what, value in (
+                (resource.RLIMIT_AS, limit_bytes),
+                (resource.RLIMIT_NOFILE, 256),
+                (resource.RLIMIT_FSIZE, 16 * 1024 * 1024)):
+            try:
+                resource.setrlimit(what, (value, value))
+            except (ValueError, OSError):
+                pass
+    return apply
+
+
+def _node_memory_limit(node):
+    """Address-space cap (bytes) this Node starts under, or None."""
+    global _memory_limit, _memory_limit_probed
+    with _permission_lock:
+        if _memory_limit_probed:
+            return _memory_limit
+        _memory_limit_probed = True
+        if resource is None:
+            return None
+        for mib in _MEMORY_LIMIT_CANDIDATES:
+            limit = mib * 1024 * 1024
+            try:
+                probe = subprocess.run(
+                    [node, "--max-old-space-size=128", "-e", ""],
+                    env={}, cwd="/tmp", timeout=5,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    preexec_fn=_apply_worker_limits(limit))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                break
+            if probe.returncode == 0:
+                _memory_limit = limit
+                return limit
+        log.warning("lx worker memory cap unavailable node=%s; "
+                    "script external memory is uncapped", node)
+        return None
+
+
+def node_available():
+    """Cheap observability for healthz: worker file + Node present.
+    (Healthz itself lives in main.py; a missing Node used to boot
+    green while every resolve failed 音源运行环境不可用.)"""
+    node = _node_binary()
+    return WORKER_PATH.is_file() and bool(
+        shutil.which(node) or Path(node).is_file())
+
+
 def script_info(name, version, script):
     """currentScriptInfo, shaped like the client's CustomSource.info."""
     header = audio_sources.parse_header(script)
@@ -198,6 +275,8 @@ class _Worker:
         self._fg_calls = 0
         self._checking_alive = False
         self._forward_error_sends = 0
+        self._wire_error_logged = False
+        self._pool = None
         self._reader = None
         self._stderr_drain = None
         self._write_lock = asyncio.Lock()
@@ -207,16 +286,30 @@ class _Worker:
         node = _node_binary()
         if not WORKER_PATH.is_file() or not (shutil.which(node) or Path(node).is_file()):
             raise LXUnavailable("音源运行环境不可用（缺少 Node）")
-        flags = await asyncio.get_running_loop().run_in_executor(
-            EXECUTOR, _node_permission_flags, node)
+        def spawn_options():
+            return (_node_permission_flags(node),
+                    _node_memory_limit(node))
+        flags, memory_limit = await asyncio.get_running_loop(
+        ).run_in_executor(EXECUTOR, spawn_options)
+        spawn_kwargs = {}
+        if memory_limit:
+            spawn_kwargs["preexec_fn"] = _apply_worker_limits(
+                memory_limit)
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 node, "--max-old-space-size=128", *flags, str(WORKER_PATH),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={}, cwd="/tmp", limit=16 * 1024 * 1024)
-        except OSError as exc:
+                env={}, cwd="/tmp", limit=16 * 1024 * 1024,
+                **spawn_kwargs)
+        except asyncio.CancelledError:
+            # Shutdown/hash-change cancelled the spawn: if the
+            # child did start, do not orphan it.
+            if self.proc is not None and self.proc.returncode is None:
+                self.proc.kill()
+            raise
+        except (OSError, ValueError) as exc:
             raise LXUnavailable("音源运行环境不可用（Node 启动失败）") from exc
         if self.dead:
             # Killed (shutdown/hash change) while spawning: do not leak.
@@ -366,11 +459,23 @@ class _Worker:
                             "source=%s bytes=%d",
                             self.source_id, len(line))
                         continue
-                    await self._handle_wire_line(line)
+                    try:
+                        await self._handle_wire_line(line)
+                    except Exception:
+                        # A malformed envelope variant used to
+                        # propagate out of the reader and kill
+                        # the whole worker (every later resolve
+                        # paid a respawn); drop the line instead.
+                        if not self._wire_error_logged:
+                            self._wire_error_logged = True
+                            log.warning(
+                                "lx worker malformed wire line "
+                                "dropped source=%s", self.source_id)
         except (asyncio.CancelledError, OSError, ValueError):
             pass
         finally:
             if not self.dead:
+                self._note_unexpected_death()
                 asyncio.create_task(self.kill())
 
     async def _handle_wire_line(self, line):
@@ -386,9 +491,15 @@ class _Worker:
             return
         kind = message.get("type")
         if kind == "inited":
-            self.capabilities = audio_sources.sanitize_capabilities(
-                message.get("sources")) or {}
-            self.ready.set()
+            # First inited wins: a later one (timer callback
+            # re-sending, worker bug) silently rewrote the
+            # capabilities the pool routes by, diverging from
+            # the stored row the admin probed.
+            if not self.ready.is_set():
+                self.capabilities = \
+                    audio_sources.sanitize_capabilities(
+                        message.get("sources")) or {}
+                self.ready.set()
         elif kind == "error":
             if not self.ready.is_set():
                 self.load_error = str(
@@ -397,8 +508,20 @@ class _Worker:
         elif kind == "reply":
             future = self.calls.pop(message.get("id"), None)
             if future is not None and not future.done():
-                if message.get("ok"):
+                # ok must be exactly True (the string "false" is
+                # truthy) and the payload must carry a usable
+                # shape; the worker validates too, this is the
+                # parent-side belt for envelope variants.
+                url = message.get("url")
+                results = message.get("results")
+                shape_ok = (
+                    (isinstance(url, str) and len(url) <= 4096)
+                    or isinstance(results, list))
+                if message.get("ok") is True and shape_ok:
                     future.set_result(message)
+                elif message.get("ok") is True:
+                    future.set_exception(
+                        LXError("音源没有返回有效地址"))
                 else:
                     future.set_exception(
                         LXError(str(message.get("error")
@@ -429,6 +552,12 @@ class _Worker:
         if not req_id or req_id in self.requests:
             return False
         owner = message.get("callId")
+        if owner is not None and not isinstance(owner, str):
+            # Malformed envelope: an unhashable callId (list/dict)
+            # raised TypeError in the membership test below, which
+            # killed the reader loop and the whole worker.
+            self._send_forward_error(req_id, "请求无效")
+            return False
         # A chained request issued from a timer after its call
         # already replied still belongs to that call: without the
         # recent-call record it was attributed foreground, so a
@@ -448,24 +577,61 @@ class _Worker:
             # must not pile unbounded send tasks on the write
             # lock. Dropped excess requests hang until the
             # call timeout/cancel, which is the script's doing.
-            if self._forward_error_sends < 8:
-                self._forward_error_sends += 1
-                task = asyncio.create_task(self._send_quiet({
-                    "type": "response", "reqId": req_id,
-                    "error": "上游请求过多"}))
-                task.add_done_callback(
-                    lambda _t: setattr(
-                        self, "_forward_error_sends",
-                        max(0, self._forward_error_sends - 1)))
+            self._send_forward_error(req_id, "上游请求过多")
             return False
         _forward_pending += 1
+        # Exactly-once slot release, shared by the forward task,
+        # its fetch thread and the task done-callback: a task
+        # cancelled before its first run never enters the
+        # coroutine's try/finally, so the old finally-only
+        # accounting leaked the global slot and the requests
+        # entry permanently (kill()/_cancel_call cancel exactly
+        # such just-created tasks; enough leaks wedged every
+        # forward into 上游请求过多 on healthy workers).
+        slot = {"released": False}
+
+        def release_slot():
+            global _forward_pending
+            if not slot["released"]:
+                slot["released"] = True
+                _forward_pending = max(0, _forward_pending - 1)
+        release_slot.slot = slot
+
         self.request_calls[req_id] = owner
-        self.requests[req_id] = asyncio.create_task(
-            self._forward_request(message, counted=True))
+        task = asyncio.create_task(
+            self._forward_request(message, release_slot))
+        self.requests[req_id] = task
+
+        def _forward_done(done_task, req_id=req_id):
+            if self.requests.get(req_id) is done_task:
+                self.requests.pop(req_id, None)
+                self.request_calls.pop(req_id, None)
+            # If the fetch thread is still running it owns the
+            # release via its own done-callback (slot flag set
+            # by _forward_request); release here only when the
+            # task ended without handing the slot to a thread.
+            if not slot.get("thread_owned"):
+                release_slot()
+
+        task.add_done_callback(_forward_done)
         return True
 
-    async def _forward_request(self, message, counted=False):
-        global _forward_pending
+    def _send_forward_error(self, req_id, error):
+        # Error replies are bounded too: a flooding script must
+        # not pile unbounded send tasks on the write lock.
+        # Dropped excess requests hang until the call
+        # timeout/cancel, which is the script's doing.
+        if self._forward_error_sends >= 8:
+            return
+        self._forward_error_sends += 1
+        task = asyncio.create_task(self._send_quiet({
+            "type": "response", "reqId": req_id, "error": error}))
+        task.add_done_callback(
+            lambda _t: setattr(
+                self, "_forward_error_sends",
+                max(0, self._forward_error_sends - 1)))
+
+    async def _forward_request(self, message, release_slot=None):
         req_id = str(message.get("reqId") or "")
         try:
             body = message.get("body")
@@ -520,16 +686,18 @@ class _Worker:
             try:
                 concurrent = FORWARD_EXECUTOR.submit(fetch)
             except RuntimeError:
-                if counted:
-                    _forward_pending = max(0, _forward_pending - 1)
-                    counted = False
+                if release_slot is not None:
+                    release_slot()
+                    release_slot = None
                 raise
-            if counted:
-                def release(_future):
-                    global _forward_pending
-                    _forward_pending = max(0, _forward_pending - 1)
-                concurrent.add_done_callback(release)
-                counted = False   # release() owns the decrement now
+            if release_slot is not None:
+                # The thread owns the release now; mark the slot
+                # so the task done-callback does not release it
+                # early on cancellation.
+                release_slot.slot["thread_owned"] = True
+                concurrent.add_done_callback(
+                    lambda _f, release=release_slot: release())
+                release_slot = None
             result = await asyncio.wrap_future(concurrent)
             response = {
                 "statusCode": result["status"],
@@ -569,8 +737,8 @@ class _Worker:
             await self._send_quiet({"type": "response", "reqId": req_id,
                                     "error": "上游请求失败"})
         finally:
-            if counted:
-                _forward_pending = max(0, _forward_pending - 1)
+            if release_slot is not None:
+                release_slot()
             self.requests.pop(req_id, None)
             self.request_calls.pop(req_id, None)
 
@@ -692,6 +860,10 @@ class _Worker:
             pass
         asyncio.create_task(self._check_alive())
 
+    def _note_unexpected_death(self):
+        if self._pool is not None:
+            self._pool._note_death(self)
+
     async def _check_alive(self):
         if self.dead or self._checking_alive:
             return
@@ -704,8 +876,9 @@ class _Worker:
             await asyncio.wait_for(future, PING_GRACE)
         except Exception:
             # Stuck (synchronous loop) or gone: restart on next use.
+            self._note_unexpected_death()
             await self.kill()
-            pool._forget(self)
+            (self._pool or pool)._forget(self)
         finally:
             self.pongs.pop(ping_id, None)
             self._checking_alive = False
@@ -718,12 +891,40 @@ class LXPool:
         self._workers = {}
         self._starting = {}
         self._load_failures = {}   # id -> (script_hash, until, message)
+        self._deaths = {}          # id -> (script_hash, [times], until)
         self._lock = asyncio.Lock()
         self._reaper = None
 
     def _forget(self, worker):
         if self._workers.get(worker.source_id) is worker:
             del self._workers[worker.source_id]
+
+    def _note_death(self, worker):
+        """Crash-loop backoff: a script that OOMs/wedges on every
+        call was respawned on every resolve (Node spawn + script
+        init + the same burn), with health demotion the only
+        brake. Three unexpected deaths in a minute pauses
+        respawns for a minute as 音源繁忙 (never asked, so no
+        further health failure); a script edit (hash change)
+        retries immediately, like load failures."""
+        now = time.monotonic()
+        entry = self._deaths.get(worker.source_id)
+        if entry is None or entry[0] != worker.script_hash:
+            if len(self._deaths) >= 512:
+                self._deaths.pop(next(iter(self._deaths)), None)
+            entry = (worker.script_hash, [], 0.0)
+        times = [t for t in entry[1]
+                 if now - t < CRASH_LOOP_WINDOW]
+        times.append(now)
+        until = entry[2]
+        if len(times) >= CRASH_LOOP_DEATHS:
+            until = now + CRASH_LOOP_COOLDOWN
+            log.warning(
+                "lx worker crash loop source=%s deaths=%d; "
+                "respawn paused %.0fs",
+                worker.source_id, len(times), CRASH_LOOP_COOLDOWN)
+        self._deaths[worker.source_id] = (
+            worker.script_hash, times, until)
 
     async def worker_for(self, source, wait=True):
         """Ready worker for a source dict, or None when wait=False and
@@ -761,6 +962,10 @@ class LXPool:
                 asyncio.create_task(worker.kill())
                 worker = None
             if worker is None:
+                deaths = self._deaths.get(source_id)
+                if deaths and deaths[0] == script_hash \
+                        and deaths[2] > time.monotonic():
+                    raise LXError("音源繁忙")
                 if len(self._workers) >= MAX_WORKERS:
                     # Evict the idlest worker with no calls in
                     # flight instead of refusing the new source
@@ -778,6 +983,7 @@ class LXPool:
                     self._forget(victim)
                     asyncio.create_task(victim.kill())
                 worker = _Worker(source, script_hash)
+                worker._pool = self
                 self._workers[source_id] = worker
                 starting = asyncio.create_task(self._start(worker))
                 # A background start nobody waits on must not surface as
@@ -865,21 +1071,46 @@ class LXPool:
             await asyncio.sleep(30)
             now = time.monotonic()
             for worker in list(self._workers.values()):
-                if (not worker.dead and not worker.calls
-                        and now - worker.last_used > IDLE_SECONDS):
+                if worker.dead or worker.calls:
+                    continue
+                if now - worker.last_used > IDLE_SECONDS:
                     self._forget(worker)
                     asyncio.create_task(worker.kill())
+                elif now - worker.last_used > IDLE_PING_SECONDS \
+                        and worker.capabilities is not None:
+                    # A sync loop in a timer callback wedges the
+                    # worker with no call in flight; without an
+                    # idle ping the next tap paid the full call
+                    # timeout + a health failure to discover it.
+                    asyncio.create_task(worker._check_alive())
 
     async def shutdown(self):
         if self._reaper is not None:
             self._reaper.cancel()
             self._reaper = None
-        for task in list(self._starting.values()):
+        starting = list(self._starting.values())
+        for task in starting:
             task.cancel()
         workers = list(self._workers.values())
         self._workers.clear()
         self._starting.clear()
-        await asyncio.gather(*(w.kill() for w in workers), return_exceptions=True)
+        await asyncio.gather(*(w.kill() for w in workers),
+                             return_exceptions=True)
+        # A worker still spawning when shutdown began could
+        # finish spawning after kill() saw proc=None and leak a
+        # Node process past interpreter exit; wait (bounded) for
+        # the cancelled starts to actually unwind. In-flight
+        # calls were failed by kill() above; forward fetch
+        # threads run on in their executor (bounded by the
+        # script timeout) and their slots release on completion.
+        if starting:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*starting,
+                                   return_exceptions=True), 5.0)
+            except asyncio.TimeoutError:
+                log.warning("lx worker start still unwinding "
+                            "at shutdown")
 
 
 pool = LXPool()

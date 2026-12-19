@@ -7,6 +7,11 @@ actor OfflineMetadataStore {
     static let shared = OfflineMetadataStore(directory: OfflineStore.shared.directory.appendingPathComponent("metadata"))
     nonisolated let directory: URL
     private var lastCleanup = Date.distantPast
+    /// Artwork fetches in flight, by scope + URL. The actor is
+    /// reentrant across the download await, so playback, prefetch
+    /// and download setup for the same song each used to fetch the
+    /// same cover concurrently.
+    private var artworkFetches: Set<String> = []
 
     init(directory: URL) { self.directory = directory }
 
@@ -26,8 +31,15 @@ actor OfflineMetadataStore {
     }
 
     func saveArtwork(_ data: Data, url: URL, scope: String) throws {
+        // Validate from header properties only: creating the full
+        // image to check validity decoded an original-size cover
+        // just to throw it away. Display decode is bounded in
+        // ImageCache.
         guard data.count <= 12 * 1024 * 1024,
-              let image = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceCreateImageAtIndex(image, 0, nil) != nil else {
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0 else {
             throw OfflineAudioError.invalidResource
         }
         try write(data, to: artworkURL(url, scope: scope))
@@ -44,11 +56,40 @@ actor OfflineMetadataStore {
         let requestedSource: LyricsSource
         let resolvedSource: LyricsSource
         let response: LyricResponse
+
+        /// Whether these stored words may answer a load asking for
+        /// `source`. An exact requested-source match always may.
+        /// Stored automatic words may also answer a manual request
+        /// as an offline fallback (the UI still reports
+        /// `resolvedSource`, so nothing is mislabelled), and stored
+        /// manual words may answer an automatic request: automatic
+        /// means "best available", and offline these are the only
+        /// words there are. A different manual source may not
+        /// silently substitute for the one the listener picked
+        /// while a network answer is still possible -- callers use
+        /// this only where the alternative is no lyrics at all.
+        func canServeOffline(_ source: LyricsSource) -> Bool {
+            requestedSource == source
+                || requestedSource == .automatic
+                || source == .automatic
+        }
     }
 
     func saveLyrics(_ stored: StoredLyrics, trackID: Int, scope: String) throws {
         try write(JSONEncoder().encode(stored),
                   to: folder(scope).appendingPathComponent("lyrics-\(trackID).json"))
+    }
+
+    /// Background-prefetch variant: writes only when the stored
+    /// words are still the ones the prefetch saw when it started
+    /// (`expected` is their requested source, nil for none). A
+    /// manual source switch that saved meanwhile wins; the slow
+    /// background resolve must not overwrite it. The check and the
+    /// write are one actor turn, so no save can slip between them.
+    func saveLyricsIfUnchanged(_ stored: StoredLyrics, trackID: Int, scope: String,
+                               replacingRequestedSource expected: LyricsSource?) throws {
+        guard lyrics(trackID: trackID, scope: scope)?.requestedSource == expected else { return }
+        try saveLyrics(stored, trackID: trackID, scope: scope)
     }
 
     func lyrics(trackID: Int, scope: String) -> StoredLyrics? {
@@ -65,15 +106,26 @@ actor OfflineMetadataStore {
     func fetchDisplayData(track: Track, scope: String) async {
         guard !Task.isCancelled else { return }
         do { try save(track: track, scope: scope) } catch { return }
-        async let cover = fetchArtwork(track: track)
-        if let (url, data) = await cover { try? saveArtwork(data, url: url, scope: scope) }
+        guard let key = artworkFetchKey(track: track, scope: scope),
+              artworkFetches.insert(key).inserted else { return }
+        defer { artworkFetches.remove(key) }
+        if let (url, data) = await fetchArtwork(track: track) {
+            try? saveArtwork(data, url: url, scope: scope)
+        }
+    }
+
+    private func artworkFetchKey(track: Track, scope: String) -> String? {
+        track.album.picUrl.map { "\(scope)\u{1}\($0)" }
     }
 
     /// What a song the cache holds needs to show offline like a download: its
     /// record and artwork. Artwork is fetched once.
     func keepPlaybackData(track: Track, scope: String) async {
         try? save(track: track, scope: scope)
-        guard let url = track.album.picUrl.flatMap(URL.init(string:)), artwork(url: url, scope: scope) == nil else { return }
+        guard let url = track.album.picUrl.flatMap(URL.init(string:)), artwork(url: url, scope: scope) == nil,
+              let key = artworkFetchKey(track: track, scope: scope),
+              artworkFetches.insert(key).inserted else { return }
+        defer { artworkFetches.remove(key) }
         if let (url, data) = await fetchArtwork(track: track), !Task.isCancelled {
             try? saveArtwork(data, url: url, scope: scope)
         }
@@ -120,9 +172,16 @@ actor OfflineMetadataStore {
 
     private func fetchArtwork(track: Track) async -> (URL, Data)? {
         guard let original = track.album.picUrl.flatMap(URL.init(string:)),
-              let url = track.album.picUrl?.resizedImageURL(640),
-              let (data, response) = try? await URLSession.shared.data(from: url.imageSourceURL),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+              let url = track.album.picUrl?.resizedImageURL(640) else { return nil }
+        // Capped while streaming: `URLSession.data` landed the
+        // whole body (a signed original can be tens of megabytes)
+        // before saveArtwork's 12 MB check ever ran.
+        let outcome = await CappedImageDownload.fetch(
+            URLRequest(url: url.imageSourceURL),
+            configuration: .default, limit: 12 * 1024 * 1024)
+        guard case .success(let data, let response) = outcome,
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
         return (original, data)
     }
 

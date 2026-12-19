@@ -1,4 +1,7 @@
 import logging
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,6 +57,33 @@ class Settings(BaseSettings):
     def validate_runtime(self) -> None:
         if len(self.jwt_secret.get_secret_value()) < 32:
             raise RuntimeError('Set JWT_SECRET to a random value of at least 32 characters')
+        if not self.jwt_issuer.strip():
+            raise RuntimeError('Set JWT_ISSUER to a non-empty value')
+        # A malformed public base URL used to boot green (healthz
+        # ok) while every signed cache URL it minted was broken:
+        # playback failed only on the phone. Fail loud at startup
+        # instead; query/fragment/whitespace can never be part of
+        # a base the cache path is appended to.
+        base = urlsplit(self.public_base_url)
+        if (base.scheme not in ('http', 'https') or not base.hostname
+                or base.query or base.fragment
+                or any(ch.isspace() for ch in self.public_base_url)):
+            raise RuntimeError(
+                'Set PUBLIC_BASE_URL to an http(s) base URL '
+                'without query or fragment')
+        scheme = self.database_url.split(':', 1)[0].lower()
+        if scheme not in ('sqlite', 'postgresql', 'postgresql+psycopg'):
+            raise RuntimeError(
+                'Set DATABASE_URL to a sqlite or postgresql URL')
+        # An empty cache dir is Path('') == '.', so health/
+        # identity/cache files silently landed in the process cwd
+        # (/app in the container) instead of the mounted cache.
+        for name, value in (('SONG_CACHE_DIR', self.song_cache_dir),
+                            ('SONG_CACHE_NAS_DIR',
+                             self.song_cache_nas_dir)):
+            if not value.strip() or not Path(value).is_absolute():
+                raise RuntimeError(
+                    f'Set {name} to an absolute path')
 
 
 def secret_value(value: SecretStr) -> str:

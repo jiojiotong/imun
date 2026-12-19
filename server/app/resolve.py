@@ -122,6 +122,10 @@ SEARCH_HEALTH_HALF_LIFE_SECONDS = 7 * 86400  # search ss/sf decay: a
 LEADER_GRACE_SECONDS = 3.0    # foreground follower gives a background
                               # leader this long (from ITS start) before
                               # racing its own resolve alongside
+LEADER_WAIT_SLACK_SECONDS = 2.0  # follower wait past the leader's own
+                              # budget (finish/cache bookkeeping) before
+                              # giving up on a hung leader; the leader
+                              # itself is never cancelled by a follower
 IDENTITY_KEYWORD_SOFT_CAP = 2.5  # a keyword that has an answer never eats
                                 # the whole budget; at 2.0s of a 3.0s budget
                                 # the second keyword starved and the search
@@ -154,6 +158,17 @@ SEARCHER_HEDGE_SECONDS = 1.8  # per platform only the healthiest searcher
 IDENTITY_MISS_CACHE_SECONDS = 300  # catalog-absence miss: prefetch stops
                                    # re-searching it for this long (a tap
                                    # always searches fresh)
+IDENTITY_RETRY_COOLDOWN_SECONDS = 45  # busy/error/abandoned miss (absence
+                                   # NOT proven): prefetch still backs
+                                   # off briefly instead of re-asking the
+                                   # same saturated/dead searchers on
+                                   # every batch; a tap searches fresh
+SEARCH_LAUNCH_FLOOR_SECONDS = 0.25  # never launch a searcher (first,
+                                   # hedge, or next keyword) with less
+                                   # than this left: it cannot answer,
+                                   # and its timeout used to count as a
+                                   # search-health failure for a call
+                                   # that was barely asked
 
 # Per-process (single uvicorn worker): resolved-address cache and
 # identity cache. Source health + last winner also live in memory but
@@ -203,6 +218,13 @@ def _prefetch_register_batch(user_id, keys):
         _prefetch_latest_keys.pop(oldest, None)
     return generation
 _prefetch_semaphore = None
+# digest -> monotonic of the last foreground (tap) finish. The
+# server has no now-playing concept; this is the closest proxy,
+# used only to keep the playing song's queued whole-song
+# download alive when a prefetch batch cancels stale queued
+# downloads (the batch is the NEXT tracks, never the current).
+_foreground_digests = {}
+_FOREGROUND_DIGEST_TTL = 600.0
 _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
 _identity_inflight = {}      # identity cache key -> shared search entry
@@ -215,6 +237,11 @@ _background_identity_active = 0  # counted against
                              # BACKGROUND_IDENTITY_CONCURRENCY; a plain
                              # counter, not a Semaphore, so no event
                              # loop is ever bound to it
+_background_identity_queue = []  # FIFO tokens of background searches
+                             # waiting for a slot: polling alone let
+                             # a late arrival steal the slot a queued
+                             # search was about to take, starving it
+                             # to its deadline under steady prefetch
 _identity_loaded = False
 _identity_timer = None
 _load_retry_at = {}          # "health"/"identity" -> monotonic
@@ -409,8 +436,12 @@ class ResolveRequest(BaseModel):
 
 # Frequent traditional->simplified characters in song/artist names, so
 # the same track catalogued in traditional on one platform and
-# simplified on another shares one cache identity.
-_T2S = str.maketrans({
+# simplified on another shares one cache identity. The base table
+# is kept apart from the round-6 additions so the pre-round-6
+# identity (and its file digest) stays computable for fallback
+# lookup of files cached before the additions landed.
+_T2S_BASE = {
+
     "愛": "爱", "夢": "梦", "風": "风", "雲": "云", "樂": "乐", "倫": "伦", "傑": "杰", "華": "华",
     "國": "国", "時": "时", "間": "间", "這": "这", "裡": "里", "麼": "么", "們": "们", "個": "个",
     "為": "为", "與": "与", "對": "对", "來": "来", "還": "还", "過": "过", "說": "说", "聽": "听",
@@ -433,14 +464,26 @@ _T2S = str.maketrans({
     "順": "顺", "須": "须", "預": "预", "領": "领", "頭": "头", "飯": "饭", "飲": "饮", "館": "馆",
     "騎": "骑", "驚": "惊", "驗": "验", "體": "体", "鬥": "斗", "鬧": "闹", "鮮": "鲜", "鴻": "鸿",
     "鶴": "鹤", "鷹": "鹰", "麗": "丽", "麥": "麦", "齒": "齿", "齡": "龄", "龜": "龟",
-})
+}
+# Round-6 additions, kept apart so the pre-round-6 identity (and
+# its file digest) stays computable for fallback lookup.
+_T2S_R6 = {
+    "學": "学", "榮": "荣", "讓": "让", "語": "语", "話": "话", "讀": "读", "誰": "谁", "謝": "谢",
+    "請": "请", "調": "调", "談": "谈", "論": "论", "講": "讲", "記": "记", "許": "许", "試": "试",
+    "詩": "诗", "誠": "诚", "認": "认", "證": "证", "給": "给", "廳": "厅", "騰": "腾", "羅": "罗",
+    "瑋": "玮", "憂": "忧",
+}
+_T2S = str.maketrans({**_T2S_BASE, **_T2S_R6})
+_T2S_LEGACY = str.maketrans(_T2S_BASE)
 
 
-def _normalized(text):
+def _normalized(text, table=None):
     # NFKC folds full/half width and compatibility forms; t2s folds
     # traditional cataloguing; punctuation/space never distinguishes.
     folded = unicodedata.normalize("NFKC", text or "").casefold()
-    return re.sub(r"[\s\W_]+", "", folded.translate(_T2S), flags=re.UNICODE)
+    return re.sub(r"[\s\W_]+", "",
+                  folded.translate(_T2S if table is None else table),
+                  flags=re.UNICODE)
 
 
 # Part discriminators spelled out: "Song (Part One)" used to
@@ -505,8 +548,19 @@ _CN_VERSION_BARE_SUFFIXES = (
 )
 
 
-def _title_core_raw(raw):
-    text = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", raw or "")
+def _title_core_raw(raw, legacy=False):
+    text = raw or ""
+    if not legacy:
+        # Leading version prefix: "现场版 晴天" is the same live
+        # take as "晴天（现场版）" (core 晴天, tag live); leaving
+        # the prefix in the core split one recording in two.
+        # 现场版/演唱会版 strip even glued; bare 现场/演唱会 need
+        # a separator so a title genuinely starting 现场… keeps it.
+        text = re.sub(r"^\s*(?:现场版|演唱会版)[\s\-\u2013\u2014:：]*",
+                      "", text)
+        text = re.sub(r"^\s*(?:现场|演唱会)[\s\-\u2013\u2014:：]+",
+                      "", text)
+    text = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", text)
     # Leading boundary required: without it "Defeat"/"Gift"/"Soft"
     # lost their tails to the feat/ft inside the word (De/Gi/So),
     # mangling identity keys and identity-search keywords.
@@ -1157,8 +1211,43 @@ _VERSION_ANYWHERE = frozenset({
     "重制", "加长", "未删减",
 })
 
+# Round-6 English version markers: "(Piano Version)" etc. used to
+# share the studio identity (parenthetical stripped, no marker).
+# Kept apart from _VERSION_MARKERS so the pre-round-6 identity
+# stays computable for fallback-digest gating. These count only
+# in version context (parenthetical / suffix tokens), never as a
+# bare title word: "Piano Man" is a song, not a piano take.
+_VERSION_MARKERS_R6 = (
+    ("piano", ("piano",)),
+    ("guitar", ("guitar",)),
+    ("violin", ("violin",)),
+    ("orchestral", ("orchestral", "orchestra")),
+    ("strings", ("strings", "string quartet")),
+    ("choir", ("choir", "choral")),
+    ("acapella", ("a cappella", "acapella")),
+    ("karaoke", ("karaoke",)),
+    ("backing", ("backing track", "backing")),
+    ("male", ("male",)),
+    ("female", ("female",)),
+    ("cantonese", ("cantonese",)),
+    ("mandarin", ("mandarin",)),
+    ("english", ("english",)),
+    ("japanese", ("japanese",)),
+    ("korean", ("korean",)),
+    ("french", ("french",)),
+    ("german", ("german",)),
+    ("spanish", ("spanish",)),
+    ("russian", ("russian",)),
+    ("thai", ("thai",)),
+    ("vietnamese", ("vietnamese",)),
+    ("hindi", ("hindi",)),
+    ("arabic", ("arabic",)),
+    ("portuguese", ("portuguese",)),
+    ("italian", ("italian",)),
+)
 
-def _version_tag(title):
+
+def _version_tag(title, legacy=False):
     """Recording-version markers that must not share a cache entry
     with the studio cut (a Live take served for the album track is a
     wrong-song hit, worse than a miss)."""
@@ -1188,6 +1277,24 @@ def _version_tag(title):
 
     tags = [tag for tag, markers in _VERSION_MARKERS
             if any(present(marker) for marker in markers)]
+    if not legacy:
+        def present_r6(marker):
+            return re.search(
+                r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])",
+                context) is not None
+        for tag, markers in _VERSION_MARKERS_R6:
+            if tag not in tags and any(
+                    present_r6(marker) for marker in markers):
+                tags.append(tag)
+        # Remaster year: (Remastered 2024) and (Remastered 2011)
+        # are different masters; the bare "remaster" tag merged
+        # them (and each with the other) in every cache.
+        remaster_year = re.search(
+            r"remaster(?:ed)?[^a-z0-9]{0,3}((?:19|20)\d{2})", folded) \
+            or re.search(
+                r"((?:19|20)\d{2})[^a-z0-9]{0,3}remaster", folded)
+        if remaster_year:
+            tags.append(f"remaster{remaster_year.group(1)}")
     # Valued discriminators: Part 1 vs Part 2, 上 vs 下 are
     # different recordings sharing one title core (parentheticals
     # are stripped), artist and often duration bucket, so they
@@ -1213,7 +1320,7 @@ def _version_tag(title):
     return "+".join(tags)
 
 
-def _artist_key(artists):
+def _artist_key(artists, table=None):
     """Order/format-insensitive artist identity: ['A/B'], ['B','A']
     and ['A、 B'] are the same billing."""
     parts = set()
@@ -1221,13 +1328,72 @@ def _artist_key(artists):
         for part in re.split(
                 r"[/、,&]|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b",
                 artist or "", flags=re.I):
-            normalized = _normalized(part)
+            normalized = _normalized(part, table)
             if normalized:
                 parts.add(normalized)
     return "+".join(sorted(parts))
 
 
-def _identity_key(req, include_duration=True):
+# Trailing version words that can ride after a bare title feat
+# ("晴天 feat. 蔡依林 现场版"): not part of the guest's name.
+_FEAT_TAIL = re.compile(
+    r"[\s\-\u2013\u2014]+(?:现场版|现场|演唱会版|live|remix|acoustic|"
+    r"demo|instrumental|cover|remaster(?:ed)?(?:\s+(?:19|20)\d{2})?|"
+    r"piano|guitar|karaoke|version|版)\s*$", re.I)
+
+
+def _title_feat_artists(title):
+    """Guest billing carried in the title: "晴天 (feat. 蔡依林)",
+    "晴天 feat. 蔡依林 & 林俊杰". The parenthetical is stripped
+    from the title core, so without this the feat take shared the
+    studio cut's identity whole (and feat.蔡依林 shared with
+    feat.林俊杰); the same guest billed in the artist column
+    already counted via _artist_key, so title-feat and
+    column-feat now unify."""
+    folded = unicodedata.normalize("NFKC", title or "")
+    guests = []
+    for match in re.finditer(
+            r"(?<![a-z0-9])(?:feat\.?|ft\.?|featuring)\s+"
+            r"([^)\]）】\[\(（【]+)", folded, flags=re.I):
+        segment = match.group(1)
+        # A bare feat runs to the end / a " - " version tail.
+        segment = re.split(r"\s+-\s+", segment)[0]
+        for part in re.split(r"[/、,&]|\band\b", segment, flags=re.I):
+            part = _FEAT_TAIL.sub("", part.strip()).strip()
+            # "(feat. 蔡依林 Live)" style tails, repeated.
+            while True:
+                stripped = _FEAT_TAIL.sub("", part).strip()
+                if stripped == part:
+                    break
+                part = stripped
+            if part:
+                guests.append(part)
+    return guests
+
+
+def _identity_parts(req, legacy=False):
+    """(core, tag set, artist set, carried identity) for one
+    recording. legacy=True recomputes the pre-round-6 identity
+    (old t2s table, no title-feat guests, no English version
+    markers / remaster year, no live-prefix strip) so files
+    cached under it stay findable -- see _fallback_song_digests
+    for when that old digest may safely serve."""
+    table = _T2S_LEGACY if legacy else None
+    core = _normalized(_title_core_raw(req.title, legacy=legacy),
+                       table)
+    billing = list(req.artists or [])
+    if not legacy:
+        billing += _title_feat_artists(req.title)
+    artists = _artist_key(billing, table)
+    tags = frozenset(filter(None, _version_tag(
+        req.title, legacy=legacy).split("+")))
+    carried = _carried_ids(req)
+    identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
+    return core, tags, frozenset(filter(None, artists.split("+"))), \
+        identity
+
+
+def _identity_key(req, include_duration=True, legacy=False):
     """Cache identity for one recording, platform-independent.
 
     The carried platform ID used to be part of the key, so the same
@@ -1238,14 +1404,13 @@ def _identity_key(req, include_duration=True):
     no artist is known. Duration buckets are 15s wide: cross-platform
     metadata for one recording agrees within a couple of seconds,
     while a different take usually differs by more."""
-    core = _normalized(_title_core_raw(req.title))
-    artists = _artist_key(req.artists)
-    if artists:
-        base = f"{core}|{_version_tag(req.title)}|{artists}"
-    else:
-        carried = _carried_ids(req)
-        identity = ",".join(f"{p}:{i}" for p, i in sorted(carried.items()))
-        base = f"{core}|{_version_tag(req.title)}|{identity}"
+    core, tags, artists, identity = _identity_parts(req, legacy)
+    # Tag order is table order, not set order: keep the exact
+    # pre-round-6 string for unchanged recordings (their file
+    # digest must not move), so re-derive the ordered tag.
+    tag = _version_tag(req.title, legacy=legacy)
+    who = "+".join(sorted(artists)) if artists else identity
+    base = f"{core}|{tag}|{who}"
     if include_duration and req.duration_ms:
         base += f"|d{round(req.duration_ms / 15000)}"
     return base
@@ -1924,6 +2089,14 @@ def _schedule_identity_flush():
         _identity_timer.start()
 
 
+def _identity_retry_key(cache_key):
+    """Busy/error/abandoned cooldown key, kept in the miss table
+    under a distinct key: absence was not proven, so it must
+    never read as the catalog-absence negative cache (shorter
+    TTL, and a tap ignores both)."""
+    return cache_key + "\x00retry"
+
+
 def _prune_identity_caches_locked():
     """Drop expired identity picks/misses. Caller holds
     _health_lock (or is on the event loop, the only writer).
@@ -2080,7 +2253,7 @@ async def _run_identity_search(req, sources, capabilities, platforms,
 
 
 async def _search_identity(req, sources, capabilities, platforms, timeout,
-                           background=False, _retried=False):
+                           background=False, _retried=0):
     """Concurrent search across sources declaring search on tx/kg/kw
     (+wy when the track carries no ID at all). Exact title core plus
     artist first, exact title core second; never a fuzzy pick.
@@ -2105,8 +2278,9 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
     entry = _identity_inflight.get(cache_key)
     leader = entry is None or entry["task"].done()
     if leader:
-        entry = {"task": None, "waiters": 0,
-                 "background": background, "promoted": False}
+        entry = {"task": None, "waiters": 0, "fg_waiters": 0,
+                 "background": background, "promoted": False,
+                 "deadline": time.monotonic() + timeout}
         task = asyncio.create_task(_run_identity_search(
             req, sources, capabilities, platforms, timeout,
             background, entry))
@@ -2119,13 +2293,27 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
             if not done.cancelled():
                 done.exception()  # silence if every waiter left
         task.add_done_callback(_forget)
-    if not background and entry["background"]:
-        entry["promoted"] = True
     entry["waiters"] += 1
+    if not background:
+        entry["fg_waiters"] += 1
+        if entry["background"]:
+            entry["promoted"] = True
+    # A follower waits out the leader's own deadline (bounded):
+    # a tap (5s, no carried ID) joining a prefetch leader (6s)
+    # used to time out at 5s and return None with the pick
+    # landing inside the leader's last second, well within the
+    # tap's total budget. The leader itself gets timeout+1 for
+    # filing/logging past its search deadline.
+    if leader:
+        wait_timeout = timeout + 1.0
+    else:
+        wait_timeout = min(
+            timeout + 2.0,
+            max(timeout,
+                entry["deadline"] - time.monotonic() + 0.5))
     try:
         pick = await asyncio.wait_for(
-            asyncio.shield(entry["task"]),
-            timeout + 1.0 if leader else timeout)
+            asyncio.shield(entry["task"]), wait_timeout)
     except asyncio.TimeoutError:
         # Our own budget ran out waiting on a leader with a
         # longer one; the shared search keeps filling the
@@ -2136,21 +2324,39 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         return None
     finally:
         entry["waiters"] -= 1
+        if not background:
+            entry["fg_waiters"] -= 1
+            if entry["fg_waiters"] <= 0:
+                # Promotion is rented by the foreground waiters
+                # present: a tap that joined, promoted a queued
+                # prefetch leader past the cap, then skipped
+                # away used to leave it bypassing the cap with
+                # nobody waiting on it.
+                entry["promoted"] = False
         if entry["waiters"] <= 0 and not entry["task"].done():
             entry["task"].cancel()
             if _identity_inflight.get(cache_key) is entry:
                 _identity_inflight.pop(cache_key, None)
-    if _retried or leader:
+    if leader:
         return pick
     if pick is not None and not _identity_acceptable(req, pick):
         # Gated for the leader's duration/billing, not ours.
+        # The retry itself may be joined by a third duration,
+        # whose gate the retry leader's pick also fails: that
+        # follower used to return the wrong take unchecked
+        # because it had "already retried". Retry is bounded,
+        # and an exhausted retry returns None, never a pick
+        # this request's gate rejected.
+        if _retried >= 2:
+            return None
         return await _search_identity(
             req, sources, capabilities, platforms, timeout,
-            background, _retried=True)
-    if pick is None and not background and entry["background"]:
+            background, _retried=_retried + 1)
+    if pick is None and not background and entry["background"] \
+            and _retried < 2:
         return await _search_identity(
             req, sources, capabilities, platforms, timeout,
-            background, _retried=True)
+            background, _retried=_retried + 1)
     return pick
 
 
@@ -2182,6 +2388,17 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         # the negative cache and searches fresh.
         log.info("identity miss title=%s platforms=%s background=%s "
                  "ms=0 cached_miss=True", req.title[:64],
+                 ",".join(platforms), background)
+        return None
+    if background and _identity_miss_cache.get(
+            _identity_retry_key(cache_key), 0) > time.monotonic():
+        # Last search was busy/error/abandoned without proving
+        # absence: prefetch backs off briefly instead of
+        # re-asking saturated/dead searchers on every batch
+        # (five sequential busy prefetches paid twenty search
+        # calls). A tap ignores the cooldown and searches fresh.
+        log.info("identity miss title=%s platforms=%s background=%s "
+                 "ms=0 reason=retry-cooldown", req.title[:64],
                  ",".join(platforms), background)
         return None
     searchers = []
@@ -2234,8 +2451,20 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     async def one(source, platform, action, keyword):
         """(hits, status) for one searcher call."""
         remaining = deadline_at - time.monotonic()
-        if remaining <= 0:
+        if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
+            # Barely-asked launch (next keyword at the deadline,
+            # hedge at the cap): it cannot answer in time, and
+            # its timeout counted as a search-health failure.
             return [], "abandoned"
+
+        def call_background():
+            # A promoted leader serves a waiting tap: its calls
+            # take foreground priority (the worker pending
+            # reserve included), not just a bypass of the
+            # background cap. Re-read per call: promotion can
+            # land between keywords.
+            return background and not (
+                entry and entry.get("promoted"))
         try:
             # yield_wait=False: the background yield wait ate
             # the keyword budget before the search was asked.
@@ -2246,7 +2475,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             reply = await pool.call(
                 source, platform, action,
                 {"keyword": keyword, "page": 1, "limit": 20},
-                timeout=remaining, background=background,
+                timeout=remaining, background=call_background(),
                 yield_wait=False)
         except LXError as exc:
             # Identity search counts toward SEARCH health (a
@@ -2257,12 +2486,17 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             # Some scripts declare search but only answer musicSearch.
             if action == "search" and re.search(
                     r"不支持|not support|unsupported", str(exc), re.I):
+                remaining = deadline_at - time.monotonic()
+                if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
+                    note_search(source, False)
+                    return [], "error"
                 try:
                     reply = await pool.call(
                         source, platform, "musicSearch",
                         {"keyword": keyword, "page": 1, "limit": 20},
-                        timeout=max(0.1, deadline_at - time.monotonic()),
-                        background=background, yield_wait=False)
+                        timeout=remaining,
+                        background=call_background(),
+                        yield_wait=False)
                 except LXError as retry_exc:
                     if _is_busy(retry_exc):
                         return [], "busy"
@@ -2353,26 +2587,44 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     # slot is a busy miss, never negative-cached.
     slot_counted = False
     if background:
-        while not (entry and entry.get("promoted")) \
-                and _background_identity_active \
-                >= BACKGROUND_IDENTITY_CONCURRENCY:
-            remaining = deadline_at - time.monotonic()
-            if remaining <= 0:
-                counts["busy"] += 1
-                log.info("identity miss title=%s platforms=%s "
-                         "background=%s ms=%d answered=%d busy=%d "
-                         "error=%d abandoned=%d "
-                         "reason=background-queue",
-                         req.title[:64], ",".join(platforms),
-                         background,
-                         int((time.monotonic() - search_started) * 1000),
-                         counts["answered"], counts["busy"],
-                         counts["error"], counts["abandoned"])
-                return None
-            await asyncio.sleep(min(0.05, remaining))
-        if not (entry and entry.get("promoted")):
-            _background_identity_active += 1
-            slot_counted = True
+        # FIFO ticket: only the head of the queue may take a
+        # freed slot. Polling the counter alone let a search
+        # arriving in the 50ms between a slot freeing and the
+        # queued search's next poll steal it, repeatedly
+        # starving the queued search to a busy miss.
+        ticket = object()
+        _background_identity_queue.append(ticket)
+        try:
+            while not (entry and entry.get("promoted")) and not (
+                    _background_identity_queue.index(ticket)
+                    < BACKGROUND_IDENTITY_CONCURRENCY
+                    - _background_identity_active):
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0:
+                    counts["busy"] += 1
+                    _prune_identity_caches_locked()
+                    _identity_miss_cache[
+                        _identity_retry_key(cache_key)] = (
+                        time.monotonic()
+                        + IDENTITY_RETRY_COOLDOWN_SECONDS)
+                    log.info("identity miss title=%s platforms=%s "
+                             "background=%s ms=%d answered=%d busy=%d "
+                             "error=%d abandoned=%d "
+                             "reason=background-queue",
+                             req.title[:64], ",".join(platforms),
+                             background,
+                             int((time.monotonic() - search_started)
+                                 * 1000),
+                             counts["answered"], counts["busy"],
+                             counts["error"], counts["abandoned"])
+                    return None
+                await asyncio.sleep(min(0.05, remaining))
+            if not (entry and entry.get("promoted")):
+                _background_identity_active += 1
+                slot_counted = True
+        finally:
+            if ticket in _background_identity_queue:
+                _background_identity_queue.remove(ticket)
     try:
         return await _identity_keyword_search(
             req, searchers, deadline_at, background, one,
@@ -2393,8 +2645,11 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     launches first. The second launches when the first
     errors/is busy, answers with no exact hit, or has not
     answered within SEARCHER_HEDGE_SECONDS -- and not at all
-    once any exact hit exists, so a confident pick never pays
-    for the second call. The keyword soft cap only cuts a
+    once an ACCEPTABLE exact hit exists, so a confident pick
+    never pays for the second call (an exact-title hit by the
+    wrong singer used to suppress the hedge that held the
+    right recording, then negative-cache the song). The
+    keyword soft cap only cuts a
     keyword that already has an answer: with zero answers,
     cancelling and re-searching the next keyword on the same
     workers is strictly worse than waiting for the answer
@@ -2408,6 +2663,10 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     keywords = _identity_keywords(req)
     search_platforms = {platform for _s, platform, _a in searchers}
     proven_keywords = 0
+    duration_gated_exact = False  # exact hit rejected only by a
+    # far-off duration: another duration of the same title/artist
+    # (same cache key) could accept it, so absence is not proven
+    # for the key and must not be negative-cached under it
     for keyword_index, keyword in enumerate(keywords):
         if time.monotonic() >= deadline_at:
             break
@@ -2438,10 +2697,23 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             launched_at[task] = time.monotonic()
             return True
 
+        def has_acceptable_exact():
+            return any(_identity_acceptable(req, h) for h in exact)
+
         def hedge_due(now):
             """Platforms whose pending searcher has outwaited
             the hedging window with a second searcher queued."""
-            if exact:
+            if has_acceptable_exact():
+                return []
+            cap_end = deadline_at
+            if keyword_answered:
+                cap_end = min(cap_end, soft_deadline)
+            if grace_end is not None:
+                cap_end = min(cap_end, grace_end)
+            if cap_end - now < SEARCH_LAUNCH_FLOOR_SECONDS:
+                # The hedge would be cancelled at the cap before
+                # it could answer; launching it only burns a
+                # worker slot and an abandoned count.
                 return []
             return [platform for task, platform in pending.items()
                     if queues.get(platform)
@@ -2457,7 +2729,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     wait_end = min(wait_end, soft_deadline)
                 if grace_end is not None:
                     wait_end = min(wait_end, grace_end)
-                if not exact:
+                if not has_acceptable_exact():
                     for task, platform in pending.items():
                         if queues.get(platform):
                             wait_end = min(
@@ -2512,28 +2784,51 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                         break
                     # Second searcher for this platform: the
                     # first failed, or answered without an
-                    # exact hit of its own. Any exact hit at
-                    # all suppresses it (the grace below waits
-                    # only on searchers already running).
-                    if not exact and queues.get(platform) and (
-                            status != "answered"
-                            or not any(is_exact(h)
-                                       for h in task_hits)):
+                    # acceptable exact hit. An acceptable exact
+                    # suppresses it (the grace below waits only
+                    # on searchers already running); a wrong-
+                    # singer exact must not.
+                    if not has_acceptable_exact() \
+                            and queues.get(platform) and (
+                                status != "answered"
+                                or not any(
+                                    is_exact(h)
+                                    and _identity_acceptable(req, h)
+                                    for h in task_hits)):
                         launch(platform)
                 if confident_found:
                     break
-                if exact and grace_end is None:
-                    # Exact title but unconfirmed artist/duration:
-                    # give stragglers a short grace, not the
-                    # full timeout.
+                if has_acceptable_exact() and grace_end is None:
+                    # Acceptable exact but unconfirmed: give
+                    # stragglers a short grace, not the full
+                    # timeout. (An unacceptable exact gets no
+                    # grace: it would cut the hedge just
+                    # launched for it.)
                     grace_end = time.monotonic() + HIGHER_TIER_GRACE
         finally:
             if pending:
-                counts["abandoned"] += len(pending)
+                # Classify by what actually happened: a task
+                # that already answered in the same wait batch
+                # as the confident pick was counted abandoned.
+                for task in pending:
+                    if task.done() and not task.cancelled():
+                        if task.exception() is not None:
+                            counts["error"] += 1
+                        else:
+                            counts[task.result()[1]] += 1
+                    else:
+                        counts["abandoned"] += 1
                 _cancel_background(list(pending))
                 pending.clear()
         if answered_platforms >= search_platforms:
             proven_keywords += 1
+        for h in exact:
+            if h["duration_ms"] and req.duration_ms and abs(
+                    h["duration_ms"] - req.duration_ms) > 15000 \
+                    and not (req.artists and h["singer"].strip()
+                             and not _artist_matches(
+                                 req.artists, h["singer"])):
+                duration_gated_exact = True
         picks = [h for h in exact if _identity_acceptable(req, h)]
         if not picks:
             continue
@@ -2547,6 +2842,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
             _schedule_identity_flush()
         _identity_miss_cache.pop(cache_key, None)
+        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
         # Singer/name in the line: a wrong-version pick was
         # invisible when only the platform was logged.
         log.info("identity pick title=%s platform=%s name=%s "
@@ -2562,15 +2858,32 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     # produce no attempts and had no log line, so a cold switch
     # could not be told apart from "never searched".
     negative_cached = bool(keywords) \
-        and proven_keywords == len(keywords)
+        and proven_keywords == len(keywords) \
+        and not duration_gated_exact
     if negative_cached:
         _prune_identity_caches_locked()
         _identity_miss_cache.pop(cache_key, None)
+        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
         while len(_identity_miss_cache) >= CACHE_LIMIT:
             _identity_miss_cache.pop(
                 next(iter(_identity_miss_cache)), None)
         _identity_miss_cache[cache_key] = (
             time.monotonic() + IDENTITY_MISS_CACHE_SECONDS)
+    elif not duration_gated_exact and (
+            counts["busy"] or counts["error"]
+            or counts["abandoned"]):
+        # Absence not proven (busy/error/abandoned, or a
+        # duration-gated exact another take could accept):
+        # never the negative cache, but prefetch still backs
+        # off briefly instead of storming the same searchers
+        # on every batch. A tap ignores the cooldown.
+        _prune_identity_caches_locked()
+        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
+        while len(_identity_miss_cache) >= CACHE_LIMIT:
+            _identity_miss_cache.pop(
+                next(iter(_identity_miss_cache)), None)
+        _identity_miss_cache[_identity_retry_key(cache_key)] = (
+            time.monotonic() + IDENTITY_RETRY_COOLDOWN_SECONDS)
     log.info("identity miss title=%s platforms=%s background=%s ms=%d "
              "answered=%d busy=%d error=%d abandoned=%d "
              "negative_cached=%s",
@@ -2928,7 +3241,23 @@ async def _resolve_track(req, user_id, log=True, background=False,
                     "detail": "全部音源都没有返回可播地址",
                     "attempts": []}
     else:
-        status, body = await asyncio.shield(task)
+        # Bounded wait, aligned with the leader's own budget
+        # plus bookkeeping slack: a hung leader (a phase that
+        # never returns) used to hang every follower -- and the
+        # leader's own caller -- forever, past any client
+        # timeout. The leader itself is never cancelled; it may
+        # still finish and fill the caches for the next tap.
+        leader_budget = BACKGROUND_TOTAL_BUDGET \
+            if leader_background else TOTAL_BUDGET
+        wait = leader_started + leader_budget \
+            + LEADER_WAIT_SLACK_SECONDS - time.monotonic()
+        try:
+            status, body = await asyncio.wait_for(
+                asyncio.shield(task), max(0.0, wait))
+        except asyncio.TimeoutError:
+            status, body = 404, {
+                "detail": "全部音源都没有返回可播地址",
+                "attempts": []}
     if status != 200 and not background and own_task is None:
         # A tap that joined a losing leader (background leader
         # starved by foreground races, or a foreground leader
@@ -2945,6 +3274,16 @@ async def _resolve_track(req, user_id, log=True, background=False,
             status, body = await _resolve_track_inner(
                 req, user_id, background, upgrade,
                 budget_seconds=remaining)
+    if not background and status == 200:
+        # Closest proxy for "now playing": keep this song's
+        # queued whole-song download alive when the next
+        # prefetch batch cancels stale queued downloads.
+        _foreground_digests[_song_digest(req)] = time.monotonic()
+        _foreground_digests[_song_digest(
+            req, include_duration=False)] = time.monotonic()
+        while len(_foreground_digests) > CACHE_LIMIT:
+            _foreground_digests.pop(
+                next(iter(_foreground_digests)), None)
     body = {**body, "attempts": list(body.get("attempts") or []),
             "resolve_ms": int((time.monotonic() - started) * 1000)}
     if log:
@@ -3111,7 +3450,9 @@ async def _resolve_track_inner(req, user_id, background=False,
                 TOKEN_ORDER.index(incumbent)
 
         best = None        # (hit, item)
-        for item in dict.fromkeys((digest, no_duration, legacy)):
+        for item in dict.fromkeys(
+                (digest, no_duration,
+                 *_fallback_song_digests(req), legacy)):
             hit = await _lookup_file(item, req.quality)
             if hit is None:
                 continue
@@ -3597,6 +3938,21 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
                                    "placeholder", "invalid"):
             entry.pop("confirming", None)
             _evict_resolved(entry)
+            # The fallback winner earned no health verdict in its
+            # race (probe timeout is not the source's failure);
+            # a definitive confirm failure IS the verdict, and
+            # without recording it a source whose addresses are
+            # always dead-but-slow was never demoted. Once per
+            # entry: a duplicate confirm spawn that runs after
+            # the eviction (confirming flag already popped) must
+            # not double-count, mirroring the success record.
+            if not candidate.undeclared \
+                    and candidate.source.get("id") is not None \
+                    and not entry.get("health_recorded"):
+                entry["health_recorded"] = True
+                _record_health(
+                    candidate.source["id"], False,
+                    script_hash=candidate.source.get("script_hash"))
             log.info("unconfirmed address evicted title=%s kind=%s",
                      req.title[:64], verdict.get("kind"))
         elif _attempt == 0:
@@ -3614,7 +3970,10 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
     # every address later confirming. Once only: the
     # confirming flag dedupes spawns and a confirmed entry
     # returns at the top.
-    if not candidate.undeclared:
+    if not candidate.undeclared \
+            and candidate.source.get("id") is not None \
+            and not entry.get("health_recorded"):
+        entry["health_recorded"] = True
         _record_health(candidate.source["id"], True,
                        script_hash=candidate.source.get("script_hash"))
     keys = (_cache_key(req, quality=candidate.token),
@@ -3672,6 +4031,71 @@ def _legacy_song_digest(req):
     return song_cache.request_digest(
         f"{_normalized(req.title)}‖"
         f"{_normalized(req.artists[0]) if req.artists else ''}|{identity}")
+
+
+def _fallback_song_digests(req):
+    """Pre-round-6 identity digests that may still serve this
+    request, so the round-6 identity fixes do not orphan files
+    already on disk. Only when the old identity was EQUALLY
+    specific: traditional-spelling unification (張學友 filed
+    under its old spelling) and the live-prefix form (现场版 晴天
+    filed under its prefixed core) named exactly this recording.
+    When the new identity is MORE specific than the old -- a
+    title feat guest, an English version marker, a remaster
+    year -- the old digest was shared with the studio cut / the
+    other master, and serving whatever file sits there could
+    play the wrong take; those files are orphaned on purpose
+    and the song simply re-races / re-downloads (the studio
+    cut's own key never moved, so it keeps hitting)."""
+    _core, tags, artists, _identity = _identity_parts(req)
+    _lcore, legacy_tags, legacy_artists, _lidentity = \
+        _identity_parts(req, legacy=True)
+    # Compare artist sets folded through the new t2s table, so a
+    # traditional-spelled billing still reads as a subset when a
+    # feat guest was added on top of it.
+    folded_legacy = {a.translate(_T2S) for a in legacy_artists}
+    if tags > legacy_tags or artists > folded_legacy:
+        return ()
+    digests = []
+    for include_duration in (True, False):
+        legacy_key = _identity_key(
+            req, include_duration=include_duration, legacy=True)
+        if legacy_key != _identity_key(
+                req, include_duration=include_duration):
+            digests.append(song_cache.request_digest(legacy_key))
+    return tuple(dict.fromkeys(digests))
+
+
+def _cancel_stale_queued_downloads(requests):
+    """A new prefetch batch is the current next-track window:
+    queued whole-song downloads outside it are warming skipped
+    songs ahead of the new window, so cancel them (running
+    downloads are never touched; cancelled digests carry no
+    backoff and re-ensure immediately). Keep every digest
+    variant of the batch -- a download may have been scheduled
+    under the duration-bucketed, no-duration, fallback or legacy
+    identity of the same recording -- plus recently-played
+    foreground digests: the batch is the NEXT tracks, never the
+    currently playing one, whose queued download must survive."""
+    keep = set()
+    for req in requests:
+        keep.add(_song_digest(req))
+        keep.add(_song_digest(req, include_duration=False))
+        keep.update(_fallback_song_digests(req))
+        keep.add(_legacy_song_digest(req))
+    now = time.monotonic()
+    for digest, at in list(_foreground_digests.items()):
+        if now - at > _FOREGROUND_DIGEST_TTL:
+            _foreground_digests.pop(digest, None)
+        else:
+            keep.add(digest)
+    try:
+        return song_cache.cancel_queued_downloads(keep)
+    except Exception:
+        # Cancelling stale downloads is queue hygiene; it must
+        # never fail the prefetch batch itself.
+        log.warning("cancel queued downloads failed", exc_info=True)
+        return 0
 
 
 # --- prefetch ------------------------------------------------------------------
@@ -3854,6 +4278,7 @@ async def _already_cached(req):
     for digest in dict.fromkeys((
             primary,
             _song_digest(req, include_duration=False),
+            *_fallback_song_digests(req),
             _legacy_song_digest(req))):
         hit = await _lookup_file(digest, req.quality)
         if hit is None:
@@ -4035,6 +4460,10 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     # Same-window rewarms are safe via _prefetch_latest_keys.
     generation = _prefetch_register_batch(user.id, {
         _prefetch_key(req, user.id) for req in requests})
+    # Download-side half of the stale-drop: resolves queued
+    # outside this window drop themselves, but downloads they
+    # already scheduled kept warming skipped songs.
+    _cancel_stale_queued_downloads(requests)
     for req, is_cached in zip(requests, cached_flags):
         key = _prefetch_key(req, user.id)
         leader = _inflight.get(_dedupe_key(req))

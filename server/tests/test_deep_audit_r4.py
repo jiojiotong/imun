@@ -177,7 +177,7 @@ class ResolveStateTest(unittest.IsolatedAsyncioTestCase):
     def test_version_marker_table(self):
         cases = {
             "晴天": "", "晴天 (Live)": "live",
-            "晴天 (Remastered 2024)": "remaster",
+            "晴天 (Remastered 2024)": "remaster+remaster2024",
             "晴天 (重制版)": "remaster", "晴天 (新版)": "newver",
             "晴天 (旧版)": "oldver", "晴天 (完整版)": "full",
             "晴天 (加长版)": "extended",

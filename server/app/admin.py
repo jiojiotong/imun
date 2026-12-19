@@ -124,12 +124,30 @@ def overview(db: Session=Depends(db_session)):
     today_row = traffic.get(now.date().isoformat())
     today_breakdown = []
     if today_row:
+        # Composition by status code, aggregated across routes:
+        # per-route rows made the console read "401×5、401×3" and
+        # crowded other codes out of its top-4 slice. The route
+        # kept is the largest contributor for that code.
+        by_code = {}
         for key,(count,last) in sanitize_failures(today_row.failures).items():
             if key.split(' ', 1)[0] in ('404', '405'):
                 continue
             code, _, route = key.partition(' ')
-            today_breakdown.append({'code':int(code) if code.isdigit() else 0,
-                                    'route':route,'count':count,'at':last})
+            code = int(code) if code.isdigit() else 0
+            entry = by_code.get(code)
+            if entry is None:
+                by_code[code] = {'code':code,'route':route,
+                                 'count':count,'at':last,
+                                 '_route_count':count}
+            else:
+                entry['count'] += count
+                entry['at'] = max(entry['at'], last)
+                if count > entry['_route_count']:
+                    entry['route'] = route
+                    entry['_route_count'] = count
+        today_breakdown = list(by_code.values())
+        for entry in today_breakdown:
+            del entry['_route_count']
         today_breakdown.sort(key=lambda e:-e['count'])
     return {'users':users,'disabled':disabled,'new':new,'favorites':favorites,
             # Counting scope, stated where the numbers are: traffic
@@ -172,8 +190,14 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
         if day:
             query=select(Traffic).where(Traffic.day==day.isoformat())
         else:
-            start=(datetime.now(LOCAL).date()-timedelta(days=6)).isoformat()
-            query=select(Traffic).where(Traffic.day>=start)
+            # Bounded above too: a future-dated row (clock skew, a
+            # restored backup) is not part of the last 7 days, and
+            # the overview chart already excludes it -- the two
+            # windows must describe the same period.
+            today=datetime.now(LOCAL).date()
+            start=(today-timedelta(days=6)).isoformat()
+            query=select(Traffic).where(
+                Traffic.day>=start, Traffic.day<=today.isoformat())
         rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in sanitize_failures(r.failures).items()
               if k.split(' ', 1)[0] not in ('404', '405')]
         if not day:
@@ -441,7 +465,13 @@ def _save_settings(patch,db):
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
         raise HTTPException(422,'请刷新页面后重新提交修改项')
     for key,old in patch.expected.items():
-        if type(old)!=type(current[key]) or old!=current[key]:
+        # A wrong-typed expected value (300.0 for an int field,
+        # true for a number) is a malformed submission, not proof
+        # another window changed the setting: say which it is,
+        # like the changes-side type check below.
+        if type(old)!=type(current[key]):
+            raise HTTPException(422,'设置类型不正确，请刷新页面后重新提交')
+        if old!=current[key]:
             raise HTTPException(409,'其他窗口已修改这项设置，请刷新后重新确认')
     # A wrong-typed value is not "out of range": say which it is,
     # or the admin retypes the same string into a numeric field.
@@ -995,31 +1025,59 @@ def _direct_link_item(value, repo_error, db):
     return {'repo': '', 'direct': True, 'items': [item]}
 
 
-def _repo_existing_row(rows, item):
-    """Library row a repo entry would upgrade, or None.
+def _repo_match(rows, item):
+    """(row, any_candidate) for a repo entry's upgrade preview.
 
-    Matching used to be a bare substring test (item name anywhere
-    inside the row name), so a short entry name matched unrelated
-    rows -- "刀" inside another source's name, "a" inside almost
-    anything -- and the preview showed the wrong row's version /
-    enabled state / downgrade warning. Now: exact name, a
-    separator-boundary prefix (repo dir "fish" vs header name
-    "fish_music"), or an exact source_url path segment."""
+    Signals are ranked, not first-match-wins: an exact name beats a
+    source_url directory segment, which beats a separator-boundary
+    prefix (repo dir "fish" vs header name "fish_music"). First
+    match used to depend on row order, so with both "fish" and
+    "fish_music" in the library the preview (existing version /
+    enabled state / downgrade warning) flipped with scan order.
+    The URL signal is only the directory holding the script:
+    any-segment matching let a directory named
+    like the branch ("main") or the owner match every row imported
+    from that branch. When the best rank holds several rows the
+    preview cannot name one honestly -- row is None, but
+    any_candidate still tells the console an import may overwrite
+    one of them (the confirm response then says which)."""
     name = (item.get('name') or '').lower()
     if not name:
-        return None
+        return None, False
+    ranked = {0: [], 1: [], 2: []}
     for row in rows:
         row_name = (row.name or '').lower()
-        if row_name == name or (
-                row_name.startswith(name)
-                and len(row_name) > len(name)
-                and row_name[len(name)] in '_- .'):
-            return row
+        if row_name == name:
+            ranked[0].append(row)
+            continue
         segments = [seg.lower() for seg in
                     (row.source_url or '').split('/') if seg]
-        if name in segments:
-            return row
-    return None
+        # Directory entries only: the row's URL must end with the
+        # same directory path (…/<dir>/<file>.js). A root-level
+        # entry (path "fish.js") gets no URL signal -- its parent
+        # segment is the branch name, shared by every root file.
+        item_path = [seg.lower() for seg in
+                     (item.get('path') or '').split('/') if seg]
+        dir_parts = item_path[:-1] if len(item_path) >= 2 else (
+            [name] if not item_path else [])
+        if (dir_parts and len(segments) > len(dir_parts)
+                and segments[-1].endswith('.js')
+                and segments[-len(dir_parts) - 1:-1] == dir_parts):
+            ranked[1].append(row)
+        elif (row_name.startswith(name)
+                and len(row_name) > len(name)
+                and row_name[len(name)] in '_- .'):
+            ranked[2].append(row)
+    for rank in (0, 1, 2):
+        if len(ranked[rank]) == 1:
+            return ranked[rank][0], True
+        if len(ranked[rank]) > 1:
+            return None, True
+    return None, False
+
+
+def _repo_existing_row(rows, item):
+    return _repo_match(rows, item)[0]
 
 
 @router.post('/audio-sources/repo-list')
@@ -1036,14 +1094,14 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
         items = audio_sources.repo_source_list(repo)
     except ScriptError as exc:
         raise exc.http()
-    rows = list(db.scalars(select(AudioSource)))
+    rows = list(db.scalars(select(AudioSource).order_by(AudioSource.id)))
     imported_urls = {row.source_url for row in rows if row.source_url}
     imported_shas = {audio_sources.git_blob_sha(row.script) for row in rows}
     for item in items:
         # Imported means: same URL, same script bytes (git blob SHA), or
         # the same source at the same version already in the library —
         # e.g. fish/latest.js imported, fish/1.9.0 must not import again.
-        existing = _repo_existing_row(rows, item)
+        existing, any_candidate = _repo_match(rows, item)
         item['imported'] = (
             item['url'] in imported_urls
             or bool(item.get('sha')) and item['sha'] in imported_shas
@@ -1055,7 +1113,11 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
         # preserved), not create a second copy. The button used to
         # say 导入 with no hint, and a downgrade warning computed at
         # confirm time never reached the console at all.
-        item['update'] = existing is not None and not item['imported']
+        item['update'] = any_candidate and not item['imported']
+        # Several library rows match equally well: the preview
+        # names none of them (existing_* stay blank) instead of
+        # guessing one row's version/enabled state.
+        item['ambiguous'] = any_candidate and existing is None
         item['existing_version'] = (existing.version or '') if existing else ''
         item['existing_enabled'] = bool(existing.enabled) if existing else None
         downgrade, warning = _downgrade_warning(

@@ -18,7 +18,12 @@
                       document.currentScript.src)
     ? new URL('probe-worker.js', document.currentScript.src).href
     : 'probe-worker.js';
-  const isEnvError = (text) => /unsafe-eval|trusted-types-eval|Content Security Policy|Refused to evaluate/i
+  // Browser CSP refusal wordings differ (Chrome "Refused to
+  // evaluate… 'unsafe-eval'…", Firefox "call to eval() blocked by
+  // CSP", wasm "Refused to compile or instantiate WebAssembly…"):
+  // every one is the probe environment refusing, never evidence
+  // the source is dead on the phone.
+  const isEnvError = (text) => /unsafe-eval|trusted-types-eval|Content Security Policy|Refused to (evaluate|compile|load|create)|blocked by CSP|eval\(\) blocked|Function\(\) blocked|worker script.*blocked|blocked.*worker|WebAssembly.*(blocked|refused|not allowed)/i
     .test(String(text || ''));
   const skippedEnv = { status: 'skipped', message: '探活环境受浏览器安全策略限制，未能确认' };
   const PROBE_KEYWORDS = ['晴天', '周杰伦', '爱你', '起风了', '稻香'];
@@ -74,6 +79,10 @@
   const isUpstreamTrouble = (text) =>
     /上游请求超时|上游请求失败|上游重定向|请求超时|取地址超时|搜索超时|请求失败（5\d\d）|HTTP 5\d\d|502|503|504|522|非 JSON|not valid JSON|Unexpected token/i
       .test(String(text || ''));
+  // Auth/rate refusals from the probe server's egress (CDN IP or
+  // referer blocks, backend rate limiting): the phone may well be
+  // served, so these are unconfirmed, not dead -- unlike 404/410.
+  const isEgressRefusal = (status) => status === 401 || status === 403 || status === 429;
 
   /* deps: { proxy(req)->{status,headers,body|body_base64},
              media(url,durationMs)->{ok,kind,message},
@@ -253,7 +262,8 @@
           }
           const upstreamFlake = !verdict.ok && (verdict.kind === 'timeout' ||
             verdict.kind === 'network' ||
-            (verdict.kind === 'dead' && verdict.status >= 500));
+            (verdict.kind === 'dead' && (verdict.status >= 500 ||
+              isEgressRefusal(verdict.status))));
           if (upstreamFlake && attempt === 0 && remaining() > 3000) {
             await new Promise((resolve) => setTimeout(resolve, 900));
             continue;
@@ -263,7 +273,8 @@
         if (verdict.ok) return { status: 'ok', message: '用' + song + '测的，' + okMessage };
         const detail = verdict.message || '播放地址已失效';
         if (verdict.kind === 'timeout' || verdict.kind === 'network' ||
-            (verdict.kind === 'dead' && verdict.status >= 500)) {
+            (verdict.kind === 'dead' && (verdict.status >= 500 ||
+              isEgressRefusal(verdict.status)))) {
           return { status: 'skipped',
             message: '用' + song + '测：探活服务器验地址时' + detail + '，未能确认' };
         }
@@ -277,7 +288,12 @@
         // not be condemned. But a backend that errors the same way twice
         // will not recover on keyword three; stop and fall through to the
         // playback tracks below instead of burning the whole budget.
-        for (const platform of searchable.slice(0, 2)) {
+        // Every searchable platform, not just the first two
+        // alphabetically: a source declaring kg/kw/tx search was
+        // condemned on kg+kw alone while tx search was never tried.
+        // The total budget, verify-attempt cap and unconfirmed cap
+        // below still bound the work.
+        for (const platform of searchable) {
           let searchErrors = 0, searched = 0;
           for (const keyword of PROBE_KEYWORDS) {
             if (remaining() <= 0 || verifyAttempts >= MAX_VERIFY_ATTEMPTS || unconfirmedAttempts >= 3) break;
@@ -311,7 +327,8 @@
             searched++;
             if (error) {
               searchErrors++;
-              if (isUpstreamTrouble(error) || lastProxyStatus >= 500) {
+              if (isUpstreamTrouble(error) || lastProxyStatus >= 500 ||
+                  isEgressRefusal(lastProxyStatus)) {
                 record({ status: 'skipped',
                   message: platform + ' 搜歌时探活服务器连不上音源后端（' + error + '），未能确认' });
               } else if (/没找到|没搜到|未找到|找不到|not found|no results/i.test(error)) {
@@ -350,13 +367,21 @@
         if (platform === 'qs' || !sources[platform].actions.includes('musicUrl')) continue;
         const tracks = (PRESET_TRACKS[platform] || []).slice();
         if (platform === 'wy' && trackedDeps.catalog && remaining() > 0) {
-          try {
-            const hit = await Promise.race([
-              trackedDeps.catalog('晴天'),
-              new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
-            ]);
-            if (hit && !tracks.some((t) => String(t.id) === String(hit.id))) tracks.push(hit);
-          } catch (err) { /* catalog is best-effort */ }
+          // wy has a single preset track; every other platform
+          // gets two chances before a dead verdict. Top it up
+          // from the catalog with a second keyword when the
+          // first hit is the preset song itself (or missing), so
+          // one copyright-dead song cannot condemn the source.
+          for (const keyword of ['晴天', '七里香']) {
+            if (tracks.length >= 2 || remaining() <= 0) break;
+            try {
+              const hit = await Promise.race([
+                trackedDeps.catalog(keyword),
+                new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+              ]);
+              if (hit && !tracks.some((t) => String(t.id) === String(hit.id))) tracks.push(hit);
+            } catch (err) { /* catalog is best-effort */ }
+          }
         }
         if (tracks.length) trackLists.push([platform, tracks]);
       }

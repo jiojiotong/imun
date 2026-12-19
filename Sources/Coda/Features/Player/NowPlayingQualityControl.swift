@@ -9,6 +9,9 @@ struct NowPlayingQualityControl: View {
     @State private var externalQualities: [AudioQualityOption] = []
     @State private var loading = false
     @State private var failed = false
+    /// Owns the loading flag: a superseded load returning early
+    /// must not clear (or leave set) the current load's spinner.
+    @State private var loadID = UUID()
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -136,6 +139,15 @@ struct NowPlayingQualityControl: View {
 
     @ViewBuilder
     private var qualityOptions: some View {
+        // The checkmark marks the standing preference; when the
+        // stream actually served differs (source cap, cache hit,
+        // always-highest falling back), say so instead of letting
+        // badge and checkmark disagree silently.
+        if let currentQuality, !title.isEmpty,
+           settings.alwaysHighestAudioQuality
+               || settings.audioQuality.unifiedTier != currentQuality.unifiedTier {
+            Text("当前实际播放：\(title)")
+        }
         ForEach(options) { option in
             Toggle(option.title, isOn: Binding(
                 // Compare in unified vocabulary: a stored master
@@ -167,7 +179,13 @@ struct NowPlayingQualityControl: View {
 
     @MainActor
     private func loadQualities() async {
-        guard let track = player.currentTrack else { qualities = []; externalQualities = []; return }
+        let token = UUID()
+        loadID = token
+        defer { if loadID == token { loading = false } }
+        guard let track = player.currentTrack else {
+            qualities = []; externalQualities = []; failed = false
+            return
+        }
         let id = track.id
         if let source = player.currentUnblockSourceID {
             externalQualities = []
@@ -177,7 +195,6 @@ struct NowPlayingQualityControl: View {
             guard !Task.isCancelled, player.currentTrack?.id == id,
                   player.currentUnblockSourceID == source else { return }
             externalQualities = result
-            loading = false
             return
         }
         // An external stream whose source id is unknown (a cache
@@ -188,7 +205,6 @@ struct NowPlayingQualityControl: View {
         if player.unblockSource != nil || track.platformSong?.lxPlatform != nil {
             qualities = []
             externalQualities = []
-            loading = false
             failed = false
             return
         }
@@ -200,10 +216,8 @@ struct NowPlayingQualityControl: View {
             let result = try await NeteaseAPI.songAudioQualityOptions(id: id)
             guard !Task.isCancelled, player.currentTrack?.id == id, account.offlineScope == scope else { return }
             qualities = result
-            loading = false
         } catch {
             guard !Task.isCancelled, player.currentTrack?.id == id, account.offlineScope == scope else { return }
-            loading = false
             failed = true
         }
     }

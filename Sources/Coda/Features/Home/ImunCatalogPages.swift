@@ -42,6 +42,10 @@ struct ImunRecommendationSection: View {
     /// Set by the refresh button so the next load bypasses the catalog
     /// cache; a plain re-appearance keeps using the cached page.
     @State private var forceRefresh = false
+    @ObservedObject private var api = ImunServerAPI.shared
+    /// Account the displayed items belong to; a switch must not
+    /// keep showing (or seed from) the previous account's shelf.
+    @State private var loadedScope: String?
     private var label: String {
         if provider == "radio" { return "汽水电台" }
         return provider == "qishui" ? "汽水推荐歌单" : "网易云推荐歌单"
@@ -75,21 +79,37 @@ struct ImunRecommendationSection: View {
             forceRefresh = true
             request = UUID()
         }
-        .task(id: request) {
+        .task(id: "\(request)|\(api.tokenRevision)") {
             let id = request
             let force = forceRefresh
             forceRefresh = false
+            let scope = ImunCatalogSnapshotStore.currentScope
+            if loadedScope != scope {
+                loadedScope = scope
+                // Cold start / account switch: seed the last-known
+                // shelf immediately instead of a blank spinner
+                // until the network answers (or times out offline).
+                items = ImunCatalogSnapshotStore.shelf(provider: provider, scope: scope)
+            }
             loading = true
             error = nil
             defer { if id == request { loading = false } }
             do {
                 let result = try await ImunServerAPI.shared.playlists(provider: provider, force: force)
-                guard id == request, !Task.isCancelled else { return }
+                guard id == request, !Task.isCancelled,
+                      ImunCatalogSnapshotStore.currentScope == scope else { return }
                 var seen = Set<String>()
                 items = result.filter { seen.insert($0.key).inserted }
+                ImunCatalogSnapshotStore.saveShelf(items, provider: provider, scope: scope)
                 if items.isEmpty { error = "暂无公开歌单" }
             } catch {
-                if !Task.isCancelled && id == request { self.error = error.localizedDescription }
+                if !Task.isCancelled && id == request {
+                    // With a seeded shelf on screen the error is a
+                    // notice, not a replacement for the catalog.
+                    self.error = items.isEmpty
+                        ? error.localizedDescription
+                        : "离线显示上次内容 · \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -275,6 +295,8 @@ struct ImunPlaylistView: View {
     @State private var request = UUID()
     @State private var forceRefresh = false
     @State private var filter = ""
+    @ObservedObject private var api = ImunServerAPI.shared
+    @State private var loadedScope: String?
     private var visible: ImunSongQueue {
         guard !filter.isEmpty else { return queue }
         return ImunSongQueue(queue.songs.filter {
@@ -296,8 +318,8 @@ struct ImunPlaylistView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     ImunSaveButton(item: item)
                 }.padding(Theme.Layout.contentInset)
-                if loading { ProgressView().padding() }
-                else if let error {
+                if queue.songs.isEmpty && loading { ProgressView().padding() }
+                else if queue.songs.isEmpty, let error {
                     Text(error).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
                 } else if queue.songs.isEmpty {
@@ -305,6 +327,17 @@ struct ImunPlaylistView: View {
                         .font(.subheadline).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
                 } else {
+                    if let error {
+                        HStack(spacing: 12) {
+                            Text(error).font(.subheadline).foregroundStyle(.secondary)
+                            if !loading {
+                                Button("重试") { forceRefresh = true; request = UUID() }
+                                    .font(.subheadline)
+                            }
+                        }.padding(.horizontal, Theme.Layout.contentInset)
+                    } else if loading {
+                        ProgressView().padding(.top, 4)
+                    }
                     Button { queue.play() } label: {
                         Label("播放全部", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
                     }.buttonStyle(.borderedProminent).padding(.horizontal, Theme.Layout.contentInset)
@@ -325,18 +358,37 @@ struct ImunPlaylistView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: request) {
+        .task(id: "\(request)|\(api.tokenRevision)") {
             let id = request
             let force = forceRefresh
             forceRefresh = false
+            let scope = ImunCatalogSnapshotStore.currentScope
+            if loadedScope != scope {
+                loadedScope = scope
+                // Offline cold start: last-known songs (playable
+                // from the offline cache) instead of an error page.
+                queue = ImunSongQueue(
+                    ImunCatalogSnapshotStore.playlist(key: item.key, scope: scope))
+            }
             error = nil
             loading = true
             defer { if id == request { loading = false } }
             do {
                 let detail = try await ImunServerAPI.shared.playlist(item, force: force)
-                guard id == request, !Task.isCancelled else { return }
+                guard id == request, !Task.isCancelled,
+                      ImunCatalogSnapshotStore.currentScope == scope else { return }
                 queue = ImunSongQueue(detail.items)
-            } catch { if id == request && !Task.isCancelled { self.error = error.localizedDescription } }
+                ImunCatalogSnapshotStore.savePlaylist(detail.items, key: item.key, scope: scope)
+            } catch {
+                if id == request && !Task.isCancelled {
+                    // A failed refresh keeps the songs on screen;
+                    // it used to replace the whole list with the
+                    // error even though the queue was still loaded.
+                    self.error = queue.songs.isEmpty
+                        ? error.localizedDescription
+                        : "离线显示上次内容 · \(error.localizedDescription)"
+                }
+            }
         }
     }
 }
@@ -356,13 +408,22 @@ private struct ImunPublicModes: View {
     @State private var loaded = false
     @State private var forceRefresh = false
     @State private var reload = UUID()
+    @ObservedObject private var api = ImunServerAPI.shared
+    @State private var loadedScope: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if failed {
+            if failed && !modes.isEmpty {
+                Button("模式刷新失败，离线显示上次内容，点此重试") {
+                    forceRefresh = true; reload = UUID()
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+            if failed && modes.isEmpty {
                 Button("模式加载失败，点此重试") { loaded = false; forceRefresh = true; reload = UUID() }
                     .padding(.horizontal, Theme.Layout.contentInset)
-            } else if !loaded { ProgressView().frame(maxWidth: .infinity) }
+            } else if !loaded && modes.isEmpty { ProgressView().frame(maxWidth: .infinity) }
             else if modes.isEmpty {
                 HStack(spacing: 12) {
                     Text("暂无可用模式").font(.subheadline).foregroundStyle(.secondary)
@@ -386,14 +447,32 @@ private struct ImunPublicModes: View {
             forceRefresh = true
             reload = UUID()
         }
-        .task(id: reload) {
+        .task(id: "\(reload)|\(api.tokenRevision)") {
             let force = forceRefresh
             forceRefresh = false
             failed = false
+            let scope = ImunCatalogSnapshotStore.currentScope
+            if loadedScope != scope {
+                loadedScope = scope
+                modes = ImunCatalogSnapshotStore.modes(scope: scope)
+                if !modes.isEmpty { loaded = true }
+            }
             do {
-                modes = try await ImunServerAPI.shared.modes(force: force)
-                if !Task.isCancelled { loaded = true }
-            } catch { if !Task.isCancelled { failed = true } }
+                let fresh = try await ImunServerAPI.shared.modes(force: force)
+                guard !Task.isCancelled,
+                      ImunCatalogSnapshotStore.currentScope == scope else { return }
+                modes = fresh
+                loaded = true
+                ImunCatalogSnapshotStore.saveModes(fresh, scope: scope)
+            } catch {
+                if !Task.isCancelled {
+                    // Keep showing last-known modes on a failed
+                    // refresh instead of replacing them with a
+                    // retry button.
+                    failed = true
+                    if !modes.isEmpty { loaded = true }
+                }
+            }
         }
         .onDisappear { task?.cancel(); pending = nil }
     }

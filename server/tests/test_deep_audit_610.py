@@ -289,6 +289,9 @@ class Pass10DailyFallbackTest(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *a):
                 pass
 
+            async def aclose(self):
+                pass
+
         with patch.object(account_netease, '_verified_client',
                           AsyncMock(return_value=FakeClient())), \
                 patch.object(account_netease, '_post',

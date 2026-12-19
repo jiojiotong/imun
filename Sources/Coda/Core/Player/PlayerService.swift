@@ -242,6 +242,12 @@ final class PlayerService: ObservableObject {
     private func enterFMPreferences() {
         guard !isFMMode else { return }
         preFMLoopPreference = (repeatMode, queueOrder)
+        // Persisted too: FM forces repeat off (its didSet overwrites
+        // the standing preference), so a kill inside FM restored
+        // the FM session with the preference only in the dead
+        // process's memory and leaving FM lost it for good.
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.preFM.repeat")
+        UserDefaults.standard.set(queueOrder.rawValue, forKey: "player.preFM.order")
     }
 
     private func leaveFMPreferences() {
@@ -253,6 +259,8 @@ final class PlayerService: ObservableObject {
             syncQueueOrderSelector()
             preFMLoopPreference = nil
         }
+        UserDefaults.standard.removeObject(forKey: "player.preFM.repeat")
+        UserDefaults.standard.removeObject(forKey: "player.preFM.order")
     }
 
     private func recordPlayNextHistory(for inserted: Track) {
@@ -712,7 +720,16 @@ final class PlayerService: ObservableObject {
 
     /// Insert a track right after the current one.
     func addToPlayNext(_ track: Track, playNow: Bool = false) {
-        playNextList.append(track)
+        // FM advancing never reads playNextList, so an insert here
+        // would silently never play and then be cleared by the
+        // next queue (the iOS player already refused this).
+        guard !isFMMode else {
+            ToastCenter.shared.show(String(localized: "私人漫游中不能添加下一首"))
+            return
+        }
+        // "Play now" means this song, not the head of an earlier
+        // play-next list it was appended behind.
+        if playNow { playNextList.insert(track, at: 0) } else { playNextList.append(track) }
         if playNow || currentTrack == nil {
             advanceToNext(userInitiated: true)
         } else {
@@ -1162,6 +1179,7 @@ final class PlayerService: ObservableObject {
             activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == track.id }.count - 1
         } ?? 0
         let listedIndex = queueOrder == .listed ? currentIndex : nil
+        let interruptedIndex = currentIndex
         queueOrder = order
         syncQueueOrderSelector()
         autoMixPickCommitted = false
@@ -1171,22 +1189,50 @@ final class PlayerService: ObservableObject {
             autoMixQueue = []
             if let current {
                 let copies = queue.indices.filter { queue[$0].id == current.id }
-                currentIndex = copies.indices.contains(occurrence)
-                    ? copies[occurrence] : (copies.first ?? 0)
+                if copies.isEmpty {
+                    // Play-next insert with no queue copy: give it
+                    // the listed slot after the interrupted song
+                    // instead of teleporting the pointer to the
+                    // queue head (which also left the session's
+                    // index pointing at a different song).
+                    let slot = min(max(0, interruptedIndex) + 1, queue.count)
+                    queue.insert(current, at: slot)
+                    currentIndex = slot
+                } else {
+                    currentIndex = copies.indices.contains(occurrence)
+                        ? copies[occurrence] : (copies.first ?? 0)
+                }
             }
         case .shuffled:
             autoMixQueue = []
             guard let current else { break }
             reshuffle(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
+            spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
+                                           orderedQueue: shuffledQueue)
         case .autoMix:
             shuffledQueue = []
             guard let current else { break }
             reorderForAutoMix(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
+            spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
+                                           orderedQueue: autoMixQueue)
         }
         persistState()
         schedulePrefetch()
+    }
+
+    /// The current song arrived via play-next and is not a queue
+    /// member: the ordered list holds it but `queue` does not, so
+    /// the two drifted apart in length and membership (and the
+    /// persisted session then failed its own validation). Splice
+    /// it into the listed order after the song it interrupted.
+    private func spliceInsertedCurrentIntoQueue(_ current: Track, after interruptedIndex: Int,
+                                                orderedQueue ordered: [Track]) {
+        if queue.filter({ $0.id == current.id }).count
+            < ordered.filter({ $0.id == current.id }).count {
+            queue.insert(current, at: min(max(0, interruptedIndex) + 1, queue.count))
+        }
     }
 
     func setRepeatMode(_ mode: RepeatMode) {
@@ -1476,13 +1522,27 @@ final class PlayerService: ObservableObject {
             pendingAutoAdvance = !userInitiated
             startPlaying(track)
         case .queue(let idx):
-            if userInitiated, !canStartPlaying(activeQueue[idx]) {
+            // Repeat-all + shuffle wrapping past the tail starts a
+            // new cycle: re-shuffle instead of replaying the same
+            // order every lap, keeping the song that just finished
+            // out of the head slot. (AutoMix plans its own order
+            // and is not re-shuffled.) The new head is what the
+            // provider check must judge; a rejected head leaves
+            // the old order untouched.
+            let wrapsCycle = idx == 0 && queueOrder == .shuffled && repeatMode == .all
+                && activeQueue.count > 1 && currentIndex == activeQueue.count - 1
+            let newCycle = wrapsCycle
+                ? PlaybackQueuePlan.reshuffledCycle(shuffledQueue, avoidingFirstID: currentTrack?.id)
+                : nil
+            let target = newCycle?.first ?? activeQueue[idx]
+            if userInitiated, !canStartPlaying(target) {
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
                 return
             }
+            if let newCycle { shuffledQueue = newCycle }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
-            startPlaying(activeQueue[idx])
+            startPlaying(target)
             prefetchQishuiContinuationIfNeeded()
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
@@ -3900,7 +3960,17 @@ final class PlayerService: ObservableObject {
                 self.playNextList.removeSubrange(0...index)
             case .queue(let index):
                 if !self.playNextList.isEmpty { self.playNextList.removeAll() }
-                self.currentIndex = index
+                // Picked from the repeat-all wrap rows under
+                // shuffle: this song heads a re-shuffled cycle
+                // instead of the old order replaying.
+                if self.queueOrder == .shuffled, self.repeatMode == .all,
+                   self.shuffledQueue.count > 1, index <= self.currentIndex {
+                    self.shuffledQueue = PlaybackQueuePlan.reshuffledCycle(
+                        keepingFirstAt: index, in: self.shuffledQueue)
+                    self.currentIndex = 0
+                } else {
+                    self.currentIndex = index
+                }
             case .fm(let index): self.fmUpcoming.removeSubrange(0...index)
             }
             let skipped = initialSkipped + selected.skipped
@@ -4573,6 +4643,20 @@ final class PlayerService: ObservableObject {
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
+        if session.isFM, preFMLoopPreference == nil {
+            // Restored into FM (kill inside FM, or a synced FM
+            // session): the preference FM forced off survives in
+            // the preFM keys, or is the standing preference this
+            // session is about to override. Captured before the
+            // session's own switches land below.
+            if let raw = UserDefaults.standard.string(forKey: "player.preFM.repeat"),
+               let mode = RepeatMode(rawValue: raw) {
+                preFMLoopPreference = (mode, UserDefaults.standard.string(forKey: "player.preFM.order")
+                    .flatMap(QueueOrder.init(rawValue:)) ?? .listed)
+            } else {
+                preFMLoopPreference = (repeatMode, queueOrder)
+            }
+        }
         queue = session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
         if session.automaticOrder, autoMixOrderAvailable {
@@ -4600,7 +4684,10 @@ final class PlayerService: ObservableObject {
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
         isFMMode = session.isFM
         fmUpcoming = []
-        progress = session.progress
+        // Clamped like iOS: a checkpoint at/past the end (or a
+        // shorter re-tagged duration) must not resume beyond the
+        // song.
+        progress = min(max(0, session.progress), max(0, session.currentTrack.duration))
         duration = session.currentTrack.duration
         // A received checkpoint is not listening earned on this device.
         scrobbled = true
@@ -4640,6 +4727,9 @@ final class PlayerService: ObservableObject {
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; autoMixQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
+        // The previous account's FM recommendations must not play
+        // under the next account (iOS already cleared these).
+        fmUpcoming = []
         recentContexts = []; source = .none
         progress = 0; duration = 0
         isPlaying = false; isBuffering = false

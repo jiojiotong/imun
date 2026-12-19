@@ -31,6 +31,11 @@ actor ImageCache {
         let generation: UInt64
         let task: Task<PlatformImage?, Never>
         var preview: PlatformImage?
+        /// Callers still waiting on this load. A fast scroll cancels
+        /// row tasks wholesale; when the last waiter leaves, the
+        /// shared load is cancelled too instead of downloading every
+        /// cover the scroll merely passed over.
+        var waiters: Int
     }
     private var inflight: [String: Request] = [:]
     /// Definitive failures (404/410, undecodable body) by URL, so a
@@ -130,8 +135,9 @@ actor ImageCache {
         let sourceURL = url.imageSourceURL
         let requestGeneration = generation
         if let existing = inflight[key], existing.generation == requestGeneration {
+            inflight[key]?.waiters += 1
             if let onCachedImage, let preview = existing.preview { await onCachedImage(preview) }
-            return await existing.task.value
+            return await awaitLoad(existing.task, key: key, generation: requestGeneration)
         }
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
@@ -167,12 +173,21 @@ actor ImageCache {
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
             guard await acquireDownloadPermit() else { return stale }
+            if Task.isCancelled {
+                releaseDownloadPermit()
+                return stale
+            }
             var outcome = await fetchCapped(request)
-            if case .failed = outcome {
+            if case .failed = outcome, !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                outcome = await fetchCapped(request)
+                // A cancelled load must not spend a second download
+                // (and another permit wait) nobody is waiting for.
+                if !Task.isCancelled {
+                    outcome = await fetchCapped(request)
+                }
             }
             releaseDownloadPermit()
+            if Task.isCancelled { return stale }
             if case .tooLarge = outcome {
                 // Definitive: refetching the same oversized body
                 // per row appearance is pure waste.
@@ -183,7 +198,10 @@ actor ImageCache {
             else { return stale }
             let status = (response as? HTTPURLResponse)?.statusCode
             if let status, !(200..<300).contains(status) {
-                if status == 404 || status == 410, generation == requestGeneration {
+                // 401/403 on a signed cover URL is as definitive for
+                // this exact URL as 404: the signature will not heal
+                // by refetching it on every row appearance.
+                if [401, 403, 404, 410].contains(status), generation == requestGeneration {
                     recordFailure(key)
                 }
                 return stale
@@ -202,11 +220,43 @@ actor ImageCache {
             }
             return image
         }
-        inflight[key] = Request(generation: requestGeneration, task: task, preview: nil)
-        let result = await task.value
+        inflight[key] = Request(generation: requestGeneration, task: task, preview: nil, waiters: 1)
+        let result = await awaitLoad(task, key: key, generation: requestGeneration)
         if inflight[key]?.generation == requestGeneration { inflight[key] = nil }
         // Smaller fallbacks must not prevent a later resolution upgrade.
         return result
+    }
+
+    private func awaitLoad(_ task: Task<PlatformImage?, Never>, key: String,
+                           generation: UInt64) async -> PlatformImage? {
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.leaveLoad(key: key, generation: generation) }
+        }
+    }
+
+    private func leaveLoad(key: String, generation: UInt64) {
+        guard var request = inflight[key], request.generation == generation else { return }
+        request.waiters -= 1
+        if request.waiters <= 0 {
+            inflight[key] = nil
+            request.task.cancel()
+        } else {
+            inflight[key] = request
+        }
+    }
+
+    /// Account switch / logout: resident covers (avatars, private
+    /// playlist art) and failure records belong to the old account's
+    /// browsing. Disk entries are public CDN resources keyed by URL
+    /// and stay; scoped offline artwork lives in its own store.
+    /// The generation bump keeps in-flight old-account loads from
+    /// refilling memory afterwards.
+    func accountDidChange() {
+        generation += 1
+        failures = [:]
+        memory.removeAllObjects()
     }
 
     private func recordFailure(_ key: String) {
@@ -228,8 +278,9 @@ actor ImageCache {
 
     private func store(_ image: PlatformImage, url: URL, fetchedAt: Date, generation: UInt64) {
         guard self.generation == generation else { return }
+        let pixels = image.size.width * image.size.height * 4
         memory.setObject(Entry(image, fetchedAt: fetchedAt), forKey: url.absoluteString as NSString,
-                         cost: Int(image.size.width * image.size.height * 4))
+                         cost: pixels.isFinite ? Int(min(max(pixels, 0), 64 * 1024 * 1024)) : 0)
     }
 
     private func touch(_ url: URL) {
@@ -276,8 +327,13 @@ actor ImageCache {
     }
 
     private func diskImage(for key: String, requestedURL: URL) -> PlatformImage? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(key)) else { return nil }
-        return Self.decode(data, for: requestedURL)
+        // Decode straight from the file: reading a multi-megabyte
+        // original into Data first doubled the peak for a thumbnail.
+        let fileURL = directory.appendingPathComponent(key)
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, [
+            kCGImageSourceShouldCache: false,
+        ] as CFDictionary) else { return nil }
+        return Self.decode(source, for: requestedURL)
     }
 
     private static func longestPixelDimension(_ image: PlatformImage) -> Int {
@@ -290,13 +346,16 @@ actor ImageCache {
     }
 
     private static func thumbnailLimit(for url: URL) -> Int? {
-        if let limit = url.localImagePixelLimit { return limit }
+        // A size hint is caller/server input, not a budget: an
+        // oversized param=99999y99999 must not become a decode
+        // allocation. 2048 covers full-screen artwork.
+        if let limit = url.localImagePixelLimit { return min(limit, 2048) }
         guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
             .queryItems?.first(where: { $0.name == "param" })?.value else { return nil }
         let dimensions = value.split(separator: "y", omittingEmptySubsequences: false)
         guard dimensions.count == 2, let width = Int(dimensions[0]), let height = Int(dimensions[1]),
               width > 0, height > 0 else { return nil }
-        return max(width, height)
+        return min(max(width, height), 2048)
     }
 
     /// A CDN size hint is not a decode limit: offline artwork and older cache
@@ -305,29 +364,26 @@ actor ImageCache {
     private static func decode(_ data: Data, for url: URL) -> PlatformImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [
             kCGImageSourceShouldCache: false,
-        ] as CFDictionary) else { return PlatformImage(data: data) }
-        // Unbounded covers are decoded here too. `PlatformImage(data:)` defers
-        // decoding to the first draw, which lands on the main thread while
-        // the page is scrolling.
-        var options: [CFString: Any] = [
+        ] as CFDictionary) else { return nil }
+        return decode(source, for: url)
+    }
+
+    private static func decode(_ source: CGImageSource, for url: URL) -> PlatformImage? {
+        // Unbounded covers are decoded here too. `PlatformImage(data:)`
+        // defers decoding to the first draw, which lands on the main
+        // thread while the page is scrolling, at the original's full
+        // dimensions. A body ImageIO cannot thumbnail is treated as
+        // a broken cover (negative-cached by the caller) rather
+        // than handed to SwiftUI to decode unbounded.
+        let limit = thumbnailLimit(for: url) ?? 2048
+        let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
         ]
-        if let limit = thumbnailLimit(for: url) {
-            options[kCGImageSourceThumbnailMaxPixelSize] = limit
-        } else if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                  let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            // No size hint (avatars, signed originals): cap the
-            // decode instead of materialising an 8000px original
-            // for a row. 2048 covers full-screen artwork.
-            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 2048)
-        } else {
-            return PlatformImage(data: data)
-        }
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return thumbnailLimit(for: url) == nil ? PlatformImage(data: data) : nil
+            return nil
         }
         return platformImage(image)
     }
@@ -518,7 +574,7 @@ extension CachedAsyncImage where Placeholder == AnyView {
     }
 }
 
-private enum ImageCacheFetchOutcome {
+enum ImageCacheFetchOutcome {
     case success(Data, URLResponse)
     case tooLarge
     case failed
@@ -528,7 +584,7 @@ private enum ImageCacheFetchOutcome {
 /// whole body in memory before any size check can run; this
 /// delegate accumulates with a hard cap and cancels the transfer
 /// the moment the body exceeds it (or declares it will).
-private final class CappedImageDownload: NSObject, URLSessionDataDelegate,
+final class CappedImageDownload: NSObject, URLSessionDataDelegate,
     @unchecked Sendable {
 
     private let limit: Int
@@ -538,6 +594,8 @@ private final class CappedImageDownload: NSObject, URLSessionDataDelegate,
     private var tooLarge = false
     private var continuation: CheckedContinuation<ImageCacheFetchOutcome, Never>?
     private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
+    private var cancelRequested = false
 
     private init(limit: Int) { self.limit = limit }
 
@@ -551,17 +609,33 @@ private final class CappedImageDownload: NSObject, URLSessionDataDelegate,
     private func run(_ request: URLRequest,
                      configuration: URLSessionConfiguration)
         async -> ImageCacheFetchOutcome {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            self.continuation = continuation
-            lock.unlock()
-            let session = URLSession(configuration: configuration,
-                                     delegate: self, delegateQueue: nil)
-            lock.lock()
-            self.session = session
-            lock.unlock()
-            session.dataTask(with: request).resume()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                self.continuation = continuation
+                lock.unlock()
+                let session = URLSession(configuration: configuration,
+                                         delegate: self, delegateQueue: nil)
+                let task = session.dataTask(with: request)
+                lock.lock()
+                self.session = session
+                self.dataTask = task
+                let cancelled = cancelRequested
+                lock.unlock()
+                if cancelled { task.cancel() }
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
         }
+    }
+
+    private func cancel() {
+        lock.lock()
+        cancelRequested = true
+        let task = dataTask
+        lock.unlock()
+        task?.cancel()
     }
 
     private func finish(_ outcome: ImageCacheFetchOutcome) {
@@ -570,6 +644,7 @@ private final class CappedImageDownload: NSObject, URLSessionDataDelegate,
         self.continuation = nil
         let session = self.session
         self.session = nil
+        self.dataTask = nil
         lock.unlock()
         session?.finishTasksAndInvalidate()
         continuation?.resume(returning: outcome)

@@ -32,6 +32,57 @@ _qishui_search_failed_at = -3600.0
 _SEARCH_ACCOUNT_TIMEOUT = 12
 _SEARCH_UPSTREAM_TIMEOUT = 12
 _SEARCH_BUDGET = 26
+# Pages a provider failed to serve in an aggregate search, keyed
+# (provider, normalized query, count) -> {offset: failed_at}.
+# Load-more advances one shared offset for every provider, so a
+# provider that failed page 0 was next asked for page 1: its first
+# page was skipped forever, and each later page shifted against
+# the other provider's ranks. The next load-more now re-asks the
+# smallest missing offset first (deferring the requested offset
+# behind it), walking the gap closed one page per tap.
+_search_missing = OrderedDict()
+_SEARCH_MISSING_TTL = 600.0
+
+
+def _prune_search_missing(now):
+    for key in list(_search_missing):
+        offsets = _search_missing[key]
+        for off in list(offsets):
+            if now - offsets[off] > _SEARCH_MISSING_TTL:
+                offsets.pop(off, None)
+        if not offsets:
+            _search_missing.pop(key, None)
+
+
+def _note_search_missing(provider, query, count, offset):
+    now = time.monotonic()
+    _prune_search_missing(now)
+    offsets = _search_missing.setdefault((provider, query, count), {})
+    offsets[offset] = now
+    while len(offsets) > 64:
+        offsets.pop(next(iter(offsets)))
+    _search_missing.move_to_end((provider, query, count))
+    while len(_search_missing) > 128:
+        _search_missing.popitem(last=False)
+
+
+def _search_missing_offset(provider, query, count, requested):
+    _prune_search_missing(time.monotonic())
+    offsets = _search_missing.get((provider, query, count)) or {}
+    missing = [off for off in offsets if off < requested]
+    return min(missing) if missing else None
+
+
+def _clear_search_missing(provider, query, count, offset=None):
+    key = (provider, query, count)
+    if offset is None:
+        _search_missing.pop(key, None)
+        return
+    offsets = _search_missing.get(key)
+    if offsets is not None:
+        offsets.pop(offset, None)
+        if not offsets:
+            _search_missing.pop(key, None)
 
 
 def _adapter(name):
@@ -77,13 +128,21 @@ def _upstream_http_error(exc):
     """HTTPException for an upstream failure with no stale copy.
 
     A 429 passes through as 429 with the clamped Retry-After so
-    the client can show a real wait; everything else stays the
-    generic 502."""
+    the client can show a real wait; a 503 carrying a real
+    Retry-After hint (transport only sets one for a >5s wait)
+    passes through as 503 with the same hint instead of a bare
+    502 the client retries straight back into the maintenance
+    window. Everything else stays the generic 502."""
     if isinstance(exc, UpstreamProviderError) \
             and exc.status_code == 429:
         return HTTPException(
             429, '该平台请求过于频繁，请稍后再试',
             headers={'Retry-After': str(exc.retry_after or 60)})
+    if isinstance(exc, UpstreamProviderError) \
+            and exc.status_code == 503 and exc.retry_after:
+        return HTTPException(
+            503, '该平台暂时不可用，请稍后再试',
+            headers={'Retry-After': str(exc.retry_after)})
     return HTTPException(502, '该平台的公开目录暂时无法访问')
 
 
@@ -353,9 +412,28 @@ async def search(response: Response, q: str = Query(min_length=1),
         raise HTTPException(503, '暂无可用目录')
 
     async def page(adapter):
-        key = (adapter.name, 'songs',
-               ' '.join(unicodedata.normalize('NFKC', text).casefold().split()),
-               count, offset)
+        normalized = ' '.join(
+            unicodedata.normalize('NFKC', text).casefold().split())
+        # Re-ask a missing earlier page before the requested one
+        # (see _search_missing): the requested offset is deferred
+        # behind it so the following load-more walks it next
+        # instead of skipping it too.
+        # Direct callers (tests) may pass the Query default object
+        # for offset; the route always resolves it to an int.
+        requested_offset = offset if isinstance(offset, int) \
+            and not isinstance(offset, bool) else 0
+        page_offset = requested_offset
+        if requested_offset > 0 and not refresh:
+            missing = _search_missing_offset(
+                adapter.name, normalized, count, requested_offset)
+            if missing is not None:
+                page_offset = missing
+                _note_search_missing(
+                    adapter.name, normalized, count, requested_offset)
+                log.info('%s search serving missing offset=%d '
+                         'before requested offset=%d',
+                         adapter.name, missing, requested_offset)
+        key = (adapter.name, 'songs', normalized, count, page_offset)
 
         async def lookup():
             # Returns (rows, upstream_full, degraded). upstream_full
@@ -372,7 +450,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                 try:
                     from . import account_qishui
                     async with asyncio.timeout(_SEARCH_ACCOUNT_TIMEOUT):
-                        rows = await account_qishui.search_songs(text, count, offset)
+                        rows = await account_qishui.search_songs(text, count, page_offset)
                 except Exception:
                     globals()['_qishui_search_failed_at'] = time.monotonic()
                     log.warning('qishui account search failed; corpus fallback',
@@ -397,10 +475,10 @@ async def search(response: Response, q: str = Query(min_length=1),
                 account_qishui.note_degraded()
                 log.warning('qishui account search unavailable; corpus fallback')
             if adapter is not PROVIDERS[adapter.name]:
-                rows = await adapter.search_songs(text, count, offset)
+                rows = await adapter.search_songs(text, count, page_offset)
                 return rows, len({x.id for x in rows}) >= count, False
             local = await library.run(
-                library.matches, adapter.name, 'song', text, count, offset) or []
+                library.matches, adapter.name, 'song', text, count, page_offset) or []
             # Upstream first, local index only as fallback/fill: a full
             # local page used to short-circuit search forever, so rows
             # stored by the degraded anonymous NetEase search (10
@@ -415,7 +493,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                 # mid-flight and 502'd the whole search.
                 async with asyncio.timeout(_SEARCH_UPSTREAM_TIMEOUT):
                     result, degraded = await _fetch_status(
-                        adapter, 'search_songs', text, count, offset)
+                        adapter, 'search_songs', text, count, page_offset)
             except (TimeoutError, UpstreamProviderError):
                 if local:
                     log.warning('%s search upstream failed; local index '
@@ -434,15 +512,27 @@ async def search(response: Response, q: str = Query(min_length=1),
             # healthy page (or any degraded page): fill rows repeat
             # across offsets, and a healthy empty page is a real
             # zero-result that stale index rows must not override.
-            if offset == 0 and len(deduped) < count and (deduped or degraded):
+            if page_offset == 0 and len(deduped) < count and (deduped or degraded):
                 seen = {x.id for x in deduped}
                 deduped = (deduped
                            + [x for x in local if x.id not in seen])[:count]
             return deduped, upstream_full, degraded
 
-        rows, full, degraded = await _cached(
-            key, lambda r: 60 if r[2] else 300, lookup,
-            refresh=refresh, timeout=_SEARCH_BUDGET)
+        try:
+            rows, full, degraded = await _cached(
+                key, lambda r: 60 if r[2] else 300, lookup,
+                refresh=refresh, timeout=_SEARCH_BUDGET)
+        except Exception:
+            _note_search_missing(
+                adapter.name, normalized, count, page_offset)
+            raise
+        if requested_offset == 0:
+            # A fresh first page restarts this provider's paging;
+            # deferred offsets from an earlier run are stale.
+            _clear_search_missing(adapter.name, normalized, count)
+        else:
+            _clear_search_missing(
+                adapter.name, normalized, count, page_offset)
         return rows, full, degraded
 
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
@@ -455,8 +545,12 @@ async def search(response: Response, q: str = Query(min_length=1),
         a.name for a, p in zip(adapters, results)
         if isinstance(p, tuple) and p[2]])
     pages = [p[0] for p in results if isinstance(p, tuple)]
+    # A failed provider is itself a reason to load more: its
+    # missing page is re-asked first (see _search_missing), and
+    # with More=0 the client never taps again to recover it.
     response.headers['X-Imun-More'] = (
-        '1' if any(p[1] for p in results if isinstance(p, tuple)) else '0')
+        '1' if failed or any(p[1] for p in results
+                             if isinstance(p, tuple)) else '0')
     # Offset and limit are per source. Interleave ranks and preserve the original provider ID.
     return [s for pair in zip_longest(*pages) for s in pair if s is not None]
 
@@ -517,7 +611,7 @@ async def modes(response: Response = None, refresh: bool = False):
             lambda pair: 120 if pair[1] else 1800,
             lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
     except HTTPException as exc:
-        if exc.status_code not in (502, 429):
+        if exc.status_code not in (502, 429, 503):
             raise
         # The three built-in modes need no upstream list: a
         # feed/mode outage used to blank the whole mode row (and

@@ -96,4 +96,29 @@ struct ImunCatalogTests {
         #expect(row.item.trackCount == 6)
         #expect(row.item.track() == nil)
     }
+
+    @Test func favoriteIdentityMatchesSameSongAcrossProviders() throws {
+        // Favorited as the Qishui copy; the NetEase copy of the same
+        // recording must read as liked, and unliking from it must
+        // find this row.
+        let json = #"{"id":7,"kind":"song","provider":"qishui","remote_id":"qs1","title":"屋顶","subtitle":"周杰伦 / 温岚","cover_url":"","payload":{"album":"范特西","artist":"周杰伦","duration_ms":"315000"}}"#
+        let row = try JSONDecoder().decode(ImunFavorite.self, from: Data(json.utf8))
+        func item(title: String = "屋顶", subtitle: String = "周杰伦",
+                  durationMS: Int? = 316_000, album: String = "范特西") -> ImunCatalogItem {
+            .init(id: "wy1", provider: "netease", kind: "song", title: title,
+                  subtitle: subtitle, coverURL: "", durationMS: durationMS,
+                  trackCount: 0, playCount: 0,
+                  metadata: ["album": album, "artist": subtitle])
+        }
+        #expect(ImunFavoritesStore.sameSongIdentity(item(), row))
+        // Same title, another artist: a different song.
+        #expect(!ImunFavoritesStore.sameSongIdentity(item(subtitle: "别人"), row))
+        // Same artist and title, a much longer recording.
+        #expect(!ImunFavoritesStore.sameSongIdentity(item(durationMS: 400_000), row))
+        // A Live cut does not match the studio favorite.
+        #expect(!ImunFavoritesStore.sameSongIdentity(item(title: "屋顶 (Live)"), row))
+        // Unknown duration falls back to the album.
+        #expect(ImunFavoritesStore.sameSongIdentity(item(durationMS: nil), row))
+        #expect(!ImunFavoritesStore.sameSongIdentity(item(durationMS: nil, album: "别的专辑"), row))
+    }
 }

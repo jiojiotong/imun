@@ -32,7 +32,20 @@ enum UnblockResolver {
     /// above that cap: at 12 it cancelled the request first, so a
     /// server answer landing in the 12-14s window was thrown away
     /// and the timeout reached the player with no recorded reason.
-    static let musicSourceTimeout: TimeInterval = 16
+    /// Derived from the request cap so the two cannot drift apart
+    /// again. The server's own foreground race budget is 9s, so a
+    /// 12-14s answer is network jitter on a finished race, and it
+    /// is used, not discarded.
+    static let musicSourceTimeout: TimeInterval =
+        ImunServerAPI.serverResolveTimeout + 2
+    /// Cache-fill resolves run the server's longer background
+    /// budget and their request cap is `serverResolveTimeout + 4`
+    /// (18s); bounding them at the playback 16s cancelled the
+    /// request first and threw away answers landing in the
+    /// 16-18s window, so the fill failed and the tap re-resolved
+    /// cold. Same +2 margin above that cap.
+    static let prefetchMusicSourceTimeout: TimeInterval =
+        ImunServerAPI.serverResolveTimeout + 6
     static let totalTimeout: TimeInterval = 15
     /// Qishui runs after the others and needs time to fetch and decrypt.
     static let qishuiTimeout: TimeInterval = 20
@@ -78,11 +91,21 @@ enum UnblockResolver {
     /// provide catalog data and playlist metadata; they never become
     /// a playback fallback through this entry point, and no source
     /// script is stored or run on-device.
+    /// - Parameter bypassesFailureMemory: the listener explicitly
+    ///   chose this song (tap, manual next/previous, the play
+    ///   button after a failure stop whose toast said 点播放重试).
+    ///   A remembered miss must not short-circuit that retry --
+    ///   the toast promised a retry, and within the memory's
+    ///   minute the tap used to fail instantly with the same
+    ///   toast. Automatic advances (failure skip, EOF, repeat-all
+    ///   wrap) keep the memory, so a queue of dead songs still
+    ///   reaches the streak stop without re-racing every wrap.
     static func resolveMusicSource(
         _ track: Track,
         quality: AudioQuality,
         excluding excluded: Set<AudioSourceID> = [],
-        purpose: Purpose = .playback
+        purpose: Purpose = .playback,
+        bypassesFailureMemory: Bool = false
     ) async -> Resolution {
         let source = CustomUnblockSource()
         guard !excluded.contains(source.id), !Task.isCancelled else {
@@ -98,9 +121,17 @@ enum UnblockResolver {
             return Resolution(source: nil, attemptedSources: [])
         }
         let attempted: Set<AudioSourceID> = [source.id]
+        // The failure memory is per imun account: managed sources
+        // differ per account, so one account's miss must not block
+        // the next account's first tap on the same song.
+        let accountID = await ImunServerAPI.shared.userID
         let stream = await attempt(source, query: UnblockQuery(track: track),
                                    quality: quality, purpose: purpose,
-                                   timeout: musicSourceTimeout)
+                                   timeout: purpose == .prefetch
+                                       ? prefetchMusicSourceTimeout
+                                       : musicSourceTimeout,
+                                   accountID: accountID,
+                                   bypassesFailureMemory: bypassesFailureMemory)
         guard let stream else {
             return Resolution(source: nil, attemptedSources: attempted)
         }
@@ -182,18 +213,24 @@ enum UnblockResolver {
         query: UnblockQuery,
         quality: AudioQuality,
         purpose: Purpose,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        accountID: Int? = nil,
+        bypassesFailureMemory: Bool = false
     ) async -> UnblockStream? {
         // Only playback consults or feeds the failure memory. A
         // prefetch miss is speculative (nobody tapped; the tap a
         // minute later must resolve for real, not short-circuit on
         // the prefetch), and a quality-switch miss only says that
         // tier failed — neither may block ordinary playback. The
-        // key also carries quality+purpose, so even a playback miss
-        // at one tier does not block another tier.
-        if purpose == .playback,
+        // key also carries quality+purpose+account, so even a
+        // playback miss at one tier (or under another account)
+        // does not block another tier or account. An explicit
+        // retry bypasses the consult but still feeds the memory
+        // below, so the automatic skip chain after it stays cheap.
+        if purpose == .playback, !bypassesFailureMemory,
            let reason = await UnblockFailureMemory.shared.rememberedMiss(
-               source.id, query, quality: quality, purpose: purpose) {
+               source.id, query, quality: quality, purpose: purpose,
+               accountID: accountID) {
             // The retry short-circuits, but the toast still names
             // why the song failed instead of a generic reason.
             if source.id == .custom {
@@ -209,11 +246,26 @@ enum UnblockResolver {
                     let reason = source.id == .custom
                         ? CustomUnblockSource.peekLastFailureReason(forTitle: query.title)
                         : nil
-                    await UnblockFailureMemory.shared.rememberMiss(
-                        source.id, query, quality: quality, purpose: purpose, reason: reason)
+                    // Only a definitive "no source has this song"
+                    // is remembered. A timeout, a dropped network,
+                    // an expired login, no sources configured, a
+                    // 429 or a server error all return nil here
+                    // too, and remembering them made the retry
+                    // the toast promised (点播放重试) short-circuit
+                    // for a minute with a stale cause -- reconnect
+                    // the Wi-Fi, log back in, add a source, and
+                    // the tap still failed instantly. Those
+                    // resolve for real on the next attempt.
+                    if source.id != .custom
+                        || CustomUnblockSource.failureIsRememberable(reason) {
+                        await UnblockFailureMemory.shared.rememberMiss(
+                            source.id, query, quality: quality, purpose: purpose,
+                            accountID: accountID, reason: reason)
+                    }
                 } else {
                     await UnblockFailureMemory.shared.forgetMiss(
-                        source.id, query, quality: quality, purpose: purpose)
+                        source.id, query, quality: quality, purpose: purpose,
+                        accountID: accountID)
                 }
             }
             return stream
@@ -265,8 +317,9 @@ extension UnblockSource {
 
 /// Remembers, for a while, that a source has no copy of a song, so skipping
 /// back and forth does not search every platform again. The key carries
-/// the quality and purpose the miss happened at, and the entry keeps the
-/// failure reason, so a short-circuited retry can still say why.
+/// the quality, purpose and imun account the miss happened at, and the
+/// entry keeps the failure reason, so a short-circuited retry can still
+/// say why. In-memory only: a relaunch resolves for real.
 actor UnblockFailureMemory {
     static let shared = UnblockFailureMemory()
     static let lifetime: TimeInterval = 60
@@ -276,6 +329,7 @@ actor UnblockFailureMemory {
         let query: UnblockQuery
         let quality: AudioQuality
         let purpose: UnblockResolver.Purpose
+        let accountID: Int?
     }
 
     private struct Entry {
@@ -290,27 +344,34 @@ actor UnblockFailureMemory {
     /// there is no live miss and the caller should resolve for real.
     func rememberedMiss(_ source: AudioSourceID, _ query: UnblockQuery,
                         quality: AudioQuality,
-                        purpose: UnblockResolver.Purpose) -> String?? {
-        let key = Key(source: source, query: query, quality: quality, purpose: purpose)
+                        purpose: UnblockResolver.Purpose,
+                        accountID: Int? = nil,
+                        now: Date = Date()) -> String?? {
+        let key = Key(source: source, query: query, quality: quality,
+                      purpose: purpose, accountID: accountID)
         guard let entry = misses[key] else { return nil }
-        if entry.expiry > Date() { return .some(entry.reason) }
+        if entry.expiry > now { return .some(entry.reason) }
         misses[key] = nil
         return nil
     }
 
     func rememberMiss(_ source: AudioSourceID, _ query: UnblockQuery,
                       quality: AudioQuality,
-                      purpose: UnblockResolver.Purpose, reason: String?) {
-        let now = Date()
+                      purpose: UnblockResolver.Purpose,
+                      accountID: Int? = nil, reason: String?,
+                      now: Date = Date()) {
         if misses.count > 500 { misses = misses.filter { $0.value.expiry > now } }
-        misses[Key(source: source, query: query, quality: quality, purpose: purpose)] =
+        misses[Key(source: source, query: query, quality: quality,
+                   purpose: purpose, accountID: accountID)] =
             Entry(expiry: now.addingTimeInterval(Self.lifetime), reason: reason)
     }
 
     func forgetMiss(_ source: AudioSourceID, _ query: UnblockQuery,
                     quality: AudioQuality,
-                    purpose: UnblockResolver.Purpose) {
-        misses[Key(source: source, query: query, quality: quality, purpose: purpose)] = nil
+                    purpose: UnblockResolver.Purpose,
+                    accountID: Int? = nil) {
+        misses[Key(source: source, query: query, quality: quality,
+                   purpose: purpose, accountID: accountID)] = nil
     }
 
     func removeAll() {
