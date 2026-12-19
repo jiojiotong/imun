@@ -509,13 +509,17 @@ private struct ImunPublicModes: View {
                 // it in the same order from the same first song is the
                 // repeat this guards against. No fallback to a recent
                 // song: an all-recent batch means ask again, not replay.
-                func eligibleSongs(_ batch: [ImunCatalogItem]) -> [ImunCatalogItem] {
+                let recentKeys = Set(recent)
+                let currentID = current?.platformSong?.lxPlatformID
+                let currentName = current?.name
+                let currentArtist = current?.artistNames
+                let eligibleSongs: ([ImunCatalogItem]) -> [ImunCatalogItem] = { batch in
                     var seenKeys = Set<String>()
                     return batch.filter { item in
                         seenKeys.insert(item.key).inserted &&
-                        !recent.contains(item.key) &&
-                        item.id != current?.platformSong?.lxPlatformID &&
-                        (item.title != current?.name || item.subtitle != current?.artistNames)
+                        !recentKeys.contains(item.key) &&
+                        item.id != currentID &&
+                        (item.title != currentName || item.subtitle != currentArtist)
                     }.shuffled()
                 }
                 var eligible = eligibleSongs(songs)
