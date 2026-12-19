@@ -1038,7 +1038,13 @@ def _probe_http_client(timeout=None):
                     transport=_pinned_transport(
                         limits=httpx.Limits(
                             max_connections=64,
-                            max_keepalive_connections=32)))
+                            # Segmented downloads hold up to 12
+                            # connections to one CDN host while
+                            # probes/lx.request reuse the same
+                            # pool; 32 keepalive evicted warm
+                            # connections between a probe and the
+                            # download segments that followed it.
+                            max_keepalive_connections=48)))
     return _shared_probe_client
 
 

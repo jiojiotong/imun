@@ -33,8 +33,10 @@ import re
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -91,6 +93,15 @@ PREFETCH_LIMIT = 10
 PREFETCH_CONCURRENCY = 3
 PREFETCH_QUEUE_LIMIT = 20   # queued+running prefetch tasks, hard bound
 LOOKUP_TIMEOUT = 0.8        # file-cache lookup off the event loop, capped
+FILE_LOOKUP_BUDGET_SECONDS = 1.2   # ALL digests of one tap together:
+                            # sequential per-digest caps stacked to
+                            # 0.8s x digests in front of the race
+                            # when the NAS relay was slow (production
+                            # 2026-12-20 lookup-timeout/slots around a
+                            # 7390ms resolve). Local hits are ~ms and
+                            # never approach this; only a slow archive
+                            # spends it, then the race starts.
+BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS = 2.0  # prefetch: no listener
 FILE_HIT_GRACE = 0.3        # resolved-address hit in hand: how long to
                             # still wait for a file hit to beat it.
                             # Production 2026-12-19: the file lookups
@@ -169,6 +180,32 @@ SEARCH_LAUNCH_FLOOR_SECONDS = 0.25  # never launch a searcher (first,
                                    # and its timeout used to count as a
                                    # search-health failure for a call
                                    # that was barely asked
+SEARCH_UNSUPPORTED_COOLDOWN_SECONDS = 1800  # a source declaring
+                                   # search but answering "unsupported"
+                                   # (production 2026-12-20: error=2 on
+                                   # every song -- tx/kg searchers that
+                                   # cannot search) is not asked again
+                                   # for this long, per script hash; it
+                                   # also leaves the absence proof, so
+                                   # its permanent error no longer blocks
+                                   # negative-caching a proven miss
+HEDGE_MIN_WINDOW_SECONDS = 1.0     # a hedge launched with less than
+                                   # this left before the keyword cap
+                                   # cannot answer (kw search takes
+                                   # 1.3-1.5s): launching it only bought
+                                   # an abandoned count and worker
+                                   # contention with the searcher that
+                                   # was about to answer
+IDENTITY_SHORT_PICK_SECONDS = 900  # an acceptable pick that is not
+                                   # 24h-cacheable (far-off duration,
+                                   # partial singer coverage) is still
+                                   # filed briefly: prefetch found it,
+                                   # then the tap re-searched from zero
+                                   # minutes later (production
+                                   # 2026-12-20 foreground miss after a
+                                   # prefetch 200). Peek re-gates it
+                                   # against the filing request's
+                                   # duration, and it never persists
 
 # Per-process (single uvicorn worker): resolved-address cache and
 # identity cache. Source health + last winner also live in memory but
@@ -195,6 +232,8 @@ _last_winner_platform = None  # winner boost is same-platform only: a
 _resolved_cache = {}
 _resolved_probe_inflight = {}  # id(entry) -> Task[verdict]
 _retired_sources = {}   # (source_id, script_hash) -> monotonic expiry
+_search_unsupported_until = {}  # (source_id, script_hash, platform)
+                               # -> monotonic expiry
 _identity_cache = {}
 _identity_miss_cache = {}    # cache_key -> monotonic expiry (background only)
 _prefetch_inflight = set()
@@ -702,6 +741,33 @@ def _is_busy(exc):
     asked, so it must not count as a health failure -- prefetch
     yielding to playback used to demote healthy sources."""
     return str(exc).strip() == "音源繁忙"
+
+
+_SEARCH_UNSUPPORTED_RE = re.compile(
+    r"不支持|not support|unsupported|invalid search results",
+    re.I)
+
+
+def _is_search_unsupported(exc):
+    """The script declares search but cannot do it: it says so, or
+    the worker rejected its non-array reply ("Invalid search
+    results" -- the handler returned undefined for the action).
+    Keyword-independent, so re-asking on the next song/keyword is
+    pure waste; the caller benches the searcher instead."""
+    return bool(_SEARCH_UNSUPPORTED_RE.search(str(exc)))
+
+
+def _note_search_unsupported(source, platform):
+    now = time.monotonic()
+    for key in [k for k, until in _search_unsupported_until.items()
+                if until <= now]:
+        del _search_unsupported_until[key]
+    _search_unsupported_until[
+        (source["id"], source.get("script_hash"), platform)] = (
+        now + SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
+    log.info("identity searcher unsupported source=%s platform=%s; "
+             "benched %ds", source.get("name"), platform,
+             SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
 
 
 def _tokens(quality, declared):
@@ -1531,12 +1597,44 @@ async def _probe(url, duration_ms, timeout):
         return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
 
 
-async def _unwrap_endpoint(url, timeout):
+async def _unwrap_endpoint(url, timeout, source_name="",
+                           platform="", quality=""):
     """Client resolveAudioUrl: an /api/ or type=url answer may be an
     endpoint whose redirect/JSON carries the real address. Anything
-    unrecognised returns the original; probe_media still decides."""
+    unrecognised returns the original; probe_media still decides.
+
+    Failures log source/platform/host and the ScriptError reason:
+    production 2026-12-20 showed only "unwrap HEAD/GET failed:
+    ScriptError" for 枕边童话, which cannot distinguish a dead
+    host from a timeout from a refused address, nor name the
+    source. The signed URL itself (query carries credentials) is
+    never logged -- host only."""
     if "/api/" not in url and not ("?" in url and "type=url" in url):
         return url
+    try:
+        host = urlsplit(url).hostname or "-"
+    except ValueError:
+        host = "-"
+    label = f"source={source_name or '-'} platform={platform or '-'} " \
+            f"quality={quality or '-'} host={host}"
+
+    def describe(exc):
+        # ScriptError messages are client-safe by construction and
+        # carry the classification probe_media uses (kind/status).
+        text = " ".join(str(exc).split())[:160]
+        kind = getattr(exc, "kind", None)
+        status = getattr(exc, "status", None)
+        return (f"{type(exc).__name__}: {text} "
+                f"kind={kind or '-'} status={status or '-'}")
+
+    def warn(stage, detail):
+        # Throttle per source+host: one dead endpoint must not
+        # suppress the first sighting of another source's failure
+        # for five minutes (the old fixed key did exactly that).
+        _warn_throttled(f"unwrap-{stage}:{source_name}:{host}",
+                        "unwrap %s failed %s %s",
+                        stage.upper(), label, detail)
+
     loop = asyncio.get_running_loop()
 
     def fetch():
@@ -1549,25 +1647,51 @@ async def _unwrap_endpoint(url, timeout):
             result = audio_sources.fetch_public(
                 url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"},
                 max_bytes=65536,
-                timeout=max(0.1, deadline - time.monotonic()))
-            # fetch_public follows redirects; a landed audio URL is the answer.
-            if result["url"] != url and 200 <= result["status"] <= 299:
-                return result["url"]
+                timeout=max(0.05, deadline - time.monotonic()))
+            status = result["status"]
+            if 200 <= status <= 299:
+                # fetch_public follows redirects; a landed URL is
+                # the answer, and a direct audio content-type needs
+                # no GET at all (the old code always paid a second
+                # request even when HEAD had already answered).
+                if result["url"] != url:
+                    return result["url"]
+                content_type = (result["headers"].get(
+                    "content-type") or "").lower()
+                if "audio/" in content_type or \
+                        "application/octet-stream" in content_type:
+                    return result["url"]
+                # JSON (or unlabelled) envelope: GET below reads it.
+            elif status in (404, 410):
+                # Definitive: a GET to the same endpoint will not
+                # resurrect it, it only burns the candidate's
+                # remaining budget ahead of the probe verdict.
+                warn("head", f"http-{status}")
+                return url
+            # 403/405/429/5xx: HEAD may be refused where GET works.
         except Exception as exc:
-            _warn_throttled("unwrap-head",
-                            "unwrap HEAD failed: %s",
-                            type(exc).__name__)
+            warn("head", describe(exc))
+            # Dead/invalid addresses (NXDOMAIN, refused, bad cert,
+            # redirect loop, non-public, malformed) fail the GET
+            # identically; retrying held an executor thread and
+            # delayed the probe's dead verdict. Transient kinds
+            # (timeout/network) still get the GET if budget remains.
+            if getattr(exc, "kind", None) == "dead" or \
+                    getattr(exc, "status", None) == 422:
+                return url
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return url
         try:
             result = audio_sources.fetch_public(
                 url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-65535"},
                 max_bytes=65536,
-                timeout=max(0.1, deadline - time.monotonic()))
+                timeout=remaining)
         except Exception as exc:
-            _warn_throttled("unwrap-get",
-                            "unwrap GET failed: %s",
-                            type(exc).__name__)
+            warn("get", describe(exc))
             return url
         if not 200 <= result["status"] <= 299:
+            warn("get", f"http-{result['status']}")
             return url
         content_type = (result["headers"].get("content-type") or "").lower()
         if "audio/" in content_type or "application/octet-stream" in content_type:
@@ -1591,6 +1715,7 @@ async def _unwrap_endpoint(url, timeout):
     try:
         return await asyncio.wait_for(loop.run_in_executor(EXECUTOR, fetch), timeout)
     except asyncio.TimeoutError:
+        warn("timeout", f"exceeded {timeout:.2f}s")
         return url
 
 
@@ -1617,7 +1742,11 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             background=background)
         url = reply.get("url") or ""
         remaining = max(0.1, deadline_at - time.monotonic())
-        url = await _unwrap_endpoint(url, min(1.0, remaining))
+        url = await _unwrap_endpoint(
+            url, min(1.0, remaining),
+            source_name=candidate.source["name"],
+            platform=candidate.platform,
+            quality=candidate.token)
         remaining = max(0.1, deadline_at - time.monotonic())
         verdict = await _probe(url, req.duration_ms, min(
             BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT,
@@ -2054,7 +2183,10 @@ def _flush_identity_cache():
             key: {"expires": now_wall + (expires - now_mono),
                   "pick": pick}
             for key, (expires, pick) in entries
-            if expires > now_mono}}
+            # Short picks are a prefetch-to-tap bridge, never
+            # persisted: on disk they would reload without the
+            # filing-duration gate that makes them safe.
+            if expires > now_mono and not pick.get("_short")}}
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".json.tmp")
@@ -2115,40 +2247,56 @@ def _prune_identity_caches_locked():
         _identity_miss_cache.pop(next(iter(_identity_miss_cache)), None)
 
 
+def _identity_key_prefix(req):
+    """Cache key without the platforms suffix. The platforms a
+    search happened to cover depend on which IDs the request
+    carried (prefetch vs tap can differ), but the pick itself --
+    title core + version + artist -- does not: keying reuse on
+    the exact platform list made a pick filed by prefetch
+    invisible to the tap, which re-searched from zero."""
+    return _identity_cache_key(req, []).rsplit("|", 1)[0] + "|"
+
+
 def _evict_identity_pick(req, platforms, pick):
     """Drop a cached pick whose race just failed on every
     candidate: it is dead (or the ID rotted), and keeping it
     meant every later resolve re-raced the same dead ID for
     24h instead of re-searching. Only the exact pick is
-    dropped; a newer pick filed meanwhile stays."""
-    key = _identity_cache_key(req, platforms)
-    cached = _identity_cache.get(key)
-    if cached is not None and cached[1].get("platform") == \
-            pick.get("platform") and cached[1].get("id") == pick.get("id"):
+    dropped; a newer pick filed meanwhile stays. Every
+    platform-variant key holding it goes, or peek would serve
+    the dead pick again under the other key."""
+    prefix = _identity_key_prefix(req)
+    doomed = [key for key, cached in _identity_cache.items()
+              if key.startswith(prefix)
+              and cached[1].get("platform") == pick.get("platform")
+              and cached[1].get("id") == pick.get("id")]
+    if not doomed:
+        return False
+    for key in doomed:
         _identity_cache.pop(key, None)
-        _schedule_identity_flush()
-        log.info("identity pick evicted title=%s platform=%s id=%s",
-                 req.title[:64], pick.get("platform"), pick.get("id"))
-        return True
-    return False
+    _schedule_identity_flush()
+    log.info("identity pick evicted title=%s platform=%s id=%s",
+             req.title[:64], pick.get("platform"), pick.get("id"))
+    return True
 
 
-def _identity_cache_peek(req, platforms):
-    _load_identity_cache()
-    key = _identity_cache_key(req, platforms)
-    cached = _identity_cache.get(key)
-    if cached is None:
-        return None
-    if cached[0] <= time.monotonic():
-        _identity_cache.pop(key, None)
-        _schedule_identity_flush()
-        return None
-    pick = cached[1]
-    # The key carries no duration: a pick filed for one take
-    # must not serve a same-title/artist request whose
-    # duration is far off (the search gate would have
-    # rejected it). Skip, do not evict -- its own duration
-    # may still ask for it.
+def _pick_usable(req, pick):
+    """Duration gate for a cached pick. The key carries no
+    duration: a pick filed for one take must not serve a
+    same-title/artist request whose duration is far off (the
+    search gate would have rejected it)."""
+    if pick.get("_short"):
+        # Filed briefly for one specific request: serve only a
+        # request of (nearly) that duration that still passes
+        # the acceptability gate. The pick's own duration may
+        # be far off -- that is why it is short, not 24h.
+        filed_duration = pick.get("_req_duration_ms") or 0
+        if filed_duration and req.duration_ms and abs(
+                filed_duration - req.duration_ms) > 15000:
+            return False
+        if filed_duration and not req.duration_ms:
+            return False
+        return _identity_acceptable(req, pick)
     pick_duration = pick.get("duration_ms") or 0
     if req.duration_ms and not pick_duration:
         # A pick filed without a duration (legacy poisoned
@@ -2157,14 +2305,49 @@ def _identity_cache_peek(req, platforms):
         # different-length recording rode the 24h cache. Skip
         # (do not evict); a duration-less request may still
         # use it, and the fresh search re-files with duration.
-        return None
+        return False
     if pick_duration and req.duration_ms and abs(
             pick_duration - req.duration_ms) > 15000:
+        return False
+    return True
+
+
+def _identity_cache_peek(req, platforms):
+    _load_identity_cache()
+    key = _identity_cache_key(req, platforms)
+    now = time.monotonic()
+    cached = _identity_cache.get(key)
+    if cached is not None and cached[0] <= now:
+        _identity_cache.pop(key, None)
+        _schedule_identity_flush()
+        cached = None
+    if cached is not None and _pick_usable(req, cached[1]):
+        # LRU touch: a pick served every day must not be the next
+        # eviction victim behind one-off picks.
+        _identity_cache[key] = _identity_cache.pop(key)
+        return cached[1]
+    # Platform-variant fallback: prefetch searched [tx,kg,kw]
+    # (carried qs) and filed the pick; the tap carrying no ID
+    # searches [wy,tx,kg,kw] under a different key and used to
+    # re-search the same song from zero. Same title/version/
+    # artist prefix, same duration gate -- reuse it.
+    prefix = _identity_key_prefix(req)
+    best_key = None
+    best = None
+    for variant_key, variant in list(_identity_cache.items()):
+        if variant_key == key \
+                or not variant_key.startswith(prefix):
+            continue
+        if variant[0] <= now:
+            _identity_cache.pop(variant_key, None)
+            continue
+        if _pick_usable(req, variant[1]) and (
+                best is None or variant[0] > best[0]):
+            best_key, best = variant_key, variant
+    if best is None:
         return None
-    # LRU touch: a pick served every day must not be the next
-    # eviction victim behind one-off picks.
-    _identity_cache[key] = _identity_cache.pop(key)
-    return pick
+    _identity_cache[best_key] = _identity_cache.pop(best_key)
+    return best[1]
 
 
 def _identity_confident(req, hit):
@@ -2276,6 +2459,17 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
     fresh (the same rule the negative cache already had)."""
     cache_key = _identity_cache_key(req, platforms)
     entry = _identity_inflight.get(cache_key)
+    if entry is None or entry["task"].done():
+        # Same song, different platform list (carried IDs differ
+        # between prefetch and tap): join that search instead of
+        # running a second one on the same searchers. The
+        # follower re-gates the pick below as usual.
+        prefix = _identity_key_prefix(req)
+        for variant_key, variant in _identity_inflight.items():
+            if variant_key.startswith(prefix) \
+                    and not variant["task"].done():
+                entry = variant
+                break
     leader = entry is None or entry["task"].done()
     if leader:
         entry = {"task": None, "waiters": 0, "fg_waiters": 0,
@@ -2402,11 +2596,24 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                  ",".join(platforms), background)
         return None
     searchers = []
+    now = time.monotonic()
     for source in sources:
         caps = capabilities.get(source["id"]) or {}
         for platform in platforms:
             actions = (caps.get(platform) or {}).get("actions", [])
             if "search" in actions or "musicSearch" in actions:
+                # Declared search, proven incapable (see
+                # _note_search_unsupported): do not ask again
+                # until the bench expires or the script changes
+                # (hash is part of the key). Excluding it here
+                # also excludes its platform from the absence
+                # proof below when no other searcher covers it,
+                # so a proven kw miss can negative-cache instead
+                # of re-searching every prefetch round.
+                if _search_unsupported_until.get(
+                        (source["id"], source.get("script_hash"),
+                         platform), 0) > now:
+                    continue
                 searchers.append((source, platform,
                                   "search" if "search" in actions else "musicSearch"))
     if not searchers:
@@ -2488,6 +2695,10 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                     r"不支持|not support|unsupported", str(exc), re.I):
                 remaining = deadline_at - time.monotonic()
                 if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
+                    # No time to try the other spelling; the
+                    # declared action is unsupported either way,
+                    # so bench it instead of re-asking per song.
+                    _note_search_unsupported(source, platform)
                     note_search(source, False)
                     return [], "error"
                 try:
@@ -2500,11 +2711,15 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                 except LXError as retry_exc:
                     if _is_busy(retry_exc):
                         return [], "busy"
+                    if _is_search_unsupported(retry_exc):
+                        _note_search_unsupported(source, platform)
                     note_search(source, False)
                     return [], "error"
             elif _is_busy(exc):
                 return [], "busy"
             else:
+                if _is_search_unsupported(exc):
+                    _note_search_unsupported(source, platform)
                 note_search(source, False)
                 return [], "error"
         except asyncio.CancelledError:
@@ -2662,6 +2877,18 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     when its platform already answered."""
     keywords = _identity_keywords(req)
     search_platforms = {platform for _s, platform, _a in searchers}
+    # Searchers that errored or were abandoned under one keyword
+    # are not relaunched under the next: an error is keyword-
+    # independent (production error=2 per song was the same two
+    # incapable searchers asked again per keyword), and a searcher
+    # too slow to answer inside one keyword's cap is too slow for
+    # the next one's identical cap -- relaunching only stacked
+    # abandoned counts (abandoned=9 on one foreground miss) and
+    # contended with the searcher that does answer. Busy is NOT
+    # excluded: the worker reserve can clear between keywords.
+    # Exclusion never proves absence: search_platforms above still
+    # requires an answer from every platform for negative-cache.
+    excluded = set()  # (source_id, platform)
     proven_keywords = 0
     duration_gated_exact = False  # exact hit rejected only by a
     # far-off duration: another duration of the same title/artist
@@ -2672,20 +2899,28 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             break
         queues = {}
         for source, platform, action in searchers:
+            if (source["id"], platform) in excluded:
+                continue
             queues.setdefault(platform, []).append((source, action))
         pending = {}      # task -> platform
+        task_meta = {}    # task -> (source_id, platform)
         launched_at = {}  # task -> monotonic
         hits = []
         exact = []
         answered_platforms = set()
         keyword_answered = 0
         grace_end = None
-        soft_deadline = deadline_at
-        if keyword_index < len(keywords) - 1:
-            soft_deadline = min(
-                deadline_at, time.monotonic() + (
-                    BACKGROUND_KEYWORD_SOFT_CAP if background
-                    else IDENTITY_KEYWORD_SOFT_CAP))
+        # The soft cap applies to the last keyword too once it
+        # has an answer: it used to exempt the last keyword, so
+        # a hedge/straggler of an already-answered platform held
+        # the search to the full deadline (production foreground
+        # miss ms=5966, abandoned=9). Zero-answer keywords still
+        # extend to the deadline below -- the cap only cuts a
+        # keyword that already has a verdict.
+        soft_deadline = min(
+            deadline_at, time.monotonic() + (
+                BACKGROUND_KEYWORD_SOFT_CAP if background
+                else IDENTITY_KEYWORD_SOFT_CAP))
 
         def launch(platform):
             if not queues.get(platform):
@@ -2694,23 +2929,27 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             task = asyncio.create_task(
                 one(source, platform, action, keyword))
             pending[task] = platform
+            task_meta[task] = (source["id"], platform)
             launched_at[task] = time.monotonic()
             return True
 
         def has_acceptable_exact():
             return any(_identity_acceptable(req, h) for h in exact)
 
+        def cap_end():
+            end = deadline_at
+            if keyword_answered:
+                end = min(end, soft_deadline)
+            if grace_end is not None:
+                end = min(end, grace_end)
+            return end
+
         def hedge_due(now):
             """Platforms whose pending searcher has outwaited
             the hedging window with a second searcher queued."""
             if has_acceptable_exact():
                 return []
-            cap_end = deadline_at
-            if keyword_answered:
-                cap_end = min(cap_end, soft_deadline)
-            if grace_end is not None:
-                cap_end = min(cap_end, grace_end)
-            if cap_end - now < SEARCH_LAUNCH_FLOOR_SECONDS:
+            if cap_end() - now < HEDGE_MIN_WINDOW_SECONDS:
                 # The hedge would be cancelled at the cap before
                 # it could answer; launching it only burns a
                 # worker slot and an abandoned count.
@@ -2774,6 +3013,8 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     else:
                         task_hits, status = task.result()
                     counts[status] += 1
+                    if status in ("error", "abandoned"):
+                        excluded.add(task_meta[task])
                     hits.extend(task_hits)
                     if status == "answered":
                         keyword_answered += 1
@@ -2787,9 +3028,18 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     # acceptable exact hit. An acceptable exact
                     # suppresses it (the grace below waits only
                     # on searchers already running); a wrong-
-                    # singer exact must not.
+                    # singer exact must not. Nor does a hedge
+                    # launch into a cap window too short for it to
+                    # answer: the first searcher answering at
+                    # ~1.4s left the hedge ~1.1s of the 2.5s soft
+                    # cap, so it was abandoned every keyword
+                    # without ever answering (production
+                    # 2026-12-20). Skipping it loses nothing it
+                    # was delivering and stops the contention.
                     if not has_acceptable_exact() \
                             and queues.get(platform) and (
+                                cap_end() - time.monotonic()
+                                >= HEDGE_MIN_WINDOW_SECONDS) and (
                                 status != "answered"
                                 or not any(
                                     is_exact(h)
@@ -2814,10 +3064,15 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     if task.done() and not task.cancelled():
                         if task.exception() is not None:
                             counts["error"] += 1
+                            excluded.add(task_meta[task])
                         else:
-                            counts[task.result()[1]] += 1
+                            status = task.result()[1]
+                            counts[status] += 1
+                            if status in ("error", "abandoned"):
+                                excluded.add(task_meta[task])
                     else:
                         counts["abandoned"] += 1
+                        excluded.add(task_meta[task])
                 _cancel_background(list(pending))
                 pending.clear()
         if answered_platforms >= search_platforms:
@@ -2834,13 +3089,32 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             continue
         picks.sort(key=sort_key)
         pick = picks[0]
+        _prune_identity_caches_locked()
+        existing = _identity_cache.get(cache_key)
         if _identity_cacheable(req, pick):
-            _prune_identity_caches_locked()
             _identity_cache.pop(cache_key, None)
             while len(_identity_cache) >= CACHE_LIMIT:
                 _identity_cache.pop(next(iter(_identity_cache)), None)
-            _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
+            _identity_cache[cache_key] = (
+                time.monotonic() + 24 * 3600, pick)
             _schedule_identity_flush()
+        elif existing is None or existing[1].get("_short"):
+            # Acceptable for THIS request but not 24h-cacheable
+            # (far-off duration / partial singer coverage): file
+            # it briefly anyway. Prefetch paying the search and
+            # the tap re-searching minutes later was the
+            # production foreground miss; peek re-gates a short
+            # pick against the filing duration and it is never
+            # persisted, so it cannot poison a later take. A live
+            # 24h pick under the key (usable for another
+            # duration) is never displaced by a short one.
+            _identity_cache.pop(cache_key, None)
+            while len(_identity_cache) >= CACHE_LIMIT:
+                _identity_cache.pop(next(iter(_identity_cache)), None)
+            _identity_cache[cache_key] = (
+                time.monotonic() + IDENTITY_SHORT_PICK_SECONDS,
+                {**pick, "_short": True,
+                 "_req_duration_ms": req.duration_ms})
         _identity_miss_cache.pop(cache_key, None)
         _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
         # Singer/name in the line: a wrong-version pick was
@@ -3054,38 +3328,90 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
 
 
 _lookup_slots = threading.BoundedSemaphore(8)
+# Dedicated pool, not the shared EXECUTOR: a lookup abandoned at
+# its 0.8s cap keeps its thread until the NAS stat returns, and
+# those stuck threads used to occupy probe/unwrap/lx.request
+# slots too. Waiters for a lookup slot also park here, not on
+# the shared pool. 24 threads: 8 slot holders + queued waiters
+# that drop themselves at their deadline (see _lookup_file_sync).
+_lookup_executor = ThreadPoolExecutor(
+    max_workers=24, thread_name_prefix="file-lookup")
+_lookup_inflight = {}        # (digest, quality) -> Task, single-flight
 
 
-def _lookup_file_sync(digest, quality):
-    # A hung NAS mount leaves lookup threads stuck in listdir;
-    # cap how many may pile up so they cannot starve the shared
-    # executor that probe/lx.request fetches also use.
-    if not _lookup_slots.acquire(blocking=False):
+def _lookup_file_sync(digest, quality, deadline):
+    # A hung NAS mount leaves lookup threads stuck in stat;
+    # cap how many may pile up inside song_cache.lookup. Waiting
+    # for a slot is bounded by the caller's deadline: the old
+    # non-blocking acquire turned every lookup into an instant
+    # false miss once 8 abandoned lookups held the slots, even
+    # when a slot freed 50ms later (production 2026-12-20
+    # lookup-slots). A queued lookup whose deadline passes while
+    # waiting drops without touching the NAS at all, so backlog
+    # cannot cascade into fresh slow touches.
+    wait = deadline - time.monotonic()
+    if wait <= 0 or not _lookup_slots.acquire(timeout=wait):
         # A false miss, not a real one: say so, or a hung NAS
         # mount looks exactly like an empty cache.
         _warn_persist("lookup-slots",
-                      "file lookup slots exhausted, treating as miss")
+                      f"file lookup slots exhausted digest={digest} "
+                      f"quality={quality}, treating as miss")
         return None
     try:
+        if time.monotonic() >= deadline:
+            return None
         return song_cache.lookup(digest, quality)
     finally:
         _lookup_slots.release()
 
 
-async def _lookup_file(digest, quality):
+async def _lookup_file(digest, quality, deadline=None):
     """song_cache.lookup off the event loop, time-capped: it stats
-    and lists directories, and the NAS archive is a slow relay --
-    a hung mount used to stall every request on the loop. On
-    timeout the caller races sources instead; the abandoned thread
-    finishing late only touches LRU/pull-back bookkeeping."""
-    loop = asyncio.get_running_loop()
+    directories, and the NAS archive is a slow relay -- a hung
+    mount used to stall every request on the loop. On timeout
+    the caller races sources instead; the abandoned thread
+    finishing late only touches LRU/pull-back bookkeeping.
+
+    deadline bounds this call inside the caller's whole
+    multi-digest budget (FILE_LOOKUP_BUDGET_SECONDS); without it
+    each digest paid its own LOOKUP_TIMEOUT serially. Concurrent
+    lookups of the same digest+quality (prefetch batch, the tap,
+    _already_cached) single-flight onto one NAS touch instead of
+    each taking a slot."""
+    timeout = LOOKUP_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0.02:
+        return None
+    key = (digest, quality)
+    task = _lookup_inflight.get(key)
+    if task is None or task.done():
+        async def leader():
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                _lookup_executor, _lookup_file_sync, digest, quality,
+                time.monotonic() + timeout)
+
+        task = asyncio.create_task(leader())
+        _lookup_inflight[key] = task
+
+        def _forget(done, key=key, task=task):
+            if _lookup_inflight.get(key) is task:
+                _lookup_inflight.pop(key, None)
+            if not done.cancelled():
+                done.exception()  # silence unretrieved if all left
+
+        task.add_done_callback(_forget)
+    started = time.monotonic()
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(EXECUTOR, _lookup_file_sync, digest, quality),
-            LOOKUP_TIMEOUT)
+        # Shield: one caller timing out (or being cancelled by a
+        # skip) must not cancel the shared lookup for the others.
+        return await asyncio.wait_for(asyncio.shield(task), timeout)
     except asyncio.TimeoutError:
         _warn_persist("lookup-timeout",
-                      f"file lookup exceeded {LOOKUP_TIMEOUT}s, "
+                      f"file lookup exceeded {timeout:.2f}s "
+                      f"digest={digest} quality={quality} "
+                      f"elapsed_ms={int((time.monotonic() - started) * 1000)}, "
                       "treating as miss")
         return None
     except Exception:
@@ -3354,7 +3680,12 @@ async def _resolve_track_inner(req, user_id, background=False,
             str(candidate.info.get("songmid") or
                 candidate.info.get("id") or "song"),
             candidate.token, req.title, "、".join(req.artists),
-            req.duration_ms, candidate.source["name"])
+            req.duration_ms, candidate.source["name"],
+            # A tier-upgrade file only benefits a future play (a
+            # playable low-tier copy exists); it queues behind
+            # tap/prefetch downloads for the next switch.
+            priority=song_cache.DOWNLOAD_PRIORITY_UPGRADE
+            if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL)
         if confirmed and candidate.source["id"] is not None \
                 and not candidate.undeclared:
             # Winner boost only for a CONFIRMED winner, and only
@@ -3450,10 +3781,17 @@ async def _resolve_track_inner(req, user_id, background=False,
                 TOKEN_ORDER.index(incumbent)
 
         best = None        # (hit, item)
+        # One budget for every digest: a slow archive spends it
+        # on the primary digest and the fallbacks miss fast into
+        # the race, instead of each burning its own 0.8s cap.
+        lookup_deadline = time.monotonic() + (
+            BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS if background
+            else FILE_LOOKUP_BUDGET_SECONDS)
         for item in dict.fromkeys(
                 (digest, no_duration,
                  *_fallback_song_digests(req), legacy)):
-            hit = await _lookup_file(item, req.quality)
+            hit = await _lookup_file(item, req.quality,
+                                     deadline=lookup_deadline)
             if hit is None:
                 continue
             if item != digest and not await asyncio.get_running_loop(
@@ -4275,12 +4613,15 @@ async def _already_cached(req):
     # Sequential for the same lookup-slot reason as file_hit.
     primary = _song_digest(req)
     below_desired = False
+    lookup_deadline = time.monotonic() \
+        + BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS
     for digest in dict.fromkeys((
             primary,
             _song_digest(req, include_duration=False),
             *_fallback_song_digests(req),
             _legacy_song_digest(req))):
-        hit = await _lookup_file(digest, req.quality)
+        hit = await _lookup_file(digest, req.quality,
+                                 deadline=lookup_deadline)
         if hit is None:
             continue
         if digest != primary and not await asyncio.get_running_loop(

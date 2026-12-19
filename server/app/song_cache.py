@@ -12,15 +12,17 @@ race: caching must never break playback.
 import errno
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -46,6 +48,23 @@ DOWNLOAD_DEADLINE_SECONDS = 300.0   # whole-song download cap: a
                               # bounds silence between chunks)
 DOWNLOAD_MIN_RATE_BYTES = 64 * 1024  # average floor after grace
 DOWNLOAD_MIN_RATE_GRACE_SECONDS = 30.0
+# Parallel Range segments for large files. Production
+# 2026-12-20 single-connection flac downloads: 42MB/21s
+# (2.0MB/s), 23MB/13s (1.8MB/s), 31MB/18s (1.7MB/s),
+# 13MB/15s (0.9MB/s) -- while another 27MB file landed in
+# 722ms (37MB/s) the same night. The pipe is not the limit;
+# those CDNs throttle per connection. Four Range connections
+# to the same signed address multiply the throttled rate;
+# a CDN that refuses concurrency (403/429/short segment)
+# falls back to the old single-stream download once, so the
+# worst case is the previous behaviour plus the failed try.
+DOWNLOAD_SEGMENTS = 4
+DOWNLOAD_SEGMENT_MIN_BYTES = 8 * 1024 * 1024
+DOWNLOAD_FIRST_RANGE_BYTES = 2 * 1024 * 1024
+# Global cap across downloads: 4 workers x 4 segments would
+# otherwise open 16 CDN connections at once and crowd out the
+# probe/lx.request traffic sharing the same HTTP client pool.
+_download_segment_slots = threading.Semaphore(12)
 COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
                               # pinned a sync worker indefinitely
@@ -78,6 +97,100 @@ _FILENAME = re.compile(
     r"^(wy|qs|tx|kg|kw|mg)_([A-Za-z0-9_-]{1,80})_"
     r"(flac24bit|flac|320k|128k)_([0-9a-f]{16})\.([a-z0-9]{2,5})$")
 
+class _PriorityExecutor:
+    """Thread pool whose QUEUED work runs by priority, then FIFO.
+
+    ThreadPoolExecutor is pure FIFO: a background tier-upgrade
+    download (the song already plays from its low-tier file)
+    queued seconds ahead of the next track's prefetch download
+    held a worker for its whole 13-21s flac transfer
+    (production 2026-12-20: 42MB in 21s, 23MB in 13s) while the
+    song actually about to play waited behind it. Running work
+    is never preempted; only the queue reorders. Lower priority
+    number runs first. submit() returns a Future with the same
+    cancel() semantics the download queue bookkeeping relies on.
+    """
+
+    def __init__(self, max_workers, thread_name_prefix):
+        self._queue = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._lock = threading.Lock()
+        self._shutdown = False
+        self._idle = 0
+        self._threads = []
+        for index in range(max_workers):
+            thread = threading.Thread(
+                target=self._worker,
+                name=f"{thread_name_prefix}_{index}", daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def submit(self, fn, priority=0):
+        future = Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("executor shut down")
+            # An idle worker claims the item at submit time, not
+            # whenever it happens to wake: queue bookkeeping
+            # (cancel stale queued, evict oldest queued) must see
+            # the first max_workers downloads as RUNNING -- with
+            # wake-time claiming, a burst of submits all still
+            # looked queued and eviction/cancellation took a
+            # download a worker was about to run.
+            claimed = self._idle > 0
+            if claimed:
+                self._idle -= 1
+                future.set_running_or_notify_cancel()
+            self._queue.put((priority, next(self._seq), future, fn,
+                             claimed))
+        return future
+
+    def _worker(self):
+        while True:
+            with self._lock:
+                self._idle += 1
+            _priority, _seq, future, fn, claimed = self._queue.get()
+            if not claimed:
+                with self._lock:
+                    self._idle -= 1
+            if fn is None:  # shutdown sentinel
+                return
+            if not claimed \
+                    and not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # surfaced via the Future
+                future.set_exception(exc)
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            if cancel_futures:
+                while True:
+                    try:
+                        _p, _s, future, _fn, _c = \
+                            self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if future is not None:
+                        future.cancel()
+            for _ in self._threads:
+                self._queue.put((10 ** 9, next(self._seq), None,
+                                 None, False))
+        if wait:
+            for thread in self._threads:
+                thread.join()
+
+
+# Download priorities: a tap/prefetch file (the next switch wants
+# it on disk) outranks a tier-upgrade file (a playable low-tier
+# copy already exists; only a future play benefits).
+DOWNLOAD_PRIORITY_NORMAL = 0
+DOWNLOAD_PRIORITY_UPGRADE = 10
+
 # Downloads and NAS sync get separate pools: a download used to
 # hold one of only two workers through its whole NAS copy (a
 # 51MB flac over the relay is seconds), so the third prefetched
@@ -86,7 +199,7 @@ _FILENAME = re.compile(
 # ミスティノ done 12:05:03, file 12:06:03). Four download
 # workers cover the next-three window plus the playing song;
 # sync/pull-back/alias copies stay on their own two.
-_download_executor = ThreadPoolExecutor(
+_download_executor = _PriorityExecutor(
     max_workers=4, thread_name_prefix="song-download")
 _sync_executor = ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="song-sync")
@@ -136,7 +249,7 @@ _SYNC_OK_SECONDS = 3600.0
 _sync_failed = {}            # (kind, filename) -> retry-after monotonic
 _sync_ok = {}                # filename -> last verified-sync monotonic
 _MAX_PENDING_DOWNLOADS = 12
-_download_futures = {}       # schedule key -> (Future, queued_at)
+_download_futures = {}       # key -> (Future, queued_at, priority)
 # A download still QUEUED this long after scheduling is warming a
 # window the queue has moved past (rapid skipping): running it
 # whole-song occupies a worker ahead of the actual next track for
@@ -231,6 +344,21 @@ log = logging.getLogger("imun.song_cache")
 _ready_warned = {}           # dir str -> last warning monotonic
 _READY_WARN_SECONDS = 300.0
 _ready_cache = {}            # dir str -> (expiry monotonic, usable)
+_ready_refreshing = set()    # cache keys with a refresh in flight
+_ready_locks = {}            # cache key -> cold-check single-flight lock
+# NAS latency circuit breaker for lookup(): one slow NAS touch
+# (stat on the CIFS relay) used to be paid by EVERY lookup --
+# each digest of each resolve burned its 0.8s cap, the abandoned
+# threads kept their lookup slots, and once 8 were stuck every
+# later lookup was a slot-exhaustion false miss (production
+# 2026-12-20 00:28: lookup-timeout + lookup-slots around a
+# 7390ms resolve). After a slow NAS touch, lookups skip the
+# archive briefly: local hits still serve, NAS-only songs miss
+# fast into the address cache / source race instead of queueing
+# behind the relay. Sync/pull-back scheduling is unaffected.
+_NAS_SLOW_SECONDS = 0.35
+_NAS_SLOW_SKIP_SECONDS = 20.0
+_nas_slow_until = 0.0
 _prune_last = 0.0
 
 
@@ -272,17 +400,65 @@ def _ready(directory, create=True, label="local", write=True):
     # let a read-only mount's readable verdict admit sync writes
     # (and vice versa) for the cache spell.
     cache_key = f"{directory}|{'w' if write else 'r'}"
-    if not create:
+    if create:
+        return _ready_uncached(directory, create, label, write)
+    with _lock:
+        cached = _ready_cache.get(cache_key)
+    if cached is not None:
+        if cached[0] <= time.monotonic():
+            # Expired verdict: serve it stale and refresh off the
+            # playback path, like the directory index. The old
+            # check-then-act let every concurrent lookup pay the
+            # CIFS is_dir+access itself the moment the 30s verdict
+            # expired -- a burst of lookups all holding slots on
+            # the same NAS check. A mount that died inside the
+            # stale window still degrades via stat-verified picks
+            # and sync backoff; one that recovered is noticed by
+            # the refresh, at most one lookup late.
+            _refresh_ready(directory, label, write, cache_key)
+        return cached[1]
+    # Cold (boot, before warm_index lands): single-flight, so
+    # concurrent first lookups share one NAS check instead of
+    # each starting their own.
+    with _lock:
+        cold_lock = _ready_locks.setdefault(cache_key, threading.Lock())
+    with cold_lock:
         with _lock:
             cached = _ready_cache.get(cache_key)
-        if cached and cached[0] > time.monotonic():
+        if cached is not None:
             return cached[1]
-    usable = _ready_uncached(directory, create, label, write)
-    if not create:
+        usable = _ready_uncached(directory, create, label, write)
         with _lock:
             _ready_cache[cache_key] = (
                 time.monotonic() + (30.0 if usable else 5.0), usable)
-    return usable
+        return usable
+
+
+def _refresh_ready(directory, label, write, cache_key):
+    with _lock:
+        if cache_key in _ready_refreshing:
+            return
+        _ready_refreshing.add(cache_key)
+
+    def run():
+        try:
+            usable = _ready_uncached(directory, False, label, write)
+            with _lock:
+                _ready_cache[cache_key] = (
+                    time.monotonic() + (30.0 if usable else 5.0),
+                    usable)
+        finally:
+            with _lock:
+                _ready_refreshing.discard(cache_key)
+
+    try:
+        threading.Thread(target=run, name="song-cache-ready",
+                         daemon=True).start()
+    except RuntimeError:
+        with _lock:
+            _ready_refreshing.discard(cache_key)
+        log.warning("song cache ready refresh spawn failed dir=%s",
+                    directory)
 
 
 def _ready_uncached(directory, create, label, write=True):
@@ -523,6 +699,15 @@ def warm_index():
     startup, so the first tap after a deploy does not pay the
     cold NAS listdir either."""
     def run():
+        # Warm the NAS ready verdicts too: the cold check is a
+        # CIFS is_dir+access and otherwise lands on the first
+        # tap's lookup slot after every deploy.
+        try:
+            _nas_readable()
+            _nas_ready()
+        except Exception:
+            log.warning("song cache NAS ready warm failed",
+                        exc_info=True)
         for directory in (_local_dir(), _nas_dir()):
             if directory is not None:
                 try:
@@ -539,10 +724,12 @@ def _invalidate_index(directory=None):
     # whose rebuild is a ~2ms local listdir. NAS mutations use
     # _index_add instead; dropping the NAS index here would put a
     # ~2s listdir back on the next resolve.
+    global _nas_slow_until
     with _lock:
         if directory is None:
             _index.clear()
             _index_pending.clear()
+            _nas_slow_until = 0.0
         else:
             _index.pop(str(directory), None)
             _index_pending.pop(str(directory), None)
@@ -676,6 +863,30 @@ def _ensure_tier_alias_local(info, quality):
             "filename": filename, "path": target}
 
 
+def _nas_lookup_skipped():
+    with _lock:
+        return time.monotonic() < _nas_slow_until
+
+
+def _note_nas_lookup_latency(started, what):
+    """Open the NAS-slow breaker after one slow archive touch in
+    lookup(); see _NAS_SLOW_SECONDS. Only the opening is logged,
+    with the measured latency, so production can tell a relay
+    stall from an empty archive."""
+    global _nas_slow_until
+    elapsed = time.monotonic() - started
+    if elapsed < _NAS_SLOW_SECONDS:
+        return
+    with _lock:
+        already = time.monotonic() < _nas_slow_until
+        _nas_slow_until = time.monotonic() + _NAS_SLOW_SKIP_SECONDS
+    if not already:
+        log.warning("song cache NAS lookup slow what=%s ms=%d; "
+                    "skipping NAS archive in lookups for %ds",
+                    what, int(elapsed * 1000),
+                    int(_NAS_SLOW_SKIP_SECONDS))
+
+
 def lookup(digest, quality):
     """(info, where) for a cached song, local before NAS, else None.
 
@@ -701,7 +912,17 @@ def lookup(digest, quality):
                 if alias is not None:
                     hit = alias
         if hit:
-            nas_better = _nas_better_pick(digest, quality, hit)
+            # A local hit must not wait on the archive for a
+            # maybe-better tier while the relay is in a slow
+            # spell: serve local now, the upgrade race / next
+            # play finds the better copy once the breaker closes.
+            nas_better = None
+            if not _nas_lookup_skipped():
+                nas_started = time.monotonic()
+                try:
+                    nas_better = _nas_better_pick(digest, quality, hit)
+                finally:
+                    _note_nas_lookup_latency(nas_started, "better-pick")
             if nas_better is not None:
                 schedule_pull_back(nas_better["filename"])
                 return nas_better, "nas"
@@ -720,20 +941,25 @@ def lookup(digest, quality):
             schedule_sync(hit["filename"])
             return hit, "local"
     nas = _nas_dir()
-    if nas is not None and _nas_readable():
-        hit = _indexed_pick(nas, digest, quality)
-        if hit:
-            schedule_pull_back(hit["filename"])
-            return hit, "nas"
-        if quality != "auto":
-            # NAS-only pinned file (above the explicit ceiling,
-            # nothing at/below): alias it on the archive in the
-            # background; this tap races, the next one hits.
-            above = _indexed_pick(nas, digest, quality,
-                                  exact_or_better=True)
-            if above is not None and TOKEN_RANK.get(
-                    above["quality"], 0) > TOKEN_RANK.get(quality, 0):
-                schedule_tier_alias(above, quality)
+    if nas is not None and not _nas_lookup_skipped() \
+            and _nas_readable():
+        nas_started = time.monotonic()
+        try:
+            hit = _indexed_pick(nas, digest, quality)
+            if hit:
+                schedule_pull_back(hit["filename"])
+                return hit, "nas"
+            if quality != "auto":
+                # NAS-only pinned file (above the explicit ceiling,
+                # nothing at/below): alias it on the archive in the
+                # background; this tap races, the next one hits.
+                above = _indexed_pick(nas, digest, quality,
+                                      exact_or_better=True)
+                if above is not None and TOKEN_RANK.get(
+                        above["quality"], 0) > TOKEN_RANK.get(quality, 0):
+                    schedule_tier_alias(above, quality)
+        finally:
+            _note_nas_lookup_latency(nas_started, "archive-pick")
     return None
 
 
@@ -821,36 +1047,53 @@ def _schedule(fn, *args, executor=None, max_pending=None):
             # high-tier fallback behind the low one.
             first = f"{first}|{args[0]['quality']}"
     key = (fn.__name__, str(first))
+    priority = DOWNLOAD_PRIORITY_NORMAL
+    if fn.__name__ == "_download" and args \
+            and isinstance(args[0], dict):
+        try:
+            priority = int(args[0].get("_priority",
+                                       DOWNLOAD_PRIORITY_NORMAL))
+        except (TypeError, ValueError):
+            priority = DOWNLOAD_PRIORITY_NORMAL
     with _lock:
         if key in _inflight:
             return False
         if fn.__name__ == "_download":
             # Lazily drop finished futures (a done-callback would
             # run in the cancelling thread and re-take _lock).
-            for done_key in [k for k, (f, _at)
+            for done_key in [k for k, entry
                              in _download_futures.items()
-                             if f.done()]:
+                             if entry[0].done()]:
                 _download_futures.pop(done_key, None)
         if max_pending is not None and sum(
                 1 for name, _ in _inflight
                 if name == fn.__name__) >= max_pending:
             # Checked under the lock: the callers' pre-checks
             # raced each other and the bound was advisory.
-            # Downloads evict the OLDEST QUEUED entry instead of
-            # dropping the newest: rapid skipping filled the
-            # queue with stale songs and the actual next track
-            # was the one dropped, while stale downloads landed
-            # minutes later. Running downloads never cancel.
+            # Downloads evict a QUEUED entry instead of dropping
+            # the newest: rapid skipping filled the queue with
+            # stale songs and the actual next track was the one
+            # dropped, while stale downloads landed minutes
+            # later. The victim is the lowest-priority, then
+            # oldest, queued entry -- and never a higher-priority
+            # one than the newcomer (a tier-upgrade download must
+            # not evict the next track's). Running downloads
+            # never cancel.
             evicted = False
             if fn.__name__ == "_download":
-                for old_key, (future, _at) in list(
-                        _download_futures.items()):
+                victims = sorted(
+                    _download_futures.items(),
+                    key=lambda item: (-item[1][2], item[1][1]))
+                for old_key, (future, _at, old_priority) in victims:
+                    if old_priority < priority:
+                        continue
                     if future.cancel():
                         _download_futures.pop(old_key, None)
                         _inflight.discard(old_key)
                         log.info("song download queue full, "
-                                 "evicted stale queued key=%s",
-                                 old_key[1])
+                                 "evicted stale queued key=%s "
+                                 "priority=%d", old_key[1],
+                                 old_priority)
                         evicted = True
                         break
             if not evicted:
@@ -886,10 +1129,15 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                 _inflight.discard(key)
 
     try:
-        future = (executor or _sync_executor).submit(run)
+        pool = executor or _sync_executor
+        if fn.__name__ == "_download" \
+                and isinstance(pool, _PriorityExecutor):
+            future = pool.submit(run, priority=priority)
+        else:
+            future = pool.submit(run)
         if fn.__name__ == "_download":
             with _lock:
-                _download_futures[key] = (future, queued_at)
+                _download_futures[key] = (future, queued_at, priority)
     except RuntimeError:
         # Executor shut down (process exiting): the inflight key
         # must not stay claimed, or this digest/filename could
@@ -921,7 +1169,7 @@ def cancel_queued_downloads(keep_digests=()):
     keep = set(keep_digests or ())
     cancelled = 0
     with _lock:
-        for key, (future, _at) in list(_download_futures.items()):
+        for key, (future, _at, _prio) in list(_download_futures.items()):
             digest = key[1].split("|", 1)[0]
             if digest in keep:
                 continue
@@ -1112,8 +1360,14 @@ def _actual_already_on_disk(digest, url):
 
 
 def schedule_download(url, digest, platform, song_id, quality,
-                      title, artist, duration_ms, source_name):
-    """Queue a whole-song download into the local cache + NAS sync."""
+                      title, artist, duration_ms, source_name,
+                      priority=DOWNLOAD_PRIORITY_NORMAL):
+    """Queue a whole-song download into the local cache + NAS sync.
+
+    priority orders the QUEUE only (see _PriorityExecutor): the
+    address in hand already plays, so this never blocks playback
+    -- it decides whose file lands first when workers are busy.
+    Tier-upgrade downloads pass DOWNLOAD_PRIORITY_UPGRADE."""
     if not url or not url.startswith(("http://", "https://")):
         return False
     # Our own signed stream URL needs no re-download.
@@ -1125,14 +1379,16 @@ def schedule_download(url, digest, platform, song_id, quality,
             return False
     if _actual_already_on_disk(digest, url):
         return False
-    # No queue-full pre-check: _schedule evicts the oldest queued
-    # download to admit this newer one, dropping only when every
-    # pending download is already running.
+    # No queue-full pre-check: _schedule evicts a queued download
+    # to admit this newer one, dropping only when every pending
+    # download is already running (or higher priority).
     return _schedule(_download, {
         "url": url, "digest": digest, "platform": platform,
         "song_id": song_id, "quality": quality, "title": title,
         "artist": artist, "duration_ms": duration_ms,
-        "source_name": source_name}, executor=_download_executor,
+        "source_name": source_name, "_priority": priority,
+        "_queued_at": time.monotonic()},
+        executor=_download_executor,
         max_pending=_MAX_PENDING_DOWNLOADS)
 
 
@@ -1290,6 +1546,363 @@ def _link_alias_local(info, target_filename):
     return True
 
 
+class _DownloadFail(Exception):
+    """A download failure with its log reason (see _download.fail)."""
+
+    def __init__(self, reason, backoff=True):
+        super().__init__(reason)
+        self.reason = reason
+        self.backoff = backoff
+
+
+class _SegmentFallback(Exception):
+    """Segmented download cannot proceed; retry single-stream."""
+
+
+def _parse_content_range(value):
+    match = re.fullmatch(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)",
+                         (value or "").strip())
+    if not match:
+        return None
+    total = None if match.group(3) == "*" else int(match.group(3))
+    return int(match.group(1)), int(match.group(2)), total
+
+
+def _fetch_song_file(meta, part, started, title):
+    """Fetch the whole song into part; returns fetch facts.
+
+    First request asks for a Range head: a 206 reveals the total
+    size, so a large file continues as parallel Range segments
+    (per-connection CDN throttling is the slow-download root
+    cause; see DOWNLOAD_SEGMENTS), a small file finishes from
+    the head plus one sequential range, and a 200 (Range
+    ignored) streams whole exactly as before. Any segment
+    refusal/shortfall falls back to one single-stream retry --
+    never to a failure the old code would not have had.
+    Raises _DownloadFail for definitive failures; transport
+    errors propagate to _download's generic handler."""
+    state = {"received": 0, "rate_origin": started,
+             "host": urlsplit(meta["url"]).hostname or "-"}
+    received_lock = threading.Lock()
+    head = bytearray()
+    digest = hashlib.sha256()
+
+    def check_limits():
+        if _shutdown.is_set():
+            raise _DownloadFail("shutdown")
+        elapsed = time.monotonic() - started
+        if elapsed > DOWNLOAD_DEADLINE_SECONDS:
+            raise _DownloadFail("download-deadline")
+        if state["received"] > MAX_SONG_BYTES:
+            raise _DownloadFail("too-large")
+        rate_elapsed = time.monotonic() - state["rate_origin"]
+        if rate_elapsed > DOWNLOAD_MIN_RATE_GRACE_SECONDS \
+                and state["received"] / rate_elapsed \
+                < DOWNLOAD_MIN_RATE_BYTES:
+            # Drip-feed: at this rate the song lands long after
+            # anyone wants it, pinning a download worker meanwhile.
+            raise _DownloadFail("download-too-slow")
+
+    def open_response(url, range_value):
+        current = url
+        for _ in range(4):
+            if time.monotonic() - started \
+                    > DOWNLOAD_DEADLINE_SECONDS:
+                # Deadline checked only per body chunk used to let
+                # a redirect chain pin a worker well past it.
+                raise _DownloadFail("download-deadline")
+            client = audio_sources._probe_http_client()
+            ctx = client.stream(
+                "GET", current,
+                headers=audio_sources._probe_headers(
+                    {"User-Agent": "Mozilla/5.0"},
+                    {"Range": range_value} if range_value else None),
+                timeout=audio_sources.httpx.Timeout(
+                    120.0, connect=5.0, read=30.0))
+            response = ctx.__enter__()
+            if 300 <= response.status_code < 400:
+                location = response.headers.get("location")
+                ctx.__exit__(None, None, None)
+                if not location:
+                    raise _DownloadFail("redirect-without-location")
+                current = audio_sources.validate_public_url(
+                    urljoin(current, location))
+                continue
+            if response.status_code not in (200, 206):
+                status = response.status_code
+                ctx.__exit__(None, None, None)
+                raise _DownloadFail(f"http-{status}")
+            state["host"] = urlsplit(current).hostname or "-"
+            return ctx, response, current
+        raise _DownloadFail("too-many-redirects")
+
+    def read_into(response, sink, expected, capture_head,
+                  abort=None, hash_body=True):
+        count = 0
+        for chunk in response.iter_bytes(256 * 1024):
+            if abort is not None and abort.is_set():
+                raise _SegmentFallback("aborted")
+            if capture_head and len(head) < 64:
+                head.extend(chunk[:64 - len(head)])
+                if len(head) >= 16 and not \
+                        audio_sources._audio_magic(bytes(head[:16])):
+                    # A .flac URL serving an HTML/JSON error page
+                    # must not enter the archive as a song.
+                    raise _DownloadFail("not-audio-magic")
+            count += len(chunk)
+            if expected is not None and count > expected:
+                raise _SegmentFallback("segment-overlong")
+            with received_lock:
+                state["received"] += len(chunk)
+            check_limits()
+            if hash_body:
+                digest.update(chunk)
+            sink.write(chunk)
+        if expected is not None and count != expected:
+            raise _SegmentFallback(
+                f"segment-short {count}/{expected}")
+        return count
+
+    def single_from(ctx, response, current):
+        """Whole-file stream from an already-open 200 response."""
+        declared = response.headers.get("content-length") or ""
+        if declared.isdigit() and int(declared) > MAX_SONG_BYTES:
+            ctx.__exit__(None, None, None)
+            raise _DownloadFail("too-large")
+        try:
+            with open(part, "wb") as sink:
+                total = read_into(response, sink, None, True)
+        finally:
+            ctx.__exit__(None, None, None)
+        return {
+            "total": total,
+            "ext": _ext_for(current,
+                            response.headers.get("content-type")),
+            "declared": declared,
+            "content_encoding": (
+                response.headers.get("content-encoding") or ""
+            ).strip().lower(),
+            "head": bytes(head), "sha256": digest.hexdigest(),
+            "segments": 1, "host": state["host"],
+        }
+
+    def segmented(ctx, response, current, first_range):
+        start, end, total = first_range
+        if start != 0 or total is None or end >= total:
+            raise _SegmentFallback("bad-first-range")
+        encoding = (response.headers.get("content-encoding")
+                    or "").strip().lower()
+        if encoding not in ("", "identity"):
+            # Ranges address compressed bytes; iter_bytes yields
+            # decompressed ones. Offsets would not line up.
+            raise _SegmentFallback("encoded-range")
+        if total > MAX_SONG_BYTES:
+            raise _DownloadFail("too-large")
+        ext = _ext_for(current, response.headers.get("content-type"))
+        first_len = end + 1
+        if end == total - 1:
+            # Whole file inside the head range.
+            try:
+                with open(part, "wb") as sink:
+                    read_into(response, sink, total, True)
+            finally:
+                ctx.__exit__(None, None, None)
+            return {"total": total, "ext": ext,
+                    "declared": str(total),
+                    "content_encoding": encoding,
+                    "head": bytes(head),
+                    "sha256": digest.hexdigest(),
+                    "segments": 1, "host": state["host"]}
+        if total < DOWNLOAD_SEGMENT_MIN_BYTES:
+            # Small file: head + one sequential range for the rest.
+            try:
+                with open(part, "wb") as sink:
+                    read_into(response, sink, first_len, True)
+            finally:
+                ctx.__exit__(None, None, None)
+            ctx2, response2, _ = open_response(
+                current, f"bytes={first_len}-")
+            try:
+                if response2.status_code != 206 or \
+                        _parse_content_range(response2.headers.get(
+                            "content-range")) != (
+                                first_len, total - 1, total):
+                    raise _SegmentFallback("rest-range-mismatch")
+                with open(part, "ab") as sink:
+                    read_into(response2, sink, total - first_len,
+                              False)
+            finally:
+                ctx2.__exit__(None, None, None)
+            return {"total": total, "ext": ext,
+                    "declared": str(total),
+                    "content_encoding": encoding,
+                    "head": bytes(head),
+                    "sha256": digest.hexdigest(),
+                    "segments": 1, "host": state["host"]}
+        # Large file: parallel segments for the remainder. The
+        # head bytes are already in hand; split what is left into
+        # DOWNLOAD_SEGMENTS parts, this thread takes one, spawned
+        # threads take the rest -- that many connections total.
+        with open(part, "wb") as sink:
+            sink.truncate(total)
+        try:
+            with open(part, "r+b") as sink:
+                read_into(response, sink, first_len, True,
+                          hash_body=False)
+        finally:
+            ctx.__exit__(None, None, None)
+        bounds = [first_len + (total - first_len) * i
+                  // DOWNLOAD_SEGMENTS
+                  for i in range(DOWNLOAD_SEGMENTS + 1)]
+        parts = [(bounds[i], bounds[i + 1] - 1)
+                 for i in range(DOWNLOAD_SEGMENTS)
+                 if bounds[i + 1] > bounds[i]]
+        abort = threading.Event()
+        errors = []
+
+        def segment(seg_start, seg_end):
+            while not _download_segment_slots.acquire(timeout=0.5):
+                if abort.is_set():
+                    return
+                if _shutdown.is_set():
+                    errors.append(_DownloadFail("shutdown"))
+                    abort.set()
+                    return
+                if time.monotonic() - started \
+                        > DOWNLOAD_DEADLINE_SECONDS:
+                    errors.append(
+                        _DownloadFail("download-deadline"))
+                    abort.set()
+                    return
+            try:
+                seg_ctx, seg_response, _ = open_response(
+                    current, f"bytes={seg_start}-{seg_end}")
+                try:
+                    if seg_response.status_code != 206:
+                        raise _SegmentFallback(
+                            f"segment-http-{seg_response.status_code}")
+                    if _parse_content_range(
+                            seg_response.headers.get(
+                                "content-range")) != (
+                                    seg_start, seg_end, total):
+                        raise _SegmentFallback(
+                            "segment-range-mismatch")
+                    seg_encoding = (
+                        seg_response.headers.get("content-encoding")
+                        or "").strip().lower()
+                    if seg_encoding not in ("", "identity"):
+                        raise _SegmentFallback("encoded-range")
+                    with open(part, "r+b") as sink:
+                        sink.seek(seg_start)
+                        read_into(seg_response, sink,
+                                  seg_end - seg_start + 1, False,
+                                  abort=abort, hash_body=False)
+                finally:
+                    seg_ctx.__exit__(None, None, None)
+            except BaseException as exc:  # judged by the caller
+                # A segment refused over HTTP (403/429 concurrency
+                # limits, redirect games) is exactly the fallback
+                # case; deadline/shutdown stay fatal.
+                if isinstance(exc, _DownloadFail) and (
+                        exc.reason.startswith("http-")
+                        or exc.reason in (
+                            "redirect-without-location",
+                            "too-many-redirects")):
+                    exc = _SegmentFallback(exc.reason)
+                errors.append(exc)
+                abort.set()
+            finally:
+                _download_segment_slots.release()
+
+        threads = [threading.Thread(
+            target=segment, args=part_range, daemon=True,
+            name="song-download-segment")
+            for part_range in parts[1:]]
+        for thread in threads:
+            thread.start()
+        segment(*parts[0])
+        # Monitor while segments run: a drip segment must hit the
+        # same deadline/min-rate/shutdown rules as single-stream,
+        # not pin the worker until its read timeout.
+        fatal = None
+        while any(thread.is_alive() for thread in threads):
+            try:
+                check_limits()
+            except _DownloadFail as exc:
+                fatal = exc
+                abort.set()
+                break
+            for thread in threads:
+                thread.join(timeout=0.2)
+        for thread in threads:
+            thread.join()
+        if fatal is not None:
+            raise fatal
+        for error in errors:
+            if isinstance(error, _DownloadFail):
+                raise error
+        if errors:
+            raise _SegmentFallback(
+                f"{type(errors[0]).__name__}:{errors[0]}"[:96])
+        if state["received"] != total:
+            raise _SegmentFallback(
+                f"received {state['received']}/{total}")
+        file_digest = hashlib.sha256()
+        with open(part, "rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                file_digest.update(chunk)
+        return {"total": total, "ext": ext, "declared": str(total),
+                "content_encoding": encoding, "head": bytes(head),
+                "sha256": file_digest.hexdigest(),
+                "segments": len(parts), "host": state["host"]}
+
+    current = audio_sources.validate_public_url(meta["url"])
+    try:
+        try:
+            ctx, response, current = open_response(
+                current, f"bytes=0-{DOWNLOAD_FIRST_RANGE_BYTES - 1}")
+        except _DownloadFail as exc:
+            # Some CDNs refuse Range outright (403/405/416): the
+            # plain GET the old code sent may still work.
+            if exc.reason not in ("http-403", "http-405", "http-416"):
+                raise
+            raise _SegmentFallback(exc.reason)
+        if response.status_code == 200:
+            return single_from(ctx, response, current)
+        first_range = _parse_content_range(
+            response.headers.get("content-range"))
+        if first_range is None:
+            ctx.__exit__(None, None, None)
+            raise _SegmentFallback("no-content-range")
+        try:
+            return segmented(ctx, response, current, first_range)
+        except BaseException:
+            # segmented() closes the head response on its normal
+            # paths but not on early raises (bad range, encoded,
+            # too-large); closing an exited httpx stream context
+            # again is harmless.
+            try:
+                ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            raise
+    except _SegmentFallback as exc:
+        log.info("song download segment fallback title=%s "
+                 "reason=%s host=%s", title, exc, state["host"])
+        head.clear()
+        digest = hashlib.sha256()
+        with received_lock:
+            state["received"] = 0
+        state["rate_origin"] = time.monotonic()
+        ctx, response, current = open_response(
+            audio_sources.validate_public_url(meta["url"]), None)
+        if response.status_code != 200:
+            ctx.__exit__(None, None, None)
+            raise _DownloadFail(
+                f"http-{response.status_code}")
+        return single_from(ctx, response, current)
+
+
 def _download(meta):
     """Download one song into the local cache. Every exit is
     logged: landed (title/bytes/ms) or failed (title/reason), so
@@ -1306,9 +1919,15 @@ def _download(meta):
                         next(iter(_download_failed)), None)
                 _download_failed[(meta["digest"], meta["url"])] = (
                     time.monotonic() + _DOWNLOAD_BACKOFF_SECONDS)
-        log.warning("song download failed title=%s reason=%s ms=%d",
-                    title, reason,
-                    int((time.monotonic() - started) * 1000))
+        # ms is worker time only; queue_ms is the wait before a
+        # worker picked it up. The old log had only ms, so a file
+        # landing late could not be split into queue vs transfer
+        # (production 2026-12-20 slow-flac question).
+        queued_at = meta.get("_queued_at") or started
+        log.warning("song download failed title=%s reason=%s ms=%d "
+                    "queue_ms=%d", title, reason,
+                    int((time.monotonic() - started) * 1000),
+                    max(0, int((started - queued_at) * 1000)))
         return False
 
     local = _local_dir()
@@ -1370,78 +1989,27 @@ def _download(meta):
     # same filename (alias vs pull-back, startup sync vs scheduled
     # sync) write into the same part file and replace a torn mix.
     part = local / f"{stem}.{uuid.uuid4().hex[:8]}.part"
-    digest = hashlib.sha256()
     total = 0
     ext = ""
     declared = ""
     content_encoding = ""
+    head = bytearray()
+    sha256 = ""
+    segments = 1
+    host = urlsplit(meta["url"]).hostname or "-"
     try:
-        current = audio_sources.validate_public_url(meta["url"])
-        for _ in range(4):
-            if time.monotonic() - started \
-                    > DOWNLOAD_DEADLINE_SECONDS:
-                # Deadline was checked only per body chunk: a
-                # redirect chain could pin a worker well past it
-                # before any body arrived.
-                return fail("download-deadline")
-            client = audio_sources._probe_http_client()
-            with client.stream(
-                    "GET", current,
-                    headers=audio_sources._probe_headers(
-                        {"User-Agent": "Mozilla/5.0"}),
-                    timeout=audio_sources.httpx.Timeout(
-                        120.0, connect=5.0, read=30.0)) as response:
-                if 300 <= response.status_code < 400:
-                    location = response.headers.get("location")
-                    if not location:
-                        return fail("redirect-without-location")
-                    current = audio_sources.validate_public_url(
-                        urljoin(current, location))
-                    continue
-                if response.status_code != 200:
-                    return fail(f"http-{response.status_code}")
-                ext = _ext_for(current, response.headers.get("content-type"))
-                # No ext yet is not fatal: the head bytes decide
-                # below (_magic_ext). Failing here discarded
-                # playable addresses whose URL/mime named no type.
-                declared = response.headers.get("content-length") or ""
-                content_encoding = (
-                    response.headers.get("content-encoding") or ""
-                ).strip().lower()
-                if declared.isdigit() and int(declared) > MAX_SONG_BYTES:
-                    return fail("too-large")
-                head = bytearray()
-                with open(part, "wb") as sink:
-                    for chunk in response.iter_bytes(256 * 1024):
-                        if _shutdown.is_set():
-                            return fail("shutdown")
-                        if len(head) < 64:
-                            head.extend(chunk[:64 - len(head)])
-                            if len(head) >= 16 and not \
-                                    audio_sources._audio_magic(
-                                        bytes(head[:16])):
-                                # A .flac URL serving an HTML/JSON
-                                # error page must not enter the
-                                # archive as a song.
-                                return fail("not-audio-magic")
-                        total += len(chunk)
-                        if total > MAX_SONG_BYTES:
-                            return fail("too-large")
-                        elapsed = time.monotonic() - started
-                        if elapsed > DOWNLOAD_DEADLINE_SECONDS:
-                            return fail("download-deadline")
-                        if elapsed > DOWNLOAD_MIN_RATE_GRACE_SECONDS \
-                                and total / elapsed \
-                                < DOWNLOAD_MIN_RATE_BYTES:
-                            # Drip-feed: at this rate the song
-                            # lands long after anyone wants it,
-                            # pinning a download worker meanwhile.
-                            return fail("download-too-slow")
-                        digest.update(chunk)
-                        sink.write(chunk)
-                break
-        else:
-            return fail("too-many-redirects")
+        try:
+            fetched = _fetch_song_file(meta, part, started, title)
+        except _DownloadFail as exc:
+            return fail(exc.reason, backoff=exc.backoff)
+        total = fetched["total"]
+        ext = fetched["ext"]
+        declared = fetched["declared"]
+        content_encoding = fetched["content_encoding"]
+        head = bytearray(fetched["head"])
+        sha256 = fetched["sha256"]
+        segments = fetched["segments"]
+        host = fetched["host"]
         # Integrity: whole file, not a placeholder/试听 clip (same
         # floors as probe_media), size matches Content-Length when
         # the upstream declared one (iter_bytes raises on truncation
@@ -1503,7 +2071,7 @@ def _download(meta):
                        "duration_ms", "source_name")},
                    "quality": quality,
                    "filename": filename, "size": total,
-                   "sha256": digest.hexdigest(),
+                   "sha256": sha256,
                    "cached_at": int(time.time())}
         try:
             (local / f"{stem}.json").write_text(
@@ -1546,9 +2114,16 @@ def _download(meta):
                 continue
             schedule_alias(landed_info, entry["digest"])
         _prune_local(keep=filename, force=False)
-        log.info("song download landed title=%s quality=%s bytes=%d ms=%d",
-                 title, quality, total,
-                 int((time.monotonic() - started) * 1000))
+        elapsed_ms = max(1, int((time.monotonic() - started) * 1000))
+        queued_at = meta.get("_queued_at") or started
+        log.info("song download landed title=%s quality=%s bytes=%d "
+                 "ms=%d queue_ms=%d mbps=%.2f host=%s segments=%d "
+                 "priority=%d",
+                 title, quality, total, elapsed_ms,
+                 max(0, int((started - queued_at) * 1000)),
+                 total / elapsed_ms / 1000, host, segments,
+                 int(meta.get("_priority",
+                              DOWNLOAD_PRIORITY_NORMAL)))
         # NAS sync on its own pool: the download worker is free
         # for the next prefetched song as soon as the file lands.
         schedule_sync(filename)

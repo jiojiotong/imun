@@ -59,6 +59,21 @@ class QishuiCatalog(CatalogProvider):
     # ignores played_media.
     _FEED_TARGET = 30        # fresh songs to assemble per client request
     _FEED_MAX_PAGES = 4      # upstream pages per request while topping up
+    # Production 2026-12-20: an upstream page is 6 songs and takes
+    # ~1.3-1.7s, so the 30 target is arithmetically unreachable
+    # (4 pages x 6 = 24) and EVERY request paid all 4 serial pages
+    # (5.8s) before the first song could even resolve. Pages are
+    # a stateful session (request count + played_media advance),
+    # so they cannot be parallelized without duplicate draws.
+    # Assembly is therefore time-boxed once a usable batch is in
+    # hand: at >=12 fresh songs and >=2s spent, stop topping up
+    # and let the client's tail refill (remaining<=3) draw the
+    # next batch in the background. Repeat-heavy draws below the
+    # soft target keep paging -- finding fresh songs is the whole
+    # point of the extra pages -- and fast upstream pages still
+    # assemble the full 30.
+    _FEED_SOFT_TARGET = 12
+    _FEED_SOFT_DEADLINE = 2.0
     _FEED_SEEN_LIMIT = 300   # seen-ring capacity per mode
     _FEED_PLAYED_LIMIT = 20  # played_media entries sent per page
 
@@ -753,6 +768,13 @@ class QishuiCatalog(CatalogProvider):
                 or now - state.get('created_at', now)
                 > self._SESSION_MAX_AGE)
 
+    def _feed_soft_stop(self, collected_count, started) -> bool:
+        """Usable batch in hand and the soft assembly budget spent:
+        another serial page (~1.5s for 6 songs) delays the first
+        song more than the extra queue depth is worth."""
+        return collected_count >= self._FEED_SOFT_TARGET \
+            and time.monotonic() - started >= self._FEED_SOFT_DEADLINE
+
     @staticmethod
     def _played(seen) -> list[dict]:
         return [{'media_id': sid, 'type': 'track',
@@ -877,6 +899,13 @@ class QishuiCatalog(CatalogProvider):
                             break
                         if remaining <= 0.5:
                             deadline_hit = True
+                            break
+                        if self._feed_soft_stop(len(collected), now):
+                            log.info('qishui radio feed soft stop '
+                                     'radio=%s collected=%d ms=%d',
+                                     radio, len(collected),
+                                     int((time.monotonic() - now)
+                                         * 1000))
                             break
                         # A cursor belongs to the stream that issued it:
                         # sending the account cursor to the anonymous
@@ -1151,6 +1180,13 @@ class QishuiCatalog(CatalogProvider):
                             break
                         if remaining <= 0.5:
                             deadline_hit = True
+                            break
+                        if self._feed_soft_stop(len(collected), now):
+                            log.info('qishui mode feed soft stop '
+                                     'mode=%s collected=%d ms=%d',
+                                     mode['id'], len(collected),
+                                     int((time.monotonic() - now)
+                                         * 1000))
                             break
                         first = state['request_count'] == 0
                         state['request_count'] += 1

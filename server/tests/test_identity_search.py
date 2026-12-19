@@ -375,10 +375,12 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
                 pick = await R._search_identity(
                     req(), sources(101, 102), caps(101, 102),
                     ["kw"], 5.0, background=True)
-        # 101 answered both keywords; the abandoned hedge no
-        # longer poisons the absence proof.
+        # 101 answered both keywords; the hedge is no longer
+        # launched into the 0.2s soft-cap window it cannot answer
+        # inside (2026-12-20: abandoned counts with no answers),
+        # and the absence proof still negative-caches.
         self.assertIsNone(pick)
-        self.assertTrue(any("abandoned=2" in line
+        self.assertTrue(any("abandoned=0" in line
                             and "negative_cached=True" in line
                             for line in logs.output), logs.output)
         key = R._identity_cache_key(req(), ["kw"])

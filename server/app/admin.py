@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import secrets
 import sqlite3
+import stat as _stat
 import time
 from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -257,10 +258,14 @@ _SONG_CACHE_FILE = re.compile(
     r'^(wy|qs|tx|kg|kw|mg)_[A-Za-z0-9_-]{1,80}_'
     r'(flac24bit|flac|320k|128k)_[0-9a-f]{16}\.'
     r'(flac|mp3|m4a|aac|wav|ape|wma)$')
-_SONG_CACHE_TTL = 60
+# Maintenance-card numbers, not playback data: five minutes of
+# staleness (the card shows its 统计于 timestamp, and 刷新 forces a
+# rescan) in exchange for not re-walking the NAS relay mount every
+# minute the console happens to re-render.
+_SONG_CACHE_TTL = 300
 _song_cache_usage_lock = threading.Lock()
 _song_cache_usage_cache = {'key': None, 'at': 0.0, 'value': None,
-                           'seq': 0, 'next_seq': 0}
+                           'seq': 0, 'next_seq': 0, 'inflight': None}
 
 
 def _scan_song_cache_dir(path):
@@ -273,18 +278,29 @@ def _scan_song_cache_dir(path):
     try:
         with os.scandir(path) as entries:
             for entry in entries:
+                # Name first, stat second: on the NAS CIFS relay
+                # every stat is a round trip, and the directory
+                # holds a sidecar .json per song plus unrelated
+                # files that never count. Those used to pay
+                # is_file()+stat() each before the name check
+                # discarded them. A counted name pays one lstat,
+                # whose mode also rejects symlinks/directories
+                # exactly as is_file(follow_symlinks=False) did.
+                song = _SONG_CACHE_FILE.match(entry.name)
+                if not song and not entry.name.endswith('.part'):
+                    continue
                 try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    size = entry.stat(follow_symlinks=False).st_size
+                    info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if _SONG_CACHE_FILE.match(entry.name):
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+                if song:
                     files += 1
-                    total += size
-                elif entry.name.endswith('.part'):
+                    total += info.st_size
+                else:
                     partial_files += 1
-                    partial_bytes += size
+                    partial_bytes += info.st_size
     except OSError:
         # Missing/unmounted/unreadable: numbers unknown, not zero.
         return usage
@@ -293,37 +309,109 @@ def _scan_song_cache_dir(path):
     return usage
 
 
+def _refresh_song_cache_usage_bg(done):
+    try:
+        song_cache_usage(refresh=True)
+    except Exception:
+        # The stale value stays on the card; the next mount past
+        # the TTL retries. A background accounting scan must never
+        # take a console request down with it.
+        log.warning('song-cache usage background refresh failed',
+                    exc_info=True)
+    finally:
+        with _song_cache_usage_lock:
+            if _song_cache_usage_cache['inflight'] is done:
+                _song_cache_usage_cache['inflight'] = None
+        done.set()
+
+
 def song_cache_usage(refresh=False):
     key = (settings.song_cache_dir, settings.song_cache_nas_dir,
            settings.song_cache_max_bytes)
-    with _song_cache_usage_lock:
-        cached = _song_cache_usage_cache
-        if (not refresh and cached['key'] == key and cached['value'] is not None
-                and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
-            return cached['value']
-        # Generation of this scan: a slow older scan finishing
-        # after a newer one must not overwrite its result with
-        # stale numbers stamped as fresh.
-        cached['next_seq'] += 1
-        seq = cached['next_seq']
+    while True:
+        spawn = wait_for = None
+        with _song_cache_usage_lock:
+            cached = _song_cache_usage_cache
+            same_key = cached['key'] == key and cached['value'] is not None
+            if (not refresh and same_key
+                    and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
+                return cached['value']
+            if not refresh and same_key:
+                # Stale-while-revalidate: every settings re-render
+                # re-mounts this card (each source disable in the
+                # playback-log card refreshes the whole tab), so an
+                # expired TTL used to put a full NAS directory walk
+                # -- stat per file over the CIFS relay, competing
+                # with download/sync IO on the same mount -- on the
+                # request path, and every mount during that walk
+                # started ANOTHER walk (production 2026-12-20:
+                # 9.9s request, 7 similar suppressed). Serve the
+                # stale numbers (timestamp shown on the card) and
+                # let one background thread rescan.
+                stale = cached['value']
+                if cached['inflight'] is None:
+                    spawn = threading.Event()
+                    cached['inflight'] = spawn
+                if spawn is None:
+                    return stale
+            elif not refresh and cached['inflight'] is not None:
+                # Cold cache, scan already running: share it
+                # instead of stampeding the NAS with a second walk.
+                wait_for = cached['inflight']
+            else:
+                wait_for = None
+                # Generation of this scan: a slow older scan
+                # finishing after a newer one must not overwrite
+                # its result with stale numbers stamped as fresh.
+                # An explicit refresh always scans (the admin
+                # clicked 刷新 and waits for fresh numbers); it
+                # still registers as in-flight so plain mounts
+                # share/stale-serve instead of piling on.
+                cached['next_seq'] += 1
+                seq = cached['next_seq']
+                mine = threading.Event()
+                cached['inflight'] = mine
+        if spawn is not None:
+            try:
+                threading.Thread(
+                    target=_refresh_song_cache_usage_bg, args=(spawn,),
+                    name='song-cache-usage-refresh', daemon=True).start()
+            except Exception:
+                with _song_cache_usage_lock:
+                    if _song_cache_usage_cache['inflight'] is spawn:
+                        _song_cache_usage_cache['inflight'] = None
+                spawn.set()
+                log.warning('song-cache usage refresh thread failed',
+                            exc_info=True)
+            return stale
+        if wait_for is not None:
+            wait_for.wait()
+            continue
+        break
     # Scanning the NAS walks a slow relay; it runs outside the lock
     # (and, as a sync route, in the threadpool) so a hung mount can
-    # never stall the rest of the console. The 60s cache above keeps
-    # repeat views off the NAS entirely.
-    local = _scan_song_cache_dir(settings.song_cache_dir)
-    cap = settings.song_cache_max_bytes
-    local['cap_bytes'] = cap
-    local['used_percent'] = (round(100 * local['bytes'] / cap, 1)
-                             if cap > 0 and local['bytes'] is not None else None)
-    value = {'local': local, 'nas': _scan_song_cache_dir(settings.song_cache_nas_dir),
-             'at': int(time.time())}
-    with _song_cache_usage_lock:
-        if seq >= _song_cache_usage_cache['seq']:
-            _song_cache_usage_cache.update(
-                key=key, at=time.monotonic(), value=value, seq=seq)
-        elif _song_cache_usage_cache['value'] is not None:
-            return _song_cache_usage_cache['value']
-    return value
+    # never stall the rest of the console.
+    try:
+        local = _scan_song_cache_dir(settings.song_cache_dir)
+        cap = settings.song_cache_max_bytes
+        local['cap_bytes'] = cap
+        local['used_percent'] = (round(100 * local['bytes'] / cap, 1)
+                                 if cap > 0 and local['bytes'] is not None else None)
+        value = {'local': local,
+                 'nas': _scan_song_cache_dir(settings.song_cache_nas_dir),
+                 'at': int(time.time())}
+        with _song_cache_usage_lock:
+            if seq >= _song_cache_usage_cache['seq']:
+                _song_cache_usage_cache.update(
+                    key=key, at=time.monotonic(), value=value, seq=seq)
+            elif _song_cache_usage_cache['value'] is not None:
+                return _song_cache_usage_cache['value']
+        return value
+    finally:
+        with _song_cache_usage_lock:
+            if _song_cache_usage_cache['inflight'] is mine:
+                _song_cache_usage_cache['inflight'] = None
+        mine.set()
 
 
 @router.get('/song-cache')

@@ -1214,8 +1214,13 @@ def exercise():
                    for record in log_records), log_records
 
         # Identity picks persist across a restart (deploy).
+        # Short picks (acceptable but not 24h-cacheable) are a
+        # prefetch-to-tap bridge and deliberately never persist.
         resolve_module._flush_identity_cache()
-        saved_identity = dict(resolve_module._identity_cache)
+        saved_identity = {
+            key: entry for key, entry
+            in resolve_module._identity_cache.items()
+            if not entry[1].get('_short')}
         assert saved_identity, 'identity cache should hold the tx pick'
         resolve_module._identity_cache.clear()
         resolve_module._identity_loaded = False
@@ -1402,8 +1407,11 @@ def exercise():
             pick = _asyncio.run(resolve_module._search_identity(
                 far_req, [search_source(9103)], search_caps, ['tx'], 2.0))
             assert pick is not None and pick['id'] == 'txFar', pick
-            assert resolve_module._identity_cache_key(
-                far_req, ['tx']) not in resolve_module._identity_cache
+            # Far-duration pick: at most a short bridge entry,
+            # never a 24h-cacheable one.
+            far_entry = resolve_module._identity_cache.get(
+                resolve_module._identity_cache_key(far_req, ['tx']))
+            assert far_entry is None or far_entry[1].get('_short'), far_entry
             duet_req = resolve_module.ResolveRequest(
                 title='合唱歌', artists=['甲', '乙'], duration_ms=269000,
                 platform='wy', platform_id='duet1')
@@ -1412,17 +1420,23 @@ def exercise():
             pick = _asyncio.run(resolve_module._search_identity(
                 duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
             assert pick is not None, pick
-            assert resolve_module._identity_cache_key(
-                duet_req, ['tx']) not in resolve_module._identity_cache
+            duet_entry = resolve_module._identity_cache.get(
+                resolve_module._identity_cache_key(duet_req, ['tx']))
+            assert duet_entry is None or duet_entry[1].get('_short'), duet_entry
             # Unknown hit duration + known request duration:
-            # serves once, never poisons the 24h cache.
+            # serves once, never poisons the 24h cache. Drop the
+            # short bridge pick first: a tap would reuse it, this
+            # leg exercises a fresh search.
+            resolve_module._identity_cache.pop(
+                resolve_module._identity_cache_key(duet_req, ['tx']), None)
             id_hits[9103] = [{'name': '合唱歌', 'singer': '甲/乙',
                               'id': 'txDuet2', 'interval': ''}]
             pick = _asyncio.run(resolve_module._search_identity(
                 duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
             assert pick is not None and pick['id'] == 'txDuet2', pick
-            assert resolve_module._identity_cache_key(
-                duet_req, ['tx']) not in resolve_module._identity_cache
+            duet_entry = resolve_module._identity_cache.get(
+                resolve_module._identity_cache_key(duet_req, ['tx']))
+            assert duet_entry is None or duet_entry[1].get('_short'), duet_entry
             id_hits[9103] = [{'name': '合唱歌', 'singer': '甲/乙',
                               'id': 'txDuet2', 'interval': '04:29'}]
             pick = _asyncio.run(resolve_module._search_identity(

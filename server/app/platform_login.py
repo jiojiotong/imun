@@ -21,6 +21,16 @@ retries = {}
 # Without this the caches also survived a plain logout (measured:
 # cache untouched by logout).
 _last_connected: dict[str, object] = {}
+# Last settled (non-pending) check result per provider. The console
+# re-mounts both account cards on every settings re-render -- each
+# source disable in the playback-log card refreshes the whole tab --
+# so an uncached check re-ran the upstream profile/restore round
+# trip (and its log line) every few seconds while the admin worked
+# through the source list (production 2026-12-20: a connected pair
+# every ~5-8s). QR polling is unaffected: pending statuses are
+# never cached, and start/logout drop the entry via _forget.
+_CHECK_CACHE_TTL = 30.0
+_check_cache: dict[str, tuple[float, dict]] = {}
 
 
 def _account_identity(p, module=None):
@@ -71,6 +81,7 @@ def _forget(p):
         task.cancel()
     retries.pop(p, None)
     deadlines.pop(p, None)
+    _check_cache.pop(p, None)
 
 
 async def _close(p, module):
@@ -120,11 +131,24 @@ def _diagnose(p, action, module, status, started, exc=None):
         # Upstream business message (e.g. NetEase 8821 wording), scrubbed.
         message = str(getattr(owner, 'last_message', '') or '')[:200]
         message = re.sub(r'[A-Za-z0-9_\-]{32,}', '<redacted>', message)
-    if action == 'start' or status not in ('idle', 'waiting') or code or exc:
-        log.warning('platform_login provider=%s action=%s stage=%s status=%s type=%s code=%s http=%s session=%s duration_ms=%d msg=%r',
-                    p, action, stage, status, kind, code, http,
-                    getattr(owner, 'has_session_cookie', '-'),
-                    int((time.monotonic()-started)*1000), message)
+    # Level by outcome, not by action alone: a routine check that
+    # finds the account connected (the console re-checks on every
+    # settings re-render) used to log WARNING each time, burying
+    # real failures under a connected pair every few seconds.
+    # Failures and unverifiable states stay WARNING; one-shot
+    # operator actions (start/logout) are INFO; routine polling
+    # states (connected/idle/waiting/scanned/processing/
+    # verification_required) are DEBUG.
+    if exc or status in ('failed', 'expired', 'unverified', 'unknown'):
+        level = logging.WARNING
+    elif action in ('start', 'logout'):
+        level = logging.INFO
+    else:
+        level = logging.DEBUG
+    log.log(level, 'platform_login provider=%s action=%s stage=%s status=%s type=%s code=%s http=%s session=%s duration_ms=%d msg=%r',
+            p, action, stage, status, kind, code, http,
+            getattr(owner, 'has_session_cookie', '-'),
+            int((time.monotonic()-started)*1000), message)
     return stage, code, http
 
 
@@ -159,6 +183,13 @@ async def account(p, action, payload=None):
                         expires_in=max(1, math.ceil(deadlines.get(p, started+25)-time.monotonic())))
         raise HTTPException(409, '该平台仍在处理上一个操作，请稍后重试。') from None
     try:
+        if action == 'check' and p not in cleanup:
+            # Settled-state cache (see _check_cache): still under
+            # the platform lock, so a logout/start in flight is
+            # never raced by a stale connected answer.
+            hit = _check_cache.get(p)
+            if hit and time.monotonic() - hit[0] < _CHECK_CACHE_TTL:
+                return dict(hit[1])
         if action in ('start', 'logout'):
             _forget(p)
             # A new QR flow / a logout ends whatever account state
@@ -234,6 +265,11 @@ async def account(p, action, payload=None):
         elif p in deadlines:
             result['expires_in'] = max(1, math.ceil(deadlines[p] - time.monotonic()))
             retries.pop(p, None)
+        if action == 'check' and status not in PENDING:
+            # After the _forget calls above (they drop any older
+            # entry): cache this settled answer for the console's
+            # re-render checks. Pending QR states never cache.
+            _check_cache[p] = (time.monotonic(), dict(result))
         return result
     finally:
         locks[p].release()
