@@ -944,17 +944,18 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        // Server warm-up of the next two tracks fires as soon as
+        // Server warm-up of the next three tracks fires as soon as
         // the current song is playing (see scheduleUpdatePrefetch);
         // the clock only re-checks when the last attempt is stale
-        // (failed 30s ago, or succeeded 10 minutes ago and the
-        // warmed addresses may expire during a long song/pause).
+        // (failed 30s ago, or accepted 3 minutes ago -- 202 means
+        // queued, not resolved, so re-ask while there is still
+        // time before the skip).
         // The old trigger waited until 90s from the end, so an
         // early skip or tap on "next" always paid a cold resolve.
         if let attempt = warmAttempt {
             let age = Date().timeIntervalSince(attempt.at)
             if (!attempt.succeeded && age >= 30)
-                || (attempt.succeeded && age >= 600) {
+                || (attempt.succeeded && age >= 180) {
                 warmNextSourceIfNeeded()
             }
         } else {
@@ -2080,14 +2081,14 @@ final class PlayerService: ObservableObject {
             guard let self else { return }
             self.prefetchUpdateScheduled = false
             // Current song started / queue changed: warm the next
-            // two on the server right away, independent of the
+            // three on the server right away, independent of the
             // local cache-fill gates in updatePrefetch.
             self.warmNextSourceIfNeeded()
             self.updatePrefetch()
         }
     }
 
-    /// Warms the next two tracks on the server
+    /// Warms the next three tracks on the server
     /// (`POST v1/me/prefetch`, one batch): the server resolves and
     /// caches them in the background without writing playback
     /// logs, so a switch -- automatic or an early manual skip --
@@ -2095,14 +2096,18 @@ final class PlayerService: ObservableObject {
     /// running joins that race server-side instead of starting a
     /// second one. The quality is the playback preference, so the
     /// cached entries are keyed at the tier the switch will ask
-    /// for. Two tracks, not one: skipping twice in a row used to
-    /// land on a cold song every second skip.
+    /// for. Three tracks, not one: skipping twice in a row used to
+    /// land on a cold song every second skip, and the third covers
+    /// the queue shifting under a feed refill.
     ///
     /// Fires as soon as the current song is playing (not near its
     /// end); the gates below make repeats cheap and failures
     /// retryable: one in-flight attempt at a time, a failed
-    /// attempt retries after 30s, and a successful warm repeats
-    /// after 10 minutes so a long pause cannot leave expired
+    /// attempt retries after 30s, and an accepted warm repeats
+    /// after 3 minutes -- 202 only means queued, not resolved
+    /// (the server race can still lose), so re-asking sooner is
+    /// what turns a lost prefetch into a warm cache before the
+    /// skip; it also keeps a long pause from leaving expired
     /// addresses behind. A changed queue is a new signature and
     /// warms immediately.
     private func warmNextSourceIfNeeded() {
@@ -2115,13 +2120,13 @@ final class PlayerService: ObservableObject {
         var seen: Set<Int> = [current.id]
         let next = nextCandidates().map(\.track)
             .filter { seen.insert($0.id).inserted }
-            .prefix(2)
+            .prefix(3)
         guard !next.isEmpty else { return }
         let nextIDs = next.map(\.id)
         if let attempt = warmAttempt,
            attempt.currentID == current.id, attempt.nextIDs == nextIDs {
             let age = Date().timeIntervalSince(attempt.at)
-            if attempt.succeeded, age < 600 { return }
+            if attempt.succeeded, age < 180 { return }
             if !attempt.succeeded, age < 30 { return }
         }
         let quality = SettingsManager.shared.preferredPlaybackQuality
@@ -2143,6 +2148,13 @@ final class PlayerService: ObservableObject {
                   self.warmAttempt?.at == attemptAt else { return }
             self.sourceWarmTask = nil
             self.warmAttempt = (current.id, nextIDs, Date(), accepted)
+            // The queue may have changed while this POST was in
+            // flight (shuffle toggle, play-next insert, feed
+            // refill): the single-flight gate dropped that warm,
+            // and nothing re-triggered it, leaving the new next
+            // tracks cold for the whole cooldown. Re-check once;
+            // an unchanged signature returns immediately above.
+            self.scheduleUpdatePrefetch()
         }
     }
 

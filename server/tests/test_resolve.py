@@ -508,10 +508,32 @@ def exercise():
             {'id': 999002, 'name': 'x', 'script': '', 'version': ''})
         worker._fg_calls = lx_runtime.BACKGROUND_YIELD_AT
         try:
-            _asyncio.run(worker.call('wy', 'musicUrl', {}, background=True))
+            # Yielding means waiting for the foreground race to
+            # drain, bounded by the call timeout — not dying on the
+            # spot (that starved every prefetch identity search,
+            # since one foreground resolve holds _fg_calls at 4).
+            _asyncio.run(worker.call('wy', 'musicUrl', {}, timeout=0.3,
+                                     background=True))
             raise AssertionError('background call should yield')
         except lx_runtime.LXError as exc:
             assert '繁忙' in str(exc)
+        # ...and once foreground drains inside the wait, the
+        # background call proceeds instead of failing.
+        async def _drain_and_call():
+            async def _send(message):
+                for fut in list(worker.calls.values()):
+                    if not fut.done():
+                        fut.set_result({'url': 'https://cdn.example/a.flac'})
+            worker._send = _send
+            async def _drain():
+                await _asyncio.sleep(0.2)
+                worker._fg_calls = 0
+            _asyncio.create_task(_drain())
+            return await worker.call('wy', 'musicUrl', {}, timeout=5,
+                                     background=True)
+        worker._fg_calls = lx_runtime.BACKGROUND_YIELD_AT
+        reply = _asyncio.run(_drain_and_call())
+        assert reply['url'].endswith('a.flac'), reply
         # The load failure lands asynchronously (the worker start
         # is its own task); poll instead of racing it.
         deadline = time.monotonic() + 8

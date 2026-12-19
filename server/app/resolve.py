@@ -81,6 +81,8 @@ RESOLVED_FRESH_SECONDS = 180  # verified this recently: serve, no re-probe
 UNCONFIRMED_CACHE_TTL = 180   # unconfirmed winner: short-lived until the
                               # background re-probe confirms or evicts it
 IDENTITY_KEYWORD_SOFT_CAP = 2.0  # first keyword never eats the whole budget
+BACKGROUND_IDENTITY_TIMEOUT = 8.0  # prefetch has no listener: search longer
+BACKGROUND_KEYWORD_SOFT_CAP = 4.0
 IDENTITY_PHASE_DELAY = 0.7   # carried race gets a head start over searching
 SEARCHER_STAGGER = 0.5       # second searcher per platform launches late
 
@@ -98,6 +100,7 @@ _last_winner = None
 _resolved_cache = {}
 _identity_cache = {}
 _prefetch_inflight = set()
+_prefetch_generation = {}   # user_id -> latest prefetch batch number
 _prefetch_semaphore = None
 _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
@@ -1013,7 +1016,9 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         keyword_deadline = deadline_at
         if keyword_index < len(keywords) - 1:
             keyword_deadline = min(
-                deadline_at, time.monotonic() + IDENTITY_KEYWORD_SOFT_CAP)
+                deadline_at, time.monotonic() + (
+                    BACKGROUND_KEYWORD_SOFT_CAP if background
+                    else IDENTITY_KEYWORD_SOFT_CAP))
         tasks = {asyncio.create_task(one(s_, p_, a_, keyword, delay))
                  for s_, p_, a_, delay in searchers}
         hits = []
@@ -1057,7 +1062,14 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                 _identity_cache.pop(next(iter(_identity_cache)), None)
             _identity_cache[cache_key] = (time.monotonic() + 24 * 3600, pick)
             _schedule_identity_flush()
+        log.info("identity pick title=%s platform=%s background=%s",
+                 req.title[:64], pick["platform"], background)
         return pick
+    # The alternate chain used to fail invisibly: search outcomes
+    # produce no attempts and had no log line, so a cold switch
+    # could not be told apart from "never searched".
+    log.info("identity miss title=%s platforms=%s background=%s",
+             req.title[:64], ",".join(platforms), background)
     return None
 
 
@@ -1141,8 +1153,14 @@ def _record_logs(user_id, req, attempts, winner_attempt, resolve_ms):
 async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
     if not runtime.allowed(("resolve", user.id), 60):
         raise HTTPException(429, "操作频繁，请稍后再试")
+    # purpose=prefetch is the client's cache-fill download: it must
+    # run background on the workers too. It used to only silence the
+    # log, so client pre-downloads counted as foreground, held every
+    # head source at _fg_calls == 4, and starved the server-side
+    # prefetch identity search behind them.
     status, body = await _resolve_track(
-        req, user.id, log=req.purpose != "prefetch")
+        req, user.id, log=req.purpose != "prefetch",
+        background=req.purpose == "prefetch")
     if status != 200:
         return JSONResponse(body, status_code=status)
     return body
@@ -1231,19 +1249,31 @@ async def _resolve_track(req, user_id, log=True, background=False,
     writes its playback log, the prefetch leader writes none."""
     started = time.monotonic()
     key = _dedupe_key(req, upgrade)
-    task = _inflight.get(key)
-    if task is None:
+    entry = _inflight.get(key)
+    if entry is None:
         task = asyncio.create_task(
             _resolve_track_inner(req, user_id, background, upgrade))
-        _inflight[key] = task
+        entry = (task, background)
+        _inflight[key] = entry
 
-        def _forget(done, key=key, task=task):
-            if _inflight.get(key) is task:
+        def _forget(done, key=key, entry=entry):
+            if _inflight.get(key) is entry:
                 _inflight.pop(key, None)
             if not done.cancelled():
                 done.exception()  # silence unretrieved if all skipped
         task.add_done_callback(_forget)
+    task, leader_background = entry
     status, body = await asyncio.shield(task)
+    if status != 200 and leader_background and not background:
+        # A tap that joined a prefetch leader inherited its losing
+        # race (background identity search starved by the very
+        # foreground race the tap belongs to) and used to fail with
+        # it instead of racing its own. Foreground gets one fresh
+        # race of its own; the caches the leader filled still count.
+        if _inflight.get(key) is entry:
+            _inflight.pop(key, None)
+        status, body = await _resolve_track_inner(
+            req, user_id, background, upgrade)
     body = {**body, "attempts": list(body.get("attempts") or []),
             "resolve_ms": int((time.monotonic() - started) * 1000)}
     if log:
@@ -1453,6 +1483,14 @@ async def _resolve_track_inner(req, user_id, background=False,
     else:
         search_platforms = ["wy", "tx", "kg", "kw"]
         identity_timeout = IDENTITY_TIMEOUT
+    if background:
+        # No listener is waiting on a prefetch: give the identity
+        # search the long budget. Sharing the tap budget (0.7s delay
+        # + 3s search, first keyword capped at 2s) meant a busy or
+        # slow search abandoned the alternate platforms while the
+        # carried race dragged on alone for seconds.
+        identity_timeout = max(identity_timeout,
+                               BACKGROUND_IDENTITY_TIMEOUT)
 
     carried_buckets = (_build_buckets(req, sources, capabilities, carried)
                        if carried else {})
@@ -1470,7 +1508,7 @@ async def _resolve_track_inner(req, user_id, background=False,
         # races confirm inside the delay, so the search never fires.
         # No delay when there is nothing carried to race (qs tracks)
         # or the identity pick is already cached (no search cost).
-        if carried_buckets and _identity_cache_peek(
+        if carried_buckets and not background and _identity_cache_peek(
                 req, search_platforms) is None:
             await asyncio.sleep(IDENTITY_PHASE_DELAY)
             if time.monotonic() >= budget_end:
@@ -1760,16 +1798,41 @@ async def _already_cached(req):
     return False
 
 
-async def _prefetch_one(req, user_id):
+async def _prefetch_one(req, user_id, generation=0):
     global _prefetch_semaphore
     if _prefetch_semaphore is None:
         _prefetch_semaphore = asyncio.Semaphore(PREFETCH_CONCURRENCY)
     digest = _song_digest(req)
     try:
         async with _prefetch_semaphore:
+            # A newer batch supersedes queued stale songs: rapid
+            # skipping used to leave the queue warming songs already
+            # skipped past while the actual next track waited behind
+            # them (production: prefetch landed ~30s after the queue
+            # had moved on). Running races finish; queued stale
+            # items drop here.
+            if generation and _prefetch_generation.get(user_id, 0) > generation:
+                log.info("prefetch stale-drop title=%s", req.title[:64])
+                return
             if await _already_cached(req):
                 return
-            await _resolve_track(req, user_id, log=False, background=True)
+            status, _body = await _resolve_track(
+                req, user_id, log=False, background=True)
+            if status != 200:
+                # One delayed retry: the first attempt may have lost
+                # to a foreground race hogging every head source;
+                # by now that race has crowned a winner. Without
+                # this, a failed prefetch was silently final and the
+                # tap paid the whole race again.
+                await asyncio.sleep(3.0)
+                if generation and _prefetch_generation.get(
+                        user_id, 0) > generation:
+                    return
+                if not await _already_cached(req):
+                    status, _body = await _resolve_track(
+                        req, user_id, log=False, background=True)
+            log.info("prefetch done title=%s status=%d",
+                     req.title[:64], status)
     except Exception:
         pass  # prefetch is best-effort; playback re-resolves on demand
     finally:
@@ -1810,6 +1873,8 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     # behind the 2-wide semaphore, each eventually racing a stale
     # song. Beyond PREFETCH_QUEUE_LIMIT, items are dropped and
     # reported -- playback re-resolves on demand anyway.
+    generation = _prefetch_generation.get(user.id, 0) + 1
+    _prefetch_generation[user.id] = generation
     cached_flags = await asyncio.gather(
         *(_already_cached(req) for req in requests))
     queued = cached = inflight = dropped = 0
@@ -1824,7 +1889,7 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
             dropped += 1
         else:
             _prefetch_inflight.add(digest)
-            asyncio.create_task(_prefetch_one(req, user.id))
+            asyncio.create_task(_prefetch_one(req, user.id, generation))
             queued += 1
     # One line per warm request: whether the client's prefetch
     # reached the server at all, and why items were not queued,

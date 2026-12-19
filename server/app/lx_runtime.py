@@ -36,7 +36,7 @@ PING_GRACE = 1.5             # pong deadline after a cancelled call
 MAX_WORKERS = 32
 MAX_PENDING_CALLS = 32
 LOAD_FAILURE_TTL = 60.0      # broken script is not respawned every resolve
-BACKGROUND_YIELD_AT = 4      # prefetch calls fail fast past this many fg calls
+BACKGROUND_YIELD_AT = 4      # prefetch calls wait past this many fg calls
 # probe_request/probe_media are blocking httpx; a dedicated pool keeps
 # abandoned (cancelled-race) fetches from starving the default executor.
 EXECUTOR = ThreadPoolExecutor(max_workers=48, thread_name_prefix="lx-net")
@@ -352,11 +352,26 @@ class _Worker:
         if self.dead:
             raise LXError("音源脚本进程已退出")
         if background and self._fg_calls >= BACKGROUND_YIELD_AT:
-            # Prefetch yields to playback: fail fast here so the
-            # prefetch race moves to other sources instead of
-            # queueing behind (and slowing) foreground calls on
-            # this worker's upstream.
-            raise LXError("音源繁忙")
+            # Prefetch yields to playback — but by WAITING, not by
+            # dying. Fail-fast here was the prefetch killer: one
+            # foreground resolve fans out 4 quality tiers per source,
+            # so every head source sits at _fg_calls == 4 for the
+            # whole race, and the prefetch identity search (which
+            # starts 0.7s in, exactly at that peak, on exactly those
+            # head sources) was refused instantly, both keywords
+            # burned, pick=None, no alternate race, and the tap then
+            # re-ran the whole resolve (2026-12-19 production:
+            # 天地龙鳞/纵此生 qs-only fails, no kw/tx/kg attempts).
+            # A foreground race normally crowns a winner in 1-2s and
+            # _fg_calls collapses; wait for that, bounded by most of
+            # the call's own timeout, and only then give up.
+            wait_deadline = time.monotonic() + min(timeout * 0.7, 4.0)
+            while self._fg_calls >= BACKGROUND_YIELD_AT:
+                if self.dead:
+                    raise LXError("音源脚本进程已退出")
+                if time.monotonic() >= wait_deadline:
+                    raise LXError("音源繁忙")
+                await asyncio.sleep(0.1)
         if len(self.calls) >= MAX_PENDING_CALLS:
             raise LXError("音源繁忙")
         self.last_used = time.monotonic()

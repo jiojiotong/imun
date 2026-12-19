@@ -36,4 +36,10 @@ def secret_value(value: SecretStr) -> str:
 
 
 settings = Settings()
+# App logs were invisible in production: nothing configured logging,
+# so root stayed at WARNING and every log.info (prefetch accepted,
+# identity search outcome) was silently dropped. Configure once here
+# (config is imported by every entry point) so docker logs show them.
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s %(levelname)s %(name)s %(message)s')
 logging.getLogger('httpx').setLevel(logging.WARNING)
