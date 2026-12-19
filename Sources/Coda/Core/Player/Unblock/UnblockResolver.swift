@@ -26,10 +26,13 @@ enum UnblockResolver {
     /// Above the server resolve's own 10-second cap, so a server
     /// answer near its budget is not cut off by the race around it.
     static let sourceTimeout: TimeInterval = 12
-    /// The server-only playback path: the server races inside its
-    /// 9-second budget and the client request caps at 10, so 12
-    /// bounds the whole attempt with room for the round trip.
-    static let musicSourceTimeout: TimeInterval = 12
+    /// The server-only playback path: the client request itself
+    /// caps at `ImunServerAPI.serverResolveTimeout` (14s) and
+    /// records 服务器解析超时 when it fires. This bound must sit
+    /// above that cap: at 12 it cancelled the request first, so a
+    /// server answer landing in the 12-14s window was thrown away
+    /// and the timeout reached the player with no recorded reason.
+    static let musicSourceTimeout: TimeInterval = 16
     static let totalTimeout: TimeInterval = 15
     /// Qishui runs after the others and needs time to fetch and decrypt.
     static let qishuiTimeout: TimeInterval = 20
@@ -217,6 +220,15 @@ enum UnblockResolver {
         } catch {
             if !Task.isCancelled {
                 log.error("source=\(source.id.rawValue, privacy: .public) operation=resolve error=\(error.localizedDescription, privacy: .public)")
+                // A timeout here cancelled the source before it
+                // could record its own reason; without this the
+                // failure toast named no cause. Not remembered as
+                // a miss: a timeout is transient and the retry tap
+                // (or the next song) must resolve for real.
+                if error is TimeoutError, purpose == .playback, source.id == .custom {
+                    CustomUnblockSource.recordFailure(
+                        title: query.title, reason: "服务器解析超时")
+                }
             }
             return nil
         }

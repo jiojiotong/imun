@@ -61,6 +61,32 @@ struct PlaybackAdvancePlanTests {
         #expect(excluded.suffix(2).map(\.id) == [900, 901])
     }
 
+    @Test func failureSkipsUntilStreakBoundThenStops() {
+        // Resolve 404, engine load failure and timeout all land in
+        // the same decision: skip while the streak is short, stop
+        // (retryable) at the bound instead of skipping forever or
+        // pausing silently at 0:00.
+        for streak in 1..<PlaybackFailurePlan.maxConsecutiveFailures {
+            #expect(PlaybackFailurePlan.action(consecutiveFailures: streak, wantsPlayback: true) == .skipToNext)
+        }
+        #expect(PlaybackFailurePlan.action(
+            consecutiveFailures: PlaybackFailurePlan.maxConsecutiveFailures,
+            wantsPlayback: true) == .stopAfterStreak)
+        #expect(PlaybackFailurePlan.action(
+            consecutiveFailures: PlaybackFailurePlan.maxConsecutiveFailures + 3,
+            wantsPlayback: true) == .stopAfterStreak)
+    }
+
+    @Test func failureWithoutPlaybackIntentStopsRetryable() {
+        // Paused / interruption without resume: never advance over
+        // the listener, whatever the streak, but still stop in a
+        // named retryable state rather than silence.
+        #expect(PlaybackFailurePlan.action(consecutiveFailures: 1, wantsPlayback: false) == .stopRetryable)
+        #expect(PlaybackFailurePlan.action(
+            consecutiveFailures: PlaybackFailurePlan.maxConsecutiveFailures,
+            wantsPlayback: false) == .stopRetryable)
+    }
+
     @MainActor @Test func fmRefillRetriesThenReportsFailure() async throws {
         var calls = 0
         let failed = await PersonalFMRefill.load(fetch: { calls += 1; return [] },

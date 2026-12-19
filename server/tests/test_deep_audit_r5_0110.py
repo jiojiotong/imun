@@ -235,7 +235,7 @@ class Round5Test(unittest.IsolatedAsyncioTestCase):
         calls = {"n": 0}
 
         async def fake_call(source, platform, action, info,
-                            timeout=None, background=False):
+                            timeout=None, background=False, **_kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 return {"results": [{
@@ -257,7 +257,7 @@ class Round5Test(unittest.IsolatedAsyncioTestCase):
         calls["n"] = 0
 
         async def always_dead(source, platform, action, info,
-                              timeout=None, background=False):
+                              timeout=None, background=False, **_kwargs):
             calls["n"] += 1
             raise lx_runtime.LXError("search down")
         sources = [{"id": 405, "name": "S", "script_hash": "h"}]
@@ -357,7 +357,7 @@ class Round5Test(unittest.IsolatedAsyncioTestCase):
     # -- pass 6: unknown-duration pick ----------------------------
     async def test_unknown_duration_pick_not_cached(self):
         async def fake_call(source, platform, action, info,
-                            timeout=None, background=False):
+                            timeout=None, background=False, **_kwargs):
             return {"results": [{
                 "name": "晴天", "singer": "周杰伦", "id": "tx1",
                 "interval": ""}]}

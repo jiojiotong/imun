@@ -387,6 +387,15 @@ final class PlayerService: ObservableObject {
     /// Set when a failure skips to the next song, so that skip keeps counting
     /// toward the stop after five in a row instead of resetting it.
     private var advancingAfterFailure = false
+    /// Why the last resolved address could not play (engine load
+    /// failure / spoken-notice rejection), for the failure toast:
+    /// the resolve itself succeeded, so no resolve reason was
+    /// recorded and the toast used to name no cause at all.
+    private var lastStreamFailureReason: String?
+    /// The failure being skipped, so an advance that immediately
+    /// runs out of queue can still name it instead of replacing
+    /// its toast with a causeless 没有下一首.
+    private var lastFailureMessage: String?
     private var scrobbled = false
     private var reportingBitrate: Int?
     private let historyReporter = PlaybackHistoryReporter()
@@ -1675,6 +1684,16 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Advancing
 
+    /// A failure skip with nowhere to skip to: keep the failure's
+    /// own cause in the terminal toast, not just the dead end.
+    private func showNoNextAfterFailure() {
+        if let lastFailureMessage {
+            ToastCenter.shared.show(String(localized: "\(lastFailureMessage)，没有下一首可跳过，点播放重试"))
+        } else {
+            ToastCenter.shared.show(String(localized: "没有下一首可跳过，点播放重试"))
+        }
+    }
+
     private func advanceToNext(userInitiated: Bool) {
         // A manual skip is a fresh start: a leftover failure-advance
         // flag must not make the next song inherit the streak.
@@ -1716,12 +1735,21 @@ final class PlayerService: ObservableObject {
             if userInitiated {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
+                // A failure skip that lands here has nowhere to skip
+                // to: the failure toast alone left a silent pause at
+                // 0:00 once it faded, indistinguishable from a manual
+                // pause. Name the stop and the retry. A natural EOF
+                // at the tail stays silent, as before.
+                let afterFailure = advancingAfterFailure
                 isPlaying = false
                 isBuffering = false
                 advancingAfterFailure = false
                 endAutoAdvanceBackgroundTask()
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
                 persistState()
+                if afterFailure {
+                    showNoNextAfterFailure()
+                }
             }
         case .waitForQishui:
             // A background refill is running; the advance lands when
@@ -1734,7 +1762,28 @@ final class PlayerService: ObservableObject {
             }
             pendingUserAdvance = true
         case .idle:
+            // No queue to advance through. Only clearing the flag
+            // left `isPlaying` true over a cleared engine: a pause
+            // icon at 0:00 with nothing loading and no way on but
+            // tapping pause first. Settle stopped and say why when
+            // a failure (or the listener's own next) landed here.
+            let afterFailure = advancingAfterFailure
             advancingAfterFailure = false
+            // A live item the listener just pressed next on keeps
+            // playing; only a dead end (failure, EOF, nothing
+            // loaded) settles stopped.
+            if afterFailure || !engine.hasCurrentItem || engine.endedNaturally {
+                isPlaying = false
+                isBuffering = false
+                endAutoAdvanceBackgroundTask()
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                persistState()
+            }
+            if afterFailure {
+                showNoNextAfterFailure()
+            } else if userInitiated {
+                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
+            }
         }
     }
 
@@ -1844,6 +1893,17 @@ final class PlayerService: ObservableObject {
             // Terminal: no advance is coming, so a failure streak
             // must not carry into the next manual start.
             self.advancingAfterFailure = false
+            // A background batch that a failure skip (or EOF) was
+            // waiting on never paused anything: without this the
+            // player stayed "playing" over a cleared/ended engine
+            // at 0:00 after the toast faded. A live item the
+            // listener pressed next on keeps playing to its end.
+            if !self.engine.hasCurrentItem || self.engine.endedNaturally {
+                self.isPlaying = false
+                self.isBuffering = false
+                self.endAutoAdvanceBackgroundTask()
+                NowPlayingManager.shared.updateElapsed(self.progress, rate: 0)
+            }
             self.persistState()
             ToastCenter.shared.show(message)
         }
@@ -1968,6 +2028,8 @@ final class PlayerService: ObservableObject {
         audioQualityBadgeState = nil
         currentUnblockSourceID = nil
         attemptedUnblockSources.removeAll()
+        lastStreamFailureReason = nil
+        lastFailureMessage = nil
         isTrial = false
         lyrics = nil
         lyricsSource = LyricsSource.saved(for: track.id)
@@ -2150,9 +2212,20 @@ final class PlayerService: ObservableObject {
                 generation: generation,
                 resumeAt: resumeAt
             )
-            if case .loaded = loadResult { return true }
+            if case .loaded = loadResult {
+                lastStreamFailureReason = nil
+                return true
+            }
             guard loadResult == .rejected || loadResult == .failed,
                   generation == resolveGeneration else { return false }
+            // The address resolved but would not play (dead CDN
+            // link, load timeout, spoken notice): name that in the
+            // failure toast instead of a causeless 无法播放. The
+            // excluded re-resolve below records no reason of its
+            // own (the only source is excluded), so this survives
+            // to `handleUnplayable`.
+            lastStreamFailureReason = loadResult == .rejected
+                ? "返回的不是完整歌曲" : "播放地址失效或加载超时"
             attemptedUnblockSources.insert(unblocked.id)
             currentUnblockSourceID = nil
             unblockSource = nil
@@ -2168,6 +2241,7 @@ final class PlayerService: ObservableObject {
         // instead of a generic toast.
         let reason = explicitReason
             ?? CustomUnblockSource.takeLastFailureReason(forTitle: track.name)
+            ?? lastStreamFailureReason
             ?? track.playability(privilege: nil,
                                        isLoggedIn: AccountStore.shared.isLoggedIn,
                                        vipType: AccountStore.shared.vipType).reason
@@ -2189,19 +2263,24 @@ final class PlayerService: ObservableObject {
             return
         }
         consecutiveFailures += 1
-        ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")"))
-        guard isPlaying || (interruptionActive && wasPlayingBeforeInterruption) else {
-            advancingAfterFailure = false
-            clearEngine()
-            releaseCurrentPlaybackResources()
-            endAutoAdvanceBackgroundTask()
-            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
-            return
-        }
-        if consecutiveFailures < 5 {
+        let failure = String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")")
+        // Every ending is named: skipping, stopping at the streak
+        // bound, or stopping because playback intent is off. The
+        // old single toast read the same for all three, and the
+        // terminal ones left a silent pause at 0:00 once it faded.
+        // Terminal stops clear the engine, so the play button
+        // re-resolves this song (`togglePlayPause` restarts a
+        // track with no engine item) — that is the retry the
+        // toast points at.
+        switch PlaybackFailurePlan.action(
+            consecutiveFailures: consecutiveFailures,
+            wantsPlayback: isPlaying || (interruptionActive && wasPlayingBeforeInterruption)) {
+        case .skipToNext:
+            ToastCenter.shared.show(String(localized: "\(failure)，已自动跳过"))
+            lastFailureMessage = failure
             advancingAfterFailure = true
             advanceToNext(userInitiated: false)
-        } else {
+        case .stopAfterStreak:
             isPlaying = false
             isBuffering = false
             advancingAfterFailure = false
@@ -2210,6 +2289,17 @@ final class PlayerService: ObservableObject {
             endAutoAdvanceBackgroundTask()
             NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             persistState()
+            ToastCenter.shared.show(String(localized: "\(failure)，连续多首无法播放已停止，点播放重试"))
+        case .stopRetryable:
+            isPlaying = false
+            isBuffering = false
+            advancingAfterFailure = false
+            clearEngine()
+            releaseCurrentPlaybackResources()
+            endAutoAdvanceBackgroundTask()
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            persistState()
+            ToastCenter.shared.show(String(localized: "\(failure)，点播放重试"))
         }
     }
 
@@ -2469,6 +2559,16 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
 
         guard isPlaying || (interruptionActive && wasPlayingBeforeInterruption) else {
+            // The stream died while paused (or an interruption ended
+            // without resume): the engine is already cleared, so
+            // silence here left a pause at the failure point with
+            // no cause and no next step. Name it; the play button
+            // re-resolves from `progress`.
+            AudioSpectrum.shared.reset()
+            isBuffering = false
+            endAutoAdvanceBackgroundTask()
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            ToastCenter.shared.show(String(localized: "《\(track.name)》播放中断，点播放重试"))
             return
         }
 
@@ -2493,7 +2593,10 @@ final class PlayerService: ObservableObject {
                 requiresActivePlayback: isPlaying,
                 resumeAt: resumeAt > 1 ? resumeAt : 0
             )
-            guard isPlaying || (interruptionActive && wasPlayingBeforeInterruption) else { return }
+            // Paused during the retry is not silence either:
+            // `handleUnplayable` stops retryable instead of
+            // skipping when playback intent is off, and a loaded
+            // retry simply stays paused on its engine item.
             guard loaded else {
                 guard generation == resolveGeneration else { return }
                 handleUnplayable(track)

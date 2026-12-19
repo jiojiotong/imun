@@ -672,7 +672,7 @@ def exercise():
         search_hits = {}
 
         async def fake_search_call(source, platform, action, info,
-                                   timeout=None, background=False):
+                                   timeout=None, background=False, **_kwargs):
             if source['id'] == 9101:
                 raise resolve_module.LXError('音源繁忙')
             if source['id'] == 9102:
@@ -752,7 +752,7 @@ def exercise():
 
             # Busy musicUrl candidate: attempt logged, no health fail.
             async def busy_call(source, platform, action, info,
-                                timeout=None, background=False):
+                                timeout=None, background=False, **_kwargs):
                 raise resolve_module.LXError('音源繁忙')
             resolve_module.pool = SimpleNamespace(call=busy_call)
             busy_attempts = []
@@ -775,7 +775,7 @@ def exercise():
         search_calls = {'n': 0}
 
         async def counting_search(source, platform, action, info,
-                                  timeout=None, background=False):
+                                  timeout=None, background=False, **_kwargs):
             search_calls['n'] += 1
             return {'results': search_hits.get(source['id'], [])}
         resolve_module.pool = SimpleNamespace(call=counting_search)
@@ -977,7 +977,7 @@ def exercise():
         dedupe_calls = {'n': 0}
 
         async def counting_call(source, platform, action, info,
-                                timeout=None, background=False):
+                                timeout=None, background=False, **_kwargs):
             if action == 'musicUrl':
                 dedupe_calls['n'] += 1
                 await _asyncio.sleep(0.4)
@@ -1137,7 +1137,7 @@ def exercise():
             return {'ok': True}
 
         async def url_call(source, platform, action, info,
-                           timeout=None, background=False):
+                           timeout=None, background=False, **_kwargs):
             return {'url': 'https://cdn.example/probe.flac'}
         resolve_module._probe = capture_probe
         resolve_module.pool = SimpleNamespace(call=url_call)
@@ -1389,7 +1389,7 @@ def exercise():
         id_hits = {}
 
         async def id_search_call(source, platform, action, info,
-                                 timeout=None, background=False):
+                                 timeout=None, background=False, **_kwargs):
             return {'results': id_hits.get(source['id'], [])}
 
         resolve_module.pool = SimpleNamespace(call=id_search_call)
@@ -1661,7 +1661,7 @@ def exercise():
         assert resolve_module._health.get(9406, {}).get('f', 0) == 0
 
         async def hanging_call(source, platform, action, info,
-                               timeout=None, background=False):
+                               timeout=None, background=False, **_kwargs):
             await _asyncio.sleep(5)
             return {'url': 'https://cdn.example/hang.flac'}
 

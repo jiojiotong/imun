@@ -290,6 +290,36 @@ enum PlaybackAdvancePlan {
     }
 }
 
+/// What a song that could not play does next, decided once so the
+/// resolve-failure, engine-load-failure and timeout paths all end
+/// the same way: skip while the listener still wants playback and
+/// the failure streak is short, otherwise stop in a state the
+/// listener can retry from. The streak bound is what keeps a queue
+/// of dead songs (or repeat-all over one dead song) from skipping
+/// forever; reaching it is a stop with a reason, never a silent
+/// pause at 0:00.
+enum PlaybackFailurePlan {
+    static let maxConsecutiveFailures = 5
+
+    enum Action: Equatable {
+        /// Counted failure, streak below the bound: advance.
+        case skipToNext
+        /// Streak bound reached: stop and say so.
+        case stopAfterStreak
+        /// Playback intent is already off (paused, interruption
+        /// without resume): do not advance over the listener, but
+        /// still report the failure as retryable.
+        case stopRetryable
+    }
+
+    /// - Parameter consecutiveFailures: the streak including the
+    ///   failure being handled.
+    static func action(consecutiveFailures: Int, wantsPlayback: Bool) -> Action {
+        guard wantsPlayback else { return .stopRetryable }
+        return consecutiveFailures < maxConsecutiveFailures ? .skipToNext : .stopAfterStreak
+    }
+}
+
 /// Refills an empty personal FM list: up to three tries, a second apart.
 @MainActor
 enum PersonalFMRefill {

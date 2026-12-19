@@ -582,15 +582,23 @@ class _Worker:
 
     # -- calls ---------------------------------------------------------------
     async def call(self, platform, action, info, timeout=CALL_TIMEOUT,
-                   background=False):
+                   background=False, yield_wait=True):
         if self.dead:
             raise LXError("音源脚本进程已退出")
         # One deadline for the whole call: the background yield
         # wait and the stdin send used to sit outside the timeout,
         # so a call could run yield (up to 4s) + send drain (up
         # to 5s) + the full reply timeout past its budget.
+        # yield_wait=False is the identity search's separate
+        # priority: one call per platform, globally capped for
+        # background searches in resolve, and the yield wait used
+        # to eat its whole keyword budget before the search was
+        # ever asked (production 2026-12-19, answered=False on
+        # every cold song). It still may not take the foreground
+        # pending reserve below.
         deadline = time.monotonic() + timeout
-        if background and self._fg_calls >= BACKGROUND_YIELD_AT:
+        if background and yield_wait \
+                and self._fg_calls >= BACKGROUND_YIELD_AT:
             # Prefetch yields to playback — but by WAITING, not by
             # dying. Fail-fast here was the prefetch killer: one
             # foreground resolve fans out 4 quality tiers per source,
@@ -828,7 +836,7 @@ class LXPool:
         return worker
 
     async def call(self, source, platform, action, info, timeout=CALL_TIMEOUT,
-                   background=False):
+                   background=False, yield_wait=True):
         # The timeout covers worker start too: it used to arm
         # only inside worker.call, so a cold worker added up to
         # INIT_TIMEOUT (12s) in front of the caller's budget.
@@ -845,7 +853,8 @@ class LXPool:
             raise LXError("音源繁忙")
         return await worker.call(platform, action, info,
                                  timeout=remaining,
-                                 background=background)
+                                 background=background,
+                                 yield_wait=yield_wait)
 
     def _ensure_reaper(self):
         if self._reaper is None or self._reaper.done():

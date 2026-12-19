@@ -175,6 +175,10 @@ struct ImunServerResolveTests {
         // Server race budget is 9s; the client cap sits above it
         // with margin for mobile-network jitter.
         #expect(ImunServerAPI.serverResolveTimeout == 14)
+        // The resolver's attempt bound sits above the request cap:
+        // below it, a late server answer was cancelled away and
+        // the timeout reached the player with no recorded reason.
+        #expect(UnblockResolver.musicSourceTimeout > ImunServerAPI.serverResolveTimeout)
     }
 
     @Test func failureMessagesNameTheServerFailure() {
