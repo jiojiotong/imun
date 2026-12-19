@@ -75,7 +75,12 @@ PHASE_FALLBACK_GRACE = 0.5  # sibling phase's extra grace after a fallback;
                             # in-hand address for 2.4s of pure waiting
                             # (production unconfirmed wins at ~9s total)
 IDENTITY_TIMEOUT = 5.0                     # no carried ID at all
-IDENTITY_FALLBACK_TIMEOUT = 3.0            # carried platform may still win
+IDENTITY_FALLBACK_TIMEOUT = 6.0            # carried platform may still win;
+# production 2026-12-19: only kw declares search (2 searchers,
+# 1.3-1.5s per call), so the old 3.0s cap + 1.2s keyword soft
+# cap abandoned every search before it answered and no song
+# played at all once the identity cache was cold. Total budget
+# is 9s; the pick race after a 6s search still fits.
 CACHE_TTL = 30 * 60
 CACHE_LIMIT = 500
 HEALTH_CAP = 20
@@ -117,7 +122,7 @@ SEARCH_HEALTH_HALF_LIFE_SECONDS = 7 * 86400  # search ss/sf decay: a
 LEADER_GRACE_SECONDS = 3.0    # foreground follower gives a background
                               # leader this long (from ITS start) before
                               # racing its own resolve alongside
-IDENTITY_KEYWORD_SOFT_CAP = 1.2  # first keyword never eats the whole budget;
+IDENTITY_KEYWORD_SOFT_CAP = 2.5  # first keyword never eats the whole budget;
                                 # at 2.0s of a 3.0s budget the second
                                 # keyword starved and the search missed
 BACKGROUND_IDENTITY_TIMEOUT = 6.0  # prefetch has no listener: search longer

@@ -489,7 +489,7 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     client = await _verified_client()
     if client is None:
         return None
-    async with client:
+    try:
         try:
             data = await _post(client, "/v3/discovery/recommend/songs", {})
         except (httpx.HTTPError, ValueError):
@@ -498,6 +498,8 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
             return None
         finally:
             absorb_cookies(_extract_cookies(client))
+    finally:
+        await client.aclose()
     if not _code_is(data.get("code"), 200):
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
@@ -549,7 +551,7 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
     client = await _verified_client()
     if client is None:
         return None
-    async with client:
+    try:
         try:
             data = await _post(client, "/personalized/playlist",
                                {"limit": max(1, min(int(count), 100)),
@@ -560,6 +562,8 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
             return None
         finally:
             absorb_cookies(_extract_cookies(client))
+    finally:
+        await client.aclose()
     if not _code_is(data.get("code"), 200):
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None
