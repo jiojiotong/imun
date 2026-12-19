@@ -372,7 +372,8 @@ class Round7BTest(unittest.TestCase):
         self.assertEqual(seen["plain"], 1)
 
     def test_small_download_uses_head_plus_rest_range(self):
-        content = big_audio(3)  # > head range, < segment minimum
+        # > head range, < segment minimum (1MB).
+        content = big_audio(1)[:768 * 1024]
         seen, mock = self.range_client(content)
         with mock:
             self.assertTrue(
@@ -381,6 +382,49 @@ class Round7BTest(unittest.TestCase):
         self.assertEqual(landed[0].read_bytes(), content)
         self.assertEqual(seen["plain"], 0)
         self.assertEqual(len(seen["ranges"]), 2)
+
+    def test_small_rest_range_refusal_falls_back(self):
+        # Head Range served, rest Range refused: the plain GET
+        # must still land it (this used to hard-fail http-403).
+        content = big_audio(1)[:768 * 1024]
+        seen, mock = self.range_client(content, segment_status=403)
+        with mock:
+            self.assertTrue(
+                song_cache._download(self.download_meta()))
+        landed = list(self.local.glob("wy_123_flac_*.flac"))
+        self.assertEqual(landed[0].read_bytes(), content)
+        self.assertEqual(seen["plain"], 1)
+
+    def test_segment_count_scales_with_remainder(self):
+        count = song_cache._download_segment_count
+        self.assertEqual(count(512 * 1024), 2)
+        self.assertEqual(count(1024 * 1024), 2)
+        self.assertEqual(count(1536 * 1024), 3)
+        self.assertEqual(count(2 * 1024 * 1024), 4)
+        self.assertEqual(count(40 * 1024 * 1024), 4)
+
+    def test_midsize_download_segments(self):
+        # 320k-sized file: under the old 8MB threshold it was
+        # single-connection; now head + 4 segments, no plain GET.
+        content = big_audio(6)
+        seen, mock = self.range_client(content)
+        with mock:
+            self.assertTrue(
+                song_cache._download(self.download_meta()))
+        landed = list(self.local.glob("wy_123_flac_*.flac"))
+        self.assertEqual(landed[0].read_bytes(), content)
+        self.assertEqual(seen["plain"], 0)
+        self.assertEqual(len(seen["ranges"]), 5)
+        # 1.5MB: remainder ~1.37MB -> 3 segments, not 4.
+        content = big_audio(2)[:1536 * 1024]
+        seen, mock = self.range_client(content)
+        with mock:
+            self.assertTrue(song_cache._download(
+                self.download_meta(digest="a" * 16, song_id="124")))
+        landed = list(self.local.glob("wy_124_flac_*.flac"))
+        self.assertEqual(landed[0].read_bytes(), content)
+        self.assertEqual(seen["plain"], 0)
+        self.assertEqual(len(seen["ranges"]), 4)
 
     def test_priority_executor_reorders_queue_only(self):
         pool = song_cache._PriorityExecutor(

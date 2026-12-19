@@ -489,6 +489,8 @@ class R6IdentityTests(unittest.IsolatedAsyncioTestCase):
             return {"results": [hit(song_id="late-exact")]}
         with patch.object(R.pool, "call", fake), \
                 patch.object(R, "BACKGROUND_KEYWORD_SOFT_CAP", 0.2), \
+                patch.object(R, "HEDGE_MIN_WINDOW_SECONDS", 0.1), \
+                patch.object(R, "KEYWORD_LAUNCH_FLOOR_SECONDS", 0.1), \
                 patch.object(R, "SEARCHER_HEDGE_SECONDS", 10.0):
             started = time.monotonic()
             pick = await R._search_identity(

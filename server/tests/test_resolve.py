@@ -536,12 +536,22 @@ def exercise():
         response, _ = resolve({**prefetch_song, 'quality': 'flac'})
         assert response.json()['attempts'][-1]['reason'] == '缓存命中'
         assert counters['count'] == before + 1
-        # Address-only is NOT cached: no file ever landed for this
-        # song in this environment (the fake CDN download fails), so
-        # a repeat prefetch queues again -- the resolve hits the
-        # address cache without re-racing and re-ensures the file
-        # download. Counting it cached used to leave prefetched
-        # songs address-only forever, streaming from upstream.
+        # Address-only repeat prefetch: the song just prefetched
+        # 200 and its address is still fresh, so the rewarm counts
+        # it cached instead of re-queueing (production 2026-12-20:
+        # most prefetch dones were <200ms repeats holding slots
+        # ahead of cold songs; the download layer dedupes and
+        # backs off failures for the same 600s window, so the
+        # skipped re-ensure would have been a no-op). Once the
+        # satisfied window lapses it queues again -- the resolve
+        # hits the address cache without re-racing and re-ensures
+        # the file download, so address-only never becomes forever.
+        response = client.post('/v1/me/prefetch', headers=auth,
+                               json=[prefetch_song])
+        assert response.status_code == 202, response.text
+        assert response.json()['cached'] == 1, response.text
+        assert response.json()['queued'] == 0, response.text
+        resolve_module._prefetch_satisfied.clear()
         download_calls = []
         real_schedule = song_cache.schedule_download
         song_cache.schedule_download = (

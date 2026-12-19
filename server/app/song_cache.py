@@ -48,19 +48,41 @@ DOWNLOAD_DEADLINE_SECONDS = 300.0   # whole-song download cap: a
                               # bounds silence between chunks)
 DOWNLOAD_MIN_RATE_BYTES = 64 * 1024  # average floor after grace
 DOWNLOAD_MIN_RATE_GRACE_SECONDS = 30.0
-# Parallel Range segments for large files. Production
-# 2026-12-20 single-connection flac downloads: 42MB/21s
-# (2.0MB/s), 23MB/13s (1.8MB/s), 31MB/18s (1.7MB/s),
-# 13MB/15s (0.9MB/s) -- while another 27MB file landed in
-# 722ms (37MB/s) the same night. The pipe is not the limit;
-# those CDNs throttle per connection. Four Range connections
-# to the same signed address multiply the throttled rate;
-# a CDN that refuses concurrency (403/429/short segment)
-# falls back to the old single-stream download once, so the
-# worst case is the previous behaviour plus the failed try.
+# Parallel Range segments. Production 2026-12-20 (36 landed
+# downloads, sf6-cdn-tos): segments=1 median 1.18MB/s
+# (n=17, 2.0-7.7MB files, 2.4-7.4s -- every 128k/320k song
+# sat under the old 8MB threshold), segments=4 median
+# 3.37MB/s (n=15). The pipe is not the limit; those CDNs
+# throttle per connection, so Range connections to the same
+# signed address multiply the throttled rate. A CDN that
+# refuses concurrency (403/429/short segment) falls back to
+# the old single-stream download once, so the worst case is
+# the previous behaviour plus the failed try.
+# The head range is read single-connection BEFORE segments
+# spawn, so its size is a serial floor on every download:
+# at the old 2MB head and ~1.2MB/s per connection that floor
+# alone was ~1.7s. The head only has to reveal the total
+# size and the audio magic (the probe already validates
+# addresses with a 42-byte Range), so 128KiB is plenty and
+# cuts the floor to ~0.1s; it also caps what a refused
+# segmented try wastes before the single-stream fallback.
+# Isolated bench (local CDN throttled to 1.2MB/s per
+# connection, 40ms request setup): 6MB 5.26s -> 1.41s,
+# 3MB 2.59s -> 0.76s, 25MB 6.81s -> 5.41s; fast-CDN
+# (50MB/s) overhead is one parallel setup (~50ms on a
+# 1.5MB file, faster from 3MB up).
 DOWNLOAD_SEGMENTS = 4
-DOWNLOAD_SEGMENT_MIN_BYTES = 8 * 1024 * 1024
-DOWNLOAD_FIRST_RANGE_BYTES = 2 * 1024 * 1024
+DOWNLOAD_SEGMENT_MIN_BYTES = 1 * 1024 * 1024
+DOWNLOAD_FIRST_RANGE_BYTES = 128 * 1024
+# Segment count scales with the remainder after the head so
+# a ~1MB file does not burst 4 connections for ~220KiB
+# pieces: ~512KiB per segment, 2..DOWNLOAD_SEGMENTS. That
+# keeps the global slot cap (below) the binding constraint
+# when several downloads run at once -- 4 workers x 4
+# segments queue on the 12 slots instead of opening 16 CDN
+# connections and crowding the resolve race's probe traffic
+# sharing the same HTTP pool.
+DOWNLOAD_SEGMENT_TARGET_BYTES = 512 * 1024
 # Global cap across downloads: 4 workers x 4 segments would
 # otherwise open 16 CDN connections at once and crowd out the
 # probe/lx.request traffic sharing the same HTTP client pool.
@@ -1568,14 +1590,23 @@ def _parse_content_range(value):
     return int(match.group(1)), int(match.group(2)), total
 
 
+def _download_segment_count(remainder):
+    """Parallel segments for the bytes left after the head:
+    ~DOWNLOAD_SEGMENT_TARGET_BYTES each, 2..DOWNLOAD_SEGMENTS
+    (see the constants for the bench numbers)."""
+    count = -(-remainder // DOWNLOAD_SEGMENT_TARGET_BYTES)
+    return max(2, min(DOWNLOAD_SEGMENTS, count))
+
+
 def _fetch_song_file(meta, part, started, title):
     """Fetch the whole song into part; returns fetch facts.
 
     First request asks for a Range head: a 206 reveals the total
-    size, so a large file continues as parallel Range segments
-    (per-connection CDN throttling is the slow-download root
-    cause; see DOWNLOAD_SEGMENTS), a small file finishes from
-    the head plus one sequential range, and a 200 (Range
+    size, so a file at/above DOWNLOAD_SEGMENT_MIN_BYTES
+    continues as parallel Range segments (per-connection CDN
+    throttling is the slow-download root cause; see
+    DOWNLOAD_SEGMENTS), a smaller file finishes from the head
+    plus one sequential range, and a 200 (Range
     ignored) streams whole exactly as before. Any segment
     refusal/shortfall falls back to one single-stream retry --
     never to a failure the old code would not have had.
@@ -1720,8 +1751,22 @@ def _fetch_song_file(meta, part, started, title):
                     read_into(response, sink, first_len, True)
             finally:
                 ctx.__exit__(None, None, None)
-            ctx2, response2, _ = open_response(
-                current, f"bytes={first_len}-")
+            try:
+                ctx2, response2, _ = open_response(
+                    current, f"bytes={first_len}-")
+            except _DownloadFail as exc:
+                # Same fallback as a refused segment: a CDN
+                # that served the head Range but refuses the
+                # rest (403/429/...) must not fail a download
+                # the plain GET would have landed. This path
+                # used to raise http-* straight out -- every
+                # sub-threshold file on such a CDN hard-failed
+                # instead of falling back single-stream.
+                if exc.reason.startswith("http-") or exc.reason in (
+                        "redirect-without-location",
+                        "too-many-redirects"):
+                    raise _SegmentFallback(exc.reason)
+                raise
             try:
                 if response2.status_code != 206 or \
                         _parse_content_range(response2.headers.get(
@@ -1739,10 +1784,11 @@ def _fetch_song_file(meta, part, started, title):
                     "head": bytes(head),
                     "sha256": digest.hexdigest(),
                     "segments": 1, "host": state["host"]}
-        # Large file: parallel segments for the remainder. The
-        # head bytes are already in hand; split what is left into
-        # DOWNLOAD_SEGMENTS parts, this thread takes one, spawned
-        # threads take the rest -- that many connections total.
+        # Parallel segments for the remainder. The head bytes
+        # are already in hand; split what is left into
+        # _download_segment_count parts, this thread takes one,
+        # spawned threads take the rest -- that many
+        # connections total.
         with open(part, "wb") as sink:
             sink.truncate(total)
         try:
@@ -1751,11 +1797,12 @@ def _fetch_song_file(meta, part, started, title):
                           hash_body=False)
         finally:
             ctx.__exit__(None, None, None)
+        segment_count = _download_segment_count(total - first_len)
         bounds = [first_len + (total - first_len) * i
-                  // DOWNLOAD_SEGMENTS
-                  for i in range(DOWNLOAD_SEGMENTS + 1)]
+                  // segment_count
+                  for i in range(segment_count + 1)]
         parts = [(bounds[i], bounds[i + 1] - 1)
-                 for i in range(DOWNLOAD_SEGMENTS)
+                 for i in range(segment_count)
                  if bounds[i + 1] > bounds[i]]
         abort = threading.Event()
         errors = []
