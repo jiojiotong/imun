@@ -118,10 +118,11 @@ struct ImunRecommendationSection: View {
 @MainActor
 struct ImunCardRow: View {
     let items: [ImunCatalogItem]
+    var inset: CGFloat = Theme.Layout.contentInset
     @State private var availableWidth: CGFloat = 0
     @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 38
     private let spacing: CGFloat = 10
-    private var side: CGFloat { max(1, (availableWidth - 2 * Theme.Layout.contentInset - 3 * spacing) / 4) }
+    private var side: CGFloat { max(1, (availableWidth - 2 * inset - 3 * spacing) / 4) }
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
 
@@ -155,7 +156,7 @@ struct ImunCardRow: View {
                     }
                 }
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.horizontal, inset)
         }
         .frame(height: side + titleHeight + 6, alignment: .top)
         .background(GeometryReader { geometry in
@@ -220,6 +221,7 @@ struct ImunSaveButton: View {
 @MainActor
 struct ImunSongRows: View {
     let queue: ImunSongQueue
+    var leadingInset: CGFloat = Theme.Layout.contentInset
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
     @State private var addToPlaylistTrack: Track?
@@ -266,7 +268,7 @@ struct ImunSongRows: View {
                 if let album = item.related("album") { saveRelated(album, label: "专辑") }
                 if let artist = item.related("artist") { saveRelated(artist, label: "歌手") }
             }
-            .padding(.leading, Theme.Layout.contentInset)
+            .padding(.leading, leadingInset)
             .padding(.trailing, 10).padding(.vertical, 7)
         }
         .sheet(item: $addToPlaylistTrack) { track in

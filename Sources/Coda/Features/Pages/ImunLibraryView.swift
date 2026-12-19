@@ -8,72 +8,32 @@ struct ImunLibraryView: View {
     @State private var showSettings = false
     @Environment(\.openLogin) private var openLogin
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var pageBackground: Color { Theme.LikedMusic.groupedBackground(colorScheme) }
+    private var cardBackground: Color { Theme.LikedMusic.surface(colorScheme) }
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                HStack(spacing: 14) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .resizable().scaledToFit().frame(width: 56, height: 56)
-                        .foregroundStyle(Theme.accent)
-                    if let email = api.email {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(email).font(.headline).lineLimit(1).truncationMode(.middle)
-                            Text("imun · \(store.favorites.count) 项收藏").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Button("登录或注册 imun") { openLogin() }.buttonStyle(.borderedProminent)
-                    }
-                    Spacer(minLength: 0)
-                    Button { showSettings = true } label: {
-                        Image(systemName: "gearshape").font(.title2).frame(width: 44, height: 44)
-                    }.buttonStyle(.plain).accessibilityLabel("设置")
-                }.padding(.horizontal, Theme.Layout.contentInset)
-                HStack(spacing: 16) {
-                    NavigationLink(value: Destination.downloaded) {
-                        Label("已下载", systemImage: "arrow.down.circle")
-                    }
-                    Spacer()
-                    if api.isLoggedIn {
-                        Button("我的歌单") { showLists = true }
-                            .sheet(isPresented: $showLists) { ImunPersonalLists(track: nil) }
-                        Button { Task { await store.refresh() } } label: {
-                            Label("同步收藏", systemImage: "arrow.clockwise")
-                        }.disabled(store.isLoading)
-                    }
-                }.font(.subheadline).padding(.horizontal, Theme.Layout.contentInset)
-                if !api.isLoggedIn {
-                    Text("登录后可以在多台设备上查看和管理收藏。")
-                        .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
-                } else {
-                    if store.isLoading { ProgressView().frame(maxWidth: .infinity) }
-                    if let error = store.errorMessage {
-                        Text(error).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
-                    } else if store.favorites.isEmpty && !store.isLoading {
-                        Text("还没有收藏。点歌单旁的星标或歌曲旁的爱心试试。")
-                            .foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
-                    }
-                    shelf("收藏的歌单", kind: "playlist")
-                    shelf("收藏的电台", kind: "radio")
-                    shelf("收藏的专辑", kind: "album")
-                    shelf("收藏的歌手", kind: "artist")
-                    let songs = items("song")
-                    if !songs.isEmpty {
-                        let queue = ImunSongQueue(songs)
-                        HStack {
-                            Text("我喜欢的音乐").font(Theme.Typography.sectionTitle)
-                            Spacer()
-                            Button { queue.play() } label: { Label("播放全部", systemImage: "play.fill") }
-                                .font(.caption.weight(.medium))
-                        }.padding(.horizontal, Theme.Layout.contentInset)
-                        ImunSongRows(queue: queue)
-                    }
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                accountCard
+                functionCard
+                if api.isLoggedIn {
+                    favoritesContent
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.top, Theme.Spacing.control)
         }
+        .background(pageBackground)
+        .preference(key: AppPageBackgroundKey.self, value: pageBackground)
+        #if os(iOS)
+        .navigationTitle(String(localized: "我的"))
+        .navigationBarTitleDisplayMode(.inline)
+        #else
         .appRootNavigationTitle(String(localized: "我的"))
+        #endif
         .refreshable { await store.refresh() }
         .task(id: api.tokenRevision) { if api.isLoggedIn { await store.refresh() } }
         .onChange(of: scenePhase) { phase in
@@ -92,6 +52,206 @@ struct ImunLibraryView: View {
             // render on the root overlay, which the sheet covers.
             .modifier(ToastOverlay())
         }
+        .sheet(isPresented: $showLists) { ImunPersonalLists(track: nil) }
+    }
+
+    // MARK: - Account
+
+    private var displayName: String {
+        guard let email = api.email else { return "未登录" }
+        let prefix = email.split(separator: "@").first.map(String.init) ?? email
+        return prefix.isEmpty ? email : prefix
+    }
+
+    private var accountCard: some View {
+        HStack(spacing: Theme.Spacing.component) {
+            avatar
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayName)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(api.isLoggedIn ? "\(store.favorites.count) 项收藏" : "登录后同步收藏")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if !api.isLoggedIn {
+                Button("登录") { openLogin() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .frame(height: 36)
+                    .background(Theme.accentGradient, in: Capsule())
+                    .buttonStyle(.plain)
+            }
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置")
+        }
+        .padding(Theme.Spacing.component)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+    }
+
+    private var avatar: some View {
+        ZStack {
+            Circle().fill(api.isLoggedIn ? AnyShapeStyle(Theme.accentGradient)
+                                         : AnyShapeStyle(Color.secondary.opacity(0.25)))
+            if api.isLoggedIn {
+                Text(String(displayName.prefix(1)).uppercased())
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: "person.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: 56, height: 56)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Function entries
+
+    private var functionCard: some View {
+        HStack(alignment: .top, spacing: 0) {
+            NavigationLink(value: Destination.downloaded) {
+                functionCell(icon: "arrow.down.circle.fill", title: "已下载")
+            }
+            .buttonStyle(.plain)
+            if api.isLoggedIn {
+                Button { showLists = true } label: {
+                    functionCell(icon: "music.note.list", title: "我的歌单")
+                }
+                .buttonStyle(.plain)
+                Button { Task { await store.refresh() } } label: {
+                    functionCell(icon: "arrow.triangle.2.circlepath", title: "同步收藏",
+                                 spinning: store.isLoading)
+                }
+                .buttonStyle(.plain)
+                .allowsHitTesting(!store.isLoading)
+            } else {
+                Color.clear.frame(maxWidth: .infinity)
+                Color.clear.frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.vertical, Theme.Spacing.component)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+    }
+
+    private func functionCell(icon: String, title: String, spinning: Bool = false) -> some View {
+        VStack(spacing: Theme.Spacing.small) {
+            ZStack {
+                Circle().fill(Theme.accent.opacity(0.10))
+                if spinning {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .frame(width: 48, height: 48)
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Favorites
+
+    @ViewBuilder private var favoritesContent: some View {
+        if let error = store.errorMessage, store.favorites.isEmpty {
+            statusCard(icon: "wifi.exclamationmark", title: "收藏加载失败", message: error) {
+                Button("重试") { Task { await store.refresh() } }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+        } else if store.favorites.isEmpty && store.isLoading {
+            loadingCard
+        } else if store.favorites.isEmpty {
+            statusCard(icon: "heart", title: "还没有收藏",
+                       message: "点歌曲旁的爱心，就会收进这里。") { EmptyView() }
+        } else {
+            if let error = store.errorMessage {
+                HStack(spacing: Theme.Spacing.control) {
+                    Text(error)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Button("重试") { Task { await store.refresh() } }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                }
+                .padding(Theme.Spacing.component)
+                .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+            }
+            shelf("收藏的歌单", kind: "playlist")
+            shelf("收藏的电台", kind: "radio")
+            shelf("收藏的专辑", kind: "album")
+            shelf("收藏的歌手", kind: "artist")
+            likedCard
+        }
+    }
+
+    private var loadingCard: some View {
+        VStack(spacing: Theme.Spacing.component) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: Theme.Spacing.control) {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.secondary.opacity(0.15))
+                        .frame(width: 46, height: 46)
+                    VStack(alignment: .leading, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.secondary.opacity(0.15))
+                            .frame(width: 140, height: 14)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.secondary.opacity(0.10))
+                            .frame(width: 90, height: 12)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            HStack(spacing: Theme.Spacing.small) {
+                ProgressView().controlSize(.small)
+                Text("同步收藏中").font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .padding(Theme.Spacing.component)
+        .frame(maxWidth: .infinity)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .accessibilityLabel("同步收藏中")
+    }
+
+    private func statusCard<Footer: View>(icon: String, title: String, message: String,
+                                          @ViewBuilder footer: () -> Footer) -> some View {
+        VStack(spacing: Theme.Spacing.small) {
+            Image(systemName: icon)
+                .font(.system(size: 32))
+                .foregroundStyle(.tertiary)
+            Text(title).font(.headline)
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            footer().padding(.top, Theme.Spacing.tight)
+        }
+        .padding(.horizontal, Theme.Spacing.group)
+        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
     }
 
     private func items(_ kind: String) -> [ImunCatalogItem] {
@@ -101,10 +261,53 @@ struct ImunLibraryView: View {
     @ViewBuilder private func shelf(_ name: String, kind: String) -> some View {
         let values = items(kind)
         if !values.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(name).font(Theme.Typography.sectionTitle).padding(.horizontal, Theme.Layout.contentInset)
-                ImunCardRow(items: values)
+            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                Text(name)
+                    .font(.headline)
+                    .padding(.horizontal, Theme.Spacing.component)
+                ImunCardRow(items: values, inset: Theme.Spacing.component)
             }
+            .padding(.vertical, Theme.Spacing.component)
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        }
+    }
+
+    @ViewBuilder private var likedCard: some View {
+        let songs = items("song")
+        if !songs.isEmpty {
+            let queue = ImunSongQueue(songs)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 46, height: 46)
+                        .background(Theme.accentGradient,
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("我喜欢的音乐").font(.headline).lineLimit(1)
+                        Text("\(songs.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button { queue.play() } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 34)
+                            .background(Theme.accentGradient, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, Theme.Spacing.component)
+                .padding(.top, Theme.Spacing.component)
+                .padding(.bottom, Theme.Spacing.small)
+                ImunSongRows(queue: queue, leadingInset: Theme.Spacing.component)
+                    .padding(.bottom, Theme.Spacing.small)
+            }
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
     }
 }
