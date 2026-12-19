@@ -51,7 +51,7 @@ struct ShortcutSettingsView: View {
                             try manager.resetToDefaults()
                         } catch { ToastCenter.shared.show(error.localizedDescription) }
                     }
-                    .foregroundColor(.red)
+                    .foregroundStyle(.primary)
                 }
             }
             .pageFormStyle()
@@ -81,7 +81,7 @@ struct ShortcutRow: View {
                     .padding(.horizontal, Theme.Spacing.small)
                     .padding(.vertical, Theme.Spacing.tight)
                     .frame(minWidth: 80)
-                    .background(isRecording ? Color.accentColor : Color.secondary.opacity(0.15))
+                    .background(isRecording ? Theme.accentDeep : Color.secondary.opacity(0.15))
                     .cornerRadius(6)
                     .foregroundColor(isRecording ? .white : .primary)
             }

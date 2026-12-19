@@ -21,6 +21,7 @@ import UIKit
 /// Combined sound-effects and ten-band equalizer sheet, opened from the
 /// player controls and from Settings.
 struct AudioEffectsView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var equalizer = EqualizerSettings.shared
     @State private var routeName = ""
 
@@ -64,7 +65,7 @@ struct AudioEffectsView: View {
                     }
                 }
             }
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .background(Theme.Mono.background(colorScheme).ignoresSafeArea())
             .navigationTitle(tab.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -95,9 +96,9 @@ struct AudioEffectsView: View {
         HStack(spacing: 10) {
             Image(systemName: "airpods")
                 .font(.headline)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
                 .frame(width: 30, height: 30)
-                .background(Circle().fill(Color.accentColor.opacity(0.14)))
+                .background(Circle().fill(Theme.accent.opacity(0.14)))
             VStack(alignment: .leading, spacing: 2) {
                 Text("检测到 AirPods 4")
                     .font(.subheadline.weight(.semibold))
@@ -117,7 +118,7 @@ struct AudioEffectsView: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Color.accentColor.opacity(0.10)))
+            .fill(Theme.accent.opacity(0.10)))
     }
 
     private var canResetCurrentTab: Bool {
@@ -144,6 +145,7 @@ struct AudioEffectsView: View {
 
 /// Sound effect preset grid with an intensity control.
 struct SoundEffectPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
 
     private let columns = [
@@ -185,7 +187,7 @@ struct SoundEffectPanel: View {
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+            .fill(Theme.Mono.surface(colorScheme))
     }
 
     private var headerCard: some View {
@@ -193,10 +195,10 @@ struct SoundEffectPanel: View {
             Image(systemName: soundEffects.configuration.isEnabled
                 ? soundEffects.configuration.preset.icon : "waveform")
                 .font(.headline)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
                 .frame(width: 34, height: 34)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14)))
+                    .fill(Theme.accent.opacity(0.14)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(soundEffects.configuration.isEnabled
                     ? "当前音效：\(soundEffects.configuration.preset.name)" : "未启用音效")
@@ -221,14 +223,14 @@ struct SoundEffectPanel: View {
                 HStack {
                     Image(systemName: preset.icon)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(selected ? Color.white : Color.accentColor)
+                        .foregroundStyle(selected ? Color.white : Theme.accent)
                         .frame(width: 32, height: 32)
-                        .background(Circle().fill(selected ? Color.accentColor : Color.accentColor.opacity(0.14)))
+                        .background(Circle().fill(selected ? Theme.accentDeep : Theme.accent.opacity(0.14)))
                     Spacer()
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(Theme.accent)
                     }
                 }
                 Text(preset.name)
@@ -244,9 +246,9 @@ struct SoundEffectPanel: View {
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(selected ? Color.accentColor.opacity(0.12) : Color(uiColor: .secondarySystemGroupedBackground)))
+                .fill(selected ? Theme.accent.opacity(0.10) : Theme.Mono.surface(colorScheme)))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                .stroke(selected ? Theme.accent : Color.clear, lineWidth: 1.5))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])

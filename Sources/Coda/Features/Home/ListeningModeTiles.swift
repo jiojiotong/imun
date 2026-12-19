@@ -62,17 +62,12 @@ struct ListeningModeTile: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    /// iOS tiles sit on the white page background, so a gray fill separates
-    /// them without a shadow. On macOS, the white tiles keep a light shadow,
-    /// drawn on the shape only so the icon and text don't render offscreen.
+    /// Warm quiet fill on the paper background; selected is ink.
     @ViewBuilder
     private func background(_ shape: RoundedRectangle) -> some View {
-        #if os(iOS)
-        shape.fill(isSelected ? Theme.accentDeep : Color(uiColor: .secondarySystemBackground))
-        #else
-        shape.fill(isSelected ? Theme.accentDeep : Theme.LikedMusic.surface(colorScheme))
-            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-        #endif
+        shape.fill(isSelected ? Theme.accentDeep : Theme.Mono.fill(colorScheme))
+            .overlay(shape.strokeBorder(
+                isSelected ? Color.clear : Theme.Mono.hairline(colorScheme), lineWidth: 0.5))
     }
 }
 

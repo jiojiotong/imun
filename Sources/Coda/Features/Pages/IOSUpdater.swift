@@ -234,7 +234,7 @@ struct IOSUpdaterSheet: View {
 
             case .upToDate:
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 44)).foregroundStyle(.green)
+                    .font(.system(size: 44)).foregroundStyle(Theme.accent)
                 Text("已是最新版本").font(Theme.Typography.cardTitle)
                 doneButton
 
@@ -273,14 +273,14 @@ struct IOSUpdaterSheet: View {
 
             case .handedOff:
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 44)).foregroundStyle(.green)
+                    .font(.system(size: 44)).foregroundStyle(Theme.accent)
                 Text("已移交 TrollStore 安装").font(Theme.Typography.cardTitle)
                 Text("请在 TrollStore 中完成安装").font(Theme.Typography.caption).foregroundStyle(.secondary)
                 doneButton
 
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 40)).foregroundStyle(.orange)
+                    .font(.system(size: 40)).foregroundStyle(.red)
                 Text(message).font(Theme.Typography.secondary)
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 doneButton

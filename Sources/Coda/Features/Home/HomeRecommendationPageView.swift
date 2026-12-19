@@ -89,6 +89,7 @@ struct HomeRecommendationPageView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.top, Theme.Layout.contentInset)
         }
+        .monoPageBackground()
         .navigationTitle(title)
         .panelRefresh(key: "homeRecommendation-\(page)") { force in await refresh(force: force) }
     }

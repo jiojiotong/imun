@@ -68,6 +68,7 @@ struct OnboardingView: View {
                                 }
                                 Button("稍后再说", action: onFinish)
                             }
+                            .pageFormStyle()
                         } else { signInPage }
                         #else
                         Form {
@@ -78,6 +79,7 @@ struct OnboardingView: View {
                             ImunAccountSection()
                             Button("稍后再说", action: onFinish)
                         }
+                        .pageFormStyle()
                         #endif
 
                     }

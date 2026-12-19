@@ -415,7 +415,7 @@ struct TrackRow: View {
             } else {
                 Text(String(index))
                     .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Color.red) : (style == .likedMusic ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
+                    .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Theme.accent) : (style == .likedMusic ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
             }
         }
         .frame(width: 28)
@@ -463,8 +463,8 @@ struct TrackRow: View {
                     } else {
                         VStack(alignment: .center, spacing: 3) {
                             Text(String(chartRank))
-                                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                                .foregroundStyle(chartRank <= 3 ? Color.red : Color.secondary)
+                                .font(.system(size: 13, weight: chartRank <= 3 ? .semibold : .medium).monospacedDigit())
+                                .foregroundStyle(chartRank <= 3 ? Theme.accent : Color.secondary)
                             chartMovement(rank: chartRank)
                         }
                     }
@@ -500,7 +500,7 @@ struct TrackRow: View {
                 Text("\(abs(ratio).formatted(.number.precision(.fractionLength(0...1))))%")
                     .font(.system(size: 10).monospacedDigit())
             }
-            .foregroundStyle(ratio > 0 ? Color.red : ratio < 0 ? Color.green : Color.secondary)
+            .foregroundStyle(ratio > 0 ? Color.primary : Color.secondary)
             .accessibilityLabel("涨跌幅 \(ratio.formatted())%")
         } else if let previousChartRank {
             if previousChartRank <= 0 {
@@ -518,7 +518,7 @@ struct TrackRow: View {
                     Text(change == 0 ? "—" : String(abs(change)))
                         .font(.system(size: 10).monospacedDigit())
                 }
-                .foregroundStyle(change > 0 ? Color.red : change < 0 ? Color.green : Color.secondary)
+                .foregroundStyle(change > 0 ? Color.primary : Color.secondary)
                 .accessibilityLabel(change == 0 ? "排名不变" : "\(change > 0 ? "上升" : "下降") \(abs(change)) 名")
             }
         } else {

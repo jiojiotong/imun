@@ -31,16 +31,16 @@ struct FMView: View {
 
     private var backdrop: some View {
         ZStack {
-            Platform.windowBackgroundColor
+            Theme.Mono.background(colorScheme)
             if let cover = track?.album.picUrl?.resizedImageURL(384) {
                 CachedAsyncImage(url: cover)
                     .scaledToFill()
                     .blur(radius: 80)
-                    .opacity(colorScheme == .dark ? 0.45 : 0.3)
-                    .saturation(1.4)
+                    .opacity(colorScheme == .dark ? 0.35 : 0.22)
+                    .saturation(0.7)
             }
             LinearGradient(
-                colors: [.clear, Platform.windowBackgroundColor.opacity(0.6)],
+                colors: [.clear, Theme.Mono.background(colorScheme).opacity(0.6)],
                 startPoint: .top, endPoint: .bottom
             )
         }
@@ -112,7 +112,7 @@ struct FMView: View {
                             .padding(.horizontal, Theme.Spacing.page)
                             .padding(.vertical, Theme.Spacing.control)
                             .background(Theme.accentGradient, in: Capsule())
-                            .shadow(color: Theme.accent.opacity(0.35), radius: 10, y: 3)
+                            .shadow(color: .black.opacity(0.25), radius: 10, y: 3)
                     }
                     .buttonStyle(.pressable)
                 }
@@ -146,7 +146,7 @@ struct FMView: View {
                     Circle()
                         .fill(Theme.accentGradient)
                         .frame(width: 64, height: 64)
-                        .shadow(color: Theme.accent.opacity(0.4), radius: 12, y: 4)
+                        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
                     if player.showsPlaybackLoading {
                         ProgressView().tint(.white)
                     } else {
@@ -191,7 +191,7 @@ struct FMView: View {
                 .foregroundStyle(.secondary)
             Button("登录") { openLogin() }
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.accentDeep)
         }
     }
 }

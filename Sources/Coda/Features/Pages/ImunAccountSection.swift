@@ -1,9 +1,14 @@
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 struct ImunAccountSection: View {
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var email = ""
     @State private var password = ""
+    @State private var displayName = ""
     @State private var registering = false
     @State private var busy = false
     @State private var error: String?
@@ -41,6 +46,10 @@ struct ImunAccountSection: View {
                         Text("收藏仍保存在你的 imun 账号中，重新登录即可查看。")
                     }
             } else {
+                if registering {
+                    TextField("名字", text: $displayName)
+                        .textContentType(.name)
+                }
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
                     .autocorrectionDisabled()
@@ -63,7 +72,9 @@ struct ImunAccountSection: View {
                     }.frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(busy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+                .tint(Theme.accentDeep)
+                .disabled(busy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
+                          || (registering && displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
                     registering.toggle()
                     error = nil
@@ -107,7 +118,9 @@ struct ImunAccountSection: View {
         defer { busy = false; submitTask = nil }
         guard !Task.isCancelled else { return }
         do {
-            try await api.authenticate(email: email, password: password, register: registering)
+            try await api.authenticate(email: email, password: password,
+                                       register: registering,
+                                       displayName: displayName)
             password = ""
         } catch is CancellationError { return }
         catch { self.error = error.localizedDescription }
@@ -129,5 +142,453 @@ struct ImunLoginSheet: View {
         // the sheet, not on the covered root overlay.
         .modifier(ToastOverlay())
         .onChange(of: api.isLoggedIn) { value in if value { dismiss() } }
+    }
+}
+
+/// The imun account block on the library ("我的") page, in the
+/// monochrome language of that page: ink avatar disc with the
+/// account initial, name over email, quiet text actions. Login,
+/// registration, password change and logout all live here;
+/// Settings no longer carries an imun account section.
+/// (ImunAccountSection above stays for onboarding and the login
+/// sheet other pages prompt with.)
+struct ImunAccountPanel: View {
+    /// Sync state/action for the small icon after the account name;
+    /// the library page owns refreshing favorites and playlists.
+    var isSyncing = false
+    var onSync: () -> Void = {}
+    @ObservedObject private var api = ImunServerAPI.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var email = ""
+    @State private var password = ""
+    @State private var registering = false
+    @State private var busy = false
+    @State private var error: String?
+    @State private var confirmLogout = false
+    @State private var submitTask: Task<Void, Never>?
+    @State private var showChangePassword = false
+    @State private var currentPassword = ""
+    @State private var newPassword = ""
+    @State private var changingPassword = false
+    @State private var displayName = ""
+    @State private var showRename = false
+    @State private var renameText = ""
+    @State private var showAvatarMenu = false
+    @State private var avatarBusy = false
+    #if os(iOS)
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showPhotoPicker = false
+    #else
+    @State private var showFileImporter = false
+    #endif
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+            accountRow
+            if api.isLoggedIn {
+                accountActions
+            } else {
+                loginForm
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        }
+        .onChange(of: api.isLoggedIn) { _ in
+            // A fresh login/logout starts from a clean form, not the
+            // previous account's register mode or error.
+            registering = false
+            displayName = ""
+            password = ""
+            error = nil
+        }
+        .alert("修改 imun 密码", isPresented: $showChangePassword) {
+            SecureField("原密码", text: $currentPassword)
+            SecureField("新密码（至少 10 位）", text: $newPassword)
+            Button("保存") { changePassword() }
+                .disabled(currentPassword.isEmpty || newPassword.count < 10)
+            Button("取消", role: .cancel) {
+                currentPassword = ""
+                newPassword = ""
+            }
+        } message: {
+            Text("修改后其他设备会退出登录，本机保持登录。")
+        }
+        .confirmationDialog("退出登录？", isPresented: $confirmLogout,
+                            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { api.logout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("收藏仍保存在你的 imun 账号中，重新登录即可查看。")
+        }
+        .alert("修改名字", isPresented: $showRename) {
+            TextField("名字", text: $renameText)
+            Button("保存") { rename() }
+                .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("头像", isPresented: $showAvatarMenu,
+                            titleVisibility: .visible) {
+            Button("更换头像") {
+                #if os(iOS)
+                showPhotoPicker = true
+                #else
+                showFileImporter = true
+                #endif
+            }
+            if api.hasAvatar {
+                Button("恢复默认头像", role: .destructive) { removeAvatar() }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        #if os(iOS)
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem,
+                      matching: .images)
+        .onChange(of: photoItem) { item in
+            guard let item else { return }
+            photoItem = nil
+            Task { @MainActor in
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    await uploadAvatar(data)
+                } else {
+                    error = "无法读取这张图片"
+                }
+            }
+        }
+        #else
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.jpeg, .png]) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    Task { @MainActor in await uploadAvatar(data) }
+                } else {
+                    error = "无法读取这张图片"
+                }
+            }
+        }
+        #endif
+        .onDisappear {
+            submitTask?.cancel()
+            if !api.isLoggedIn { api.cancelAuthentication() }
+        }
+    }
+
+    private var accountRow: some View {
+        HStack(spacing: 16) {
+            Button {
+                if api.isLoggedIn { showAvatarMenu = true }
+            } label: {
+                avatarImage
+                    .frame(width: 72, height: 72)
+                    .clipShape(Circle())
+                    .overlay {
+                        if avatarBusy {
+                            ProgressView().tint(.white)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(.black.opacity(0.35), in: Circle())
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(!api.isLoggedIn || avatarBusy)
+            .accessibilityLabel(api.isLoggedIn ? "更换头像" : "头像")
+            VStack(alignment: .leading, spacing: 5) {
+                if let email = api.email {
+                    HStack(spacing: 6) {
+                        Button {
+                            renameText = api.displayName ?? ""
+                            showRename = true
+                        } label: {
+                            Text(api.displayName ?? displayName(email))
+                                .font(.system(size: 26, weight: .bold)).lineLimit(1)
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("修改名字")
+                        syncButton
+                    }
+                    Text(email)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text("未登录").font(.system(size: 26, weight: .bold)).lineLimit(1)
+                    Text("登录后同步收藏")
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    /// Small sync icon right after the account name; spins while
+    /// favorites/playlists refresh.
+    private var syncButton: some View {
+        Button(action: onSync) {
+            Group {
+                if isSyncing {
+                    ProgressView().controlSize(.small).tint(.secondary)
+                } else {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .allowsHitTesting(!isSyncing)
+        .accessibilityLabel("同步收藏")
+    }
+
+    /// Custom avatar when set, otherwise the imun icon.
+    @ViewBuilder
+    private var avatarImage: some View {
+        if let data = api.avatarData {
+            #if os(iOS)
+            if let image = UIImage(data: data) {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image("ImunLogo").resizable().scaledToFill()
+            }
+            #else
+            if let image = NSImage(data: data) {
+                Image(nsImage: image).resizable().scaledToFill()
+            } else {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().scaledToFill()
+            }
+            #endif
+        } else {
+            #if os(iOS)
+            Image("ImunLogo").resizable().scaledToFill()
+            #else
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().scaledToFill()
+            #endif
+        }
+    }
+
+    private func rename() {
+        let name = renameText
+        Task { @MainActor in
+            do {
+                try await api.updateDisplayName(name)
+                ToastCenter.shared.show("名字已修改")
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func removeAvatar() {
+        avatarBusy = true
+        Task { @MainActor in
+            defer { avatarBusy = false }
+            do { try await api.deleteAvatar() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    /// Downsize/crop to a 512px square JPEG before upload so the
+    /// stored avatar stays small whatever the source photo was.
+    @MainActor private func uploadAvatar(_ data: Data) async {
+        guard let jpeg = Self.avatarJPEG(data) else {
+            error = "无法读取这张图片"
+            return
+        }
+        avatarBusy = true
+        defer { avatarBusy = false }
+        do {
+            try await api.uploadAvatar(jpeg)
+            ToastCenter.shared.show("头像已更新")
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private static func avatarJPEG(_ data: Data) -> Data? {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else { return nil }
+        let side: CGFloat = 512
+        let scale = max(side / image.size.width, side / image.size.height)
+        let size = CGSize(width: image.size.width * scale,
+                          height: image.size.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let rendered = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side), format: format).image { _ in
+            image.draw(in: CGRect(x: (side - size.width) / 2,
+                                  y: (side - size.height) / 2,
+                                  width: size.width, height: size.height))
+        }
+        return rendered.jpegData(compressionQuality: 0.82)
+        #else
+        guard let image = NSImage(data: data),
+              let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
+        let side = 512
+        let scale = max(CGFloat(side) / image.size.width,
+                        CGFloat(side) / image.size.height)
+        let width = Int(image.size.width * scale)
+        let height = Int(image.size.height * scale)
+        guard let resized = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: resized)
+        bitmap.draw(in: NSRect(x: (side - width) / 2, y: (side - height) / 2,
+                               width: width, height: height))
+        NSGraphicsContext.restoreGraphicsState()
+        return resized.representation(using: .jpeg,
+                                      properties: [.compressionFactor: 0.82])
+        #endif
+    }
+
+    /// Email prefix as the display name; the full address stays
+    /// visible underneath.
+    private func displayName(_ email: String) -> String {
+        let prefix = email.split(separator: "@").first.map(String.init) ?? email
+        return prefix.isEmpty ? email : prefix
+    }
+
+    /// Two equal-width quiet actions under a hairline, centred in
+    /// their halves with a vertical hairline between, no filled
+    /// buttons.
+    private var accountActions: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Theme.Mono.hairline(colorScheme)).frame(height: 0.5)
+            HStack(spacing: 0) {
+                Button("修改密码") { showChangePassword = true }
+                    .frame(maxWidth: .infinity)
+                Rectangle().fill(Theme.Mono.hairline(colorScheme))
+                    .frame(width: 0.5, height: 20)
+                Button("退出登录") { confirmLogout = true }
+                    .frame(maxWidth: .infinity)
+            }
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .buttonStyle(.plain)
+            .padding(.vertical, 14)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private var loginForm: some View {
+        VStack(spacing: Theme.Spacing.control) {
+            if registering {
+                field {
+                    TextField("名字", text: $displayName)
+                        .textContentType(.name)
+                }
+            }
+            field {
+                TextField("邮箱", text: $email)
+                    .textContentType(.username)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.emailAddress)
+                    #endif
+            }
+            field {
+                SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
+                    .textContentType(registering ? .newPassword : .password)
+            }
+            Button {
+                busy = true
+                error = nil
+                submitTask?.cancel()
+                submitTask = Task { await submit() }
+            } label: {
+                HStack(spacing: Theme.Spacing.small) {
+                    if busy { ProgressView().tint(.white) }
+                    Text(registering ? "注册并登录" : "登录")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background {
+                    RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+                        .fill(Theme.accentDeep)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSubmit)
+            .opacity(canSubmit ? 1 : 0.45)
+            Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
+                registering.toggle()
+                error = nil
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .buttonStyle(.plain)
+            .disabled(busy)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private func field<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+        return content()
+            .padding(.horizontal, Theme.Spacing.component)
+            .frame(height: 52)
+            .background { tileBackground(shape) }
+    }
+
+    /// Warm quiet fill matching the mode tiles.
+    @ViewBuilder
+    private func tileBackground(_ shape: RoundedRectangle) -> some View {
+        shape.fill(Theme.Mono.fill(colorScheme))
+            .overlay(shape.strokeBorder(Theme.Mono.hairline(colorScheme), lineWidth: 0.5))
+    }
+
+    private func changePassword() {
+        guard !changingPassword else { return }
+        changingPassword = true
+        error = nil
+        let current = currentPassword
+        let new = newPassword
+        currentPassword = ""
+        newPassword = ""
+        Task { @MainActor in
+            defer { changingPassword = false }
+            do {
+                try await api.changePassword(current: current, new: new)
+                ToastCenter.shared.show("imun 密码已修改")
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private var canSubmit: Bool {
+        !busy
+            && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !password.isEmpty
+            && (!registering
+                || !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @MainActor private func submit() async {
+        defer { busy = false; submitTask = nil }
+        guard !Task.isCancelled else { return }
+        do {
+            try await api.authenticate(email: email, password: password,
+                                       register: registering,
+                                       displayName: displayName)
+            password = ""
+        } catch is CancellationError { return }
+        catch { self.error = error.localizedDescription }
     }
 }

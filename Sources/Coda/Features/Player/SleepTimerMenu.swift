@@ -33,7 +33,7 @@ struct SleepTimerMenu: View {
 
             if sleepTimer.state.isActive {
                 Divider()
-                Button("取消睡眠定时", role: .destructive) {
+                Button("取消睡眠定时") {
                     sleepTimer.cancel()
                 }
             }
@@ -128,7 +128,7 @@ struct SleepTimerWheelSheet: View {
                     sleepTimer.schedule(afterMinutes: totalMinutes)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.borderedProminent).tint(Theme.accentDeep)
                 .disabled(totalMinutes == 0 || !player.hasCurrentTrack)
                 Button {
                     sleepTimer.scheduleAtEndOfCurrentTrack()
@@ -138,7 +138,7 @@ struct SleepTimerWheelSheet: View {
                 }
                 .disabled(!player.hasCurrentTrack)
                 if sleepTimer.state.isActive {
-                    Button("取消睡眠定时", role: .destructive) {
+                    Button("取消睡眠定时") {
                         sleepTimer.cancel()
                         dismiss()
                     }

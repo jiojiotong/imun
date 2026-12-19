@@ -323,6 +323,7 @@ struct SearchView: View {
         .onChange(of: searchText) { newValue in
             model.setQuery(newValue)
         }
+        .monoPageBackground()
         .appRootNavigationTitle(searchText.isEmpty
                                 ? String(localized: "探索")
                                 : String(localized: "搜索：\(searchText)"))

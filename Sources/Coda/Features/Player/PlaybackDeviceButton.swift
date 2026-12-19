@@ -320,7 +320,7 @@ private struct OutputDevicePanel: View {
             HStack(spacing: 10) {
                 ZStack {
                     Circle()
-                        .fill(isSelected ? AnyShapeStyle(Theme.accent)
+                        .fill(isSelected ? AnyShapeStyle(Theme.accentDeep)
                                          : AnyShapeStyle(Color.primary.opacity(0.1)))
                     Image(systemName: symbol)
                         .font(.system(size: 12, weight: .medium))

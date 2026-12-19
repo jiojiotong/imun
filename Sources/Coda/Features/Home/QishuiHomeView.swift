@@ -92,7 +92,7 @@ struct QishuiHomeView: View {
             .pageHeaderTopPadding(layout.contentInset)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.LikedMusic.background(colorScheme))
+        .monoPageBackground()
         .appRootNavigationTitle(String(localized: "推荐"))
         .panelRefresh(key: "qishuiHome") { force in
             #if os(macOS)

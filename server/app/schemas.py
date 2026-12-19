@@ -98,6 +98,12 @@ def clean_payload(data: dict) -> dict:
     return cleaned
 
 
+def clean_display_name(value: str) -> str:
+    """Account display name: control chars out, whitespace folded,
+    capped at 32 chars. Empty stays empty (email-prefix fallback)."""
+    return " ".join(clean_text(value, 64).split())[:32].strip()
+
+
 class Credentials(BaseModel):
     # extra=forbid: a typo'd field (passwrod=) used to be silently
     # swallowed and the request failed later for a confusing reason
@@ -105,6 +111,9 @@ class Credentials(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
+    # Optional for older clients; new clients require a name at
+    # registration. Empty stores as email-prefix fallback.
+    display_name: str = Field(default="", max_length=32)
 
 
 class LoginCredentials(BaseModel):
@@ -118,11 +127,27 @@ class LoginCredentials(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class ProfileResponse(BaseModel):
+    user_id: int
+    email: str
+    display_name: str = ""
+    has_avatar: bool = False
+    avatar_version: int = 0
+
+
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str = Field(min_length=1, max_length=32)
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
     user_id: int
+    display_name: str = ""
+    has_avatar: bool = False
+    avatar_version: int = 0
 
 
 class CatalogItem(BaseModel):

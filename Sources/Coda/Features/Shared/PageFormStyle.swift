@@ -27,13 +27,10 @@ extension View {
 }
 
 private struct PageFormRows: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            content.listRowBackground(Color(uiColor: .secondarySystemBackground))
-        } else {
-            content
-        }
+        content.listRowBackground(Theme.Mono.surface(colorScheme))
         #else
         content
         #endif
@@ -41,17 +38,18 @@ private struct PageFormRows: ViewModifier {
 }
 
 private struct PageFormStyleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
         #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            content
-                .formStyle(.grouped)
-                .scrollContentBackground(.hidden)
-        } else {
-            content.formStyle(.grouped)
-        }
+        content
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(Theme.Mono.background(colorScheme))
+            .preference(key: AppPageBackgroundKey.self,
+                        value: Theme.Mono.background(colorScheme))
         #else
         content.formStyle(PageGroupedFormStyle())
+            .monoPageBackground()
         #endif
     }
 }
@@ -108,7 +106,7 @@ private struct PageFormSection: View {
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.07))
+                        .strokeBorder(Theme.Mono.hairline(colorScheme))
                 }
             }
             if !section.footer.isEmpty {

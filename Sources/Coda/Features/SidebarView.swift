@@ -671,7 +671,7 @@ struct AccountDetailsView: View {
                     Label("登录后查看账户信息", systemImage: "person.crop.circle")
                         .foregroundStyle(.secondary)
                     Button("登录\(account.provider.name)", action: openLogin)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderedProminent).tint(Theme.accentDeep)
                     if account.provider.supports(.accountSync) { SyncedLoginButtons() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

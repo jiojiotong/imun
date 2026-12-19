@@ -194,6 +194,7 @@ struct LibrarySectionView: View {
             }.padding(.top, Theme.Spacing.component)
         }
         .loadingCrossfade(isLoading && isEmpty)
+        .monoPageBackground()
         .navigationTitle(section == .createdPlaylists ? account.provider.playlistSectionTitle : section.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

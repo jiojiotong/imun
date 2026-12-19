@@ -28,10 +28,10 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Group {
-                #if os(iOS)
-                ImunAccountSection()
-                #else
-                if ImunServerAPI.isConfigured { ImunAccountSection() }
+                // No imun account section: login, registration,
+                // password change and logout live on the library
+                // ("我的") page account panel.
+                #if os(macOS)
                 MusicAccountsSection(presentation: accountsPresentation)
                 #endif
                 #if DEBUG

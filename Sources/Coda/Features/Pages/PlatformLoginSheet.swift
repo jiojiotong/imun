@@ -57,13 +57,13 @@ struct PlatformLoginSheet: View {
                     .padding(.horizontal, Theme.Layout.contentInset)
             }
             #endif
-            Text(status).font(Theme.Typography.caption).foregroundStyle(statusIsError ? Theme.accent : .secondary).multilineTextAlignment(.center)
+            Text(status).font(Theme.Typography.caption).foregroundStyle(statusIsError ? Color.red : .secondary).multilineTextAlignment(.center)
             if pendingSave != nil {
                 Button("重试保存账号") {
                     guard let save = pendingSave else { return }
                     Task { await finish(credentials: save.credentials, nickname: save.nickname) }
                 }
-                .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.small)
+                .buttonStyle(.borderedProminent).tint(Theme.accentDeep).controlSize(.small)
                 .disabled(isSaving)
             }
             Button("刷新二维码") {

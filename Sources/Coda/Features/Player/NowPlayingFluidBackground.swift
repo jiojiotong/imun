@@ -275,7 +275,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         else color = mix(artworkComposition(previous, v.uv, uv, u),
                          artworkComposition(current, v.uv, uv, u), u.blend);
         float luminance = dot(color, float3(0.299, 0.587, 0.114));
-        color = clamp(luminance + (color - luminance) * 1.65, 0.0, 1.0);
+        color = clamp(luminance + (color - luminance) * 0.75, 0.0, 1.0);
         // The system appearance controls brightness, keeping the cover's hue.
         color *= mix(0.98, 0.73, u.darkness);
         // Compress near-white covers to leave room for the white player chrome.

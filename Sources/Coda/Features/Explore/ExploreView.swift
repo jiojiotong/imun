@@ -233,6 +233,7 @@ struct ToplistsView: View {
                 PlayerClearanceSpacer()
             }
         }
+        .monoPageBackground()
         .navigationTitle("排行榜")
         .task {
             if toplists.isEmpty {

@@ -219,7 +219,7 @@ struct AutoMixDebugPanel: View {
             Spacer(minLength: 0)
         }
         .font(.system(size: 10, weight: c.chosen ? .bold : .regular, design: .monospaced))
-        .foregroundStyle(c.chosen ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
+        .foregroundStyle(c.chosen ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.primary))
     }
 
     @ViewBuilder
@@ -227,7 +227,7 @@ struct AutoMixDebugPanel: View {
         DebugGroup("Plan (armed)") {
             if let note = model.snapshot.forceNote {
                 Text(verbatim: note)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let plan = model.snapshot.plan {
@@ -292,7 +292,7 @@ struct AutoMixDebugPanel: View {
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.25),
+                            .background(Color.primary.opacity(0.12),
                                         in: RoundedRectangle(cornerRadius: 3))
                     }
                     Spacer(minLength: 0)
@@ -466,7 +466,7 @@ struct AutoMixDebugPanel: View {
             if jump.losesPrerender {
                 Text(verbatim: "the track cannot hold the pre-render's runway — "
                      + "this seam will take the live fallback")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -570,7 +570,7 @@ struct AutoMixDebugPanel: View {
         }
         if let diff = model.replayDiff {
             Text(verbatim: "re-planned differently: \(diff)")
-                .foregroundStyle(.orange)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

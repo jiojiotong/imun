@@ -39,7 +39,7 @@ struct ImunSearchPage: View {
                         }.buttonStyle(.plain).accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(12).background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                .padding(12).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal, Theme.Layout.contentInset).padding(.top, 8)
                 Text("网易云 · 汽水音乐")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
@@ -75,6 +75,7 @@ struct ImunSearchPage: View {
                 PlayerClearanceSpacer()
             }
         }
+        .monoPageBackground()
         .appRootNavigationTitle(String(localized: "探索"))
         .refreshable {
             if keyword.isEmpty {

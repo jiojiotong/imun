@@ -182,7 +182,7 @@ struct ErrorStateView: View {
             }
             Button("重试", action: retry)
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.accentDeep)
                 .padding(.top, Theme.Spacing.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -212,7 +212,7 @@ struct HomeLoginPrompt: View {
                 .multilineTextAlignment(.center)
             Button(expired ? String(localized: "重新登录") : String(localized: "登录\(account.provider.name)"), action: openLogin)
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.accentDeep)
                 .padding(.top, Theme.Spacing.small)
         }
         .frame(maxWidth: .infinity, minHeight: minHeight)

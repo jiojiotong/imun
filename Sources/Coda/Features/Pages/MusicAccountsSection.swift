@@ -89,7 +89,7 @@ struct MusicAccountsSection: View {
                 if isCurrent {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 20))
-                        .foregroundStyle(.white, Theme.accent)
+                        .foregroundStyle(.white, Theme.accentDeep)
                 }
             }
             .padding(.top, 4)
@@ -152,7 +152,7 @@ struct MusicAccountsSection: View {
                 if isCurrent {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 20))
-                        .foregroundStyle(.white, Theme.accent)
+                        .foregroundStyle(.white, Theme.accentDeep)
                 }
             }
             .padding(.top, 4)
@@ -203,7 +203,7 @@ struct MusicAccountsSection: View {
     private func membershipTitle(_ item: MusicAccount) -> String { manager.membershipTitle(for: item) }
 }
 
-/// Whether the saved login still works on its platform: green valid, red expired,
+/// Whether the saved login still works on its platform: ink valid, red expired,
 /// gray while checking or when the platform cannot tell.
 struct AccountValidityBadge: View {
     let status: MusicAccountValidity
@@ -215,7 +215,7 @@ struct AccountValidityBadge: View {
 
     private var color: Color {
         switch status {
-        case .valid: return .green
+        case .valid: return Theme.accent
         case .invalid: return .red
         case .checking, .unknown: return .gray
         }

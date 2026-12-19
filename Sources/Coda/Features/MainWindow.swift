@@ -465,7 +465,7 @@ struct MainWindow: View {
                 IPadMainColumnPlayerBar(geometry: mainColumnGeometry)
                     .padding(.bottom, legacySystemInsets.bottom + legacyKeyboardOverlap)
             }
-            .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+            .background(Theme.Mono.background(colorScheme).ignoresSafeArea())
             .onAppear { mainColumnGeometry.update(layout) }
             .onChange(of: layout) { next in
                 if scenePhase == .active { mainColumnGeometry.update(next) }
@@ -985,7 +985,7 @@ struct SidebarDestinationView: View {
                 .font(.headline)
             Button("登录") { openLogin() }
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.accentDeep)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

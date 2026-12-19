@@ -108,7 +108,7 @@ struct DisclaimerView: View {
                         .frame(height: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
+                .tint(Theme.accentDeep)
                 Button("不同意") {
                     if let onDecline { onDecline() } else { showsDeclineNotice = true }
                 }

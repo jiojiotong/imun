@@ -38,7 +38,8 @@ from .db import (AudioSource, Base, Favorite, Playlist,
                  User, db_session, engine, init_db)
 from .schemas import (METADATA_KEYS, CatalogItem, Credentials,
                       FavoriteCreate, FavoriteResponse, LoginCredentials,
-                      TokenResponse, clean_metadata, clean_payload,
+                      ProfileResponse, ProfileUpdate, TokenResponse,
+                      clean_display_name, clean_metadata, clean_payload,
                       clean_remote_id, clean_subtitle, clean_text,
                       clean_title)
 from .security import (current_user, hash_password, issue_token,
@@ -204,6 +205,10 @@ class _BodyLimit:
         if path in cls._SCRIPT_PATHS \
                 or cls._SOURCE_UPDATE_PATH.match(path):
             return settings.script_body_limit_bytes
+        if path == "/v1/me/avatar":
+            # Client downsizes to a small JPEG; 1 MB is headroom,
+            # not an invitation to store camera originals.
+            return 1024 * 1024
         if path == "/admin/api/audio-sources/probe-request":
             # lx.request bodies are capped at 256KB downstream;
             # the JSON envelope around one needs headroom, not 6MB.
@@ -692,7 +697,10 @@ def auth_result(user: User, db: Session | None = None,
         return TokenResponse(
             access_token=issued,
             expires_in=settings.access_token_minutes * 60,
-            user_id=user.id)
+            user_id=user.id,
+            display_name=user.display_name or "",
+            has_avatar=bool(user.avatar_version),
+            avatar_version=user.avatar_version or 0)
 
 
 def create_user(credentials: Credentials, db: Session) -> User:
@@ -708,7 +716,8 @@ def create_user(credentials: Credentials, db: Session) -> User:
     email = credentials.email.lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "这个邮箱已经注册")
-    user = User(email=email, password_hash=hash_password(credentials.password))
+    user = User(email=email, password_hash=hash_password(credentials.password),
+                display_name=clean_display_name(credentials.display_name))
     db.add(user)
     try:
         db.commit()
@@ -863,6 +872,91 @@ def change_password(value: PasswordChange, user: User = Depends(current_user),
         db.commit()
         log.info("password changed user=%s", fresh.id)
         return auth_result(fresh, db, expected_hash=new_hash)
+
+
+def _profile_response(user: User) -> ProfileResponse:
+    return ProfileResponse(
+        user_id=user.id, email=user.email,
+        display_name=user.display_name or "",
+        has_avatar=bool(user.avatar_version),
+        avatar_version=user.avatar_version or 0)
+
+
+@app.get("/v1/me/profile", response_model=ProfileResponse)
+def my_profile(user: User = Depends(current_user)):
+    return _profile_response(user)
+
+
+@app.patch("/v1/me/profile", response_model=ProfileResponse)
+def update_profile(value: ProfileUpdate,
+                   user: User = Depends(current_user),
+                   db: Session = Depends(db_session)):
+    name = clean_display_name(value.display_name)
+    if not name:
+        raise HTTPException(422, "名字不能为空")
+    fresh = db.get(User, user.id, populate_existing=True)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(401, "账号不可用，请重新登录")
+    fresh.display_name = name
+    db.commit()
+    log.info("profile renamed user=%s", fresh.id)
+    return _profile_response(fresh)
+
+
+# Avatar upload: raw image bytes (client downsizes/crops to a
+# small JPEG). Magic bytes decide the type, never the header the
+# client claims; anything else is refused before storage.
+_AVATAR_MAX_BYTES = 512 * 1024
+_AVATAR_TYPES = ((b"\xff\xd8\xff", "image/jpeg"),
+                 (b"\x89PNG\r\n\x1a\n", "image/png"))
+
+
+@app.put("/v1/me/avatar", response_model=ProfileResponse)
+async def upload_avatar(request: Request,
+                        user: User = Depends(current_user),
+                        db: Session = Depends(db_session)):
+    data = await request.body()
+    if not data or len(data) > _AVATAR_MAX_BYTES:
+        raise HTTPException(422, "头像图片过大，请换一张")
+    content_type = next((kind for magic, kind in _AVATAR_TYPES
+                         if data.startswith(magic)), None)
+    if content_type is None:
+        raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
+    fresh = db.get(User, user.id, populate_existing=True)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(401, "账号不可用，请重新登录")
+    fresh.avatar_data = data
+    fresh.avatar_content_type = content_type
+    # Monotonic even for two uploads inside the same second, so
+    # clients can compare versions to detect a changed avatar.
+    fresh.avatar_version = max(int(_time.time()), (fresh.avatar_version or 0) + 1)
+    db.commit()
+    log.info("avatar updated user=%s bytes=%d", fresh.id, len(data))
+    return _profile_response(fresh)
+
+
+@app.delete("/v1/me/avatar", response_model=ProfileResponse)
+def delete_avatar(user: User = Depends(current_user),
+                  db: Session = Depends(db_session)):
+    fresh = db.get(User, user.id, populate_existing=True)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(401, "账号不可用，请重新登录")
+    fresh.avatar_data = None
+    fresh.avatar_content_type = ""
+    fresh.avatar_version = 0
+    db.commit()
+    return _profile_response(fresh)
+
+
+@app.get("/v1/me/avatar")
+def my_avatar(user: User = Depends(current_user),
+              db: Session = Depends(db_session)):
+    fresh = db.get(User, user.id, populate_existing=True)
+    if fresh is None or not fresh.avatar_version or not fresh.avatar_data:
+        raise HTTPException(404, "还没有设置头像")
+    return Response(content=fresh.avatar_data,
+                    media_type=fresh.avatar_content_type or "image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 def _favorite_response(row: Favorite) -> FavoriteResponse:

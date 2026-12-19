@@ -2,40 +2,78 @@ import SwiftUI
 
 /// Design tokens: color, radius, spacing, layout metrics.
 enum Theme {
-    /// NetEase red, tuned slightly warmer for macOS.
-    static let accent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
-    static let accentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
+    /// Monochrome ink accent: near-black on light, near-white on
+    /// dark. Colour comes from artwork, not chrome.
+    static let accent: Color = {
+        #if os(iOS)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+                : UIColor(red: 0.10, green: 0.10, blue: 0.11, alpha: 1)
+        })
+        #else
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+                : NSColor(red: 0.10, green: 0.10, blue: 0.11, alpha: 1)
+        })
+        #endif
+    }()
+    /// Filled-surface ink (selected tiles, gradient buttons): stays
+    /// dark in both schemes so white labels keep contrast.
+    static let accentDeep = Color(red: 0.10, green: 0.10, blue: 0.11)
 
     /// Shared translucent surface for the iPad navigation and playback bars.
     static let barMaterial: Material = .regular
 
     enum LikedMusic {
+        /// Page canvas is the warm monochrome paper everywhere.
         static func background(_ scheme: ColorScheme) -> Color {
-            #if os(iOS)
-            return Color(uiColor: .systemBackground)
-            #else
-            return groupedBackground(scheme)
-            #endif
+            Mono.background(scheme)
         }
         static func groupedBackground(_ scheme: ColorScheme) -> Color {
-            scheme == .dark ? Color(white: 0.063) : Color(red: 0.95, green: 0.95, blue: 0.965)
+            scheme == .dark ? Color(white: 0.063) : Color(red: 0.945, green: 0.937, blue: 0.922)
         }
         static func surface(_ scheme: ColorScheme) -> Color {
-            scheme == .dark ? Color(red: 0.106, green: 0.106, blue: 0.118) : .white
+            Mono.surface(scheme)
         }
         static func selection(_ scheme: ColorScheme) -> Color {
-            scheme == .dark ? Color(red: 0.18, green: 0.12, blue: 0.12) : Color(red: 0.99, green: 0.94, blue: 0.94)
+            scheme == .dark ? Color(white: 0.20) : Color(white: 0.93)
         }
         static func accent(_ scheme: ColorScheme) -> Color {
-            scheme == .dark ? Color(red: 1, green: 0.43, blue: 0.38) : Color(red: 0.81, green: 0.19, blue: 0.16)
+            scheme == .dark ? Color(white: 0.95) : Color(red: 0.10, green: 0.10, blue: 0.11)
         }
         static let cover = Color(red: 0.43, green: 0.43, blue: 0.45)
     }
 
     static let accentGradient = LinearGradient(
-        colors: [Color(red: 0.973, green: 0.357, blue: 0.357), accentDeep],
+        colors: [Color(red: 0.23, green: 0.23, blue: 0.25), accentDeep],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
+
+    /// Warm monochrome surfaces: the whole app's canvas, ink and
+    /// hairlines. Colour comes from artwork only.
+    enum Mono {
+        static func background(_ scheme: ColorScheme) -> Color {
+            scheme == .dark ? Color(red: 0.07, green: 0.07, blue: 0.07)
+                            : Color(red: 0.969, green: 0.961, blue: 0.949)
+        }
+        /// Card/row surface sitting on the paper background.
+        static func surface(_ scheme: ColorScheme) -> Color {
+            scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.11)
+                            : Color(red: 0.992, green: 0.988, blue: 0.976)
+        }
+        /// Quiet warm fill for tiles, search fields and chips.
+        static func fill(_ scheme: ColorScheme) -> Color {
+            scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        }
+        static func hairline(_ scheme: ColorScheme) -> Color {
+            scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+        }
+        static func placeholder(_ scheme: ColorScheme) -> Color {
+            scheme == .dark ? Color(white: 0.22) : Color(red: 0.85, green: 0.83, blue: 0.80)
+        }
+    }
 
     enum Radius {
         static let badge: CGFloat = 4
@@ -213,6 +251,11 @@ extension View {
         #endif
     }
 
+    /// Warm monochrome page canvas + matching navigation-bar colour.
+    func monoPageBackground() -> some View {
+        modifier(MonoPageBackground())
+    }
+
     /// Native glass on new systems, with the same fallback recipe across devices.
     func compatGlass(interactive: Bool = false, in shape: some Shape) -> some View {
         modifier(CompatibleGlassSurface(shape: shape, interactive: interactive))
@@ -252,5 +295,16 @@ private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
         #else
         content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         #endif
+    }
+}
+
+
+private struct MonoPageBackground: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        content
+            .background(Theme.Mono.background(colorScheme))
+            .preference(key: AppPageBackgroundKey.self,
+                        value: Theme.Mono.background(colorScheme))
     }
 }

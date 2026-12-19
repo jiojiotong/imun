@@ -58,7 +58,7 @@ struct RecentsView: View {
                     VStack(spacing: Theme.Spacing.control) {
                         EmptyStateView(icon: "wifi.exclamationmark", title: "最近播放加载失败")
                         Button("重试") { Task { await load() } }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.borderedProminent).tint(Theme.accentDeep)
                     }
                     .frame(maxWidth: .infinity, minHeight: 300)
                 } else if records.isEmpty {

@@ -25,9 +25,10 @@ final class DetailArtworkAssets: @unchecked Sendable {
     }
 
     static func fallback(dark: Bool) -> DetailArtworkAssets {
-        let value = dark ? 0.16 : 0.88
-        return DetailArtworkAssets(red: value, green: value, blue: value,
-                                       isDark: dark, blurredImage: nil)
+        // Warm paper / warm charcoal, matching Theme.Mono.
+        return dark
+            ? DetailArtworkAssets(red: 0.07, green: 0.07, blue: 0.07, isDark: true, blurredImage: nil)
+            : DetailArtworkAssets(red: 0.969, green: 0.961, blue: 0.949, isDark: false, blurredImage: nil)
     }
 
     var background: Color { Color(.sRGB, red: red, green: green, blue: blue, opacity: 1) }
@@ -102,8 +103,9 @@ actor DetailArtworkProvider {
             let green = Double(pixel[1]) / 255
             let blue = Double(pixel[2]) / 255
             let isDark = red * 0.2126 + green * 0.7152 + blue * 0.0722 < 0.52
-            let sourceWeight = isDark ? 0.38 : 0.30
-            let neutral = isDark ? 0.055 * 0.62 : 0.94 * 0.70
+            // Faint artwork wash on the mono canvas, not a colour theme.
+            let sourceWeight = isDark ? 0.18 : 0.12
+            let neutral = isDark ? 0.07 * 0.82 : 0.96 * 0.88
             let blur = CIFilter.gaussianBlur()
             blur.inputImage = image.clampedToExtent()
             blur.radius = 18
@@ -180,7 +182,7 @@ struct DetailArtworkBackground: ViewModifier {
                     }
                     .ignoresSafeArea().accessibilityHidden(true)
                 } else {
-                    Theme.LikedMusic.background(systemScheme)
+                    Theme.Mono.background(systemScheme)
                 }
             }
             .preference(key: AppPageBackgroundKey.self,
@@ -223,7 +225,7 @@ struct DetailArtworkBackground: ViewModifier {
                 Image(decorative: image, scale: 1)
                     .resizable().scaledToFill()
                     .frame(width: size.width, height: size.height)
-                    .opacity(0.22)
+                    .opacity(0.10)
             }
             LinearGradient(colors: palette.isDark
                 ? [.black.opacity(0.08), .black.opacity(0.24), .black.opacity(0.40)]

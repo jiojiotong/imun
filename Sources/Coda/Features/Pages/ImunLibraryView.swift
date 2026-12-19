@@ -1,43 +1,58 @@
 import SwiftUI
 
+/// The library ("我的") page in the monochrome design: warm paper
+/// background, ink type, hairline separators, colour only from
+/// artwork. Account, liked songs, personal
+/// playlists and collected shelves all live on the page.
 @MainActor
 struct ImunLibraryView: View {
     @ObservedObject private var api = ImunServerAPI.shared
     @ObservedObject private var store = ImunFavoritesStore.shared
     @State private var showLists = false
     @State private var showSettings = false
-    @Environment(\.openLogin) private var openLogin
+    @State private var personalLists: [ImunPersonalList] = []
+    @State private var listsLoaded = false
+    @State private var listsError: String?
+    @State private var detailList: ImunPersonalList?
+    @State private var listsLoading = false
+    @State private var listsGeneration = 0
+    @Environment(\.openDestination) private var openDestination
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
 
-    private var pageBackground: Color { Theme.LikedMusic.groupedBackground(colorScheme) }
-    private var cardBackground: Color { Theme.LikedMusic.surface(colorScheme) }
-
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                accountCard
-                functionCard
+            LazyVStack(alignment: .leading, spacing: 28) {
+                pageHeader
+                ImunAccountPanel(isSyncing: store.isLoading || listsLoading) { Task { await refreshAll() } }
                 if api.isLoggedIn {
+                    likedSection
+                    personalListsSection
                     favoritesContent
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.top, Theme.Spacing.control)
+            .padding(.top, 8)
         }
-        .background(pageBackground)
-        .preference(key: AppPageBackgroundKey.self, value: pageBackground)
+        .background(alignment: .top) { coverWash }
+        .background(Theme.Mono.background(colorScheme))
+        .preference(key: AppPageBackgroundKey.self,
+                    value: Theme.Mono.background(colorScheme))
         #if os(iOS)
-        .navigationTitle(String(localized: "我的"))
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         #else
         .appRootNavigationTitle(String(localized: "我的"))
         #endif
-        .refreshable { await store.refresh() }
-        .task(id: api.tokenRevision) { if api.isLoggedIn { await store.refresh() } }
+        .refreshable { await refreshAll() }
+        .task(id: api.tokenRevision) {
+            // Never show the previous account's playlists, even
+            // while the new account's list is still loading.
+            personalLists = []; listsLoaded = false; listsError = nil
+            if api.isLoggedIn { await refreshAll() }
+        }
         .onChange(of: scenePhase) { phase in
-            if phase == .active && api.isLoggedIn { Task { await store.refresh() } }
+            if phase == .active && api.isLoggedIn { Task { await refreshAll() } }
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -51,207 +66,293 @@ struct ImunLibraryView: View {
             // Toasts raised inside the sheet (logout, account actions)
             // render on the root overlay, which the sheet covers.
             .modifier(ToastOverlay())
+            // Destinations (e.g. 已下载 from storage) live behind the
+            // sheet; close it first or the tap looks like a no-op.
+            .environment(\.openDestination, { destination in
+                showSettings = false
+                openDestination(destination)
+            })
         }
-        .sheet(isPresented: $showLists) { ImunPersonalLists(track: nil) }
+        .sheet(isPresented: $showLists, onDismiss: { Task { await loadPersonalLists() } }) {
+            ImunPersonalLists(track: nil)
+        }
+        .sheet(item: $detailList) { list in
+            ImunPersonalListDetail(list: list)
+        }
     }
 
-    // MARK: - Account
-
-    private var displayName: String {
-        guard let email = api.email else { return "未登录" }
-        let prefix = email.split(separator: "@").first.map(String.init) ?? email
-        return prefix.isEmpty ? email : prefix
+    private func refreshAll() async {
+        async let favorites: Void = store.refresh()
+        async let lists: Void = loadPersonalLists()
+        async let profile: Void = api.refreshProfile()
+        _ = await (favorites, lists, profile)
     }
 
-    private var accountCard: some View {
-        HStack(spacing: Theme.Spacing.component) {
-            avatar
-            VStack(alignment: .leading, spacing: 3) {
-                Text(displayName)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(api.isLoggedIn ? "\(store.favorites.count) 项收藏" : "登录后同步收藏")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if !api.isLoggedIn {
-                Button("登录") { openLogin() }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .frame(height: 36)
-                    .background(Theme.accentGradient, in: Capsule())
-                    .buttonStyle(.plain)
-            }
+    private func loadPersonalLists() async {
+        let revision = api.tokenRevision
+        guard api.isLoggedIn else {
+            personalLists = []; listsLoaded = false; listsError = nil
+            return
+        }
+        listsGeneration += 1
+        let generation = listsGeneration
+        listsLoading = true
+        defer { if generation == listsGeneration { listsLoading = false } }
+        do {
+            let loaded = try await api.personalLists()
+            guard revision == api.tokenRevision, generation == listsGeneration else { return }
+            personalLists = loaded
+            listsLoaded = true
+            listsError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard revision == api.tokenRevision, generation == listsGeneration else { return }
+            listsError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Header
+
+    private var pageHeader: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("imun").font(.title3.weight(.bold))
+            Text("·").foregroundStyle(.secondary)
+            Text("我的").foregroundStyle(.secondary)
+            Spacer()
             Button { showSettings = true } label: {
-                Image(systemName: "gearshape")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.title3).foregroundStyle(.primary)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("设置")
         }
-        .padding(Theme.Spacing.component)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private var avatar: some View {
-        ZStack {
-            Circle().fill(api.isLoggedIn ? AnyShapeStyle(Theme.accentGradient)
-                                         : AnyShapeStyle(Color.secondary.opacity(0.25)))
-            if api.isLoggedIn {
-                Text(String(displayName.prefix(1)).uppercased())
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.white)
-            } else {
-                Image(systemName: "person.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white)
+    /// Faint blurred wash from the first liked cover behind the
+    /// header and account row; artwork is the page's only colour.
+    @ViewBuilder private var coverWash: some View {
+        if let cover = items("song").first?.coverURL, !cover.isEmpty {
+            CachedAsyncImage(url: cover.resizedImageURL(256))
+                .frame(height: 300)
+                .frame(maxWidth: .infinity)
+                .clipped()
+                .blur(radius: 48)
+                .opacity(colorScheme == .dark ? 0.22 : 0.16)
+                .mask {
+                    LinearGradient(colors: [.black, .clear],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    // MARK: - Liked songs
+
+    @ViewBuilder private var likedSection: some View {
+        let songs = items("song")
+        if !songs.isEmpty {
+            let queue = ImunSongQueue(songs)
+            VStack(alignment: .leading, spacing: 14) {
+                sectionHeader("我喜欢的音乐") {
+                    Button("播放全部") { queue.play() }
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                }
+                HStack(spacing: 16) {
+                    coverCollage(songs.map(\.coverURL))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("喜欢的歌").font(.headline)
+                        Text("\(songs.count) 首")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button { queue.play() } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.primary)
+                            .frame(width: 52, height: 52)
+                            .overlay(Circle().strokeBorder(
+                                Color.primary.opacity(0.85), lineWidth: 1.5))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("播放喜欢的歌")
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                ImunSongRows(queue: queue)
             }
         }
-        .frame(width: 56, height: 56)
+    }
+
+    /// 2x2 cover collage; missing covers are quiet gray discs.
+    private func coverCollage(_ covers: [String]) -> some View {
+        let cells = Array(covers.prefix(4))
+        return VStack(spacing: 2) {
+            HStack(spacing: 2) { collageCell(cells, 0); collageCell(cells, 1) }
+            HStack(spacing: 2) { collageCell(cells, 2); collageCell(cells, 3) }
+        }
+        .frame(width: 92, height: 92)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityHidden(true)
     }
 
-    // MARK: - Function entries
+    @ViewBuilder private func collageCell(_ covers: [String], _ index: Int) -> some View {
+        if covers.indices.contains(index), !covers[index].isEmpty {
+            CachedAsyncImage(url: covers[index].resizedImageURL(128))
+                .frame(width: 45, height: 45).clipped()
+        } else {
+            ZStack {
+                Theme.Mono.placeholder(colorScheme)
+                Circle().strokeBorder(Color.white.opacity(0.7), lineWidth: 1)
+                    .frame(width: 16, height: 16)
+                Circle().fill(Color.white.opacity(0.7))
+                    .frame(width: 3, height: 3)
+            }
+            .frame(width: 45, height: 45)
+        }
+    }
 
-    private var functionCard: some View {
-        HStack(alignment: .top, spacing: 0) {
-            NavigationLink(value: Destination.downloaded) {
-                functionCell(icon: "arrow.down.circle.fill", title: "已下载")
+    // MARK: - Personal playlists
+
+    /// The user's own playlists on the page itself: tap a row for its songs, play button plays
+    /// it, header button manages (create / rename / delete).
+    @ViewBuilder private var personalListsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader("我的歌单") {
+                Button("管理") { showLists = true }
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+            }
+            if let listsError, personalLists.isEmpty {
+                notice(listsError) {
+                    Button("重试") { Task { await loadPersonalLists() } }
+                        .font(.subheadline)
+                }
+            } else if let listsError {
+                notice(listsError) {
+                    Button("重试") { Task { await loadPersonalLists() } }
+                        .font(.subheadline)
+                }
+                ForEach(personalLists) { list in
+                    personalListRow(list)
+                }
+            } else if !listsLoaded && personalLists.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, minHeight: 72)
+            } else if personalLists.isEmpty {
+                notice("还没有歌单。点「管理」创建，或长按歌曲添加到歌单。") { EmptyView() }
+            } else {
+                ForEach(personalLists) { list in
+                    personalListRow(list)
+                }
+            }
+        }
+    }
+
+    private func personalListRow(_ list: ImunPersonalList) -> some View {
+        HStack(spacing: 14) {
+            Button { detailList = list } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Theme.Mono.placeholder(colorScheme).opacity(0.55))
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 22, weight: .light))
+                            .foregroundStyle(.primary)
+                    }
+                    .frame(width: 56, height: 56)
+                    Text(list.title).font(.body.weight(.medium))
+                        .foregroundStyle(.primary).lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if api.isLoggedIn {
-                Button { showLists = true } label: {
-                    functionCell(icon: "music.note.list", title: "我的歌单")
-                }
-                .buttonStyle(.plain)
-                Button { Task { await store.refresh() } } label: {
-                    functionCell(icon: "arrow.triangle.2.circlepath", title: "同步收藏",
-                                 spinning: store.isLoading)
-                }
-                .buttonStyle(.plain)
-                .allowsHitTesting(!store.isLoading)
-            } else {
-                Color.clear.frame(maxWidth: .infinity)
-                Color.clear.frame(maxWidth: .infinity)
+            Button { playPersonalList(list) } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.primary)
+                    .frame(width: 40, height: 40)
+                    .overlay(Circle().strokeBorder(
+                        Theme.Mono.hairline(colorScheme), lineWidth: 1))
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("播放歌单\(list.title)")
         }
-        .padding(.vertical, Theme.Spacing.component)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 7)
     }
 
-    private func functionCell(icon: String, title: String, spinning: Bool = false) -> some View {
-        VStack(spacing: Theme.Spacing.small) {
-            ZStack {
-                Circle().fill(Theme.accent.opacity(0.10))
-                if spinning {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: icon)
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(Theme.accent)
+    private func playPersonalList(_ list: ImunPersonalList) {
+        let revision = api.tokenRevision
+        Task { @MainActor in
+            do {
+                let songs = try await api.personalSongs(list.id)
+                guard revision == api.tokenRevision else { return }
+                guard !songs.isEmpty else {
+                    ToastCenter.shared.show("歌单还是空的")
+                    return
                 }
+                ImunSongQueue(songs).play()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                ToastCenter.shared.show(error.localizedDescription)
             }
-            .frame(width: 48, height: 48)
-            Text(title)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
     }
 
-    // MARK: - Favorites
+    // MARK: - Collected shelves
 
     @ViewBuilder private var favoritesContent: some View {
         if let error = store.errorMessage, store.favorites.isEmpty {
-            statusCard(icon: "wifi.exclamationmark", title: "收藏加载失败", message: error) {
+            notice(error) {
                 Button("重试") { Task { await store.refresh() } }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.accent)
+                    .font(.subheadline)
             }
         } else if store.favorites.isEmpty && store.isLoading {
-            loadingCard
+            ProgressView().frame(maxWidth: .infinity, minHeight: 110)
         } else if store.favorites.isEmpty {
-            statusCard(icon: "heart", title: "还没有收藏",
-                       message: "点歌曲旁的爱心，就会收进这里。") { EmptyView() }
+            notice("还没有收藏。点歌单旁的星标或歌曲旁的爱心试试。") { EmptyView() }
         } else {
             if let error = store.errorMessage {
-                HStack(spacing: Theme.Spacing.control) {
-                    Text(error)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
+                notice(error) {
                     Button("重试") { Task { await store.refresh() } }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
-                        .buttonStyle(.plain)
+                        .font(.subheadline)
                 }
-                .padding(Theme.Spacing.component)
-                .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
             }
             shelf("收藏的歌单", kind: "playlist")
             shelf("收藏的电台", kind: "radio")
             shelf("收藏的专辑", kind: "album")
             shelf("收藏的歌手", kind: "artist")
-            likedCard
         }
     }
 
-    private var loadingCard: some View {
-        VStack(spacing: Theme.Spacing.component) {
-            ForEach(0..<3, id: \.self) { _ in
-                HStack(spacing: Theme.Spacing.control) {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.secondary.opacity(0.15))
-                        .frame(width: 46, height: 46)
-                    VStack(alignment: .leading, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.secondary.opacity(0.15))
-                            .frame(width: 140, height: 14)
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.secondary.opacity(0.10))
-                            .frame(width: 90, height: 12)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            HStack(spacing: Theme.Spacing.small) {
-                ProgressView().controlSize(.small)
-                Text("同步收藏中").font(.subheadline).foregroundStyle(.secondary)
-            }
+    private func sectionHeader<Action: View>(_ title: String,
+                                             @ViewBuilder action: () -> Action) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(Theme.Typography.sectionTitle)
+            Spacer()
+            action()
         }
-        .padding(Theme.Spacing.component)
-        .frame(maxWidth: .infinity)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
-        .accessibilityLabel("同步收藏中")
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private func statusCard<Footer: View>(icon: String, title: String, message: String,
-                                          @ViewBuilder footer: () -> Footer) -> some View {
-        VStack(spacing: Theme.Spacing.small) {
-            Image(systemName: icon)
-                .font(.system(size: 32))
-                .foregroundStyle(.tertiary)
-            Text(title).font(.headline)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            footer().padding(.top, Theme.Spacing.tight)
+    /// Inline notice: secondary text with a plain action beside it.
+    private func notice<Footer: View>(_ message: String,
+                                      @ViewBuilder footer: () -> Footer) -> some View {
+        HStack(spacing: 12) {
+            Text(message).font(.subheadline).foregroundStyle(.secondary)
+            footer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Theme.Spacing.group)
-        .padding(.vertical, 28)
-        .frame(maxWidth: .infinity)
-        .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     private func items(_ kind: String) -> [ImunCatalogItem] {
@@ -261,53 +362,12 @@ struct ImunLibraryView: View {
     @ViewBuilder private func shelf(_ name: String, kind: String) -> some View {
         let values = items(kind)
         if !values.isEmpty {
-            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+            VStack(alignment: .leading, spacing: 14) {
                 Text(name)
-                    .font(.headline)
-                    .padding(.horizontal, Theme.Spacing.component)
-                ImunCardRow(items: values, inset: Theme.Spacing.component)
+                    .font(Theme.Typography.sectionTitle)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                ImunCardRow(items: values)
             }
-            .padding(.vertical, Theme.Spacing.component)
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
-        }
-    }
-
-    @ViewBuilder private var likedCard: some View {
-        let songs = items("song")
-        if !songs.isEmpty {
-            let queue = ImunSongQueue(songs)
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 46, height: 46)
-                        .background(Theme.accentGradient,
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("我喜欢的音乐").font(.headline).lineLimit(1)
-                        Text("\(songs.count) 首")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Button { queue.play() } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .frame(height: 34)
-                            .background(Theme.accentGradient, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, Theme.Spacing.component)
-                .padding(.top, Theme.Spacing.component)
-                .padding(.bottom, Theme.Spacing.small)
-                ImunSongRows(queue: queue, leadingInset: Theme.Spacing.component)
-                    .padding(.bottom, Theme.Spacing.small)
-            }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
     }
 }

@@ -75,6 +75,7 @@ struct HomeBrowseView: View {
             }
             .padding(.top, Theme.Layout.contentInset)
         }
+        .monoPageBackground()
         .navigationTitle(kind.title)
         .task {
             guard !didLoad else { return }

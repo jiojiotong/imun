@@ -407,8 +407,26 @@ private struct ImunTokenResponse: Decodable {
     let accessToken: String
     let expiresIn: Int
     let userID: Int
+    // Profile fields ride along so the library page shows the
+    // name/avatar without a second request; optional because an
+    // older server does not send them.
+    let displayName: String?
+    let hasAvatar: Bool?
+    let avatarVersion: Int?
     enum CodingKeys: String, CodingKey {
         case accessToken = "access_token", expiresIn = "expires_in", userID = "user_id"
+        case displayName = "display_name", hasAvatar = "has_avatar"
+        case avatarVersion = "avatar_version"
+    }
+}
+
+struct ImunProfile: Decodable, Sendable {
+    let displayName: String
+    let hasAvatar: Bool
+    let avatarVersion: Int
+    enum CodingKeys: String, CodingKey {
+        case displayName = "display_name", hasAvatar = "has_avatar"
+        case avatarVersion = "avatar_version"
     }
 }
 
@@ -418,6 +436,9 @@ private struct ImunSession: Codable {
     let token: String
     let expiry: Date
     let origin: String
+    // Optional so sessions saved before profiles existed decode.
+    var displayName: String? = nil
+    var avatarVersion: Int? = nil
 }
 
 /// A logout revocation that has not reached the server yet. The
@@ -514,6 +535,16 @@ final class ImunServerAPI: ObservableObject {
     }
     var email: String? { loginState?.email }
     var userID: Int? { loginState?.userID }
+    /// Stored display name; nil/empty means show the email prefix.
+    var displayName: String? {
+        let name = loginState?.displayName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (name?.isEmpty ?? true) ? nil : name
+    }
+    var hasAvatar: Bool { (loginState?.avatarVersion ?? 0) > 0 }
+    /// Avatar image bytes for the library page; nil = default
+    /// imun icon. Fetched after login/launch, replaced on upload.
+    @Published private(set) var avatarData: Data?
     var isLoggedIn: Bool { loginState != nil }
 
     init(address: String? = Bundle.main.object(forInfoDictionaryKey: "IMUN_SERVER_URL") as? String) {
@@ -540,22 +571,48 @@ final class ImunServerAPI: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.retryPendingRevocation()
         }
+        if loginState != nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshProfile()
+            }
+        }
     }
 
-    func authenticate(email: String, password: String, register: Bool) async throws {
+    func authenticate(email: String, password: String, register: Bool,
+                      displayName: String = "") async throws {
         guard let baseURL else { throw ImunAPIError.invalidServerURL }
         let id = UUID()
         loginAttempt = id
         let user = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let body = try JSONEncoder().encode(["email": user, "password": password])
+        var payload = ["email": user, "password": password]
+        let name = String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        if register && !name.isEmpty { payload["display_name"] = name }
         let path = register ? "v1/auth/register" : "v1/auth/login"
-        let (data, _) = try await send(path, method: "POST", body: body)
+        let data: Data
+        do {
+            (data, _) = try await send(path, method: "POST",
+                                       body: try JSONEncoder().encode(payload))
+        } catch let error as ImunAPIError {
+            // An older server rejects the unknown display_name field
+            // (422) and would fail every registration; retry once
+            // without it. The name can be set later from 我的.
+            guard register, payload["display_name"] != nil,
+                  case .serverStatus(422, _) = error else { throw error }
+            payload.removeValue(forKey: "display_name")
+            (data, _) = try await send(path, method: "POST",
+                                       body: try JSONEncoder().encode(payload))
+        }
         let token: ImunTokenResponse = try decode(data)
         guard id == loginAttempt else { throw CancellationError() }
         guard token.userID > 0, token.expiresIn > 0, !token.accessToken.isEmpty else { throw ImunAPIError.decoding }
         let value = ImunSession(email: user, userID: token.userID, token: token.accessToken,
-                                expiry: Date().addingTimeInterval(Double(token.expiresIn)), origin: baseURL.absoluteString)
+                                expiry: Date().addingTimeInterval(Double(token.expiresIn)), origin: baseURL.absoluteString,
+                                displayName: token.displayName, avatarVersion: token.avatarVersion)
+        avatarData = nil
         try commitSession(value)
+        if token.hasAvatar == true {
+            Task { @MainActor [weak self] in await self?.fetchAvatar() }
+        }
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
@@ -623,7 +680,9 @@ final class ImunServerAPI: ObservableObject {
                 try self.commitSession(ImunSession(
                     email: email, userID: token.userID, token: token.accessToken,
                     expiry: Date().addingTimeInterval(Double(token.expiresIn)),
-                    origin: baseURL.absoluteString))
+                    origin: baseURL.absoluteString,
+                    displayName: token.displayName ?? self.loginState?.displayName,
+                    avatarVersion: token.avatarVersion ?? self.loginState?.avatarVersion))
             } catch {
                 // Keep the current token; the throttle above bounds
                 // retries and expiry still logs out cleanly.
@@ -646,7 +705,9 @@ final class ImunServerAPI: ObservableObject {
         try commitSession(ImunSession(
             email: email, userID: token.userID, token: token.accessToken,
             expiry: Date().addingTimeInterval(Double(token.expiresIn)),
-            origin: baseURL.absoluteString))
+            origin: baseURL.absoluteString,
+            displayName: token.displayName ?? loginState?.displayName,
+            avatarVersion: token.avatarVersion ?? loginState?.avatarVersion))
         // The token rotated: requests still in flight under the old
         // one must not commit over the new session (the refresh race
         // `refreshSessionIfNeeded` guards on this revision), and
@@ -656,6 +717,67 @@ final class ImunServerAPI: ObservableObject {
         // none of which a password change should do. Favorites keep
         // their snapshot, so hearts do not flicker.
         tokenRevision = UUID()
+    }
+
+    /// Pull name/avatar state from the server (another device may
+    /// have renamed or re-avatarted) and the avatar bytes if any.
+    func refreshProfile() async {
+        guard isLoggedIn else { return }
+        do {
+            let (data, _) = try await send("v1/me/profile", authenticated: true)
+            let profile: ImunProfile = try decode(data)
+            let versionChanged = profile.avatarVersion != (loginState?.avatarVersion ?? 0)
+            applyProfile(profile)
+            if profile.hasAvatar {
+                if avatarData == nil || versionChanged { await fetchAvatar() }
+            } else {
+                avatarData = nil
+            }
+        } catch {
+            // Older server without profile routes: keep local state.
+        }
+    }
+
+    func updateDisplayName(_ name: String) async throws {
+        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        guard !trimmed.isEmpty else { throw ImunAPIError.server("名字不能为空") }
+        let body = try JSONEncoder().encode(["display_name": trimmed])
+        let (data, _) = try await send("v1/me/profile", method: "PATCH",
+                                       body: body, authenticated: true)
+        applyProfile(try decode(data))
+    }
+
+    /// Upload a downsized JPEG avatar; the server validates magic
+    /// bytes and caps size, this just ships the bytes.
+    func uploadAvatar(_ jpeg: Data) async throws {
+        let (data, _) = try await send(
+            "v1/me/avatar", method: "PUT", body: jpeg,
+            authenticated: true,
+            extraHeaders: ["Content-Type": "image/jpeg"])
+        applyProfile(try decode(data))
+        avatarData = jpeg
+    }
+
+    func deleteAvatar() async throws {
+        let (data, _) = try await send("v1/me/avatar", method: "DELETE",
+                                       authenticated: true)
+        applyProfile(try decode(data))
+        avatarData = nil
+    }
+
+    private func fetchAvatar() async {
+        guard isLoggedIn else { return }
+        if let (data, _) = try? await send("v1/me/avatar", authenticated: true),
+           !data.isEmpty {
+            avatarData = data
+        }
+    }
+
+    private func applyProfile(_ profile: ImunProfile) {
+        guard var session = loginState else { return }
+        session.displayName = profile.displayName
+        session.avatarVersion = profile.avatarVersion
+        try? commitSession(session)
     }
 
     func logout() {
@@ -674,6 +796,7 @@ final class ImunServerAPI: ObservableObject {
         }
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
+        avatarData = nil
         tokenRevision = UUID()
         catalogCache.removeAll()
         degradedNotice = nil

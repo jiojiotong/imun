@@ -61,6 +61,7 @@ struct QQMusicBrowseView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .pageHeaderTopPadding(Theme.Spacing.component)
         }
+        .monoPageBackground()
         .appRootNavigationTitle(title)
         .task { await load() }
     }

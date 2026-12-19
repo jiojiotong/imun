@@ -209,7 +209,7 @@ struct PlayerIconButton: View {
     private var backgroundColor: Color {
         let base: Color = colorScheme == .dark ? .white : .black
         if isHovering, !disabled { return base.opacity(0.08) }
-        if isActive { return base.opacity(0.05) }
+        if isActive { return base.opacity(0.12) }
         return .clear
     }
 }
@@ -227,7 +227,7 @@ struct PlayerHeartIcon: View {
             Image(systemName: "heart")
                 .opacity(liked ? 0 : 1)
             Image(systemName: "heart.fill")
-                .foregroundStyle(Color(red: 1, green: 59 / 255.0, blue: 48 / 255.0))
+                .foregroundStyle(tint)
                 .opacity(liked ? 1 : 0)
         }
         .font(.system(size: size, weight: .regular))

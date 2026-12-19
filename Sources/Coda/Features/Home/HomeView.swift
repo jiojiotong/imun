@@ -285,7 +285,7 @@ private struct StandardHomeView: View {
                 homeBody
             }
             .loadingCrossfade(model.loadingModules)
-            .background(Theme.LikedMusic.background(colorScheme))
+            .monoPageBackground()
             .appRootNavigationTitle(String(localized: "推荐"))
             .task(id: likedCoverContext) {
                 await loadLikedCovers(context: likedCoverContext)
@@ -803,7 +803,7 @@ struct FeatureCard: View {
 
     private var collageArtwork: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.32, green: 0.25, blue: 0.29), Color(white: 0.16)],
+            LinearGradient(colors: [Color(red: 0.23, green: 0.23, blue: 0.25), Color(white: 0.16)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             if !collageURLs.isEmpty {
                 let gap: CGFloat = size * 3 / 178

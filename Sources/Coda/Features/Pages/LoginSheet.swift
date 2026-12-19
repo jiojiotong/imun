@@ -156,12 +156,12 @@ struct NeteaseLoginSheet: View {
                                 startLogin()
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Theme.accent)
+                            .tint(Theme.accentDeep)
                             .controlSize(.small)
                         case .scanned(let nickname):
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 34))
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Theme.accent)
                             Text("已扫码")
                                 .font(Theme.Typography.body.weight(.semibold))
                             Text("\(nickname)，请在手机上确认")
@@ -190,20 +190,20 @@ struct NeteaseLoginSheet: View {
                     Text("登录成功！")
                 case .failed(let message):
                     VStack(spacing: Theme.Spacing.small) {
-                        Text(message).foregroundStyle(Theme.accent)
+                        Text(message).foregroundStyle(.red)
                         if pendingSaveNickname != nil {
                             Button("重试保存账号") {
                                 Task { await retrySave() }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Theme.accent)
+                            .tint(Theme.accentDeep)
                             .controlSize(.small)
                         } else {
                             Button("重新获取") {
                                 startLogin()
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(Theme.accent)
+                            .tint(Theme.accentDeep)
                             .controlSize(.small)
                         }
                     }
@@ -412,7 +412,7 @@ struct NeteaseLoginSheet: View {
             if let phoneMessage {
                 Text(phoneMessage)
                     .font(Theme.Typography.caption)
-                    .foregroundStyle(phoneMessageIsError ? Theme.accent : .secondary)
+                    .foregroundStyle(phoneMessageIsError ? Color.red : .secondary)
                     .multilineTextAlignment(.center)
             }
 
@@ -421,7 +421,7 @@ struct NeteaseLoginSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .frame(maxWidth: .infinity)
-            .tint(Theme.accent)
+            .tint(Theme.accentDeep)
             .disabled(!isPhoneValid || !isCaptchaValid || isPhoneLoggingIn)
             .opacity(isPhoneLoggingIn ? 0.6 : 1)
         }

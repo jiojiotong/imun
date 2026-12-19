@@ -5,6 +5,7 @@ import UIKit
 /// Ten-band graphic equalizer panel, shared by the combined audio-effects
 /// sheet. The sheet supplies the navigation bar, tabs and reset button.
 struct EqualizerPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var equalizer = EqualizerSettings.shared
     @State private var showsSavePreset = false
     @State private var renameTarget: EqualizerPreset?
@@ -46,7 +47,7 @@ struct EqualizerPanel: View {
 
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+            .fill(Theme.Mono.surface(colorScheme))
     }
 
     private var enableBinding: Binding<Bool> {
@@ -58,10 +59,10 @@ struct EqualizerPanel: View {
         HStack(spacing: 12) {
             Image(systemName: "slider.vertical.3")
                 .font(.headline)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
                 .frame(width: 34, height: 34)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14)))
+                    .fill(Theme.accent.opacity(0.14)))
             VStack(alignment: .leading, spacing: 2) {
                 Text("启用均衡器")
                     .font(.headline)
@@ -136,7 +137,7 @@ struct EqualizerPanel: View {
                 .font(.subheadline.weight(selected ? .semibold : .regular))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Capsule().fill(selected ? Color.accentColor : Color(uiColor: .tertiarySystemFill)))
+                .background(Capsule().fill(selected ? Theme.accentDeep : Color(uiColor: .tertiarySystemFill)))
                 .foregroundStyle(selected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
@@ -236,7 +237,7 @@ private struct EqualizerBandSlider: View {
                         .frame(width: 5, height: height)
                         .position(x: width / 2, y: height / 2)
                     Capsule()
-                        .fill(isActive ? Color.accentColor : Color.secondary.opacity(0.35))
+                        .fill(isActive ? Theme.accent : Color.secondary.opacity(0.35))
                         .frame(width: 5, height: fillHeight)
                         .position(x: width / 2, y: height - fillHeight / 2)
                     Rectangle()
@@ -246,7 +247,7 @@ private struct EqualizerBandSlider: View {
                     Circle()
                         .fill(isActive ? Color.white : Color(uiColor: .systemGray))
                         .frame(width: 20, height: 20)
-                        .overlay(Circle().stroke(isActive ? Color.accentColor : Color.secondary.opacity(0.6), lineWidth: 2))
+                        .overlay(Circle().stroke(isActive ? Theme.accent : Color.secondary.opacity(0.6), lineWidth: 2))
                         .shadow(color: .black.opacity(isActive ? 0.18 : 0), radius: 3, y: 1)
                         .position(x: width / 2, y: knobY)
                 }

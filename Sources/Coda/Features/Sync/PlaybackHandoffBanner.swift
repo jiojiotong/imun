@@ -51,7 +51,7 @@ struct PlaybackHandoffBanner: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, Theme.Spacing.control)
                         .padding(.vertical, Theme.Spacing.tight)
-                        .background(Theme.accent, in: Capsule())
+                        .background(Theme.accentDeep, in: Capsule())
                         .opacity(sync.resumingDeviceID == record.id ? 0 : 1)
                         .overlay {
                             if sync.resumingDeviceID == record.id { ProgressView().controlSize(.small) }

@@ -1,8 +1,8 @@
 from collections.abc import Generator
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, String, Text, UniqueConstraint, create_engine, event, inspect, text
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy import ForeignKey, Boolean, DateTime, Integer, LargeBinary, String, Text, UniqueConstraint, create_engine, event, inspect, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, deferred, mapped_column, sessionmaker
 
 from .config import settings
 
@@ -42,6 +42,16 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(512))
+    # Profile shown on the client's library page. Empty name means
+    # "fall back to the email prefix" (accounts from before names
+    # existed); avatar bytes live in the row (client downsizes to a
+    # small JPEG) so backups carry them with the account. Deferred:
+    # auth loads the user row on every request and must not drag
+    # the image along.
+    display_name: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    avatar_data: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True, default=None))
+    avatar_content_type: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    avatar_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -215,11 +225,22 @@ def _migration_0004(bind):
     _add_column(bind, "playlists", "created_at", "created_at DATETIME")
 
 
+def _migration_0005(bind):
+    _add_column(bind, "users", "display_name",
+                "display_name VARCHAR(64) NOT NULL DEFAULT ''")
+    _add_column(bind, "users", "avatar_data", "avatar_data BLOB")
+    _add_column(bind, "users", "avatar_content_type",
+                "avatar_content_type VARCHAR(32) NOT NULL DEFAULT ''")
+    _add_column(bind, "users", "avatar_version",
+                "avatar_version INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = (
     ("0001_audio_source_capabilities", _migration_0001),
     ("0002_playback_log_durations", _migration_0002),
     ("0003_playlist_song_position", _migration_0003),
     ("0004_playlist_created_at", _migration_0004),
+    ("0005_user_profile", _migration_0005),
 )
 
 

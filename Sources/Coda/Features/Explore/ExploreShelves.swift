@@ -120,6 +120,7 @@ struct ExploreCategoryView: View {
                 PlayerClearanceSpacer()
             }
         }
+        .monoPageBackground()
         .navigationTitle(LocalizedStringKey(category))
         .task {
             if model.selectedCategory != category {

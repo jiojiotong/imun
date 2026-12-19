@@ -21,6 +21,7 @@ struct ImunHomePage: View {
             }
             .padding(.top, 12)
         }
+        .monoPageBackground()
         .appRootNavigationTitle(String(localized: "推荐"))
         .refreshable {
             refreshID = UUID()
@@ -118,11 +119,10 @@ struct ImunRecommendationSection: View {
 @MainActor
 struct ImunCardRow: View {
     let items: [ImunCatalogItem]
-    var inset: CGFloat = Theme.Layout.contentInset
     @State private var availableWidth: CGFloat = 0
     @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 38
     private let spacing: CGFloat = 10
-    private var side: CGFloat { max(1, (availableWidth - 2 * inset - 3 * spacing) / 4) }
+    private var side: CGFloat { max(1, (availableWidth - 2 * Theme.Layout.contentInset - 3 * spacing) / 4) }
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
 
@@ -156,7 +156,7 @@ struct ImunCardRow: View {
                     }
                 }
             }
-            .padding(.horizontal, inset)
+            .padding(.horizontal, Theme.Layout.contentInset)
         }
         .frame(height: side + titleHeight + 6, alignment: .top)
         .background(GeometryReader { geometry in
@@ -221,7 +221,6 @@ struct ImunSaveButton: View {
 @MainActor
 struct ImunSongRows: View {
     let queue: ImunSongQueue
-    var leadingInset: CGFloat = Theme.Layout.contentInset
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
     @State private var addToPlaylistTrack: Track?
@@ -238,7 +237,7 @@ struct ImunSongRows: View {
                             Text(item.title).font(.body.weight(.medium)).lineLimit(1)
                             HStack(spacing: 6) {
                                 Text(item.platformName).font(.caption2.weight(.medium))
-                                    .foregroundStyle(Theme.accent).fixedSize()
+                                    .foregroundStyle(.secondary).fixedSize()
                                 Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
@@ -268,7 +267,7 @@ struct ImunSongRows: View {
                 if let album = item.related("album") { saveRelated(album, label: "专辑") }
                 if let artist = item.related("artist") { saveRelated(artist, label: "歌手") }
             }
-            .padding(.leading, leadingInset)
+            .padding(.leading, Theme.Layout.contentInset)
             .padding(.trailing, 10).padding(.vertical, 7)
         }
         .sheet(item: $addToPlaylistTrack) { track in
@@ -342,20 +341,22 @@ struct ImunPlaylistView: View {
                     }
                     Button { queue.play() } label: {
                         Label("播放全部", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
-                    }.buttonStyle(.borderedProminent).padding(.horizontal, Theme.Layout.contentInset)
+                    }.buttonStyle(.borderedProminent).tint(Theme.accentDeep).padding(.horizontal, Theme.Layout.contentInset)
                     // A loaded playlist needs a refresh entry too:
                     // songs added on the platform were invisible
                     // until every cache layer expired on its own.
                     Button(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单") {
                         forceRefresh = true; request = UUID()
                     }.padding(.top, 10)
-                    TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter).textFieldStyle(.roundedBorder)
+                    TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter).textFieldStyle(.plain)
+                        .padding(12).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                         .padding(Theme.Layout.contentInset)
                     ImunSongRows(queue: visible)
                 }
                 PlayerClearanceSpacer()
             }
         }
+        .monoPageBackground()
         .navigationTitle(item.kind == "radio" ? "电台" : "歌单")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
