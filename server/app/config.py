@@ -14,17 +14,28 @@ class Settings(BaseSettings):
     # login; after that the user must sign in again.
     refresh_absolute_days: int = Field(default=90, ge=1, le=3650)
     # Request-body caps enforced by middleware before parsing: ordinary
-    # JSON vs the admin endpoints that carry a whole LX script.
-    body_limit_bytes: int = Field(default=64 * 1024, ge=1024)
-    script_body_limit_bytes: int = Field(default=6 * 1024 * 1024, ge=1024)
+    # JSON vs the admin endpoints that carry a whole LX script. The
+    # script envelope must hold a 5 MB script JSON-escaped: non-ASCII
+    # characters expand to \uXXXX (2x their UTF-8 bytes) and quotes /
+    # newlines double, so the old 6 MB cap 413'd legitimate near-cap
+    # scripts. 16 MB covers the realistic worst case; the 5 MB script
+    # cap itself is still enforced after parsing. Upper bounds on
+    # every knob: a typo'd env value (extra zeros) used to silently
+    # disable the protection it was meant to tune.
+    body_limit_bytes: int = Field(default=64 * 1024, ge=1024,
+                                  le=1024 * 1024)
+    script_body_limit_bytes: int = Field(default=16 * 1024 * 1024,
+                                         ge=1024, le=64 * 1024 * 1024)
     # Without an Idempotency-Key, a same-title playlist create inside
     # this window is treated as a double-submit retry.
     playlist_dedupe_seconds: int = Field(default=10, ge=0, le=3600)
     request_timeout_seconds: float = Field(default=6.0, gt=0, le=30)
     register_enabled: bool = True
-    max_favorites_per_user: int = Field(default=10000, ge=1)
-    max_playlists_per_user: int = Field(default=1000, ge=1)
-    max_songs_per_playlist: int = Field(default=10000, ge=1)
+    max_favorites_per_user: int = Field(default=10000, ge=1, le=1000000)
+    max_playlists_per_user: int = Field(default=1000, ge=1, le=100000)
+    # The reorder endpoint validates against this same cap (and its
+    # body limit scales with it), so the two cannot drift apart.
+    max_songs_per_playlist: int = Field(default=10000, ge=1, le=50000)
     catalog_max_limit: int = Field(default=100, ge=1, le=100)
     # Song file cache: local disk first, NAS archive behind it. The
     # container mounts host /opt/imun/cache and /mnt/nas-music at
@@ -32,7 +43,8 @@ class Settings(BaseSettings):
     # SONG_CACHE_MAX_BYTES / PUBLIC_BASE_URL override.
     song_cache_dir: str = '/opt/imun/cache'
     song_cache_nas_dir: str = '/mnt/nas-music/imun-cache'
-    song_cache_max_bytes: int = Field(default=20 * 1024 ** 3, ge=0)
+    song_cache_max_bytes: int = Field(default=20 * 1024 ** 3, ge=0,
+                                      le=10 * 1024 ** 4)
     public_base_url: str = 'https://api.anyther.top/imun'
 
     @property

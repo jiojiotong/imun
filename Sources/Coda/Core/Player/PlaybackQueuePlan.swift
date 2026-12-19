@@ -62,16 +62,37 @@ enum PlaybackQueuePlan {
     /// ordinary queue entries so dragging across that boundary changes playback
     /// order too. The current song, history, and undisplayed tail stay intact.
     static func reorderingUpcoming(queue: [Track], currentIndex: Int, inserted: [Track],
-                                   from offsets: IndexSet, to destination: Int) -> [Track]? {
+                                   from offsets: IndexSet, to destination: Int,
+                                   repeatAll: Bool = false) -> [Track]? {
         guard queue.indices.contains(currentIndex), !offsets.isEmpty else { return nil }
-        let future = inserted + Array(queue.dropFirst(currentIndex + 1))
-        guard offsets.allSatisfy({ future.indices.contains($0) }),
-              (0...future.count).contains(destination) else { return nil }
-        let moving = offsets.map { future[$0] }
-        var reordered = future.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
+        // The panel's rows are `next(...)`: priority entries, the tail,
+        // and under repeat-all the wrap rows back through the current
+        // song. Editing only the tail rejected every drag that touched
+        // (or landed among) a wrap row, so edit the displayed list.
+        let displayed = inserted + Array(queue.dropFirst(currentIndex + 1))
+            + (repeatAll ? Array(queue.prefix(currentIndex + 1)) : [])
+        guard offsets.allSatisfy({ displayed.indices.contains($0) }),
+              (0...displayed.count).contains(destination) else { return nil }
+        // The last wrap row is the current song's next-cycle copy. It
+        // cannot move within one cycle (that would need a duplicate);
+        // the caller reports that instead of silently reverting.
+        if repeatAll, offsets.contains(displayed.count - 1) { return nil }
+        // Dropping past that copy lands just before it.
+        let destination = repeatAll ? min(destination, displayed.count - 1) : destination
+        let moving = offsets.map { displayed[$0] }
+        var reordered = displayed.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
         let insertion = destination - offsets.filter { $0 < destination }.count
         reordered.insert(contentsOf: moving, at: insertion)
-        return Array(queue.prefix(currentIndex + 1)) + reordered
+        guard repeatAll else {
+            return Array(queue.prefix(currentIndex + 1)) + reordered
+        }
+        // Rebuild the cycle with the current song still at
+        // `currentIndex`: the rows after it in the new order follow
+        // it, the rest wrap to the head. `reordered` ends with the
+        // current copy, so dropping it leaves every other row once.
+        let others = Array(reordered.dropLast())
+        return Array(others.suffix(currentIndex)) + [queue[currentIndex]]
+            + Array(others.prefix(others.count - currentIndex))
     }
 
     /// One bounded pass through the actual order. The original queue is never

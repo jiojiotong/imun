@@ -233,9 +233,14 @@ def init_db(bind=None) -> None:
         applied = {row[0] for row in connection.execute(text(
             "SELECT name FROM imun_schema_migrations"))}
     for name, step in MIGRATIONS:
+        # Always run the (idempotent) step, registry or not: the
+        # registry row surviving a partial restore / dropped
+        # column used to skip the step forever, so the column
+        # never came back and every query naming it 500ed. The
+        # registry stays as the audit record of first application.
+        step(bind)
         if name in applied:
             continue
-        step(bind)
         insert = ("INSERT OR IGNORE INTO imun_schema_migrations "
                   "(name, applied_at) VALUES (:name, :at)"
                   if bind.dialect.name == "sqlite" else

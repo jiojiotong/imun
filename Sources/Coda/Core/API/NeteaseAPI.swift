@@ -102,9 +102,17 @@ enum NeteaseAPI {
         _ = try client.decoded(CodeOnly.self, from: data)
     }
 
-    static func refreshLogin() async {
-        guard MusicProviderContext.shared.current == .netease else { return }
-        _ = try? await client.eapi("/login/token/refresh")
+    /// True only when the refresh actually landed, so the caller
+    /// can record the day after the work instead of before it.
+    @discardableResult
+    static func refreshLogin() async -> Bool {
+        guard MusicProviderContext.shared.current == .netease else { return false }
+        do {
+            let data = try await client.eapi("/login/token/refresh")
+            return try client.decoded(CodeOnly.self, from: data).code == 200
+        } catch {
+            return false
+        }
     }
 
     struct AccountResponse: Decodable {

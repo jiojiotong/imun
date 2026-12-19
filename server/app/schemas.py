@@ -48,11 +48,15 @@ def clean_text(value: str, limit: int) -> str:
 
 def clean_remote_id(value: str) -> str:
     # Special characters are allowed (some platforms mint ids with
-    # punctuation); control/whitespace characters are stripped and the
-    # result truncated to the column width instead of rejected.
-    cleaned = _CONTROL_CHARS.sub("", value).strip()[:256]
+    # punctuation) and control/whitespace characters are stripped.
+    # Overlong ids are rejected, never truncated: two distinct ids
+    # sharing a 256-character prefix used to truncate to the same
+    # stored id and silently merge into one favorite/playlist song.
+    cleaned = _CONTROL_CHARS.sub("", value).strip()
     if not cleaned:
         raise ValueError("歌曲编号不能为空")
+    if len(cleaned) > 256:
+        raise ValueError("歌曲编号太长（最多 256 位）")
     return cleaned
 
 
@@ -65,8 +69,13 @@ def clean_subtitle(value: str) -> str:
 
 
 def clean_metadata(data: dict) -> dict:
+    # Unknown keys drop. A known key sent empty is kept as an
+    # explicit clear signal: the favorite merge deletes that key
+    # instead of the old value living forever because empty values
+    # were filtered out before the merge ever saw them. Callers
+    # storing a fresh row strip the empty entries again.
     return {k: clean_text(v, 1024) for k, v in data.items()
-            if k in METADATA_KEYS and isinstance(v, str) and v.strip()}
+            if k in METADATA_KEYS and isinstance(v, str)}
 
 
 def clean_payload(data: dict) -> dict:
@@ -90,6 +99,10 @@ def clean_payload(data: dict) -> dict:
 
 
 class Credentials(BaseModel):
+    # extra=forbid: a typo'd field (passwrod=) used to be silently
+    # swallowed and the request failed later for a confusing reason
+    # -- or, worse, succeeded without the field the client meant.
+    model_config = ConfigDict(extra="forbid")
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
 
@@ -100,6 +113,7 @@ class LoginCredentials(BaseModel):
     # -- or restored from an older database -- must still be able
     # to sign in and then change its password. Registration and
     # password change keep enforcing the minimum on the new value.
+    model_config = ConfigDict(extra="forbid")
     email: EmailStr
     password: str = Field(min_length=1, max_length=256)
 
@@ -147,11 +161,18 @@ class CatalogItem(BaseModel):
     @field_validator("duration_ms", "play_count", "track_count",
                      mode="before")
     @classmethod
-    def _bound_counts(cls, value):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+    def _bound_counts(cls, value, info):
+        # bool is not a count: pydantic's lax int read True as 1.
+        # NaN used to pass through for pydantic to reject, which
+        # crashed the whole shelf parse over one upstream item;
+        # sanitize like inf instead (duration unknown, count 0).
+        empty = None if info.field_name == "duration_ms" else 0
+        if isinstance(value, bool):
+            return empty
+        if not isinstance(value, (int, float)):
             return value
         if isinstance(value, float) and not value == value:
-            return value  # NaN: let pydantic reject it as before
+            return empty
         if value in (float("inf"), float("-inf")):
             return 10 ** 15 if value > 0 else 0
         return min(10 ** 15, max(0, int(value)))
@@ -182,8 +203,8 @@ class CatalogDetail(BaseModel):
 
     @field_validator("track_count", mode="before")
     @classmethod
-    def _bound_counts(cls, value):
-        return CatalogItem._bound_counts.__func__(cls, value)
+    def _bound_counts(cls, value, info):
+        return CatalogItem._bound_counts.__func__(cls, value, info)
 
 
 class FavoriteCreate(BaseModel):

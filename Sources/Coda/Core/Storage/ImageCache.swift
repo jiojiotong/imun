@@ -40,6 +40,56 @@ actor ImageCache {
     /// the next retry.
     private var failures: [String: Date] = [:]
     private static let failureLifetime: TimeInterval = 300
+    /// Network fetches were unbounded: a fast scroll through a
+    /// long list started a download per distinct cover, each
+    /// landing whole in memory via session.data. Cap concurrent
+    /// fetches (disk/offline hits are not gated) and cap the
+    /// body size while it streams in.
+    private static let maximumConcurrentDownloads = 6
+    private static let maximumDownloadBytes = 32_000_000
+    private var downloadPermits = ImageCache.maximumConcurrentDownloads
+    private var downloadWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+
+    private func acquireDownloadPermit() async -> Bool {
+        if downloadPermits > 0 {
+            downloadPermits -= 1
+            return true
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    downloadWaiters.append((id, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelDownloadWaiter(id) }
+        }
+    }
+
+    private func cancelDownloadWaiter(_ id: UUID) {
+        guard let index = downloadWaiters.firstIndex(where: { $0.0 == id })
+        else { return }
+        downloadWaiters.remove(at: index).1.resume(returning: false)
+    }
+
+    private func releaseDownloadPermit() {
+        if downloadWaiters.isEmpty {
+            downloadPermits += 1
+        } else {
+            // Hand the permit straight to the longest waiter.
+            downloadWaiters.removeFirst().1.resume(returning: true)
+        }
+    }
+
+    private func fetchCapped(_ request: URLRequest)
+        async -> ImageCacheFetchOutcome {
+        await CappedImageDownload.fetch(
+            request, configuration: session.configuration,
+            limit: Self.maximumDownloadBytes)
+    }
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = ImageCache.defaultMaximumDiskBytes,
@@ -116,12 +166,21 @@ actor ImageCache {
             let stale = resident?.image ?? exact ?? offline ?? preview
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
-            var result = try? await session.data(for: request)
-            if result == nil {
+            guard await acquireDownloadPermit() else { return stale }
+            var outcome = await fetchCapped(request)
+            if case .failed = outcome {
                 try? await Task.sleep(for: .seconds(1))
-                result = try? await session.data(for: request)
+                outcome = await fetchCapped(request)
             }
-            guard let (data, response) = result else { return stale }
+            releaseDownloadPermit()
+            if case .tooLarge = outcome {
+                // Definitive: refetching the same oversized body
+                // per row appearance is pure waste.
+                if generation == requestGeneration { recordFailure(key) }
+                return stale
+            }
+            guard case .success(let data, let response) = outcome
+            else { return stale }
             let status = (response as? HTTPURLResponse)?.statusCode
             if let status, !(200..<300).contains(status) {
                 if status == 404 || status == 410, generation == requestGeneration {
@@ -455,6 +514,106 @@ extension CachedAsyncImage where Placeholder == AnyView {
                         .foregroundStyle(.quaternary)
                 }
             )
+        }
+    }
+}
+
+private enum ImageCacheFetchOutcome {
+    case success(Data, URLResponse)
+    case tooLarge
+    case failed
+}
+
+/// One capped image download. `session.data(for:)` lands the
+/// whole body in memory before any size check can run; this
+/// delegate accumulates with a hard cap and cancels the transfer
+/// the moment the body exceeds it (or declares it will).
+private final class CappedImageDownload: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+
+    private let limit: Int
+    private let lock = NSLock()
+    private var body = Data()
+    private var response: URLResponse?
+    private var tooLarge = false
+    private var continuation: CheckedContinuation<ImageCacheFetchOutcome, Never>?
+    private var session: URLSession?
+
+    private init(limit: Int) { self.limit = limit }
+
+    static func fetch(_ request: URLRequest,
+                      configuration: URLSessionConfiguration,
+                      limit: Int) async -> ImageCacheFetchOutcome {
+        let download = CappedImageDownload(limit: limit)
+        return await download.run(request, configuration: configuration)
+    }
+
+    private func run(_ request: URLRequest,
+                     configuration: URLSessionConfiguration)
+        async -> ImageCacheFetchOutcome {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+            let session = URLSession(configuration: configuration,
+                                     delegate: self, delegateQueue: nil)
+            lock.lock()
+            self.session = session
+            lock.unlock()
+            session.dataTask(with: request).resume()
+        }
+    }
+
+    private func finish(_ outcome: ImageCacheFetchOutcome) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        let session = self.session
+        self.session = nil
+        lock.unlock()
+        session?.finishTasksAndInvalidate()
+        continuation?.resume(returning: outcome)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        self.response = response
+        if response.expectedContentLength > Int64(limit) {
+            tooLarge = true
+        }
+        let oversized = tooLarge
+        lock.unlock()
+        completionHandler(oversized ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        lock.lock()
+        body.append(data)
+        if body.count > limit {
+            tooLarge = true
+            body = Data()
+        }
+        let oversized = tooLarge
+        lock.unlock()
+        if oversized { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        lock.lock()
+        let oversized = tooLarge
+        let body = self.body
+        let response = self.response
+        lock.unlock()
+        if oversized {
+            finish(.tooLarge)
+        } else if error == nil, let response {
+            finish(.success(body, response))
+        } else {
+            finish(.failed)
         }
     }
 }

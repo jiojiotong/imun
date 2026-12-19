@@ -373,8 +373,8 @@ def _github_json(url, deadline=None):
 
 def fetch_repo_tree(repo):
     """(default_branch, tree) for a public repo via api.github.com. Mockable."""
-    # Two serial GitHub calls share one 20s budget (console abort
-    # is 25s): each used to get its own 15s inactivity allowance.
+    # Two serial GitHub calls share one 20s budget: each used to
+    # get its own 15s inactivity allowance.
     deadline = time.monotonic() + 20
     info = _github_json("https://api.github.com/repos/" + repo,
                         deadline=deadline)
@@ -452,24 +452,70 @@ def repo_items_from_tree(tree, repo, branch):
 _repo_cache_lock = threading.Lock()
 
 
+_repo_flights = {}
+
+
 def repo_source_list(repo):
-    """Cached listing per repo so repeated clicks stay under the rate limit."""
+    """Cached listing per repo so repeated clicks stay under the rate limit.
+
+    Single-flight per repo: concurrent cache misses (two console
+    windows, a double-click) used to each fire the two GitHub API
+    calls, burning the unauthenticated rate budget the cache
+    exists to protect. Waiters share the leader's outcome --
+    including its failure -- but failures are not cached: the next
+    click after a failure retries for real."""
     key = repo.lower()
-    now = time.monotonic()
-    with _repo_cache_lock:
-        cached = _repo_cache.get(key)
-        if cached is not None and now - cached["at"] < REPO_CACHE_SECONDS:
-            return [dict(item) for item in cached["items"]]
-    branch, tree = fetch_repo_tree(repo)
-    items = repo_items_from_tree(tree, repo, branch)
-    with _repo_cache_lock:
-        # Sync routes run in a threadpool: two listings racing the
-        # eviction used to be able to pop each other's entry.
-        if key not in _repo_cache:
-            while len(_repo_cache) >= 64:
-                _repo_cache.pop(next(iter(_repo_cache)), None)
-        _repo_cache[key] = {"at": time.monotonic(), "items": items}
-    return [dict(item) for item in items]
+    while True:
+        with _repo_cache_lock:
+            cached = _repo_cache.get(key)
+            if (cached is not None
+                    and time.monotonic() - cached["at"]
+                    < REPO_CACHE_SECONDS):
+                return [dict(item) for item in cached["items"]]
+            flight = _repo_flights.get(key)
+            if flight is None:
+                flight = {"event": threading.Event(), "items": None,
+                          "error": None}
+                _repo_flights[key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            if not flight["event"].wait(30):
+                raise ScriptError("读取仓库列表超时，请稍后重试",
+                                  status=502)
+            if flight["error"] is not None:
+                raise ScriptError(flight["error"][0],
+                                  status=flight["error"][1])
+            if flight["items"] is not None:
+                return [dict(item) for item in flight["items"]]
+            continue  # leader vanished without an outcome; retry
+        try:
+            branch, tree = fetch_repo_tree(repo)
+            items = repo_items_from_tree(tree, repo, branch)
+        except ScriptError as exc:
+            flight["error"] = (str(exc), exc.status)
+            raise
+        except BaseException:
+            flight["error"] = ("读取仓库列表失败，请稍后重试", 502)
+            raise
+        else:
+            with _repo_cache_lock:
+                # Sync routes run in a threadpool: two listings
+                # racing the eviction used to be able to pop each
+                # other's entry.
+                if key not in _repo_cache:
+                    while len(_repo_cache) >= 64:
+                        _repo_cache.pop(next(iter(_repo_cache)), None)
+                _repo_cache[key] = {"at": time.monotonic(),
+                                    "items": items}
+            flight["items"] = items
+            return [dict(item) for item in items]
+        finally:
+            with _repo_cache_lock:
+                if _repo_flights.get(key) is flight:
+                    del _repo_flights[key]
+            flight["event"].set()
 
 
 def script_sha256(script):
@@ -575,7 +621,10 @@ from urllib.parse import urlencode, urljoin
 PROBE_TOKEN_SECONDS = 600
 PROBE_REQUEST_MAX_BYTES = 2 * 1024 * 1024
 PROBE_BODY_MAX_BYTES = 256 * 1024
-PROBE_MEDIA_MAX_BYTES = 64 * 1024
+# Head read cap: past the placeholder floor, so a truncated
+# body by itself proves the file is not a placeholder clip
+# even when the server declares no total size.
+PROBE_MEDIA_MAX_BYTES = 384 * 1024
 PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 # Client parity (SourceHealthCheck / probeURL): below 96 kbps over the
 # track's duration, or under 300 KB with unknown duration, is a placeholder.
@@ -606,11 +655,14 @@ def create_pending_probe(script, name, version, source_url, source_id=None):
             del _pending_probes[old]
         # Each pending probe pins a whole script (up to 5MB) for
         # 10 minutes; repeated prepare clicks must not pin memory
-        # without bound. Oldest probes are dropped first.
-        while len(_pending_probes) >= 32:
-            oldest = min(_pending_probes,
-                         key=lambda t: _pending_probes[t]["expires"])
-            del _pending_probes[oldest]
+        # without bound. Refuse the new probe explicitly instead
+        # of silently evicting the oldest: an evicted token only
+        # surfaced at confirm time as a confusing "探活已过期"
+        # after the admin had already run the whole sandbox probe.
+        if len(_pending_probes) >= 32:
+            raise ScriptError(
+                "待确认的探活任务太多，请先完成或等待过期后再试",
+                status=429)
         _pending_probes[token] = entry
     return token
 
@@ -635,6 +687,15 @@ _dns_cache = {}
 _dns_failures = {}
 _DNS_CACHE_SECONDS = 120.0
 _DNS_FAILURE_SECONDS = 30.0
+# getaddrinfo has no timeout of its own: a hung resolver pinned
+# the calling executor thread (resolve race / probe forward) for
+# as long as the OS felt like it. Resolution runs on a small
+# dedicated pool with a hard wait; the stuck thread is bounded to
+# that pool instead of the caller's, and when the pool is saturated
+# new lookups fail fast instead of queueing behind dead ones.
+_DNS_TIMEOUT_SECONDS = 3.0
+_dns_slots = threading.Semaphore(8)
+_dns_lock = threading.Lock()
 
 
 def _resolve_host(host):
@@ -644,21 +705,45 @@ def _resolve_host(host):
     # full resolver timeout (getaddrinfo has none of its own) on
     # every candidate that names it, pinning an executor thread.
     now = time.monotonic()
-    cached = _dns_cache.get(host)
-    if cached and cached[0] > now:
-        return list(cached[1])
-    if _dns_failures.get(host, 0.0) > now:
-        raise OSError("cached DNS failure")
-    try:
-        addresses = [info[4][0] for info in socket.getaddrinfo(host, None)]
-    except OSError:
-        if len(_dns_failures) >= 512:
-            _dns_failures.clear()
-        _dns_failures[host] = now + _DNS_FAILURE_SECONDS
-        raise
-    if len(_dns_cache) >= 512:
-        _dns_cache.clear()
-    _dns_cache[host] = (now + _DNS_CACHE_SECONDS, addresses)
+    with _dns_lock:
+        cached = _dns_cache.get(host)
+        if cached and cached[0] > now:
+            return list(cached[1])
+        if _dns_failures.get(host, 0.0) > now:
+            raise OSError("cached DNS failure")
+    if not _dns_slots.acquire(timeout=1.0):
+        raise OSError("DNS resolver busy")
+    outcome = {}
+
+    def lookup():
+        try:
+            outcome["addresses"] = [
+                info[4][0] for info in socket.getaddrinfo(host, None)]
+        except BaseException as exc:  # surfaced to the caller below
+            outcome["error"] = exc
+        finally:
+            _dns_slots.release()
+
+    worker = threading.Thread(target=lookup, daemon=True,
+                              name="imun-dns")
+    worker.start()
+    worker.join(_DNS_TIMEOUT_SECONDS)
+    if worker.is_alive() or "error" in outcome:
+        with _dns_lock:
+            if len(_dns_failures) >= 512:
+                _dns_failures.clear()
+            _dns_failures[host] = (time.monotonic()
+                                   + _DNS_FAILURE_SECONDS)
+        error = outcome.get("error")
+        if isinstance(error, OSError):
+            raise error
+        raise OSError("DNS resolution timed out")
+    addresses = outcome["addresses"]
+    with _dns_lock:
+        if len(_dns_cache) >= 512:
+            _dns_cache.clear()
+        _dns_cache[host] = (time.monotonic() + _DNS_CACHE_SECONDS,
+                            addresses)
     return list(addresses)
 
 
@@ -822,11 +907,19 @@ def fetch_public(url, method="GET", headers=None, body=None,
                                 != (after.hostname or "").lower()
                                 or (before.scheme == "https"
                                     and after.scheme != "https")):
+                            # Whitelist, not blacklist: stripping
+                            # only Authorization/Cookie left every
+                            # custom credential header a script set
+                            # (x-api-key, x-sign, ...) riding to
+                            # the redirect target. Only headers
+                            # that carry no secret survive a
+                            # cross-host or downgrade hop.
                             headers = {
                                 name: value for name, value in headers.items()
-                                if name.lower() not in (
-                                    "authorization", "cookie",
-                                    "proxy-authorization")}
+                                if name.lower() in (
+                                    "accept", "accept-language",
+                                    "user-agent", "range",
+                                    "content-type")}
                         current = target
                         if response.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
                             # URLSession turns these into a bodyless GET.
@@ -905,7 +998,12 @@ def probe_request(url, method, headers, body, form, form_data=None,
     if payload is not None and len(payload) > PROBE_BODY_MAX_BYTES:
         raise ScriptError("请求体过大")
     timeout = None
+    capped = False
     if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+        # The 30s cap is stated in the result, not silent: a
+        # script asking for 120s used to be cut at 30 with no
+        # signal anywhere (admin probe console included).
+        capped = float(timeout_ms) > 30_000
         seconds = min(float(timeout_ms) / 1000, 30.0)
         timeout = httpx.Timeout(seconds, connect=min(5.0, seconds))
     result = fetch_public(url, method=method, headers=cleaned, body=payload,
@@ -926,6 +1024,9 @@ def probe_request(url, method, headers, body, form, form_data=None,
     # location/content-type and occasionally custom signing headers.
     result["headers"] = {k: v[:2048] for k, v in list(result["headers"].items())[:64]}
     result["statusMessage"] = httpx.codes.get_reason_phrase(result["status"]) or ""
+    if capped:
+        result["timeout_capped"] = True
+        result["timeout_cap_ms"] = 30_000
     return result
 
 # Content types a playable address may carry. Generic octet-stream
@@ -987,6 +1088,7 @@ def _audio_magic(body):
 
 def probe_media(url, duration_ms=0):
     """Strict address verdict, mirroring the client's probeURL."""
+    deadline = time.monotonic() + 6.0
     try:
         # 6s like the client verification session, not the 10s request cap.
         result = fetch_public(url, headers=_probe_headers({"User-Agent": "Mozilla/5.0"}, {"Range": "bytes=0-41"}),
@@ -1038,13 +1140,45 @@ def probe_media(url, duration_ms=0):
         total = _byte_count(content_range.rsplit("/", 1)[-1])
     elif status == 200:
         total = _byte_count(headers.get("content-length"))
-    if total is not None:
+    body = result.get("body") or b""
+    if total is None and status == 200 and not result.get("truncated"):
+        # Chunked 200 with no declared length, read to the end:
+        # the body we hold IS the whole file.
+        total = len(body)
+    # Evidence floor: bytes already in hand. A truncated read
+    # proves the file is larger than the head cap; a 206 slice
+    # proves only its own length.
+    proven = len(body)
+    def _size_ok(size):
         if duration_ms and duration_ms > 0:
-            if total * 8 / (duration_ms / 1000) < PROBE_MIN_BITRATE:
-                return {"ok": False, "kind": "placeholder", "status": status,
-                        "message": "地址是试听/占位音频"}
-        elif total < PROBE_PLACEHOLDER_FLOOR:
+            return size * 8 / (duration_ms / 1000) >= PROBE_MIN_BITRATE
+        return size >= PROBE_PLACEHOLDER_FLOOR
+    if total is None and not _size_ok(proven):
+        # Unknown total used to pass as playable, so a placeholder
+        # served chunked (or 206 with content-range */*) bypassed
+        # the size check entirely. One HEAD inside the same 6s
+        # budget usually declares the length; still unknown after
+        # that is unverified, not playable.
+        remaining = deadline - time.monotonic()
+        if remaining > 0.5:
+            try:
+                head = fetch_public(
+                    result["url"], method="HEAD",
+                    headers=_probe_headers({"User-Agent": "Mozilla/5.0"}),
+                    max_bytes=1024,
+                    timeout=httpx.Timeout(remaining,
+                                          connect=min(5.0, remaining)))
+                if 200 <= head["status"] <= 299:
+                    total = _byte_count(
+                        head["headers"].get("content-length"))
+            except ScriptError:
+                pass
+    if total is not None:
+        if not _size_ok(total):
             return {"ok": False, "kind": "placeholder", "status": status,
                     "message": "地址是试听/占位音频"}
+    elif not _size_ok(proven):
+        return {"ok": False, "kind": "unverified", "status": status,
+                "message": "无法确认音频大小，疑似试听/占位音频"}
     return {"ok": True, "kind": "playable", "status": status,
             "total": total, "content_type": mime, "message": "地址可播"}

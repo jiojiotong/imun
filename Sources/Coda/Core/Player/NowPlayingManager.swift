@@ -11,7 +11,11 @@ final class NowPlayingManager {
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
-    private var metadataTrackID: Int?
+    /// Identity of the published metadata, not just the track id:
+    /// the same id can arrive as a different song (another platform's
+    /// copy, a re-tagged upload), and keying on the id alone kept
+    /// the previous song's cover on the lock screen.
+    private var metadataIdentity: String?
 
     private init() {}
 
@@ -45,6 +49,9 @@ final class NowPlayingManager {
         }
         center.previousTrackCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+            // FM has no previous song: reporting success for a dead
+            // button left the lock screen pretending it worked.
+            guard !player.isFMMode else { return .commandFailed }
             player.previous()
             return .success
         }
@@ -171,7 +178,8 @@ final class NowPlayingManager {
         // playback while paused; a new track starts from the player's own
         // position/state (restored sessions are paused at their progress,
         // resumed tracks start at resumeAt, not 0).
-        let sameTrack = metadataTrackID == track.id
+        let identity = "\(track.id)|\(track.name)|\(track.artistNames)|\(track.album.name)|\(track.album.picUrl ?? "")"
+        let sameTrack = metadataIdentity == identity
         // Not the preserved info value: republishing it would restart the
         // system's extrapolation from a stale position.
         let elapsed = player?.progress ?? 0
@@ -182,7 +190,7 @@ final class NowPlayingManager {
         // dropping it and re-downloading on every duration refresh
         // (the lock screen flickered to a placeholder each time).
         let retainedArtwork = sameTrack ? info[MPMediaItemPropertyArtwork] : nil
-        metadataTrackID = track.id
+        metadataIdentity = identity
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
@@ -206,7 +214,7 @@ final class NowPlayingManager {
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
-        let artworkTrackID = track.id
+        let artworkIdentity = identity
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
                 // Track check, not just cancellation: a cached-image
@@ -214,7 +222,7 @@ final class NowPlayingManager {
                 // replaces the metadata, and must not paint the old
                 // cover onto it.
                 guard let self, !Task.isCancelled,
-                      self.metadataTrackID == artworkTrackID else { return }
+                      self.metadataIdentity == artworkIdentity else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
@@ -228,7 +236,7 @@ final class NowPlayingManager {
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         // No metadata published (cleared / never started): publishing
         // an elapsed-only dict resurrects a blank lock-screen item.
-        guard metadataTrackID != nil, !info.isEmpty else { return }
+        guard metadataIdentity != nil, !info.isEmpty else { return }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -239,7 +247,7 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkTask = nil
         info = [:]
-        metadataTrackID = nil
+        metadataIdentity = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false

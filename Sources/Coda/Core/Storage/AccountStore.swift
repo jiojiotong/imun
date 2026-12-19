@@ -584,12 +584,19 @@ final class AccountStore: ObservableObject {
     }
 
     /// Refresh the login cookie at most once per calendar day.
+    /// The day is recorded only after a successful refresh: it
+    /// used to be stamped first, so one offline launch burned the
+    /// whole day and the cookie silently aged toward expiry.
+    /// A stored stamp in the future (clock moved back) also
+    /// re-arms instead of suppressing refresh until it passes.
     private func refreshCookieIfNeeded() async {
         let key = "auth.lastCookieRefresh"
         let today = Calendar.current.startOfDay(for: .now).timeIntervalSince1970
-        guard UserDefaults.standard.double(forKey: key) < today else { return }
-        UserDefaults.standard.set(today, forKey: key)
-        await NeteaseAPI.refreshLogin()
+        let last = UserDefaults.standard.double(forKey: key)
+        guard last < today || last > today + 86_400 else { return }
+        if await NeteaseAPI.refreshLogin() {
+            UserDefaults.standard.set(today, forKey: key)
+        }
     }
 }
 

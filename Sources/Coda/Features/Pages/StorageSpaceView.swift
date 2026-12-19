@@ -239,9 +239,10 @@ private struct StorageSpaceHost: ViewModifier {
                 guard settings.enableAudioCache else { await DownloadManager.shared.refreshCachedTracks(); return }
                 let limit = await settings.effectiveAudioCacheSizeMB(refresh: true)
                 automaticLimitMB = settings.audioCacheAutomatic ? limit : nil
-                try? await AudioCache.shared.enforce(maximumSizeMB: limit)
+                await model.enforceAudioCacheLimit(limit)
                 await DownloadManager.shared.refreshCachedTracks()
-                await model.reload()
+                // Keep a trim-failure message from the enforce above.
+                await model.reload(clearMessage: false)
             }
             #endif
     }

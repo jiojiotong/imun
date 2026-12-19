@@ -54,12 +54,23 @@ def _prune(db, now):
     Throttled to once a day per process; store() is the write path
     that already holds a transaction."""
     global _last_prune
+    # Clock rollback: now < _last_prune made the throttle check
+    # negative and prune skipped until wall time caught up --
+    # potentially forever after a bad NTP step. Re-arm instead.
+    if now < _last_prune:
+        _last_prune = 0.0
     if now - _last_prune < 86400:
         return
     _last_prune = now
     db.execute(sql_delete(Entry).where(Entry.updated < now - 180 * 86400))
     db.execute(sql_delete(Snapshot).where(
         Snapshot.updated < now - 90 * 86400))
+    # Future-dated rows (written while the clock was ahead) never
+    # age out: their age stays negative and every freshness check
+    # passes. A day of slack covers timezone-scale skew only.
+    db.execute(sql_delete(Entry).where(Entry.updated > now + 86400))
+    db.execute(sql_delete(Snapshot).where(
+        Snapshot.updated > now + 86400))
 
 
 def store(provider,kind,value,limit=0):
@@ -129,6 +140,11 @@ def read(provider,remote,limit,expired=False):
         if not row:
             return None
         age=time.time()-row.updated
+        # Negative age = stamped in the future (clock rollback):
+        # it would pass every freshness bound until wall time
+        # caught up, serving the snapshot as fresh forever.
+        if age < -300:
+            return None
         if not expired and age>(86400 if shelf else 604800):
             return None
         # Stale-if-error is a bridge over an outage, not a permanent
@@ -181,7 +197,8 @@ def matches(provider,kind,text,limit,offset,admin=False):
         # Pruning only drops entries past 180 days; without this
         # freshness bound, search fill/fallback resurrects songs
         # deleted upstream long ago.
-        query=query.where(Entry.updated>int(time.time())-90*86400)
+        query=query.where(Entry.updated>int(time.time())-90*86400,
+                          Entry.updated<=int(time.time())+300)
     with SessionLocal() as db:
         if admin:
             order=(Entry.updated.desc(),Entry.provider,Entry.remote)

@@ -23,6 +23,7 @@ from .catalog import router
 from sqlalchemy import and_, delete as sql_delete, select, func, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 from .config import settings
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -31,14 +32,16 @@ from .lx_runtime import pool as lx_pool
 from .resolve import router as resolve_routes, warm_sources
 from . import song_cache
 from .song_cache import router as song_cache_routes
-from .db import (AudioSource, Favorite, Playlist, PlaylistIdempotency,
-                 PlaylistSong, SessionLocal, User, db_session, engine,
-                 init_db)
-from .schemas import (CatalogItem, Credentials, FavoriteCreate,
-                      FavoriteResponse, LoginCredentials, TokenResponse,
-                      clean_metadata, clean_payload, clean_remote_id,
-                      clean_subtitle, clean_text, clean_title)
-from .security import current_user, hash_password, issue_token, verify_password
+from .db import (AudioSource, Base, Favorite, Playlist,
+                 PlaylistIdempotency, PlaylistSong, SessionLocal,
+                 User, db_session, engine, init_db)
+from .schemas import (METADATA_KEYS, CatalogItem, Credentials,
+                      FavoriteCreate, FavoriteResponse, LoginCredentials,
+                      TokenResponse, clean_metadata, clean_payload,
+                      clean_remote_id, clean_subtitle, clean_text,
+                      clean_title)
+from .security import (current_user, hash_password, issue_token,
+                       verified_subject, verify_password)
 
 log = logging.getLogger("imun.main")
 
@@ -49,7 +52,8 @@ log = logging.getLogger("imun.main")
 _log_throttle: dict[str, list] = {}
 
 
-def _log_throttled(key: str, message: str, *args) -> None:
+def _log_throttled(key: str, message: str, *args,
+                   exc_info=False) -> None:
     now = _time.monotonic()
     state = _log_throttle.get(key)
     if state is not None and now - state[0] < 60:
@@ -59,9 +63,9 @@ def _log_throttled(key: str, message: str, *args) -> None:
     _log_throttle[key] = [now, 0]
     if suppressed:
         log.warning(message + " (suppressed %d similar)",
-                    *args, suppressed)
+                    *args, suppressed, exc_info=exc_info)
     else:
-        log.warning(message, *args)
+        log.warning(message, *args, exc_info=exc_info)
 
 # Path ids bounded to SQLite int64: bigger values fail validation
 # (422) instead of overflowing the driver into a 500.
@@ -100,10 +104,23 @@ async def lifespan(app: FastAPI):
     finally:
         worker.cancel()
         warm.cancel()
+        # The NAS catch-up future was never cancelled or awaited:
+        # stuck in a CIFS listdir/stat, its executor thread held
+        # interpreter exit until docker escalated to SIGKILL.
+        # Cancel what has not started, signal the song-cache
+        # pools to stop between chunks, and wait only bounded
+        # time for the rest.
+        sync.cancel()
+        song_cache.shutdown()
         with suppress(asyncio.CancelledError):
             await worker
         with suppress(asyncio.CancelledError):
             await warm
+        try:
+            await asyncio.wait_for(asyncio.shield(sync), timeout=5)
+        except (TimeoutError, asyncio.CancelledError):
+            log.warning('startup NAS sync still running at '
+                        'shutdown; abandoning it')
         runtime.flush()
         await lx_pool.shutdown()
 
@@ -163,7 +180,13 @@ class _BodyLimit:
             # the JSON envelope around one needs headroom, not 6MB.
             return 1024 * 1024
         if cls._ORDER_PATH.match(path):
-            return 1024 * 1024
+            # Scales with the song cap it must carry (~384 bytes a
+            # [provider, remote_id] pair at the 256-char id limit),
+            # floored at the old 1 MB and capped so a raised cap
+            # cannot turn this into an unbounded pre-auth buffer.
+            return min(20 * 1024 * 1024,
+                       max(1024 * 1024,
+                           settings.max_songs_per_playlist * 384))
         return settings.body_limit_bytes
 
     async def __call__(self, scope, receive, send):
@@ -215,8 +238,17 @@ class _BodyLimit:
         _log_throttled("body-limit",
                        "request body over limit path=%s bytes>%d",
                        path, limit)
+        # State the limit accurately: limit // 1024 reported a
+        # 1500-byte cap as "1 KB" and the 16 MB script envelope as
+        # "16384 KB".
+        if limit >= 1024 * 1024:
+            shown = f"{limit / (1024 * 1024):g} MB"
+        elif limit >= 1024:
+            shown = f"{limit / 1024:g} KB"
+        else:
+            shown = f"{limit} 字节"
         payload = json.dumps(
-            {"detail": f"请求内容过大（上限 {limit // 1024} KB）"},
+            {"detail": f"请求内容过大（上限 {shown}）"},
             ensure_ascii=False).encode()
         await send({"type": "http.response.start", "status": 413,
                     "headers": [(b"content-type",
@@ -239,7 +271,16 @@ async def controls(request, call_next):
     path = request.scope['path']
     client = request.client.host if request.client else 'unknown'
     key = None
-    if path.startswith('/admin/api/') and request.method == 'POST':
+    if path == '/healthz':
+        # Unauthenticated and DB-touching: generous (health checks
+        # poll it) but bounded, so it cannot be used as a free
+        # request amplifier.
+        key = 'healthz'
+    elif path.startswith('/admin') and request.method in ('GET', 'HEAD'):
+        # Console reads (overview, users, song-cache scan, static
+        # files) were unlimited; only POSTs were bucketed.
+        key = 'console-get'
+    elif path.startswith('/admin/api/') and request.method == 'POST':
         # verify_shot polls ~1.4/s and verify_input carries pointer/text
         # events; sharing the 90/min console bucket starved them into
         # 429s that silently dropped the SMS code (2026-12-18). The same
@@ -256,20 +297,28 @@ async def controls(request, call_next):
     elif path.startswith('/v1/me/cache/'):
         key = None  # signed stream URL; Range requests must not 429
     elif path.startswith('/v1/'):
-        key = 'auth' if path.startswith('/v1/auth/') else 'api'
+        # Password change verifies the current password (pbkdf2):
+        # it belongs in the tight auth bucket, not the roomy api
+        # one where it could be used to guess passwords at
+        # 240/min.
+        key = 'auth' if (path.startswith('/v1/auth/')
+                         or path == '/v1/me/password') else 'api'
+    else:
+        key = 'other'
     try:
         # Server-side logout: a revoked token is refused here, before
         # routing, so it dies on every endpoint at once. The set holds
         # digests only and is reloaded from the DB at boot.
         auth_header = request.headers.get('authorization', '')
         if (path.startswith('/v1/')
+                and path != '/v1/auth/logout'
                 and auth_header.lower().startswith('bearer ')
                 and hashlib.sha256(
                     auth_header[7:].strip().encode()).hexdigest()
                 in runtime.revoked_tokens):
             reply = JSONResponse({'detail':'登录已退出，请重新登录'},
                                  status_code=401)
-        elif key and not runtime.allowed((key,client), _limit := {'console-auth':10,'console':90,'console-probe':600,'auth':12}.get(key,runtime.controls.per_minute)):
+        elif key and not runtime.allowed((key,client), _limit := {'console-auth':10,'console':90,'console-probe':600,'auth':12,'console-get':600,'healthz':120,'other':300}.get(key,runtime.controls.per_minute)):
             _log_throttled('rate-limit:' + key,
                            'rate limited bucket=%s path=%s client=%s',
                            key, path, client)
@@ -449,9 +498,13 @@ def healthz():
     # Real check, still light. Counting sqlite_master was not
     # enough: if the DB file is lost, SQLite recreates an empty
     # one on connect and the count succeeds -- green health over
-    # an empty database. Require the core tables to exist.
-    # Cache-dir writability and uptime ride along as observability
-    # only: a full cache disk must not restart-loop the container.
+    # an empty database. Require every model table to exist (the
+    # old four-table list stayed green with e.g. the token-session
+    # or traffic table gone) and prove the database is writable:
+    # a read-only mount / full disk passed the SELECT checks
+    # while every write 500ed. Cache-dir writability and uptime
+    # ride along as observability only: a full cache disk must
+    # not restart-loop the container.
     import os
     checks = {"database": "error"}
     try:
@@ -459,16 +512,40 @@ def healthz():
             if engine.dialect.name == "sqlite":
                 names = {row[0] for row in connection.execute(sql_text(
                     "SELECT name FROM sqlite_master WHERE type='table'"))}
-                missing = {"users", "favorites", "playlists",
-                           "audio_sources"} - names
+                missing = set(Base.metadata.tables) - names
                 if missing:
                     raise RuntimeError(
                         f"missing tables: {sorted(missing)}")
             else:
                 connection.execute(sql_text("SELECT 1 FROM users LIMIT 1"))
+        if engine.dialect.name == "sqlite":
+            # BEGIN IMMEDIATE takes the reserved lock without
+            # writing anything; rollback releases it. A locked
+            # database is writable-but-busy (a writer is mid-
+            # transaction), not unhealthy. Short busy timeout so
+            # the probe itself never stalls the health check.
+            raw = engine.raw_connection()
+            try:
+                cursor = raw.cursor()
+                cursor.execute("PRAGMA busy_timeout=1000")
+                try:
+                    cursor.execute("BEGIN IMMEDIATE")
+                    cursor.execute("ROLLBACK")
+                except Exception as exc:
+                    if "locked" not in str(exc).lower():
+                        raise
+                finally:
+                    cursor.close()
+            finally:
+                raw.close()
         checks["database"] = "ok"
+        checks["database_writable"] = True
     except Exception:
-        log.warning("healthz database check failed", exc_info=True)
+        # Throttled: a DB outage with a 10s health poll wrote a
+        # full traceback per poll into docker logs.
+        _log_throttled("healthz-db",
+                       "healthz database check failed",
+                       exc_info=True)
         return JSONResponse({"ok": False, "service": "imun-server",
                              **checks}, status_code=503)
     checks["song_cache_writable"] = os.access(
@@ -529,19 +606,24 @@ def auth_result(user: User, db: Session | None = None,
         if db is not None:
             # Record the issuance so refresh can enforce the absolute
             # cap and logout can revoke this exact token (see
-            # ops.TokenSession). Tokens carry no jti, so two logins
-            # inside one second mint the identical JWT string and
-            # share one row: a fresh login re-anchors it (new
-            # chain/origin), a refresh carries its chain/origin
-            # over explicitly.
+            # ops.TokenSession). Every token carries a jti, so each
+            # login/refresh is its own row and chain member; a fresh
+            # login starts a new chain, a refresh carries its
+            # chain/origin over explicitly. The recorded expiry is
+            # the JWT's own exp plus a day's grace: pruning the row
+            # at (or a second before) the JWT expiry used to drop
+            # the revocation while the token was still valid, and a
+            # logged-out token briefly revived at the boundary.
             digest = _token_digest(issued)
+            recorded_expires = int(
+                _token_claims(issued).get("exp")
+                or now + settings.access_token_minutes * 60) + 86400
             for _attempt in range(2):
                 existing = db.get(TokenSession, digest)
                 if existing is not None:
                     existing.chain = chain or secrets.token_hex(16)
                     existing.origin = origin if origin is not None else now
-                    existing.expires = (
-                        now + settings.access_token_minutes * 60)
+                    existing.expires = recorded_expires
                     existing.revoked = False
                     runtime.revoked_tokens.discard(digest)
                 else:
@@ -550,7 +632,7 @@ def auth_result(user: User, db: Session | None = None,
                         chain=chain or secrets.token_hex(16),
                         user_id=user.id,
                         origin=origin if origin is not None else now,
-                        expires=now + settings.access_token_minutes * 60,
+                        expires=recorded_expires,
                         revoked=False))
                 try:
                     db.commit()
@@ -650,8 +732,7 @@ def refresh_token(request: Request, user: User = Depends(current_user),
 
 
 @app.post("/v1/auth/logout")
-def logout(request: Request, user: User = Depends(current_user),
-           db: Session = Depends(db_session)):
+def logout(request: Request, db: Session = Depends(db_session)):
     # Server-side logout: revoke the whole refresh chain this token
     # belongs to (earlier tokens in the chain are still inside their
     # 14-day JWT lifetime), effective immediately via the middleware
@@ -659,28 +740,42 @@ def logout(request: Request, user: User = Depends(current_user),
     # Under the auth lock so a refresh racing this logout either
     # records its new token first (and is revoked here with the
     # chain) or rechecks afterwards and is refused.
+    #
+    # Idempotent: the token is verified by signature only, ignoring
+    # expiry and revocation, so a repeated logout (retry after a
+    # lost response, second tap, already-expired token) answers ok
+    # instead of the 401 the revoked-token gate used to produce.
+    # The middleware exempts this path from that gate for the same
+    # reason. A missing/forged token is still 401.
     presented = _presented_token(request)
+    user_id = verified_subject(presented)
+    if user_id is None:
+        raise HTTPException(401, "登录已失效，请重新登录")
     digest = _token_digest(presented)
     with AUTH_WRITE_LOCK:
         session = db.get(TokenSession, digest, populate_existing=True)
         now = int(_time.time())
         if session is not None:
+            if session.user_id != user_id:
+                raise HTTPException(401, "登录已失效，请重新登录")
             rows = list(db.scalars(select(TokenSession).where(
                 TokenSession.chain == session.chain)))
         else:
             claims = _token_claims(presented)
             rows = [TokenSession(
                 digest=digest, chain=secrets.token_hex(16),
-                user_id=user.id,
+                user_id=user_id,
                 origin=int(claims.get("iat") or now),
-                expires=int(claims.get("exp") or now + 86400),
+                # Grace past the JWT exp, like issuance recording:
+                # the revocation row must outlive the token.
+                expires=int(claims.get("exp") or now + 86400) + 86400,
                 revoked=True)]
             db.add(rows[0])
         for row in rows:
             row.revoked = True
             runtime.revoked_tokens.add(row.digest)
         db.commit()
-    log.info("logout user=%s revoked_tokens=%d", user.id, len(rows))
+    log.info("logout user=%s revoked_tokens=%d", user_id, len(rows))
     return {"ok": True}
 
 
@@ -745,10 +840,24 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
             merged = {}
     except ValueError:
         merged = {}
-    merged = clean_payload(merged)
-    merged.update({k: v for k, v in value.metadata.items() if v})
+    # Whitelist on merge: unknown keys stored by older builds (or a
+    # hand-edited row) used to survive every refresh forever, since
+    # clean_payload keeps any key. A known key sent empty clears
+    # the stored value explicitly; an absent key leaves it alone.
+    merged = {k: v for k, v in clean_payload(merged).items()
+              if k in METADATA_KEYS}
+    for key, item in value.metadata.items():
+        if item:
+            merged[key] = item
+        else:
+            merged.pop(key, None)
     existing.payload = json.dumps(merged, ensure_ascii=False)
-    db.commit()
+    try:
+        db.commit()
+    except StaleDataError:
+        # Deleted on another device between the lookup and here.
+        db.rollback()
+        raise HTTPException(404, "收藏不存在")
     db.refresh(existing)
     return existing
 
@@ -769,7 +878,11 @@ def _add_favorite(value, user, db):
     if count >= settings.max_favorites_per_user: raise HTTPException(413, "收藏数量已达到上限")
     favorite = Favorite(user_id=user.id, provider=value.provider, kind=value.kind, remote_id=value.remote_id,
                         title=value.title, subtitle=value.subtitle, cover_url=value.cover_url,
-                        payload=json.dumps(value.metadata, ensure_ascii=False))
+                        # Empty entries are clear signals for the
+                        # merge path; a fresh row stores none.
+                        payload=json.dumps(
+                            {k: v for k, v in value.metadata.items() if v},
+                            ensure_ascii=False))
     db.add(favorite)
     try:
         db.commit()
@@ -854,16 +967,35 @@ class SongCreate(CatalogItem):
     # sanitized rather than rejected -- a long artist string must
     # not make a song unsavable -- and sanitizing on read also
     # repairs rows stored before these bounds existed.
+    # extra=forbid: a typo'd field (duraton_ms=) used to be
+    # silently swallowed and the song stored without it. Stored
+    # payloads are read back through _decode_song, which strips
+    # unknown keys first so legacy rows still decode.
+    model_config = ConfigDict(extra="forbid")
     provider: Literal["netease", "qishui", "qq", "kugou", "bodian"]
     kind: Literal["song"]
     # Same sanitize-then-store rules as favorites (schemas.clean_*):
     # special characters in ids are allowed, overlong ids truncate to
     # the column width, empty-after-cleaning is the only rejection.
     id: str
+    @field_validator("id", "title", "subtitle", mode="before")
+    @classmethod
+    def _truncate_display(cls, value, info):
+        # CatalogItem truncates ids to 256; a client-supplied song
+        # id must reach clean_remote_id whole so an overlong one
+        # is rejected instead of merging with its 256-char prefix.
+        if info.field_name == "id":
+            return value
+        return CatalogItem._truncate_display.__func__(cls, value, info)
+
     _clean_id = field_validator("id")(clean_remote_id)
     _clean_title = field_validator("title")(clean_title)
     _clean_subtitle = field_validator("subtitle")(clean_subtitle)
-    _clean_metadata = field_validator("metadata")(clean_metadata)
+
+    @field_validator("metadata")
+    @classmethod
+    def _clean_metadata(cls, value):
+        return {k: v for k, v in clean_metadata(value).items() if v}
 
     @field_validator("duration_ms", "play_count", "track_count",
                      mode="before")
@@ -916,7 +1048,7 @@ def _idempotent_replay(user, db, key, fingerprint, response):
         return None
     if row.fingerprint != fingerprint:
         raise HTTPException(409, "Idempotency-Key 已用于另一次创建")
-    playlist = db.get(Playlist, row.playlist_id)
+    playlist = db.get(Playlist, row.playlist_id, populate_existing=True)
     if playlist is None or playlist.user_id != user.id:
         return None
     response.headers["Idempotent-Replay"] = "true"
@@ -1001,7 +1133,12 @@ def create_playlist_with_song(value: PlaylistWithSongCreate,
         if idempotency_key is None:
             recent = _recent_same_title(user, db, value.title)
             if recent is not None:
+                # Same-title double-submit window: the playlist is
+                # the earlier attempt's, but the song still has to
+                # land in it -- returning the bare playlist used to
+                # swallow a different song the user meant to add.
                 response.headers["Idempotent-Replay"] = "true"
+                _add_playlist_song(value.song, recent, db)
                 return recent
         _check_playlist_cap(user, db)
         playlist = Playlist(user_id=user.id, title=value.title)
@@ -1029,17 +1166,31 @@ def owned_playlist(playlist_id: IdPath, user: User = Depends(current_user), db: 
     return playlist
 
 
+def _fresh_playlist(db: Session, playlist_id: int) -> Playlist:
+    """Re-read a playlist inside the write lock, bypassing the
+    identity map. A plain db.get() returns the session's cached
+    object even when another session deleted the row, so the
+    recheck passed and the commit died as a 500 (StaleDataError /
+    FK violation) instead of the unified 404."""
+    current = db.get(Playlist, playlist_id, populate_existing=True)
+    if current is None:
+        raise HTTPException(404, "歌单不存在")
+    return current
+
+
 @app.patch("/v1/me/playlists/{playlist_id}", response_model=PlaylistResponse)
 def rename_playlist(value: PlaylistCreate, playlist: Playlist = Depends(owned_playlist),
                     db: Session = Depends(db_session)):
     with _write_lock:
         # Re-read inside the lock: the dependency snapshot may predate
         # a concurrent delete.
-        current = db.get(Playlist, playlist.id)
-        if current is None:
-            raise HTTPException(404, "歌单不存在")
+        current = _fresh_playlist(db, playlist.id)
         current.title = value.title
-        db.commit()
+        try:
+            db.commit()
+        except StaleDataError:
+            db.rollback()
+            raise HTTPException(404, "歌单不存在")
         db.refresh(current)
     log.info("playlist renamed id=%s", current.id)
     return current
@@ -1047,6 +1198,15 @@ def rename_playlist(value: PlaylistCreate, playlist: Playlist = Depends(owned_pl
 
 def _decode_song(payload: str) -> SongCreate | None:
     try:
+        # Strip unknown keys before validating: SongCreate forbids
+        # extras on input, but a row stored by an older build (or
+        # hand-edited) may carry some, and that must not make the
+        # song vanish from the playlist read.
+        data = json.loads(payload)
+        if isinstance(data, dict):
+            data = {k: v for k, v in data.items()
+                    if k in SongCreate.model_fields}
+            return SongCreate.model_validate(data)
         return SongCreate.model_validate_json(payload)
     except Exception:
         # One corrupt/legacy row must not brick the whole playlist
@@ -1058,6 +1218,7 @@ def _decode_song(payload: str) -> SongCreate | None:
 
 @app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
 def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
+    _fresh_playlist(db, playlist.id)
     query = (select(PlaylistSong.payload)
              .where(PlaylistSong.playlist_id == playlist.id)
              .order_by(PlaylistSong.position, PlaylistSong.id))
@@ -1073,7 +1234,7 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
     old = _decode_song(existing.payload)
     if old is None:
         existing.payload = value.model_dump_json()
-        db.commit()
+        _commit_song_merge(db)
         return value
     merged = old.model_copy(update={
         "title": value.title if value.title != "未知标题" else old.title,
@@ -1086,8 +1247,16 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
                      **{k: v for k, v in value.metadata.items() if v}},
     })
     existing.payload = merged.model_dump_json()
-    db.commit()
+    _commit_song_merge(db)
     return merged
+
+
+def _commit_song_merge(db):
+    try:
+        db.commit()
+    except StaleDataError:
+        db.rollback()
+        raise HTTPException(404, "歌单不存在")
 
 
 @app.post("/v1/me/playlists/{playlist_id}/songs", response_model=SongCreate)
@@ -1096,8 +1265,7 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
     # under the write lock; concurrent adds used to race all three
     # (duplicate positions, cap overshoot).
     with _write_lock:
-        if db.get(Playlist, playlist.id) is None:
-            raise HTTPException(404, "歌单不存在")
+        _fresh_playlist(db, playlist.id)
         return _add_playlist_song(value, playlist, db)
 
 
@@ -1120,7 +1288,10 @@ def _add_playlist_song(value, playlist, db):
         db.rollback()
         existing = db.scalar(select(PlaylistSong).filter_by(**key))
         if existing is None:
-            raise
+            # FK violation from a concurrent playlist delete (other
+            # process) is the unified 404, not a bare 500.
+            _fresh_playlist(db, playlist.id)
+            raise HTTPException(409, "歌单歌曲冲突，请重试")
         return _merge_song(existing, value, db)
     return value
 
@@ -1137,13 +1308,20 @@ class PlaylistOrder(BaseModel):
     # still parsed/compared 10000 times, and a typo'd provider
     # silently matched nothing instead of failing validation.
     songs: list[tuple[Literal["netease", "qishui", "qq", "kugou",
-                               "bodian"], str]] = Field(max_length=10000)
+                               "bodian"], str]] = Field(max_length=50000)
 
     @field_validator("songs", mode="after")
     @classmethod
     def _clean_pairs(cls, value):
-        # Match the stored (cleaned) ids, so a reorder naming the raw
-        # overlong/special-char id still finds its song.
+        # The list cap is the playlist song cap itself, not a
+        # hardcoded 10000 that drifted from it: raising
+        # max_songs_per_playlist used to leave reorder unable to
+        # name every song, lowering it left reorder accepting
+        # lists longer than any playlist may hold.
+        if len(value) > settings.max_songs_per_playlist:
+            raise ValueError(
+                f"排序列表太长（最多 {settings.max_songs_per_playlist} 首）")
+        # Match the stored (cleaned) ids.
         return [(provider, clean_remote_id(remote_id))
                 for provider, remote_id in value]
 
@@ -1156,8 +1334,7 @@ def reorder_playlist_songs(value: PlaylistOrder, playlist: Playlist = Depends(ow
 
 
 def _reorder_playlist_songs(value, playlist, db):
-    if db.get(Playlist, playlist.id) is None:
-        raise HTTPException(404, "歌单不存在")
+    _fresh_playlist(db, playlist.id)
     rows = list(db.scalars(select(PlaylistSong)
                            .where(PlaylistSong.playlist_id == playlist.id)
                            .order_by(PlaylistSong.position, PlaylistSong.id)))
@@ -1176,7 +1353,11 @@ def _reorder_playlist_songs(value, playlist, db):
                    if (row.provider, row.remote_id) not in seen)
     for index, row in enumerate(ordered):
         row.position = index
-    db.commit()
+    try:
+        db.commit()
+    except StaleDataError:
+        db.rollback()
+        raise HTTPException(404, "歌单不存在")
     return [song for row in ordered
             if (song := _decode_song(row.payload)) is not None]
 
@@ -1190,9 +1371,10 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
     # is still success, so sync retries converge.
     try:
         remote_id = clean_remote_id(remote_id)
-    except ValueError:
-        raise HTTPException(422, "歌曲编号不能为空")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     with _write_lock:
+        _fresh_playlist(db, playlist.id)
         db.execute(sql_delete(PlaylistSong).where(
             PlaylistSong.playlist_id == playlist.id,
             PlaylistSong.provider == provider,
@@ -1205,9 +1387,7 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
 @app.delete("/v1/me/playlists/{playlist_id}", status_code=204)
 def delete_playlist(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     with _write_lock:
-        current = db.get(Playlist, playlist.id)
-        if current is None:
-            raise HTTPException(404, "歌单不存在")
+        current = _fresh_playlist(db, playlist.id)
         db.execute(sql_delete(PlaylistSong).where(PlaylistSong.playlist_id == playlist.id))
         db.delete(current)
         db.commit()

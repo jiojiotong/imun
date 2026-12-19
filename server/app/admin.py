@@ -1,4 +1,5 @@
 """Operator routes. The normal App access token never grants admin access."""
+import hashlib
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ from .config import settings
 from . import audio_sources, playback_logs
 from .audio_sources import ScriptError
 from .db import AudioSource, User, Favorite, db_session, engine
-from .ops import AUTH_WRITE_LOCK, LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls
+from .ops import AUTH_WRITE_LOCK, LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls, sanitize_failures
 from .security import hash_password
 from . import catalog
 
@@ -56,8 +57,27 @@ def backups():
     if not settings.database_is_sqlite or not engine.url.database or engine.url.database == ':memory:':
         return None, []
     path = Path(engine.url.database).resolve().parent/'backups'
-    rows = sorted(path.glob('imun-*.db'),reverse=True)
-    return path, [{'name':p.name, 'bytes':p.stat().st_size,'at':int(p.stat().st_mtime)} for p in rows if p.is_file() and not p.is_symlink()]
+    # Newest first by mtime, not by filename: rotation deletes
+    # everything past the first ten, and name order is only
+    # chronological while every file was minted by this code with
+    # a correct clock -- a restored/copied backup (old name, new
+    # mtime) used to be rotated out as "oldest" while genuinely
+    # older files survived. A file vanishing mid-scan (rotation in
+    # another window) is skipped, not a 500.
+    rows = []
+    for entry in path.glob('imun-*.db'):
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            continue
+        rows.append({'name': entry.name, 'bytes': stat.st_size,
+                     'at': int(stat.st_mtime), '_mtime': stat.st_mtime})
+    rows.sort(key=lambda r: (r['_mtime'], r['name']), reverse=True)
+    for row in rows:
+        del row['_mtime']
+    return path, rows
 
 
 @router.get('/overview')
@@ -75,10 +95,27 @@ def overview(db: Session=Depends(db_session)):
     for n in reversed(range(7)):
         day = (now.date()-timedelta(days=n)).isoformat()
         row = traffic.get(day)
-        seven.append({'day':day, 'requests':row.total if row else 0,'errors':row.errors if row else 0})
+        seven.append({'day':day, 'requests':(row.total or 0) if row else 0,'errors':(row.errors or 0) if row else 0})
         if row:
-            for key,(count,last) in row.failures.items():
+            for key,(count,last) in sanitize_failures(row.failures).items():
+                # 404/405 are no longer counted (scanner noise);
+                # filter the stored history the same way so the
+                # list does not keep showing them for 30 days.
+                if key.split(' ', 1)[0] in ('404', '405'):
+                    continue
                 errors.append({'route':key,'count':count,'at':last})
+    # One entry per route across the whole window: the same route
+    # failing on three days used to appear three times with
+    # per-day counts, crowding distinct failures out of the top 30.
+    merged_errors = {}
+    for entry in errors:
+        current = merged_errors.get(entry['route'])
+        if current is None:
+            merged_errors[entry['route']] = dict(entry)
+        else:
+            current['count'] += entry['count']
+            current['at'] = max(current['at'], entry['at'])
+    errors = list(merged_errors.values())
     recent = db.scalars(select(Audit).order_by(Audit.id.desc()).limit(30))
     path, files = backups()
     # Today's failure composition (App /v1 routes only; admin console and
@@ -87,7 +124,9 @@ def overview(db: Session=Depends(db_session)):
     today_row = traffic.get(now.date().isoformat())
     today_breakdown = []
     if today_row:
-        for key,(count,last) in today_row.failures.items():
+        for key,(count,last) in sanitize_failures(today_row.failures).items():
+            if key.split(' ', 1)[0] in ('404', '405'):
+                continue
             code, _, route = key.partition(' ')
             today_breakdown.append({'code':int(code) if code.isdigit() else 0,
                                     'route':route,'count':count,'at':last})
@@ -99,7 +138,7 @@ def overview(db: Session=Depends(db_session)):
             # responses >= 400 within that same scope, and favorites
             # counts rows by kind across all users.
             'counting':{'traffic':'仅 App /v1 接口请求（不含后台与探活代理）',
-                        'errors':'上述范围内状态码 ≥400 的响应',
+                        'errors':'上述范围内状态码 ≥400 的响应（不含 404/405 扫描噪声）',
                         'favorites':'全部用户的收藏行数，按类型分组',
                         'new':'今日（北京时间）新注册用户'},
             'traffic':seven,'today_error_breakdown':today_breakdown,
@@ -135,7 +174,20 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
         else:
             start=(datetime.now(LOCAL).date()-timedelta(days=6)).isoformat()
             query=select(Traffic).where(Traffic.day>=start)
-        rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in r.failures.items()]
+        rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in sanitize_failures(r.failures).items()
+              if k.split(' ', 1)[0] not in ('404', '405')]
+        if not day:
+            # Same cross-day merge as the overview: one row per
+            # route with the window total, not one row per day.
+            merged={}
+            for entry in rows:
+                current=merged.get(entry['route'])
+                if current is None:
+                    merged[entry['route']]=dict(entry)
+                else:
+                    current['count']+=entry['count']
+                    current['at']=max(current['at'],entry['at'])
+            rows=list(merged.values())
         rows.sort(key=lambda x:(x['at'],x['route']),reverse=True)
         total=len(rows)
         pages=max(1,(total+size-1)//size)
@@ -183,7 +235,8 @@ _SONG_CACHE_FILE = re.compile(
     r'(flac|mp3|m4a|aac|wav|ape|wma)$')
 _SONG_CACHE_TTL = 60
 _song_cache_usage_lock = threading.Lock()
-_song_cache_usage_cache = {'key': None, 'at': 0.0, 'value': None}
+_song_cache_usage_cache = {'key': None, 'at': 0.0, 'value': None,
+                           'seq': 0, 'next_seq': 0}
 
 
 def _scan_song_cache_dir(path):
@@ -224,6 +277,11 @@ def song_cache_usage(refresh=False):
         if (not refresh and cached['key'] == key and cached['value'] is not None
                 and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
             return cached['value']
+        # Generation of this scan: a slow older scan finishing
+        # after a newer one must not overwrite its result with
+        # stale numbers stamped as fresh.
+        cached['next_seq'] += 1
+        seq = cached['next_seq']
     # Scanning the NAS walks a slow relay; it runs outside the lock
     # (and, as a sync route, in the threadpool) so a hung mount can
     # never stall the rest of the console. The 60s cache above keeps
@@ -236,7 +294,11 @@ def song_cache_usage(refresh=False):
     value = {'local': local, 'nas': _scan_song_cache_dir(settings.song_cache_nas_dir),
              'at': int(time.time())}
     with _song_cache_usage_lock:
-        _song_cache_usage_cache.update(key=key, at=time.monotonic(), value=value)
+        if seq >= _song_cache_usage_cache['seq']:
+            _song_cache_usage_cache.update(
+                key=key, at=time.monotonic(), value=value, seq=seq)
+        elif _song_cache_usage_cache['value'] is not None:
+            return _song_cache_usage_cache['value']
     return value
 
 
@@ -253,7 +315,12 @@ def users(q:str=Query('',max_length=120),page:int=Query(1,ge=1,le=100000),db:Ses
     counts=select(func.count(Favorite.id)).where(Favorite.user_id==User.id).scalar_subquery()
     records=db.execute(select(User,counts).where(match).order_by(User.id.desc()).limit(20).offset((page-1)*20))
     return {'total':total,'page':page,'items':[{'id':u.id,'email':u.email,'active':u.is_active,
-            'since':u.created_at.isoformat()+'Z','favorites':count} for u,count in records]}
+            'since':u.created_at.isoformat()+'Z','favorites':count,
+            # Optimistic-lock token for password reset: changes
+            # whenever the password does, reveals nothing about it.
+            'password_version':hashlib.sha256(
+                u.password_hash.encode()).hexdigest()[:16]}
+            for u,count in records]}
 
 
 class UserState(BaseModel, extra='forbid'):
@@ -265,8 +332,14 @@ class UserState(BaseModel, extra='forbid'):
     expected_active: bool | None = Field(default=None, strict=True)
 
 
-class PasswordReset(BaseModel):
+class PasswordReset(BaseModel, extra='forbid'):
     password: SecretStr = Field(min_length=10, max_length=128)
+    # password_version the console window saw: two windows
+    # resetting the same user used to both return ok with only
+    # the last password surviving, so the first admin handed out
+    # a password that no longer worked.
+    expected_password_version: str | None = Field(
+        default=None, max_length=64)
 
 
 def get_user(db,uid):
@@ -317,6 +390,11 @@ def reset(uid:IdPath,value:PasswordReset,db:Session=Depends(db_session)):
         u=db.get(User,uid,populate_existing=True)
         if not u:
             raise HTTPException(404,'找不到用户')
+        if (value.expected_password_version is not None
+                and value.expected_password_version != hashlib.sha256(
+                    u.password_hash.encode()).hexdigest()[:16]):
+            raise HTTPException(
+                409, '该用户密码已被其他窗口修改，请刷新后重新确认')
         u.password_hash=new_hash
         event(db,'重置密码',f'用户 #{uid}')
         db.commit()
@@ -345,43 +423,44 @@ def save(patch:SettingsPatch,db:Session=Depends(db_session)):
 
 
 def _save_settings(patch,db):
+    # Validate everything against the effective (stored) controls
+    # BEFORE any side effect. Adoption of stored values that drifted
+    # from runtime used to happen first -- bumping the catalog
+    # version, clearing caches and dropping probe verdicts -- even
+    # when the patch then failed validation or the optimistic-lock
+    # comparison, so a rejected save still changed live state.
     row=db.get(OptionStore,1)
+    stored=None
     if row is not None:
         stored=sanitize_controls(
             row.value,registration_default=settings.register_enabled)
-        if stored!=runtime.controls:
-            log.warning('stored controls differ from runtime; '
-                        'adopting stored values before settings save')
-            changed=[name for name in PROVIDERS if any(
-                getattr(stored,k)!=getattr(runtime.controls,k)
-                for k in (name,name+'_licensed'))]
-            runtime.controls=stored
-            # Adoption is a settings change like any other: cached
-            # catalog answers and probe verdicts from the old
-            # controls must not outlive it, even when this save
-            # then 409s on the optimistic-lock comparison.
-            runtime.version+=1
-            catalog._cache.clear()
-            for name in changed:
-                runtime.checks.pop(name,None)
-    current=controls()
+    effective=stored if stored is not None else runtime.controls
+    current=effective.model_dump()
+    current['registration']=current['registration'] and settings.register_enabled
     updates=patch.changes
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
         raise HTTPException(422,'请刷新页面后重新提交修改项')
     for key,old in patch.expected.items():
         if type(old)!=type(current[key]) or old!=current[key]:
             raise HTTPException(409,'其他窗口已修改这项设置，请刷新后重新确认')
+    # A wrong-typed value is not "out of range": say which it is,
+    # or the admin retypes the same string into a numeric field.
+    for key,item in updates.items():
+        if type(item)!=type(current[key]):
+            raise HTTPException(422,'设置类型不正确，请刷新页面后重新提交')
     try:
-        value=Controls.model_validate({**runtime.controls.model_dump(),**updates})
-    except ValidationError:
+        value=Controls.model_validate({**effective.model_dump(),**updates})
+    except ValidationError as exc:
+        if any(e.get('type','').endswith('_type')
+               for e in exc.errors()):
+            raise HTTPException(422,'设置类型不正确，请刷新页面后重新提交')
         raise HTTPException(422,'设置超出允许范围，请检查输入')
     if updates.get('registration') and not settings.register_enabled:
         raise HTTPException(409,'服务器配置已锁定注册开关')
-    if all(updates[k]==current[k] for k in updates):
-        # Nothing actually changes: do not bump the catalog
-        # version (which 503s in-flight fetches), clear the cache
-        # or write an audit event for a save that saved nothing.
-        return current
+    # Platform pair validation runs even for a no-op save: a
+    # single-key submission equal to the current value used to
+    # return ok through the no-op shortcut, bypassing the
+    # submit-both-keys rule every real change must obey.
     invalidate=[]
     for name in PROVIDERS:
         keys={name,name+'_licensed'}
@@ -402,9 +481,31 @@ def _save_settings(patch,db):
             raise HTTPException(409,'尚未配置有效的合作目录')
         if any(updates[k]!=current[k] for k in keys):
             invalidate.append(name)
-            db.execute(delete(ProbeRecord).where(ProbeRecord.name==name))
+    # Validation passed; now adopt drifted stored values. Adoption
+    # is a settings change like any other: cached catalog answers
+    # and probe verdicts from the old controls must not outlive it.
+    adopted=False
+    if stored is not None and stored!=runtime.controls:
+        log.warning('stored controls differ from runtime; '
+                    'adopting stored values on settings save')
+        changed=[name for name in PROVIDERS if any(
+            getattr(stored,k)!=getattr(runtime.controls,k)
+            for k in (name,name+'_licensed'))]
+        runtime.controls=stored
+        runtime.version+=1
+        catalog._cache.clear()
+        for name in changed:
+            runtime.checks.pop(name,None)
+        adopted=True
+    if all(updates[k]==current[k] for k in updates):
+        # Nothing actually changes beyond any adoption above: do
+        # not bump the catalog version again, clear the cache or
+        # write an audit event for a save that saved nothing.
+        return controls() if adopted else current
+    for name in invalidate:
+        db.execute(delete(ProbeRecord).where(ProbeRecord.name==name))
     db.merge(OptionStore(id=1,value=value.model_dump()))
-    event(db,'更新服务设置',', '.join(k for k,v in controls().items() if v!=getattr(value,k))[:110])
+    event(db,'更新服务设置',', '.join(k for k,v in effective.model_dump().items() if v!=getattr(value,k))[:110])
     db.commit()
     for name in invalidate:
         runtime.checks.pop(name,None)
@@ -461,24 +562,39 @@ async def probe(name:str,db:Session=Depends(db_session)):
     result.update(ok=status=='ok',status=status,detail=message,at=int(time.time()),
                   ms=round(1000*(time.monotonic()-started)))
     def persist():
+        # Recheck the version under the settings lock at write
+        # time: the check above races a settings save landing
+        # between it and this thread's merge, which deleted the
+        # probe record and dropped the verdict -- the stale
+        # persist then resurrected both. Settings saves hold the
+        # same lock for their whole read-compare-write-apply.
         from .db import SessionLocal
-        with SessionLocal() as session:
-            session.merge(ProbeRecord(name=name,result=result))
-            event(session,{'ok':'目录测试通过','partial':'目录部分异常','empty':'目录数据为空','failed':'目录测试失败'}[status],name)
-            session.commit()
-    await asyncio.to_thread(persist)
-    runtime.checks[name]=result
+        with _settings_lock:
+            if version!=runtime.version:
+                return False
+            with SessionLocal() as session:
+                session.merge(ProbeRecord(name=name,result=result))
+                event(session,{'ok':'目录测试通过','partial':'目录部分异常','empty':'目录数据为空','failed':'目录测试失败'}[status],name)
+                session.commit()
+            runtime.checks[name]=result
+            return True
+    if not await asyncio.to_thread(persist):
+        raise HTTPException(409,'检测期间设置或缓存发生变化，请重新检测')
     return result
 
 
 @router.post('/cache')
 def clear_cache(db:Session=Depends(db_session)):
-    n=len(catalog._cache)
-    runtime.version+=1
-    catalog._cache.clear()
-    event(db,'清空目录响应缓存',f'{n} 条')
-    db.commit()
-    return {'count':n}
+    # Same lock as settings save / probe persist: the version bump
+    # must not slip between a probe's version recheck and its
+    # write, or the stale verdict resurrects after the clear.
+    with _settings_lock:
+        n=len(catalog._cache)
+        runtime.version+=1
+        catalog._cache.clear()
+        event(db,'清空目录响应缓存',f'{n} 条')
+        db.commit()
+        return {'count':n}
 
 
 _backup_lock=threading.Lock()
@@ -879,6 +995,33 @@ def _direct_link_item(value, repo_error, db):
     return {'repo': '', 'direct': True, 'items': [item]}
 
 
+def _repo_existing_row(rows, item):
+    """Library row a repo entry would upgrade, or None.
+
+    Matching used to be a bare substring test (item name anywhere
+    inside the row name), so a short entry name matched unrelated
+    rows -- "刀" inside another source's name, "a" inside almost
+    anything -- and the preview showed the wrong row's version /
+    enabled state / downgrade warning. Now: exact name, a
+    separator-boundary prefix (repo dir "fish" vs header name
+    "fish_music"), or an exact source_url path segment."""
+    name = (item.get('name') or '').lower()
+    if not name:
+        return None
+    for row in rows:
+        row_name = (row.name or '').lower()
+        if row_name == name or (
+                row_name.startswith(name)
+                and len(row_name) > len(name)
+                and row_name[len(name)] in '_- .'):
+            return row
+        segments = [seg.lower() for seg in
+                    (row.source_url or '').split('/') if seg]
+        if name in segments:
+            return row
+    return None
+
+
 @router.post('/audio-sources/repo-list')
 def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db_session)):
     # Browse any public GitHub repository the admin names; picking an entry
@@ -900,25 +1043,18 @@ def list_repo_audio_sources(value: AudioSourceRepoList, db: Session = Depends(db
         # Imported means: same URL, same script bytes (git blob SHA), or
         # the same source at the same version already in the library —
         # e.g. fish/latest.js imported, fish/1.9.0 must not import again.
+        existing = _repo_existing_row(rows, item)
         item['imported'] = (
             item['url'] in imported_urls
             or bool(item.get('sha')) and item['sha'] in imported_shas
-            or bool(item.get('version')) and any(
-                row.version == item['version'] and (
-                    ('/' + item['name'] + '/') in (row.source_url or '')
-                    or item['name'].lower() in row.name.lower())
-                for row in rows))
+            or bool(item.get('version')) and existing is not None
+            and existing.version == item['version'])
         # Same preview the direct-link item carries: a not-yet-imported
         # entry whose source is already in the library under another
         # version will upgrade that row in place (enabled state
         # preserved), not create a second copy. The button used to
         # say 导入 with no hint, and a downgrade warning computed at
         # confirm time never reached the console at all.
-        existing = next((row for row in rows
-                         if ('/' + item['name'] + '/')
-                         in (row.source_url or '')
-                         or item['name'].lower() in row.name.lower()),
-                        None)
         item['update'] = existing is not None and not item['imported']
         item['existing_version'] = (existing.version or '') if existing else ''
         item['existing_enabled'] = bool(existing.enabled) if existing else None
@@ -946,8 +1082,11 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
     except ScriptError as exc:
         raise exc.http()
     checked = _validated(script, name=value.name)
-    token = audio_sources.create_pending_probe(
-        script, checked['name'], checked['version'], source_url)
+    try:
+        token = audio_sources.create_pending_probe(
+            script, checked['name'], checked['version'], source_url)
+    except ScriptError as exc:
+        raise exc.http()
     header = audio_sources.parse_header(script)
     return {'token': token, 'name': checked['name'], 'version': checked['version'],
             'description': str(header.get('description', ''))[:200],
@@ -965,9 +1104,12 @@ def prepare_audio_source_reprobe(source_id: IdPath, value: EmptyBody,
     # the same probe as import; probe-confirm then refreshes only the
     # capabilities label — no new row, no script/enabled change.
     source = get_source(db, source_id)
-    token = audio_sources.create_pending_probe(
-        source.script, source.name, source.version or '',
-        source.source_url or '', source_id=source.id)
+    try:
+        token = audio_sources.create_pending_probe(
+            source.script, source.name, source.version or '',
+            source.source_url or '', source_id=source.id)
+    except ScriptError as exc:
+        raise exc.http()
     header = audio_sources.parse_header(source.script)
     return {'token': token, 'source_id': source.id, 'name': source.name,
             'version': source.version or '',
@@ -1018,14 +1160,20 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
             raise HTTPException(404, '音源不存在')
         if audio_sources.script_sha256(source.script) != pending['sha256']:
             raise HTTPException(409, '脚本已变更，探活结果作废，请重新探活')
-        # A probe that never reached inited reports no capabilities; that
-        # unknown must not erase a previously known label.
-        if capabilities is not None:
-            source.capabilities = capabilities
-        source.updated_at = datetime.utcnow()
-        _source_event(db, '重新探活音源', source)
-        db.commit()
-        db.refresh(source)
+        # Only a passed probe writes the label: a failed/skipped
+        # re-probe used to overwrite capabilities with whatever the
+        # broken run happened to declare (and bump updated_at,
+        # invalidating open edit dialogs) even though the verdict
+        # was "not verified". A probe that never reached inited
+        # reports no capabilities; that unknown must not erase a
+        # previously known label either.
+        if value.status == 'ok':
+            if capabilities is not None:
+                source.capabilities = capabilities
+            source.updated_at = datetime.utcnow()
+            _source_event(db, '重新探活音源', source)
+            db.commit()
+            db.refresh(source)
         return audio_sources.serialize(source, admin=True)
     # Capabilities are stored whenever the sandbox observed the script's
     # declaration, including a forced import after a failed probe; a

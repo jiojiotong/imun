@@ -86,16 +86,23 @@ def exercise():
         assert r.status_code == 401, r.text
 
         # Favorites and playlist songs share sanitize-then-store:
-        # special chars allowed, overlong truncated, empty title
-        # filled, unknown metadata dropped, values truncated.
+        # special chars allowed, empty title filled, unknown
+        # metadata dropped, values truncated. An overlong remote
+        # id is rejected (422), never truncated into a merge with
+        # another id sharing its 256-character prefix.
+        overlong = c.post('/v1/me/favorites', headers=auth, json={
+            'provider': 'qq', 'kind': 'song',
+            'remote_id': 'a/b c!' + 'x' * 300, 'title': 'x'})
+        assert overlong.status_code == 422, overlong.text
         fav = c.post('/v1/me/favorites', headers=auth, json={
             'provider': 'qq', 'kind': 'song',
-            'remote_id': 'a/b c!' + 'x' * 300, 'title': '',
+            'remote_id': 'a/b c!' + 'x' * 100, 'title': '',
             'subtitle': 's' * 2000,
             'metadata': {'qq_mid': 'm' * 2000, 'bogus': 'drop'}})
         assert fav.status_code == 200, fav.text
         body = fav.json()
-        assert len(body['remote_id']) == 256 and body['title'] == '未知标题'
+        assert body['remote_id'] == 'a/b c!' + 'x' * 100
+        assert body['title'] == '未知标题'
         assert len(body['subtitle']) == 1024
         assert set(body['payload']) == {'qq_mid'}
         assert len(body['payload']['qq_mid']) == 1024
@@ -196,8 +203,15 @@ def exercise():
         r = c.post('/admin/api/audio-sources/test', headers=console,
                    json={'script': script})
         assert r.status_code == 200, r.text
+        # The JSON envelope cap is 16 MB (a 5 MB script escapes to
+        # more than the old 6 MB): a 6 MB pad now reaches script
+        # validation and fails the 5 MB script cap as 422, while a
+        # body past the envelope cap is still 413.
         r = c.post('/admin/api/audio-sources/test', headers=console,
                    json={'script': script + 'x' * (6 * 1024 * 1024)})
+        assert r.status_code == 422, r.status_code
+        r = c.post('/admin/api/audio-sources/test', headers=console,
+                   json={'script': script + 'x' * (17 * 1024 * 1024)})
         assert r.status_code == 413, r.status_code
         # Oversized admin ids validate, never 500.
         assert c.post(f'/admin/api/users/{2**63}/state', headers=console,
@@ -311,11 +325,14 @@ def exercise():
                                    headers=headers)
         landed = seen[-1][1]
         assert 'authorization' not in landed and 'cookie' not in landed
-        assert landed.get('x-keep') == '1'
+        # Whitelist (pass 35): custom headers do not ride cross-host
+        # either; they may carry script credentials.
+        assert 'x-keep' not in landed
         assert headers['Authorization'] == 'Bearer sekrit'
         audio_sources.fetch_public('https://backend.example/stay',
                                    headers=headers)
         assert seen[-1][1].get('authorization') == 'Bearer sekrit'
+        assert seen[-1][1].get('x-keep') == '1'
     finally:
         audio_sources._resolve_host = real_resolve
         audio_sources._probe_http_client = real_client

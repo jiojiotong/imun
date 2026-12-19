@@ -95,10 +95,20 @@ async function api(path,body,signal){
  const controller=new AbortController();options.signal=controller.signal;
  const onAbort=()=>controller.abort();
  if(signal){if(signal.aborted)controller.abort();else signal.addEventListener('abort',onAbort,{once:true})}
- // probe-request forwards a script-chosen timeout up to 30s
- // (total, server-capped); aborting at 25s misjudged slow-but-live
- // backends as dead. Backup gets a minute; the rest 25s.
- const timer=setTimeout(()=>controller.abort(),path==='backup'?60000:path==='audio-sources/probe-request'?35000:25000);
+ // Abort margins must clear the server's own budgets, or a
+ // slow-but-live operation is misjudged as dead: probe-request
+ // forwards a script-chosen timeout up to the 30s server cap
+ // (plus DNS/redirect overhead before that budget starts);
+ // repo-list can wait out a single-flight listing (20s) and then
+ // run its own (20s); provider check runs 18s server-side;
+ // script import/probe fetches allow 15s; backup of a grown
+ // database outruns a minute. Default 30s, slow paths more.
+ const abortMs=path==='backup'?120000
+  :path==='audio-sources/probe-request'?45000
+  :path==='audio-sources/repo-list'?50000
+  :path.startsWith('providers/')?30000
+  :30000;
+ const timer=setTimeout(()=>controller.abort(),abortMs);
  let r,data;
  try{
   r=await fetch('./api/'+path,options);
@@ -207,7 +217,7 @@ function settings(d){
  ${Object.entries(providers).map(([k,name])=>{const info=d.providers?.[k]||{};const probe=info.probe?`上次目录测试：${esc(info.probe.detail||'')}（${stamp(info.probe.at)}）`:'尚未做目录测试';return `<label class="row"><div>${name}目录<small>${s[k]?'开放中':'已暂停，App 端该平台不可用'} · ${probe}</small></div><input type="checkbox" name="${k}" ${s[k]?'checked':''}></label>
  <label class="row"><div>${name}授权目录<small>${info.available?'已配置有效的合作目录':'未配置有效的合作目录，不能开启'}</small></div><input type="checkbox" name="${k}_licensed" ${s[k+'_licensed']?'checked':''} ${!info.available&&!s[k+'_licensed']?'disabled':''}></label>
  <div class="row"><div>${name}目录测试<small>抽查推荐歌单能否打开，暂停期间也可测</small></div>${button('providerCheck','测试目录','',k)}</div>`}).join('')}
- ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>`)
+ ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟 App 接口请求数（不含登录、后台与健康检查）',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>`)
  +fold('maintenance','维护',state.songCacheSummary||`缓存 ${fmt(d.cache_size)}/${fmt(d.cache_limit)} 条 · 备份 ${fmt(d.backups.length)} 份`,
   row('管理员密码','修改后其他设备将退出登录',button('password','修改'))
  +row('目录响应缓存',`${d.cache_size} / ${d.cache_limit} 条`,button('cache','清空缓存'))
@@ -343,7 +353,7 @@ $('content').onclick=async e=>{
   if(next<1||next>Math.ceil(state.people.total/20))return;
   document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active,expected_active:user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
- if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword()});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
+ if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword(),expected_password_version:user.password_version});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
  if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(10),'保存');
  if(action.startsWith('src-'))sourceAction(action,id,el);
  if(action==='cache')modal('清空目录缓存','下次打开歌单会重新请求数据，个人收藏不会变化。',async()=>{await api('cache',{});return '目录缓存已清空'});

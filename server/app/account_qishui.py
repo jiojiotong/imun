@@ -5,8 +5,8 @@ from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
 from .schemas import CatalogItem
-from .provider_base import as_list
-from .provider_qishui_data import discover_playlists, qishui_song, track_entity, unwrap
+from .provider_base import as_list, is_true
+from .provider_qishui_data import discover_playlists, qishui_song, status_failed, track_entity, unwrap
 try:
     from playwright.async_api import async_playwright
 except ImportError:  # dependency is optional until this provider is used
@@ -963,7 +963,18 @@ class QishuiAccount:
             if r.status != 200:
                 log.warning("qishui recommendations upstream http=%s", r.status)
                 return []
-            return discover_playlists(await r.json())
+            body = await r.json()
+            # Outer-envelope status (unwrap preserves it now):
+            # a degraded shell's generic playlists are not the
+            # account shelf, and must not clear the degraded
+            # streak via _note_healthy below.
+            unwrapped = unwrap(body)
+            if status_failed(unwrapped):
+                log.warning("qishui recommendations upstream "
+                            "status_code=%s",
+                            unwrapped.get('status_code'))
+                return []
+            return discover_playlists(body)
 
         # Rerolls are independent draws; serially five of them could
         # eat the whole 10s shelf budget one RTT at a time.
@@ -1018,10 +1029,18 @@ class QishuiAccount:
             log.warning("qishui playlist detail unparseable",
                         exc_info=True)
             return None
-        if data.get('status_code') not in (None, 0, '0') \
-                or data.get('error_code') not in (None, 0, '0'):
+        if status_failed(data):
             log.warning("qishui playlist detail status_code=%s",
                         data.get('status_code'))
+            return None
+        if not data.get('playlist') \
+                and not isinstance(data.get('media_resources'), list):
+            # Shell page (stale session): returning it as healthy
+            # cleared the degraded streak so reverify never
+            # triggered, and the provider then failed the whole
+            # detail instead of falling back anonymous.
+            log.warning("qishui playlist detail shell page "
+                        "playlist=%s", remote_id)
             return None
         _note_healthy()
         await self._persist_throttled()
@@ -1054,9 +1073,14 @@ class QishuiAccount:
             log.warning("qishui discover/mix channel=%s unparseable",
                         channel, exc_info=True)
             return None
-        if data.get('status_code') not in (None, 0, '0'):
+        if status_failed(data):
             log.warning("qishui discover/mix channel=%s status_code=%s",
                         channel, data.get('status_code'))
+            return None
+        if not as_list(data.get('inner_block')):
+            # Shell page: not healthy (see playlist_detail).
+            log.warning("qishui discover/mix channel=%s shell page",
+                        channel)
             return None
         _note_healthy()
         await self._persist_throttled()
@@ -1198,7 +1222,7 @@ class QishuiAccount:
                 log.warning("qishui search upstream empty body")
                 return None
             body = unwrap(json.loads(text))
-            if body.get('status_code') not in (None, 0, '0'):
+            if status_failed(body):
                 # Degraded/empty_search answers carry a status_code and
                 # an empty result_groups; that is a failure, not a
                 # legitimate zero-result.
@@ -1206,7 +1230,11 @@ class QishuiAccount:
                             body.get('status_code'))
                 return None
             groups = body.get('result_groups')
-            if not isinstance(groups, list):
+            if not isinstance(groups, list) or not groups:
+                # Empty result_groups is a shell answer, not a
+                # legitimate zero result (that carries a group
+                # with empty data): treating it as healthy
+                # cleared the degraded streak and cached [].
                 log.warning("qishui search upstream no result_groups "
                             "status_code=%s", body.get('status_code'))
                 return None
@@ -1221,11 +1249,22 @@ class QishuiAccount:
                         if item:
                             found.setdefault(item.id, item)
             page = next((g for g in groups if isinstance(g, dict)
-                         and str(g.get('has_more')).lower() in ('true', '1')),
+                         and is_true(g.get('has_more'))),
                         groups[0] if groups else {})
             nxt = page.get('next_cursor') or body.get('next_cursor') or ''
-            nxt = str(nxt)[:512] if isinstance(nxt, (str, int)) else ''
-            if str(page.get('has_more')).lower() not in ('true', '1') or not nxt:
+            nxt = str(nxt)[:512] if isinstance(nxt, (str, int)) \
+                and not isinstance(nxt, bool) else ''
+            if not is_true(page.get('has_more')) or not nxt:
+                exhausted = True
+                break
+            if nxt in visited:
+                # Cursor cycle: upstream keeps handing back a
+                # cursor already drawn. Without marking exhausted
+                # the snapshot cached that cursor and every deeper
+                # request re-drew the same page forever, never
+                # converging.
+                log.warning("qishui search cursor cycle query=%s",
+                            query)
                 exhausted = True
                 break
             cursor = nxt
@@ -1313,7 +1352,7 @@ class QishuiAccount:
         except Exception:
             log.warning("qishui feed %s unparseable body", path, exc_info=True)
             return None
-        if data.get('status_code') not in (None, 0, '0'):
+        if status_failed(data):
             log.warning("qishui feed %s upstream status_code=%s",
                         path, data.get('status_code'))
             return None
@@ -1329,8 +1368,9 @@ class QishuiAccount:
             _note_healthy()
         await self._absorb_response_cookies(r)
         cursor = data.get('next_cursor') or data.get('cursor') or ''
-        cursor = str(cursor)[:512] if isinstance(cursor, (str, int)) else ''
-        has_more = str(data.get('has_more')).lower() in ('true', '1')
+        cursor = str(cursor)[:512] if isinstance(cursor, (str, int)) \
+            and not isinstance(cursor, bool) else ''
+        has_more = is_true(data.get('has_more'))
         return list(songs.values()), cursor, has_more
 
     async def signed_feed_page(self, path, payload) -> list[CatalogItem] | None:
@@ -1472,7 +1512,15 @@ async def check():
         _default = QishuiAccount()
     obj = _default
     try:
-        result = await (obj.check() if pending else obj.restore())
+        try:
+            result = await (obj.check() if pending else obj.restore())
+        except Exception:
+            if not pending:
+                # Restore threw: stamp the backoff so the next
+                # search/feed does not immediately relaunch the
+                # browser restore that just failed.
+                _restore_failed_at = time.monotonic()
+            raise
         if result.get('connected'):
             _restore_failed_at = -3600.0
         elif result['status'] in ('expired','failed','unverified') or (
@@ -1537,7 +1585,18 @@ async def _ensure_account():
                 # this lock and re-run the whole browser restore
                 # serially before falling back to anonymous.
                 return None
-            info = await _default.restore()
+            try:
+                info = await _default.restore()
+            except Exception:
+                # A restore that throws (browser launch, profile
+                # timeout) stamped no backoff, so every search /
+                # feed / shelf request re-ran the whole browser
+                # restore before falling back anonymous.
+                _restore_failed_at = time.monotonic()
+                log.warning("qishui saved session restore raised; "
+                            "account endpoints fall back to "
+                            "anonymous", exc_info=True)
+                return None
             if not info.get('connected'):
                 _restore_failed_at = time.monotonic()
                 log.warning("qishui saved session restore status=%s; "

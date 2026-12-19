@@ -420,6 +420,18 @@ private struct ImunSession: Codable {
     let origin: String
 }
 
+/// A logout revocation that has not reached the server yet. The
+/// fire-and-forget revoke used to die with the app (kill, crash,
+/// tunnel): the local session was gone but the copied token stayed
+/// valid server-side for its whole lifetime. The pending record
+/// rides in the Keychain next to the session and is re-sent on the
+/// next launch until the server acknowledges it.
+private struct ImunPendingRevocation: Codable {
+    let token: String
+    let expiry: Date
+    let origin: String
+}
+
 enum ImunAPIError: LocalizedError {
     case invalidServerURL, unauthorized, keychain, server(String), serverStatus(Int, String), decoding
     var errorDescription: String? {
@@ -454,6 +466,8 @@ final class ImunServerAPI: ObservableObject {
     nonisolated static let isConfigured = Bundle.main.object(forInfoDictionaryKey: "IMUN_SERVER_URL") != nil
     #endif
     private static let sessionKey = "imun.session.v1"
+    private static let pendingRevocationKey = "imun.pendingRevocation.v1"
+    private var revocationInFlight = false
     private let baseURL: URL?
     private let network: URLSession
     @Published private var loginState: ImunSession?
@@ -468,8 +482,14 @@ final class ImunServerAPI: ObservableObject {
     /// refetch everything on every appearance (4 requests, 0 hits).
     private var catalogCache: [String: (Date, Any)] = [:]
     private func cached<T>(_ key: String, ttl: TimeInterval) -> T? {
-        guard let hit = catalogCache[key], Date().timeIntervalSince(hit.0) < ttl,
-              let value = hit.1 as? T else { return nil }
+        // Negative age (clock moved back) is not freshness: it
+        // kept the entry "inside TTL" until wall time caught up.
+        guard let hit = catalogCache[key] else { return nil }
+        let age = Date().timeIntervalSince(hit.0)
+        guard age >= 0, age < ttl, let value = hit.1 as? T else {
+            if age < 0 || age >= ttl { catalogCache[key] = nil }
+            return nil
+        }
         return value
     }
     private func store<T>(_ key: String, _ value: T) -> T {
@@ -512,6 +532,13 @@ final class ImunServerAPI: ObservableObject {
             loginState = saved
         } else {
             ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
+        }
+        // Re-send a revocation a previous launch could not deliver
+        // (app killed mid-logout, offline). Runs whether or not a
+        // (possibly different) account is signed in now: the pending
+        // token belongs to its own refresh chain.
+        Task { @MainActor [weak self] in
+            await self?.retryPendingRevocation()
         }
     }
 
@@ -566,7 +593,12 @@ final class ImunServerAPI: ObservableObject {
         guard let session = loginState, !refreshInFlight else { return }
         let remaining = session.expiry.timeIntervalSinceNow
         guard remaining > 0, remaining < 3 * 24 * 3600 else { return }
-        if let last = lastRefreshAttempt, Date().timeIntervalSince(last) < 3600 { return }
+        // A future stamp (clock rollback) must not throttle
+        // renewal until wall time catches up with it.
+        if let last = lastRefreshAttempt {
+            let since = Date().timeIntervalSince(last)
+            if since >= 0, since < 3600 { return }
+        }
         refreshInFlight = true
         lastRefreshAttempt = Date()
         let revision = tokenRevision
@@ -620,6 +652,17 @@ final class ImunServerAPI: ObservableObject {
     func logout() {
         cancelAuthentication()
         let session = loginState
+        // Persist the pending revocation BEFORE clearing the
+        // session: if the app is killed before the request lands,
+        // the next launch re-sends it instead of leaving the token
+        // valid server-side for its whole lifetime.
+        if let session, session.expiry > Date(),
+           let data = try? JSONEncoder().encode(ImunPendingRevocation(
+               token: session.token, expiry: session.expiry,
+               origin: session.origin)) {
+            _ = ProviderCredentialDefaults.shared.set(
+                data, forKey: Self.pendingRevocationKey)
+        }
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
         tokenRevision = UUID()
@@ -629,15 +672,58 @@ final class ImunServerAPI: ObservableObject {
         AccountStore.shared.imunSessionChanged()
         // Revoke the token server-side too, so a copied token dies
         // with the logout. Local state is already cleared above and
-        // stays cleared whatever the server answers; the captured
-        // token rides along explicitly since loginState is gone.
-        if let session, session.expiry > Date() {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = try? await self.send("v1/auth/logout", method: "POST",
-                                         body: Data("{}".utf8), authenticated: true,
-                                         timeout: 8, bearerOverride: session.token)
-            }
+        // stays cleared whatever the server answers.
+        Task { @MainActor [weak self] in
+            await self?.retryPendingRevocation()
+        }
+    }
+
+    /// Deliver a stored logout revocation, if any. Cleared only on
+    /// a definitive answer: success, or 401 (the server rejects the
+    /// token as forged/garbled, so re-sending can never help).
+    /// Network failures, 429 and 5xx keep the record for the next
+    /// launch. Single-flight so logout + launch retry cannot race
+    /// two sends (the endpoint is idempotent, but the clear below
+    /// must not drop a newer pending record).
+    private func retryPendingRevocation() async {
+        guard !revocationInFlight, let baseURL,
+              let data = ProviderCredentialDefaults.shared.data(
+                  forKey: Self.pendingRevocationKey),
+              let pending = try? JSONDecoder().decode(
+                  ImunPendingRevocation.self, from: data) else { return }
+        guard pending.origin == baseURL.absoluteString,
+              !pending.token.isEmpty else {
+            // Written against another server build/origin: this
+            // build can never deliver it, and keeping it would
+            // block every future pending record.
+            ProviderCredentialDefaults.shared.removeObject(
+                forKey: Self.pendingRevocationKey)
+            return
+        }
+        revocationInFlight = true
+        defer { revocationInFlight = false }
+        do {
+            // authenticated: false -- the bearer rides explicitly,
+            // and a 401 here must not log out a newer session.
+            _ = try await send("v1/auth/logout", method: "POST",
+                               body: Data("{}".utf8),
+                               timeout: 8, bearerOverride: pending.token)
+        } catch ImunAPIError.serverStatus(let status, _) where status != 401 {
+            return
+        } catch ImunAPIError.unauthorized {
+            // Definitive, same as 401 below.
+        } catch {
+            return
+        }
+        // Clear only if the stored record is still this token: a
+        // logout that landed during the send wrote a newer one.
+        if let current = ProviderCredentialDefaults.shared.data(
+               forKey: Self.pendingRevocationKey),
+           let stored = try? JSONDecoder().decode(
+               ImunPendingRevocation.self, from: current),
+           stored.token == pending.token {
+            ProviderCredentialDefaults.shared.removeObject(
+                forKey: Self.pendingRevocationKey)
         }
     }
 
@@ -860,8 +946,10 @@ final class ImunServerAPI: ObservableObject {
     private func notePlatformDegraded(_ response: HTTPURLResponse) {
         guard let value = response.value(forHTTPHeaderField: "X-Imun-Platform-Degraded"),
               !value.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        if let notice = degradedNotice, notice.value == value,
-           Date().timeIntervalSince(notice.date) < 1800 { return }
+        if let notice = degradedNotice, notice.value == value {
+            let since = Date().timeIntervalSince(notice.date)
+            if since >= 0, since < 1800 { return }
+        }
         degradedNotice = (value, Date())
         let names = value.split(separator: ",").map { raw -> String in
             switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
@@ -881,12 +969,48 @@ final class ImunServerAPI: ObservableObject {
         catch { throw ImunAPIError.decoding }
     }
 
+    /// URLRequest.timeoutInterval is an idle timeout: a response
+    /// drip-feeding a byte at a time reset it forever, so the
+    /// total-budget deadline in send() never actually bounded the
+    /// wait (the session has no resource timeout either). Race
+    /// the transfer against the deadline and report a timeout.
+    private func dataWithinBudget(_ request: URLRequest,
+                                  deadline: Date) async throws -> (Data, URLResponse) {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { throw URLError(.timedOut) }
+        return try await withThrowingTaskGroup(
+            of: (Data, URLResponse).self) { group in
+            group.addTask { [network] in
+                try await network.data(for: request)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(remaining))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else {
+                throw URLError(.timedOut)
+            }
+            return result
+        }
+    }
+
     private func send(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
                       body: Data? = nil, authenticated: Bool = false,
                       timeout: TimeInterval = 28,
                       extraHeaders: [String: String] = [:],
                       bearerOverride: String? = nil,
-                      attempt: Int = 0) async throws -> (Data, HTTPURLResponse) {
+                      attempt: Int = 0,
+                      deadline: Date? = nil) async throws -> (Data, HTTPURLResponse) {
+        // Total budget across the retry: a GET that timed out at
+        // the full timeout used to retry with a fresh full timeout,
+        // doubling the worst-case wait (28s + 28s) before the user
+        // saw any error. The retry now spends only what is left of
+        // the original budget, and is skipped when too little
+        // remains to plausibly succeed.
+        let deadline = deadline ?? Date().addingTimeInterval(timeout)
+        let remaining = deadline.timeIntervalSinceNow
+        let attemptTimeout = attempt == 0 ? timeout : max(remaining, 0)
         guard let baseURL, var parts = URLComponents(url: baseURL.appendingPathComponent(path),
                                                        resolvingAgainstBaseURL: false) else { throw ImunAPIError.invalidServerURL }
         if !query.isEmpty {
@@ -895,7 +1019,7 @@ final class ImunServerAPI: ObservableObject {
         }
         guard let url = parts.url else { throw ImunAPIError.invalidServerURL }
         let revision = tokenRevision
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, timeoutInterval: attemptTimeout)
         request.httpMethod = method
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -914,7 +1038,7 @@ final class ImunServerAPI: ObservableObject {
         let data: Data
         let raw: URLResponse
         do {
-            (data, raw) = try await network.data(for: request)
+            (data, raw) = try await dataWithinBudget(request, deadline: deadline)
         } catch let error as URLError {
             // Transport failures read as raw NSURLError text in
             // toasts otherwise; name the actual problem in Chinese.
@@ -926,14 +1050,16 @@ final class ImunServerAPI: ObservableObject {
             // duplicate creates); 429 is never retried either.
             if method == "GET", attempt == 0,
                [.timedOut, .networkConnectionLost,
-                .cannotConnectToHost].contains(error.code) {
+                .cannotConnectToHost].contains(error.code),
+               deadline.timeIntervalSinceNow > 3 {
                 try await Task.sleep(for: .milliseconds(800))
                 return try await send(path, query: query, method: method,
                                       body: body, authenticated: authenticated,
                                       timeout: timeout,
                                       extraHeaders: extraHeaders,
                                       bearerOverride: bearerOverride,
-                                      attempt: attempt + 1)
+                                      attempt: attempt + 1,
+                                      deadline: deadline)
             }
             throw ImunAPIError.server(Self.transportMessage(for: error.code))
         }
@@ -951,11 +1077,23 @@ final class ImunServerAPI: ObservableObject {
                 // Honor the server's Retry-After instead of a vague
                 // "try later": the user can tell a 5-second wait
                 // from a minute-long one.
+                // Clamp the hint: a proxy/upstream value of -5 or
+                // 999999999 read as nonsense in the toast.
                 let wait = response.value(forHTTPHeaderField: "Retry-After")
                     .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                    .map { min(max($0, 1), 3600) }
                 let hint = wait.map { "操作太频繁，请约 \($0) 秒后重试" }
                     ?? "操作太频繁，请稍后重试"
                 throw ImunAPIError.serverStatus(429, wait == nil ? (detail ?? hint) : hint)
+            }
+            // A proxy-generated 502/503/504 carries an HTML body, not
+            // our JSON detail: name it instead of a bare status code.
+            let fallback: String
+            switch response.statusCode {
+            case 502, 503: fallback = "imun 服务暂时不可用，请稍后重试"
+            case 504: fallback = "imun 服务响应超时，请稍后重试"
+            case 413: fallback = "请求内容过大"
+            default: fallback = "请求失败（\(response.statusCode)）"
             }
             if method == "GET", attempt == 0,
                [502, 503, 504].contains(response.statusCode) {
@@ -966,22 +1104,18 @@ final class ImunServerAPI: ObservableObject {
                     forHTTPHeaderField: "Retry-After")
                     .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 let wait = min(max(hinted ?? 1, 1), 3)
+                guard deadline.timeIntervalSinceNow > Double(wait) + 3 else {
+                    throw ImunAPIError.serverStatus(
+                        response.statusCode, detail ?? fallback)
+                }
                 try await Task.sleep(for: .seconds(wait))
                 return try await send(path, query: query, method: method,
                                       body: body, authenticated: authenticated,
                                       timeout: timeout,
                                       extraHeaders: extraHeaders,
                                       bearerOverride: bearerOverride,
-                                      attempt: attempt + 1)
-            }
-            // A proxy-generated 502/503/504 carries an HTML body, not
-            // our JSON detail: name it instead of a bare status code.
-            let fallback: String
-            switch response.statusCode {
-            case 502, 503: fallback = "imun 服务暂时不可用，请稍后重试"
-            case 504: fallback = "imun 服务响应超时，请稍后重试"
-            case 413: fallback = "请求内容过大"
-            default: fallback = "请求失败（\(response.statusCode)）"
+                                      attempt: attempt + 1,
+                                      deadline: deadline)
             }
             throw ImunAPIError.serverStatus(response.statusCode,
                 detail ?? fallback)

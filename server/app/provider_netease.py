@@ -6,7 +6,7 @@ import logging
 
 
 from .config import settings
-from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, image_url, string
+from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, cover_url, is_private_row, string
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
@@ -19,6 +19,24 @@ _BATCH = 50
 def _id(value: object) -> str:
     text = string(value)
     return text if text.isascii() and text.isdigit() and len(text) <= 20 and text[0] != "0" else ""
+
+
+def _code(value: object) -> int | None:
+    """Business code, tolerant of the string form ("200") upstream
+    sometimes sends: a strict != 200 degraded the whole chain
+    (daily/personalized/search) on a healthy answer. Bool/float
+    garbage is not a code."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    text = string(value)
+    if text.isascii() and text.removeprefix("-").isdigit() \
+            and len(text) <= 9:
+        return int(text)
+    return None
 
 
 def _rows(value: object) -> list:
@@ -40,7 +58,7 @@ def _song(row: dict) -> CatalogItem | None:
                 "artists": names, "album": string(album.get("name")), "album_id": _id(album.get("id"))}
     return CatalogItem(
         id=sid, provider="netease", kind="song", title=title, subtitle=names or metadata["album"],
-        cover_url=image_url(album.get("picUrl")), play_count=bounded_int(row.get("playCount")),
+        cover_url=cover_url(album.get("picUrl"), row.get("picUrl")), play_count=bounded_int(row.get("playCount")),
         duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
         metadata={k: v for k, v in metadata.items() if v},
     )
@@ -48,12 +66,12 @@ def _song(row: dict) -> CatalogItem | None:
 
 def _summary(row: dict) -> CatalogItem | None:
     pid, title = _id(row.get("id")), string(row.get("name"))
-    if not pid or not title or row.get("privacy", 0) not in (0, "0"):
+    if not pid or not title or is_private_row(row):
         return None
     return CatalogItem(
         id=pid, provider="netease", kind="playlist", title=title,
         subtitle=string(as_dict(row.get("creator")).get("nickname")),
-        cover_url=image_url(row.get("coverImgUrl")), play_count=bounded_int(row.get("playCount")),
+        cover_url=cover_url(row.get("coverImgUrl"), row.get("picUrl")), play_count=bounded_int(row.get("playCount")),
         track_count=bounded_int(row.get("trackCount")),
     )
 
@@ -114,7 +132,7 @@ class NeteaseCatalog(CatalogProvider):
             except Exception:
                 log.warning("netease cookie absorb failed",
                             exc_info=True)
-        if data.get("code") != 200:
+        if _code(data.get("code")) != 200:
             raise UpstreamProviderError(self.name, "NetEase public catalogue request rejected")
         return data
 
@@ -139,9 +157,16 @@ class NeteaseCatalog(CatalogProvider):
             log.warning("netease personalized shelf failed", exc_info=True)
             rows = None
         if rows:
-            self.degraded_shelf = False
+            rows = rows[:limit]
+            # Short personalized page != healthy full shelf: it
+            # used to pin the short list for shelf_seconds.
+            short = len(rows) < limit
+            self.degraded_shelf = short
+            if short:
+                log.warning("netease shelf short personalized page "
+                            "playlists=%d limit=%d", len(rows), limit)
             log.info("netease shelf via account playlists=%d", len(rows))
-            return rows[:limit], False
+            return rows, short
         self.degraded_shelf = True
         from . import account_netease
         account_netease.note_degraded()
@@ -182,6 +207,32 @@ class NeteaseCatalog(CatalogProvider):
             cookies = {}
         self.degraded_search = degraded
         client = self.shared_client(settings.request_timeout_seconds)
+
+        def parse_search(data):
+            # Validate shape here, inside the cloudsearch try: a
+            # malformed cloudsearch body (result/songs of the
+            # wrong type, songs=null with a nonzero songCount)
+            # used to raise only after the fallback window had
+            # closed, so /search/get never ran. songs=null with
+            # songCount>0 is malformed, not a healthy zero result
+            # to cache for the long TTL; songCount==0 with songs
+            # present trusts the rows actually returned.
+            result = data.get("result") if isinstance(data, dict) else None
+            if not isinstance(result, dict):
+                raise UpstreamProviderError(
+                    self.name, "Missing public catalogue results")
+            songs = result.get("songs")
+            if not isinstance(songs, list):
+                if songs is None and _code(result.get("songCount")) == 0:
+                    return []
+                raise UpstreamProviderError(
+                    self.name, "Missing public catalogue results")
+            found = {}
+            for row in songs[:1000]:
+                if (item := _song(as_dict(row))):
+                    found.setdefault(item.id, item)
+            return list(found.values())[:limit]
+
         try:
             headers = {"Referer": "https://music.163.com/"}
             if cookies:
@@ -201,9 +252,10 @@ class NeteaseCatalog(CatalogProvider):
                 except Exception:
                     log.warning("netease cookie absorb failed",
                                 exc_info=True)
-            if data.get("code") != 200:
+            if _code(as_dict(data).get("code")) != 200:
                 raise UpstreamProviderError(
                     self.name, "NetEase cloudsearch request rejected")
+            items = parse_search(data)
         except UpstreamProviderError:
             degraded = True
             self.degraded_search = True
@@ -211,18 +263,7 @@ class NeteaseCatalog(CatalogProvider):
                         "logged_in=%s", bool(cookies), exc_info=True)
             data = await self._get("/search/get", cookies=cookies,
                                    s=query, type=1, limit=limit, offset=offset)
-        result = as_dict(data.get("result"))
-        # songCount==0 with songs present is an upstream inconsistency,
-        # not a zero result: trust the rows actually returned.
-        if "songs" not in result and result.get("songCount") != 0:
-            raise UpstreamProviderError(
-                self.name, "Missing public catalogue results")
-        found = {}
-        for row in (_rows(result.get("songs"))[:1000]
-                    if result.get("songs") else []):
-            if (item := _song(as_dict(row))):
-                found.setdefault(item.id, item)
-        items = list(found.values())[:limit]
+            items = parse_search(data)
         await self._fill_covers(items)
         self.degraded_search = degraded
         if degraded:
@@ -311,8 +352,15 @@ class NeteaseCatalog(CatalogProvider):
         preview = as_list(row.get("tracks"))[:10000]
         # Cap membership: a malformed trackIds of a million entries
         # otherwise becomes 20000 batch tasks under the semaphore.
-        ids = [i for t in _rows(row.get("trackIds", preview))[:10000]
+        # trackIds=null/[] (shell-ish detail) must not discard the
+        # preview tracks that did arrive: fall back to their ids.
+        raw_ids = row.get("trackIds")
+        ids = [i for t in (raw_ids[:10000]
+                           if isinstance(raw_ids, list) else [])
                if (i := _id(as_dict(t).get("id")))]
+        if not ids:
+            ids = [i for t in preview
+                   if (i := _id(as_dict(t).get("id")))]
         if summary.track_count and not ids:
             raise UpstreamProviderError(
                 self.name, "Incomplete public playlist index")

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import case, delete as sql_delete, func, select
+from sqlalchemy import delete as sql_delete, func, select
 from sqlalchemy.orm import Session
 
 from .db import PlaybackLog
@@ -163,14 +163,22 @@ def source_health(db: Session) -> list[dict]:
     ``suggest_disable`` is only ever set for managed sources: an
     unmanaged name (cache hits, "全部音源") has nothing to disable.
     """
+    # Same retained window recent() reports (newest MAX_ROWS rows
+    # overall), then non-verdict rows excluded inside it. Filtering
+    # non-verdict rows before the limit used to stretch this window
+    # further back than recent()'s whenever busy/cache-hit rows
+    # were common, so the two totals described different periods.
+    window = (select(PlaybackLog.id).order_by(PlaybackLog.id.desc())
+              .limit(MAX_ROWS).subquery())
     rows = db.execute(
         select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
                PlaybackLog.result, PlaybackLog.duration_ms,
                PlaybackLog.created_at, PlaybackLog.user_id,
                PlaybackLog.title, PlaybackLog.artist,
                PlaybackLog.platform)
-        .where(PlaybackLog.reason.notin_(NON_VERDICT_REASONS))
-        .order_by(PlaybackLog.id.desc()).limit(MAX_ROWS)).all()
+        .where(PlaybackLog.id.in_(select(window.c.id)),
+               PlaybackLog.reason.notin_(NON_VERDICT_REASONS))
+        .order_by(PlaybackLog.id.desc())).all()
     groups: dict = {}
     for (managed_id, name, result, duration_ms, created_at,
          user_id, title, artist, platform) in rows:
@@ -301,31 +309,52 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
                       .offset((page - 1) * size).limit(size))
     success = db.scalar(select(func.count(PlaybackLog.id)).where(
         in_window, PlaybackLog.result == "success")) or 0
-    durations = {}
-    for managed_id, name, ms in db.execute(
+    # by_source groups exactly like source_health (managed id when
+    # present, else name; a renamed source stays one entry named by
+    # its newest row). Grouping by id+name used to split a renamed
+    # source in two here while health showed one, and the p50
+    # durations were keyed the same split way. Counts are raw rows;
+    # the p50 is over successful verdict rows only (cache hits and
+    # busy rows carry no source latency), which the counting label
+    # now states. p50 is the true median: the old values[len//2]
+    # was the upper middle element, biased high on even samples.
+    grouped = {}
+    for managed_id, name, result, duration_ms, reason in db.execute(
             select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
-                   PlaybackLog.duration_ms)
-            .where(in_window, PlaybackLog.result == "success",
-                   PlaybackLog.duration_ms.is_not(None),
-                   PlaybackLog.reason.notin_(NON_VERDICT_REASONS))):
-        durations.setdefault((managed_id, name), []).append(ms)
+                   PlaybackLog.result, PlaybackLog.duration_ms,
+                   PlaybackLog.reason)
+            .where(in_window).order_by(PlaybackLog.id.desc())):
+        key = ("id", managed_id) if managed_id is not None else ("name", name)
+        entry = grouped.get(key)
+        if entry is None:
+            entry = grouped[key] = {
+                "source_name": name, "source_managed_id": managed_id,
+                "success": 0, "fail": 0, "_durations": []}
+        if result == "success":
+            entry["success"] += 1
+            if (duration_ms is not None
+                    and reason not in NON_VERDICT_REASONS):
+                entry["_durations"].append(duration_ms)
+        else:
+            entry["fail"] += 1
+
     def p50(values):
-        if not values: return None
-        values = sorted(values); return values[len(values) // 2]
-    # Grouped by managed id + name, like source_health: grouping by
-    # name alone merged two different sources that share a name
-    # (and split a renamed source without saying so).
+        if not values:
+            return None
+        values = sorted(values)
+        middle = len(values) // 2
+        if len(values) % 2:
+            return values[middle]
+        return round((values[middle - 1] + values[middle]) / 2)
+
     by_source = [
-        {"source_name": name, "source_managed_id": managed_id,
-         "success": ok, "fail": total_for_source - ok,
-         "success_p50_ms": p50(durations.get((managed_id, name), []))}
-        for managed_id, name, total_for_source, ok in db.execute(
-            select(PlaybackLog.source_managed_id, PlaybackLog.source_name,
-                   func.count(PlaybackLog.id),
-                   func.sum(case((PlaybackLog.result == "success", 1), else_=0)))
-            .where(in_window)
-            .group_by(PlaybackLog.source_managed_id, PlaybackLog.source_name)
-            .order_by(func.count(PlaybackLog.id).desc(), PlaybackLog.source_name))
+        {"source_name": entry["source_name"],
+         "source_managed_id": entry["source_managed_id"],
+         "success": entry["success"], "fail": entry["fail"],
+         "success_p50_ms": p50(entry["_durations"])}
+        for entry in sorted(
+            grouped.values(),
+            key=lambda e: (-(e["success"] + e["fail"]), e["source_name"]))
     ]
     health = source_health(db)
     return {
@@ -339,7 +368,7 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
         # which instead of silently mixing them.
         "counting": {
             "total": "最近保留的原始日志行数（每个音质档位一行，含繁忙/缓存命中/验活未确认）",
-            "by_source": "按原始日志行数统计（同上窗口）",
+            "by_source": "按原始日志行数统计（同上窗口；成功耗时中位数只计验活有结论的成功行）",
             "source_health": "按歌曲尝试统计（同歌多档位合并为一次；繁忙/缓存命中/验活未确认不计）",
             "attempt_total": "按歌曲尝试统计（同歌多档位合并为一次；繁忙/缓存命中/验活未确认不计）",
         },

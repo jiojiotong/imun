@@ -228,7 +228,13 @@ struct AlbumSummary: Decodable, Hashable, Identifiable {
     var publishYear: String {
         guard publishTime > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(publishTime) / 1000)
-        return String(Calendar.current.component(.year, from: date))
+        // Release dates are catalog facts, not local wall time:
+        // the device calendar (Buddhist year +543) and time zone
+        // (a Jan 1 release reading as the previous year west of
+        // Shanghai) must not rewrite them.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return String(calendar.component(.year, from: date))
     }
 }
 
@@ -554,6 +560,13 @@ enum Formatters {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
         let fmt = DateFormatter()
+        // Pin locale/calendar/time zone like every other catalog
+        // date parser: unpinned, a Buddhist-calendar device showed
+        // year+543 and a device west of Shanghai showed the
+        // previous day for midnight releases.
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.timeZone = TimeZone(identifier: "Asia/Shanghai")
         fmt.dateFormat = "yyyy-MM-dd"
         return fmt.string(from: date)
     }

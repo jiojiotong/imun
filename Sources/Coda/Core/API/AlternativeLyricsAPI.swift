@@ -120,35 +120,62 @@ enum AlternativeLyricsAPI {
     static func automatic(track: Track, timeout: TimeInterval = 12,
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let results = await withTaskGroup(of: [LyricsCandidate].self) { group in
+        // A provider outcome is either candidates (possibly none:
+        // a definitive no-match from that source) or a transient
+        // failure (network error, invalid response, deadline).
+        // Collapsing failures into [] made a network blip look
+        // like "no lyrics anywhere", and resolve() then negative-
+        // cached that verdict for 15 minutes.
+        enum Outcome: Sendable {
+            case candidates([LyricsCandidate])
+            case transientFailure
+        }
+        let (results, sawTransientFailure) = await withTaskGroup(
+            of: Outcome.self, returning: ([LyricsCandidate], Bool).self) { group in
             for source in LyricsSource.providers {
                 group.addTask {
-                    await withTaskGroup(of: [LyricsCandidate].self) { race in
-                        race.addTask { (try? await loader(source)) ?? [] }
+                    await withTaskGroup(of: Outcome.self) { race in
+                        race.addTask {
+                            do { return .candidates(try await loader(source)) }
+                            catch Failure.noMatch { return .candidates([]) }
+                            catch { return .transientFailure }
+                        }
                         race.addTask {
                             try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
-                            return []
+                            return .transientFailure
                         }
-                        let first = await race.next() ?? []
+                        let first = await race.next() ?? .transientFailure
                         race.cancelAll()
                         return first
                     }
                 }
             }
             var all: [LyricsCandidate] = []
+            var transient = false
             var previousSource: LyricsSource?
-            for await candidates in group {
-                all.append(contentsOf: candidates)
+            for await outcome in group {
+                switch outcome {
+                case .candidates(let candidates):
+                    all.append(contentsOf: candidates)
+                case .transientFailure:
+                    transient = true
+                }
                 if !Task.isCancelled, let best = LyricsMatching.best(all, for: track), best.source != previousSource {
                     previousSource = best.source
                     await onUpdate?(best)
                 }
             }
-            return all
+            return (all, transient)
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
-        return selection
+        if let selection = LyricsMatching.best(results, for: track) {
+            return selection
+        }
+        // No selection and at least one source never really
+        // answered: that is "temporarily unavailable", not a
+        // no-match, so resolve() must not negative-cache it.
+        if sawTransientFailure { throw Failure.invalidResponse }
+        throw Failure.noMatch
     }
 
     private static func candidates(track: Track, source: LyricsSource) async throws -> [LyricsCandidate] {

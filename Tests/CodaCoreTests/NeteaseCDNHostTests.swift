@@ -124,7 +124,7 @@ struct NeteaseCDNHostTests {
         let body = Data(repeating: 1, count: 1024)
         let prefetcher = QueuePrefetcher(cache: cache, cacheLimitMB: { 100 }, isDownloaded: { _ in false },
             resolver: { _, _ in .init(url: dead, servedQuality: "exhigh", byteCount: 1024, fileExtension: "mp3") },
-            download: { request in
+            download: { request, _ in
                 requests.append(request)
                 if request.url == dead { throw URLError(.cannotFindHost) }
                 let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

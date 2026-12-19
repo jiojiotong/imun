@@ -91,6 +91,7 @@ struct EqualizerPanel: View {
                 }
                 Button("保存为预设") { showsSavePreset = true }
                     .font(.caption.weight(.semibold))
+                    .disabled(!equalizer.canSaveCustomPreset)
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -107,6 +108,7 @@ struct EqualizerPanel: View {
                                 Button("重命名") { renameTarget = preset }
                             } else {
                                 Button("以此为基础保存") { showsSavePreset = true }
+                                    .disabled(!equalizer.canSaveCustomPreset)
                             }
                             Button("删除", role: .destructive) { deleteTarget = preset }
                         }
@@ -117,7 +119,9 @@ struct EqualizerPanel: View {
                 }
                 .padding(.vertical, 2)
             }
-            Text("修改自定义预设后会自动保存；内置预设不会被改写。")
+            Text(equalizer.canSaveCustomPreset
+                 ? "修改自定义预设后会自动保存；内置预设不会被改写。"
+                 : "自定义预设已达上限（\(EqualizerSettings.maximumCustomPresets) 个），删除后可继续保存。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

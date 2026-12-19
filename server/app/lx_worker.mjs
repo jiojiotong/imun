@@ -256,6 +256,36 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         }
       }
     }
+    // Cap every body shape at 256KB here, before it rides the
+    // wire: string/object/form bodies used to be unbounded, so
+    // one fat lx.request produced a multi-MB line that killed
+    // the worker at the parent's stream limit (and every later
+    // resolve paid a respawn). Binary bodies are capped below.
+    const MAX_BODY = 256 * 1024
+    const bodySize = (value) => {
+      if (typeof value === 'string') return value.length
+      try {
+        const text = JSON.stringify(value)
+        return text ? text.length : 0
+      } catch (e) { return Infinity }
+    }
+    if (opts.body !== undefined && opts.body !== null &&
+        (typeof opts.body === 'string' ||
+         (typeof opts.body === 'object' && !ArrayBuffer.isView(opts.body) &&
+          !(opts.body instanceof ArrayBuffer))) &&
+        bodySize(opts.body) > MAX_BODY) {
+      return failSoon('Request body too large')
+    }
+    if (opts.form && typeof opts.form === 'object' &&
+        bodySize(opts.form) > MAX_BODY) {
+      return failSoon('Request body too large')
+    }
+    if (opts.formData &&
+        (typeof opts.formData === 'object' ||
+         typeof opts.formData === 'string') &&
+        bodySize(opts.formData) > MAX_BODY) {
+      return failSoon('Request body too large')
+    }
     const message = {
       type: 'request',
       reqId: String(requestSeq++),

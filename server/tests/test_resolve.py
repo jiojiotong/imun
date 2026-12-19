@@ -148,7 +148,9 @@ def exercise():
         ['flac', 'flac24bit', '320k', '128k']
     assert resolve_module._tokens('320k', ['128k', '320k', 'flac']) == ['320k', '128k']
     assert resolve_module._tokens('flac', ['128k', '320k']) == ['320k', '128k']
-    assert resolve_module._tokens('auto', []) == ['flac']
+    # No declared tier: ask only 128k (never flac), unaccounted.
+    assert resolve_module._tokens('auto', []) == ['128k']
+    assert resolve_module._tokens('flac', []) == ['128k']
     # Explicit tier never races above itself, rank is absolute
     # across sources, and launch stagger is relative to the
     # best tier present (a 128k-only field is not delayed).
@@ -1412,9 +1414,17 @@ def exercise():
             assert pick is not None, pick
             assert resolve_module._identity_cache_key(
                 duet_req, ['tx']) not in resolve_module._identity_cache
-            # Unknown duration + full coverage still caches.
+            # Unknown hit duration + known request duration:
+            # serves once, never poisons the 24h cache.
             id_hits[9103] = [{'name': '合唱歌', 'singer': '甲/乙',
                               'id': 'txDuet2', 'interval': ''}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'txDuet2', pick
+            assert resolve_module._identity_cache_key(
+                duet_req, ['tx']) not in resolve_module._identity_cache
+            id_hits[9103] = [{'name': '合唱歌', 'singer': '甲/乙',
+                              'id': 'txDuet2', 'interval': '04:29'}]
             pick = _asyncio.run(resolve_module._search_identity(
                 duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
             assert pick is not None and pick['id'] == 'txDuet2', pick

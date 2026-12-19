@@ -75,8 +75,85 @@ def string(value: Any) -> str:
     # Cap at the source: a malformed upstream title/artist/id of
     # megabytes otherwise rides into the response, the music index
     # and the client verbatim. 4096 chars is far past any real
-    # title, nickname or id.
-    return str(value).strip()[:4096] if value is not None and not isinstance(value, (dict, list)) else ""
+    # title, nickname or id. A bool is never a title/id/artist:
+    # string(True) used to mint a song literally titled "True"
+    # (and an id "True" that passed the qishui id regex).
+    if value is None or isinstance(value, (dict, list, bool)):
+        return ""
+    return str(value).strip()[:4096]
+
+
+def is_true(value: Any) -> bool:
+    """Upstream boolean flags arrive as true/1/"true"/"1"."""
+    return (value is True
+            or (value == 1 and not isinstance(value, bool))
+            or (isinstance(value, str)
+                and value.strip().lower() in ("true", "1")))
+
+
+def _flag_true(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in (
+            "1", "true", "yes", "y", "private", "hidden", "only_me")
+    return False
+
+
+def _flag_false(value: Any) -> bool:
+    if value is False:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().lower() in (
+            "0", "false", "no", "n", "public", "")
+    return False
+
+
+def is_private_row(row: dict) -> bool:
+    """Playlist privacy across upstream spellings.
+
+    The checks were per-site tuple memberships
+    (privacy not in (0, "0"), is_private in (True, "1", "true")):
+    variants like is_private="True"/2/"yes", private=true,
+    public=false or visibility="private" leaked private
+    playlists onto the public shelf, while privacy="00" dropped
+    a public one. Normalize every spelling; anything
+    unrecognized in a privacy field reads as private (fail
+    closed), absence reads as public."""
+    if not isinstance(row, dict):
+        return True
+    if "privacy" in row and row["privacy"] is not None:
+        value = row["privacy"]
+        if isinstance(value, str):
+            text = value.strip()
+            if text.isdigit():
+                if int(text) != 0:
+                    return True
+            elif not _flag_false(text):
+                return True
+        elif isinstance(value, bool):
+            if value:
+                return True
+        elif isinstance(value, (int, float)):
+            if value != 0:
+                return True
+        else:
+            return True
+    for key in ("is_private", "isPrivate", "private"):
+        if key in row and _flag_true(row[key]):
+            return True
+    if "public" in row and _flag_false(row["public"]) \
+            and row["public"] not in (None, ""):
+        return True
+    visibility = row.get("visibility")
+    if isinstance(visibility, str) and visibility.strip().lower() \
+            in ("private", "hidden", "only_me", "onlyme", "self"):
+        return True
+    return False
 
 
 def first_text(*values: Any) -> str:
@@ -98,13 +175,33 @@ def image_url(value: Any) -> str:
         host = url[7:].split("/", 1)[0].split(":", 1)[0].lower()
         if host == "music.126.net" or host.endswith(".music.126.net"):
             url = "https://" + url[7:]
+        else:
+            # Any other plain-http cover is blocked by ATS exactly
+            # the same way, but a non-empty cover_url suppressed
+            # every fill/fallback downstream. Report it missing so
+            # the next candidate (or the cover-fill batch) runs.
+            return ""
     return url
+
+
+def cover_url(*values: Any) -> str:
+    """First usable cover among candidates, tried in order.
+
+    `image_url(a or b)` breaks the chain when `a` is present but
+    unusable (plain http, garbage): the `or` never reaches `b`."""
+    for value in values:
+        if url := image_url(value):
+            return url
+    return ""
 
 
 def bounded_int(value: Any, default: int = 0) -> int:
     # Cap as well as floor: 1e308 used to become a 309-digit int in
     # play_count/duration_ms JSON. No real count or duration comes
-    # near 10**15.
+    # near 10**15. A bool is not a count (True read as play_count
+    # 1), and inf/nan payloads fall to the default.
+    if isinstance(value, bool):
+        return default
     try:
         return min(10 ** 15, max(0, int(float(value))))
     except (TypeError, ValueError, OverflowError):

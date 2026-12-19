@@ -102,6 +102,10 @@ class Controls(BaseModel):
     qishui_licensed: bool = False
     shelf_seconds: int = Field(default=300, ge=30, le=3600)
     detail_seconds: int = Field(default=600, ge=30, le=7200)
+    # Only the 'api' bucket (/v1 minus auth/password) reads this;
+    # auth/console/healthz buckets are fixed in main.controls. The
+    # console label says so -- it used to read as a global per-IP
+    # cap, so raising it looked like it loosened login throttling.
     per_minute: int = Field(default=240, ge=30, le=600)
 
 
@@ -182,6 +186,37 @@ def today():
     return datetime.now(LOCAL).date().isoformat()
 
 
+def sanitize_failures(value):
+    """{route_key: [count, last_at]} from a stored Traffic row.
+
+    The JSON column outlives code versions and hand edits: a
+    failures value that is a list/string, or entries that are not
+    [number, number], crashed overview/logs unpacking -- and
+    _write_pending raised on every flush, requeueing the chunk
+    forever so traffic counts also stopped landing. Malformed
+    entries drop; usable ones coerce to bounded ints."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(
+                item, (list, tuple)) or len(item) != 2:
+            continue
+        count, last = item
+        if isinstance(count, bool) or isinstance(last, bool):
+            continue
+        try:
+            count = int(count)
+            last = int(last)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if count < 0 or last < 0:
+            continue
+        cleaned[key[:200]] = [min(count, 10 ** 9),
+                              min(last, 253402300799)]
+    return cleaned
+
+
 class ServiceState:
     def __init__(self):
         self.controls = Controls(registration=settings.register_enabled)
@@ -259,7 +294,11 @@ class ServiceState:
             row = self.pending.setdefault(
                 day, {'total':0, 'errors':0, 'failures':{}})
             row['total'] += 1
-            if code >= 400:
+            # 404/405 are scanner/probe noise on unmatched routes,
+            # not service errors: counting them buried real failures
+            # (401/502/500) in the overview error totals. They still
+            # count toward total requests.
+            if code >= 400 and code not in (404, 405):
                 row['errors'] += 1
                 template = getattr(request.scope.get('route'),
                                    'path', '/v1/*')
@@ -306,9 +345,11 @@ class ServiceState:
                 if row is None:
                     row = Traffic(day=day,total=0,errors=0,failures={})
                     db.add(row)
-                row.total += chunk['total']
-                row.errors += chunk['errors']
-                failures = dict(row.failures)
+                # NULL totals from a hand-edited row crashed every
+                # flush the same way malformed failures did.
+                row.total = (row.total or 0) + chunk['total']
+                row.errors = (row.errors or 0) + chunk['errors']
+                failures = sanitize_failures(row.failures)
                 for key, (amount, last) in chunk['failures'].items():
                     failures[key] = [failures.get(key,[0])[0]+amount, last]
                 row.failures = failures
@@ -321,16 +362,23 @@ class ServiceState:
         long-running process accumulated every logout digest (and
         its row) for the token's whole 14-day life and beyond."""
         now = int(time.time())
-        with SessionLocal() as db:
-            db.execute(delete(AdminSession).where(
-                AdminSession.expires <= now))
-            db.execute(delete(TokenSession).where(
-                TokenSession.expires <= now))
-            revoked = {r.digest for r in db.scalars(
-                select(TokenSession).where(
-                    TokenSession.revoked.is_(True)))}
-            db.commit()
-        self.revoked_tokens = revoked
+        # Under the auth lock, the same lock logout/issuance hold
+        # while mutating revoked_tokens: rebuilding the set from
+        # the DB and assigning it wholesale used to resurrect a
+        # token whose logout landed between the DB read and the
+        # assignment (its digest was added to the old set, then
+        # the assignment replaced that set without it).
+        with AUTH_WRITE_LOCK:
+            with SessionLocal() as db:
+                db.execute(delete(AdminSession).where(
+                    AdminSession.expires <= now))
+                db.execute(delete(TokenSession).where(
+                    TokenSession.expires <= now))
+                revoked = {r.digest for r in db.scalars(
+                    select(TokenSession).where(
+                        TokenSession.revoked.is_(True)))}
+                db.commit()
+            self.revoked_tokens = revoked
 
     async def persist_metrics(self):
         while True:

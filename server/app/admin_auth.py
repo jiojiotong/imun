@@ -47,9 +47,30 @@ def admin_only(request: Request, response: Response, db: Session = Depends(db_se
         # Sliding renewal: an admin mid-probe at the 8h mark used
         # to be bounced to login and lose the run. Extend the row
         # and re-issue the cookie (its max-age would otherwise
-        # drop it at the original deadline regardless).
-        record.expires = int(time.time()) + TTL
+        # drop it at the original deadline regardless). The update
+        # is atomic and conditional: mutating the ORM row and
+        # committing used to 500 (StaleDataError) when a concurrent
+        # logout/password change deleted the row first, and two
+        # renewals raced the same write.
+        now = int(time.time())
+        renewed = db.execute(
+            update(AdminSession)
+            .where(AdminSession.digest == record.digest,
+                   AdminSession.expires > now,
+                   AdminSession.expires < now + TTL // 2)
+            .values(expires=now + TTL),
+            execution_options={'synchronize_session': False}).rowcount
         db.commit()
+        if not renewed:
+            # Either another request already renewed it (fine) or
+            # the session is gone (logout / password change).
+            fresh = db.get(AdminSession, record.digest,
+                           populate_existing=True)
+            if not fresh or fresh.expires <= time.time():
+                raise HTTPException(401, '请登录管理员账号')
+            record = fresh
+        else:
+            record.expires = now + TTL
         response.set_cookie(COOKIE, token, max_age=TTL, path=cookie_path(request),
                             httponly=True, secure=True, samesite='strict')
     return record
@@ -183,9 +204,17 @@ def change(values: Change,request: Request,response: Response,db: Session=Depend
 
 
 @router.post('/api/logout')
-def logout(request: Request,response: Response,record:AdminSession=Depends(admin_only),db:Session=Depends(db_session)):
-    db.delete(record)
-    event(db,'管理员退出')
-    db.commit()
+def logout(request: Request,response: Response,db:Session=Depends(db_session)):
+    # Idempotent: repeating a logout (lost response, second tab,
+    # already-expired session) answers ok and clears the cookie
+    # instead of 401ing through admin_only. The write-request
+    # (CSRF) checks still apply.
+    write_request(request)
+    token = request.cookies.get(COOKIE,'')
+    record = db.get(AdminSession, digest(token)) if token else None
+    if record is not None:
+        db.delete(record)
+        event(db,'管理员退出')
+        db.commit()
     response.delete_cookie(COOKIE,path=cookie_path(request),secure=True,httponly=True,samesite='strict')
     return {'ok':True}

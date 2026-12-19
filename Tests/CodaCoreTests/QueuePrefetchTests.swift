@@ -47,6 +47,40 @@ struct PlaybackQueuePlanTests {
         #expect(movedPriority?.map(\.id) == [1, 9, 2, 2, 3, 8])
     }
 
+    @Test func draggingWrapRowsUnderRepeatAll() throws {
+        let queue = try (1...4).map { try queueTrack($0) }
+        // Current is song 3; the panel shows [4, 1, 2, 3] with the
+        // wrap rows 1, 2 and the current copy 3.
+        let promoted = try #require(PlaybackQueuePlan.reorderingUpcoming(
+            queue: queue, currentIndex: 2, inserted: [], from: IndexSet(integer: 1), to: 0,
+            repeatAll: true))
+        #expect(promoted.map(\.id) == [4, 2, 3, 1])
+        #expect(PlaybackQueuePlan.next(queue: promoted, currentIndex: 2, inserted: [],
+                                       fm: [], isFM: false, repeatAll: true).map(\.track.id)
+                == [1, 4, 2, 3])
+        // Dropping the tail row at the very end lands it just
+        // before the current copy instead of failing.
+        let demoted = try #require(PlaybackQueuePlan.reorderingUpcoming(
+            queue: queue, currentIndex: 2, inserted: [], from: IndexSet(integer: 0), to: 4,
+            repeatAll: true))
+        #expect(PlaybackQueuePlan.next(queue: demoted, currentIndex: 2, inserted: [],
+                                       fm: [], isFM: false, repeatAll: true).map(\.track.id)
+                == [1, 2, 4, 3])
+        // The current copy itself cannot move within one cycle.
+        #expect(PlaybackQueuePlan.reorderingUpcoming(
+            queue: queue, currentIndex: 2, inserted: [], from: IndexSet(integer: 3), to: 0,
+            repeatAll: true) == nil)
+        // Priority entries plus wrap rows keep every occurrence.
+        let withPriority = try #require(PlaybackQueuePlan.reorderingUpcoming(
+            queue: try (1...3).map { try queueTrack($0) }, currentIndex: 1,
+            inserted: [try queueTrack(9)], from: IndexSet(integer: 2), to: 0,
+            repeatAll: true))
+        #expect(withPriority.map(\.id) == [3, 2, 1, 9])
+        #expect(PlaybackQueuePlan.next(queue: withPriority, currentIndex: 1, inserted: [],
+                                       fm: [], isFM: false, repeatAll: true).map(\.track.id)
+                == [1, 9, 3, 2])
+    }
+
     @Test func movingMultipleRowsUpAndRejectingStaleIndices() throws {
         let queue = try (0..<6).map { try queueTrack($0) }
         let result = PlaybackQueuePlan.reorderingUpcoming(queue: queue, currentIndex: 0, inserted: [],
@@ -283,7 +317,7 @@ struct QueuePrefetchTests {
                 return .init(url: server.url, servedQuality: "exhigh",
                              byteCount: Int64(fixture.data.count), fileExtension: "mp3")
             },
-            download: { request in
+            download: { request, _ in
                 if failOnce.shouldFail() { throw URLError(.networkConnectionLost) }
                 return try await URLSession.shared.download(for: request)
             },
@@ -293,6 +327,41 @@ struct QueuePrefetchTests {
         prefetcher.update(try request([1, 2, 3]))
         try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
         #expect(log.resolved.sorted() == [2, 2, 3])
+    }
+
+    @Test func unknownByteCountStillCapsTheTransferAtTheWindowBudget() async throws {
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        final class Caps: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ cap: Int64) { lock.lock(); values.append(cap); lock.unlock() }
+            var recorded: [Int64] { lock.lock(); defer { lock.unlock() }; return values }
+        }
+        let caps = Caps()
+        var limits = PrefetchLimits()
+        limits.bytes = Int64(fixture.data.count) - 1
+        let prefetcher = QueuePrefetcher(
+            cache: cache, limits: limits, cacheLimitMB: { 500 },
+            isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                // The server did not say the size: this used to pass
+                // the budget check and download in full, then discard.
+                return .init(url: URL(string: "https://example.invalid/song.mp3")!,
+                             servedQuality: "exhigh", byteCount: 0, fileExtension: "mp3")
+            },
+            download: { _, cap in
+                caps.record(cap)
+                throw URLError(.dataLengthExceedsMaximum)
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) },
+            retryDelay: .milliseconds(10))
+        prefetcher.update(try request([1, 2]))
+        try await waitForPrefetch { caps.recorded.count >= 2 }
+        #expect(caps.recorded.allSatisfy { $0 == limits.bytes })
+        #expect(prefetcher.completedTrackIDs.isEmpty)
+        #expect(log.kept.isEmpty)
     }
 
     @Test func anAlreadyCachedSongDoesNotConsumeTheWindowBudget() async throws {

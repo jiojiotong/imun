@@ -16,6 +16,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import sys
 import shutil
@@ -59,7 +60,13 @@ FORWARD_EXECUTOR = ThreadPoolExecutor(max_workers=32,
 # loop: a script may legally answer search with a fat payload, and
 # json.loads of a multi-MB line is milliseconds of loop stall.
 _LARGE_MESSAGE_BYTES = 256 * 1024
+# Hard cap on one worker->parent wire line (search replies are
+# capped at 2MB in the worker, request bodies at 256KB): a
+# longer line is discarded, never a reason to kill the worker.
+_MAX_WIRE_LINE_BYTES = 16 * 1024 * 1024
+_MAX_REQUEST_BODY_BYTES = 256 * 1024
 _forward_pending = 0           # counted forwards in flight (all workers)
+log = logging.getLogger("imun.lx_runtime")
 
 
 def _debug(message):
@@ -111,10 +118,20 @@ def _probe_permission_flags(node):
                 [node, flag, f"--allow-fs-read={WORKER_PATH}", "-e", ""],
                 env={}, cwd="/tmp", timeout=5,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("lx permission-model probe failed node=%s: "
+                        "%s; workers run without it",
+                        node, type(exc).__name__)
             break
         if probe.returncode == 0:
             return [flag, f"--allow-fs-read={WORKER_PATH}"]
+    # Falling back silently meant an old Node (no permission
+    # model) ran every source script with fs/child-process
+    # access available to any vm escape, and nothing in the
+    # logs said the sandbox was weaker than designed.
+    log.warning("lx permission model unavailable node=%s; "
+                "workers run without fs/child-process "
+                "restrictions (upgrade Node >= 20)", node)
     return []
 
 
@@ -307,55 +324,99 @@ class _Worker:
             pass
 
     async def _read_loop(self):
+        # Chunked reads with an explicit line cap: readline()
+        # raised ValueError past the 16MB stream limit, which
+        # landed in the except below and KILLED the worker --
+        # one oversized lx.request body (or search reply) from
+        # a script took its whole source down and every later
+        # resolve paid a respawn. An oversized line is now
+        # discarded up to its newline and the worker lives;
+        # the call that sent it times out / errors on its own.
+        buffer = bytearray()
+        discarding = False
+        scan_from = 0   # newline search resume point: rescanning
+        # a multi-MB partial line per 64KB chunk is quadratic
         try:
             while True:
-                line = await self.proc.stdout.readline()
-                if not line:
+                chunk = await self.proc.stdout.read(65536)
+                if not chunk:
                     break
-                try:
-                    if len(line) > _LARGE_MESSAGE_BYTES:
-                        message = await asyncio.get_running_loop(
-                        ).run_in_executor(EXECUTOR, json.loads, line)
-                    else:
-                        message = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(message, dict):
-                    continue
-                kind = message.get("type")
-                if kind == "inited":
-                    self.capabilities = audio_sources.sanitize_capabilities(
-                        message.get("sources")) or {}
-                    self.ready.set()
-                elif kind == "error":
-                    if not self.ready.is_set():
-                        self.load_error = str(message.get("error") or "脚本错误")[:300]
-                        self.ready.set()
-                elif kind == "reply":
-                    future = self.calls.pop(message.get("id"), None)
-                    if future is not None and not future.done():
-                        if message.get("ok"):
-                            future.set_result(message)
-                        else:
-                            future.set_exception(
-                                LXError(str(message.get("error") or "音源没有返回有效地址")[:300]))
-                elif kind == "request":
-                    self._handle_request_message(message)
-                elif kind == "cancelRequest":
-                    task = self.requests.pop(str(message.get("reqId") or ""), None)
-                    self.request_calls.pop(str(message.get("reqId") or ""), None)
-                    if task is not None:
-                        task.cancel()
-                elif kind == "pong":
-                    future = self.pongs.pop(message.get("id"), None)
-                    if future is not None and not future.done():
-                        future.set_result(True)
-                # updateAlert / scriptError: noted nowhere, by design.
+                buffer.extend(chunk)
+                while True:
+                    newline = buffer.find(b"\n", scan_from)
+                    if newline < 0:
+                        scan_from = len(buffer)
+                        if len(buffer) > _MAX_WIRE_LINE_BYTES:
+                            buffer.clear()
+                            scan_from = 0
+                            discarding = True
+                            log.warning(
+                                "lx worker oversized line discarded "
+                                "source=%s", self.source_id)
+                        break
+                    line = bytes(buffer[:newline + 1])
+                    del buffer[:newline + 1]
+                    scan_from = 0
+                    if discarding:
+                        discarding = False
+                        continue
+                    if len(line) > _MAX_WIRE_LINE_BYTES:
+                        log.warning(
+                            "lx worker oversized line discarded "
+                            "source=%s bytes=%d",
+                            self.source_id, len(line))
+                        continue
+                    await self._handle_wire_line(line)
         except (asyncio.CancelledError, OSError, ValueError):
             pass
         finally:
             if not self.dead:
                 asyncio.create_task(self.kill())
+
+    async def _handle_wire_line(self, line):
+        try:
+            if len(line) > _LARGE_MESSAGE_BYTES:
+                message = await asyncio.get_running_loop(
+                ).run_in_executor(EXECUTOR, json.loads, line)
+            else:
+                message = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(message, dict):
+            return
+        kind = message.get("type")
+        if kind == "inited":
+            self.capabilities = audio_sources.sanitize_capabilities(
+                message.get("sources")) or {}
+            self.ready.set()
+        elif kind == "error":
+            if not self.ready.is_set():
+                self.load_error = str(
+                    message.get("error") or "脚本错误")[:300]
+                self.ready.set()
+        elif kind == "reply":
+            future = self.calls.pop(message.get("id"), None)
+            if future is not None and not future.done():
+                if message.get("ok"):
+                    future.set_result(message)
+                else:
+                    future.set_exception(
+                        LXError(str(message.get("error")
+                                    or "音源没有返回有效地址")[:300]))
+        elif kind == "request":
+            self._handle_request_message(message)
+        elif kind == "cancelRequest":
+            task = self.requests.pop(
+                str(message.get("reqId") or ""), None)
+            self.request_calls.pop(
+                str(message.get("reqId") or ""), None)
+            if task is not None:
+                task.cancel()
+        elif kind == "pong":
+            future = self.pongs.pop(message.get("id"), None)
+            if future is not None and not future.done():
+                future.set_result(True)
+        # updateAlert / scriptError: noted nowhere, by design.
 
     def _handle_request_message(self, message):
         """Accept one lx.request forward, bounded per worker and
@@ -408,9 +469,29 @@ class _Worker:
         req_id = str(message.get("reqId") or "")
         try:
             body = message.get("body")
-            if isinstance(body, (dict, list)) and _json_size_estimate(
-                    body) > 256 * 1024:
+            # Every body shape shares the 256KB cap, answered as
+            # a script error -- never a worker kill. String and
+            # form/formData bodies used to skip this check (only
+            # dict/list were measured), so a multi-MB string body
+            # rode the wire and killed the worker at the stream
+            # limit instead of erroring the one request.
+            if isinstance(body, str) and len(body) \
+                    > _MAX_REQUEST_BODY_BYTES:
                 raise audio_sources.ScriptError("请求体过大")
+            if isinstance(body, (dict, list)) and _json_size_estimate(
+                    body, cap=_MAX_REQUEST_BODY_BYTES) \
+                    > _MAX_REQUEST_BODY_BYTES:
+                raise audio_sources.ScriptError("请求体过大")
+            for field in ("form", "formData"):
+                value = message.get(field)
+                if isinstance(value, str) and len(value) \
+                        > _MAX_REQUEST_BODY_BYTES:
+                    raise audio_sources.ScriptError("请求体过大")
+                if isinstance(value, (dict, list)) \
+                        and _json_size_estimate(
+                            value, cap=_MAX_REQUEST_BODY_BYTES) \
+                        > _MAX_REQUEST_BODY_BYTES:
+                    raise audio_sources.ScriptError("请求体过大")
             if message.get("bodyBase64"):
                 encoded = str(message["bodyBase64"])
                 # Reject by encoded length before decoding: decoding
@@ -456,6 +537,11 @@ class _Worker:
                 "headers": result.get("headers") or {},
                 "url": result.get("url") or "",
             }
+            if result.get("timeout_capped"):
+                # The script asked for more than the 30s cap: say
+                # so in its response instead of silently cutting.
+                response["timeoutCapped"] = True
+                response["timeoutCapMs"] = result["timeout_cap_ms"]
             if result.get("body_base64") is not None:
                 response["bodyBase64"] = result["body_base64"]
             else:

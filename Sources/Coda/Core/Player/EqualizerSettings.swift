@@ -126,6 +126,10 @@ struct EqualizerPreset: Identifiable, Equatable, Sendable, Codable {
 final class EqualizerSettings: ObservableObject {
     static let shared = EqualizerSettings()
     static let customPresetID = "custom"
+    /// Custom presets persist as one UserDefaults blob re-encoded
+    /// on every slider edit of the selected preset; unbounded
+    /// growth made that write (and the chip row) heavier forever.
+    static let maximumCustomPresets = 64
 
     private enum Keys {
         static let enabled = "equalizer.enabled"
@@ -159,7 +163,22 @@ final class EqualizerSettings: ObservableObject {
         let decodedCustomPresets: [EqualizerPreset]
         if let data = defaults.data(forKey: Keys.customPresets),
            let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {
-            decodedCustomPresets = decoded.filter { $0.id.hasPrefix(Self.customPresetID + ".") }
+            // Cap and sanitize on load too: a blob written by a
+            // build without the cap (or hand-edited) must not
+            // resurrect hundreds of presets / oversized names.
+            decodedCustomPresets = decoded
+                .filter { $0.id.hasPrefix(Self.customPresetID + ".") }
+                .prefix(Self.maximumCustomPresets)
+                .map { preset in
+                    EqualizerPreset(
+                        id: preset.id,
+                        name: String(preset.name
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .prefix(32)),
+                        gains: EqualizerConfiguration.normalizedGains(preset.gains),
+                        preamp: EqualizerConfiguration.clampedPreamp(preset.preamp))
+                }
+                .filter { !$0.name.isEmpty }
         } else {
             decodedCustomPresets = []
         }
@@ -194,9 +213,14 @@ final class EqualizerSettings: ObservableObject {
         preset.id.hasPrefix(Self.customPresetID + ".")
     }
 
-    func saveCustomPreset(named name: String) {
+    var canSaveCustomPreset: Bool {
+        customPresets.count < Self.maximumCustomPresets
+    }
+
+    @discardableResult
+    func saveCustomPreset(named name: String) -> Bool {
         let clean = normalizedPresetName(name)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty, canSaveCustomPreset else { return false }
         let preset = EqualizerPreset(
             id: "\(Self.customPresetID).\(UUID().uuidString)",
             name: clean,
@@ -206,6 +230,7 @@ final class EqualizerSettings: ObservableObject {
         persistCustomPresets()
         selectedPresetID = preset.id
         configuration.enabled = true
+        return true
     }
 
     func renameCustomPreset(id: String, to name: String) {

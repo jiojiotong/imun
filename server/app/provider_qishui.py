@@ -12,7 +12,7 @@ import unicodedata
 
 
 from .config import settings
-from .provider_base import CatalogProvider, as_dict, as_list, first_text, string
+from .provider_base import CatalogProvider, as_dict, as_list, first_text, is_true, string
 from .provider_qishui_data import discover_playlists, qishui_playlist, qishui_song, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
@@ -120,12 +120,21 @@ class QishuiCatalog(CatalogProvider):
                         exc_info=True)
             rows = None
         if rows:
-            self.degraded_shelf = False
             rows = sorted(rows, key=lambda r: r.id in self._last_shelf_ids)
             rows = rows[:limit]
             self._last_shelf_ids = {r.id for r in rows}
+            # A short account page (shell draw that still yielded a
+            # few playlists) is not a healthy full shelf: marking
+            # it healthy pinned the short list for the whole
+            # shelf_seconds TTL. Degraded gets the short TTL and
+            # the next draw can top it up.
+            short = len(rows) < limit
+            self.degraded_shelf = short
+            if short:
+                log.warning('qishui shelf short account page '
+                            'playlists=%d limit=%d', len(rows), limit)
             log.info('qishui shelf via account playlists=%d', len(rows))
-            return rows, False
+            return rows, short
         self.degraded_shelf = True
         from . import account_qishui
         account_qishui.note_degraded()
@@ -174,12 +183,28 @@ class QishuiCatalog(CatalogProvider):
         summary = None
         degraded = False
         account_expected = None
+
+        async def anon_page():
+            return await self._read(
+                'https://api.qishui.com/luna/pc/playlist/detail',
+                params={'aid': '386088', 'playlist_id': remote_id,
+                        'cursor': cursor, 'count': 50,
+                        'app_name': 'luna_pc',
+                        'device_platform': 'windows',
+                        'version_code': '30030000'})
+
         for _ in range(40):
             # Account-cookie page first: anonymous detail cannot
             # see account-only tracks and shells some playlists.
             # Once the account path fails, stay anonymous for the
             # remaining pages instead of re-paying it per page.
+            # A shell account page (no/mismatched summary, or a
+            # summary with a track count but no tracks at all) is
+            # a failure too: it used to raise and blank the whole
+            # detail instead of falling back to the anonymous page
+            # for the same cursor.
             data = None
+            from_account = False
             if not degraded:
                 try:
                     from . import account_qishui
@@ -190,6 +215,7 @@ class QishuiCatalog(CatalogProvider):
                     async with asyncio.timeout(8):
                         data = await account_qishui.playlist_detail(
                             remote_id, cursor, 50)
+                    from_account = data is not None
                 except Exception:
                     log.warning('qishui playlist detail account page '
                                 'failed playlist=%s', remote_id,
@@ -202,16 +228,59 @@ class QishuiCatalog(CatalogProvider):
                     log.warning('qishui playlist detail anonymous '
                                 'fallback playlist=%s', remote_id)
             if data is None:
-                data = await self._read('https://api.qishui.com/luna/pc/playlist/detail',
-                                        params={'aid': '386088', 'playlist_id': remote_id,
-                                                'cursor': cursor, 'count': 50,
-                                                'app_name': 'luna_pc',
-                                                'device_platform': 'windows',
-                                                'version_code': '30030000'})
-            if data.get('playlist'):
-                item = qishui_playlist(as_dict(data['playlist']))
-                if not item or item.id != remote_id:
-                    raise UpstreamProviderError(self.name, 'Playlist unavailable')
+                data = await anon_page()
+                from_account = False
+            for attempt in range(2):
+                item = (qishui_playlist(as_dict(data['playlist']))
+                        if data.get('playlist') else None)
+                if item and item.id != remote_id:
+                    if summary is not None:
+                        # A later page naming a different playlist
+                        # must not discard the pages already
+                        # collected (and its songs must not merge
+                        # into this playlist either): serve the
+                        # partial detail, marked degraded.
+                        log.warning('qishui playlist later-page '
+                                    'summary mismatch playlist=%s '
+                                    'songs=%d', remote_id, len(songs))
+                        degraded = True
+                        data = None
+                        break
+                    item = None
+                media = data.get('media_resources')
+                page_songs = {}
+                if isinstance(media, list):
+                    for resource in media[:500]:
+                        entity = (as_dict(as_dict(resource).get('entity'))
+                                  or as_dict(resource))
+                        if not ('track_wrapper' in entity
+                                or 'track' in entity):
+                            continue
+                        song = qishui_song(track_entity(entity))
+                        if song:
+                            page_songs.setdefault(song.id, song)
+                effective = item or summary
+                shell = (
+                    effective is None
+                    or (not isinstance(media, list)
+                        and not songs and effective.track_count)
+                    or (isinstance(media, list) and not page_songs
+                        and not songs and effective.track_count
+                        and not is_true(data.get('has_more'))))
+                if shell and from_account and attempt == 0:
+                    log.warning('qishui playlist detail account '
+                                'shell page; anonymous fallback '
+                                'playlist=%s', remote_id)
+                    degraded = True
+                    from . import account_qishui
+                    account_qishui.note_degraded()
+                    data = await anon_page()
+                    from_account = False
+                    continue
+                break
+            if data is None:
+                break
+            if item:
                 summary = item
             if not summary:
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
@@ -223,20 +292,15 @@ class QishuiCatalog(CatalogProvider):
                 if songs or not summary.track_count:
                     break
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
-            for resource in as_list(data.get('media_resources'))[:500]:
-                entity = as_dict(as_dict(resource).get('entity')) or as_dict(resource)
-                if not ('track_wrapper' in entity or 'track' in entity):
-                    continue
-                song = qishui_song(track_entity(entity))
-                if song:
-                    songs.setdefault(song.id, song)
+            for song in page_songs.values():
+                songs.setdefault(song.id, song)
             if len(songs) >= 10000:
                 # Same ceiling as a personal playlist; more pages
                 # only grow the response/index without bound.
                 log.warning('qishui playlist song cap playlist=%s '
                             'songs=%d', remote_id, len(songs))
                 break
-            if string(data.get('has_more')).lower() not in ('true', '1'):
+            if not is_true(data.get('has_more')):
                 break
             cursor = first_text(data.get('next_cursor'))[:512]
             if not cursor or cursor in visited:
@@ -258,7 +322,7 @@ class QishuiCatalog(CatalogProvider):
                 raise UpstreamProviderError(self.name, 'Playlist exceeds page limit')
             log.warning('qishui playlist page limit playlist=%s songs=%d',
                         remote_id, len(songs))
-        if summary.track_count and not songs:
+        if summary is None or (summary.track_count and not songs):
             raise UpstreamProviderError(self.name, 'No available public tracks')
         now = time.monotonic()
         for song in songs.values():
@@ -318,6 +382,13 @@ class QishuiCatalog(CatalogProvider):
                                 key = _term(' '.join((song.title, song.subtitle,
                                                       song.metadata.get('album', ''))))
                                 self._songs[song.id] = now, song, key
+                                # Refresh position too: a renewed
+                                # song left at the head blocked the
+                                # expiry sweep in search (it stops
+                                # at the first fresh entry, so the
+                                # stale entries behind it never
+                                # expired).
+                                self._songs.move_to_end(song.id)
                 self._seeded = time.monotonic()
             except UpstreamProviderError:
                 if not self._songs:
@@ -349,8 +420,11 @@ class QishuiCatalog(CatalogProvider):
                     lambda task: task.exception()
                     if not task.cancelled() else None)
         cutoff = time.monotonic() - 21600
-        while self._songs and next(iter(self._songs.values()))[0] < cutoff:
-            self._songs.popitem(last=False)
+        # Evict every expired entry, not just from the head: a
+        # refreshed song at the head used to shield all the stale
+        # entries behind it from expiry forever.
+        for key in [k for k, v in self._songs.items() if v[0] < cutoff]:
+            del self._songs[key]
         if not self._songs:
             raise UpstreamProviderError(self.name, 'Playlist index not ready')
         needle = _term(query)
@@ -480,7 +554,7 @@ class QishuiCatalog(CatalogProvider):
                 # unbounded decimal string rode into the feed payload
                 # as a giant int (measured: 500-digit sid accepted).
                 if re.fullmatch('[a-zA-Z0-9_]{1,64}',key) and title \
-                        and re.fullmatch('[0-9]{1,20}', sid):
+                        and re.fullmatch('[1-9][0-9]{0,19}', sid):
                     result[key] = {'id':key,'title':title,'scene':sid}
                     scenes += 1
         # No scene modes parsed (degraded upstream answer) is not the
@@ -500,7 +574,7 @@ class QishuiCatalog(CatalogProvider):
             if song:
                 songs.setdefault(song.id, song)
         cursor = first_text(data.get('next_cursor'), data.get('cursor'))
-        has_more = string(data.get('has_more')).lower() in ('true', '1')
+        has_more = is_true(data.get('has_more'))
         return list(songs.values()), cursor, has_more
 
     async def _feed_page(self, path: str, payload: dict) -> list[CatalogItem]:
@@ -692,13 +766,20 @@ class QishuiCatalog(CatalogProvider):
             # back empty against a non-empty seen ring (pool
             # exhausted). Evicting the oldest half + rewinding the
             # cursor makes those songs eligible again instead of
-            # returning [] on every refill forever.
+            # returning [] on every refill forever. A deadline
+            # expiry is NOT exhaustion: slow repeat pages used to
+            # trigger the recycle anyway, halving the seen ring
+            # and discarding the cursor for a second round that
+            # had no time left to run.
+            deadline_hit = False
             for recycle_round in range(2):
                 wrapped = False
                 for _ in range(self._FEED_MAX_PAGES):
                     remaining = deadline - time.monotonic()
-                    if len(collected) >= self._FEED_TARGET \
-                            or remaining <= 0.5:
+                    if len(collected) >= self._FEED_TARGET:
+                        break
+                    if remaining <= 0.5:
+                        deadline_hit = True
                         break
                     # A cursor belongs to the stream that issued it:
                     # sending the account cursor to the anonymous
@@ -765,6 +846,13 @@ class QishuiCatalog(CatalogProvider):
                         except (TimeoutError, UpstreamProviderError):
                             if collected:
                                 break
+                            if had_seen and deadline \
+                                    - time.monotonic() <= 0.5:
+                                # Timed out against a seen ring:
+                                # deadline, not exhaustion -- keep
+                                # cursor/seen, answer degraded.
+                                deadline_hit = True
+                                break
                             raise
                         if account_empty and not page[0] and account_cursor:
                             page = (page[0], account_cursor, page[2])
@@ -808,7 +896,8 @@ class QishuiCatalog(CatalogProvider):
                         state['cursor'] = ''
                         state['cursor_source'] = None
                         break
-                if collected or not had_seen or recycle_round:
+                if collected or not had_seen or recycle_round \
+                        or deadline_hit:
                     break
                 log.info('qishui radio seen exhausted radio=%s '
                          'seen=%d; recycling oldest half',
@@ -817,6 +906,14 @@ class QishuiCatalog(CatalogProvider):
                 self._evict_oldest_half(fill_seen)
                 state['cursor'] = ''
                 state['cursor_source'] = None
+            if deadline_hit and len(collected) < self._FEED_TARGET:
+                # Short/empty because time ran out, not because
+                # the pool is exhausted: keep seen + cursor for
+                # the next request and report degraded so the
+                # empty page is not read as a healthy draw.
+                degraded = True
+                log.warning('qishui radio feed deadline radio=%s '
+                            'collected=%d', radio, len(collected))
             if not collected and not had_seen:
                 raise UpstreamProviderError(
                     self.name, 'Public feed unavailable')
@@ -904,12 +1001,19 @@ class QishuiCatalog(CatalogProvider):
             # nothing against a non-empty seen ring (pool exhausted
             # / all repeats). Evict the oldest half and restart the
             # session count so those songs are eligible again
-            # instead of [] on every refill forever.
+            # instead of [] on every refill forever. Deadline
+            # expiry is not exhaustion: slow repeat pages used to
+            # halve the seen ring and zero the request count for
+            # a recycle round with no time left, then return the
+            # empty page as healthy (degraded=False).
+            deadline_hit = False
             for recycle_round in range(2):
                 for _ in range(self._FEED_MAX_PAGES):
                     remaining = deadline - time.monotonic()
-                    if len(collected) >= self._FEED_TARGET \
-                            or remaining <= 0.5:
+                    if len(collected) >= self._FEED_TARGET:
+                        break
+                    if remaining <= 0.5:
+                        deadline_hit = True
                         break
                     first = state['request_count'] == 0
                     state['request_count'] += 1
@@ -956,7 +1060,13 @@ class QishuiCatalog(CatalogProvider):
                         # rolled back either way.
                         state['request_count'] -= 1
                         if collected:
-                            return collected, degraded
+                            return collected, True
+                        if had_seen and deadline \
+                                - time.monotonic() <= 0.5:
+                            log.warning('qishui mode feed deadline '
+                                        'mode=%s; seen/count kept',
+                                        mode['id'])
+                            return collected, True
                         state['request_count'] = base_count
                         raise
                     if not page:
@@ -988,7 +1098,14 @@ class QishuiCatalog(CatalogProvider):
                     # paging until the target is met or the page
                     # budget runs out.
                 if collected:
+                    if deadline_hit and \
+                            len(collected) < self._FEED_TARGET:
+                        degraded = True
                     return collected, degraded
+                if deadline_hit:
+                    log.warning('qishui mode feed deadline mode=%s; '
+                                'seen/count kept', mode['id'])
+                    return collected, True
                 if not had_seen:
                     state['request_count'] = base_count
                     raise UpstreamProviderError(

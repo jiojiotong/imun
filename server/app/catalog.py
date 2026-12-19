@@ -73,6 +73,20 @@ def _degraded_header(response, names):
         response.headers['X-Imun-Platform-Degraded'] = ','.join(names)
 
 
+def _upstream_http_error(exc):
+    """HTTPException for an upstream failure with no stale copy.
+
+    A 429 passes through as 429 with the clamped Retry-After so
+    the client can show a real wait; everything else stays the
+    generic 502."""
+    if isinstance(exc, UpstreamProviderError) \
+            and exc.status_code == 429:
+        return HTTPException(
+            429, '该平台请求过于频繁，请稍后再试',
+            headers={'Retry-After': str(exc.retry_after or 60)})
+    return HTTPException(502, '该平台的公开目录暂时无法访问')
+
+
 async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     epoch = runtime.version
     key = (epoch, *key)
@@ -150,6 +164,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                     and (hit[0] > time.monotonic()
                          or isinstance(exc, TimeoutError)
                          or exc.status_code is None
+                         or exc.status_code == 429
                          or exc.status_code >= 500)):
                 # Keep the original expiry; errors must not renew
                 # stale entries. Stamp the failed refresh so the
@@ -163,7 +178,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                 _refresh_failed[key] = time.monotonic()
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
-            raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
+            raise _upstream_http_error(exc) from exc
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, '目录数据无效') from exc
         finally:
@@ -227,7 +242,9 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
         async with asyncio.timeout(16):
             value, degraded = await fetch()
     except (TimeoutError,UpstreamProviderError) as exc:
-        if isinstance(exc,UpstreamProviderError) and exc.status_code and exc.status_code<500:
+        # 429 is transient like 5xx: serve the snapshot instead of
+        # blanking the shelf. Other 4xx are real rejections.
+        if isinstance(exc,UpstreamProviderError) and exc.status_code and exc.status_code<500 and exc.status_code!=429:
             raise
         previous=await library.run(library.read,name,remote,limit,True)
         if previous:
@@ -367,7 +384,10 @@ async def search(response: Response, q: str = Query(min_length=1),
                     # must not resurrect songs upstream ruled out.
                     if rows:
                         _store_later('qishui', 'songs', rows)
-                    return rows, len(rows) >= count, False
+                    # full from the deduped length: duplicates in
+                    # a full-looking page made X-Imun-More claim
+                    # another page that only repeated this one.
+                    return rows, len({x.id for x in rows}) >= count, False
                 # None (not logged in / signer down / session stale)
                 # cools down exactly like an exception: without this
                 # every search re-paid the restore+signer failure
@@ -378,7 +398,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                 log.warning('qishui account search unavailable; corpus fallback')
             if adapter is not PROVIDERS[adapter.name]:
                 rows = await adapter.search_songs(text, count, offset)
-                return rows, len(rows) >= count, False
+                return rows, len({x.id for x in rows}) >= count, False
             local = await library.run(
                 library.matches, adapter.name, 'song', text, count, offset) or []
             # Upstream first, local index only as fallback/fill: a full
@@ -401,10 +421,14 @@ async def search(response: Response, q: str = Query(min_length=1),
                     log.warning('%s search upstream failed; local index '
                                 'fallback songs=%d', adapter.name, len(local),
                                 exc_info=True)
-                    return local, len(local) >= count, True
+                    return local, len({x.id for x in local}) >= count, True
                 raise
             _store_later(adapter.name, 'songs', result)
             deduped = list({x.id: x for x in result}.values())
+            # Upstream-full from the deduped upstream page, before
+            # local fill: len(result) counted duplicates, so a
+            # page of repeats reported hasMore forever.
+            upstream_full = len(deduped) >= count
             degraded = bool(degraded or adapter.name == 'qishui')
             # Fill only the first page, and only top up a nonempty
             # healthy page (or any degraded page): fill rows repeat
@@ -414,7 +438,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                 seen = {x.id for x in deduped}
                 deduped = (deduped
                            + [x for x in local if x.id not in seen])[:count]
-            return deduped, len(result) >= count, degraded
+            return deduped, upstream_full, degraded
 
         rows, full, degraded = await _cached(
             key, lambda r: 60 if r[2] else 300, lookup,
@@ -470,7 +494,7 @@ async def radio(response: Response, remote_id: str):
                 results, degraded = await _fetch_status(
                     public_feeds(), 'feed', radio=remote_id)
     except (TimeoutError, UpstreamProviderError) as exc:
-        raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
+        raise _upstream_http_error(exc) from exc
     if degraded:
         _degraded_header(response, ['qishui'])
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
@@ -493,7 +517,7 @@ async def modes(response: Response = None, refresh: bool = False):
             lambda pair: 120 if pair[1] else 1800,
             lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
     except HTTPException as exc:
-        if exc.status_code != 502:
+        if exc.status_code not in (502, 429):
             raise
         # The three built-in modes need no upstream list: a
         # feed/mode outage used to blank the whole mode row (and
@@ -543,7 +567,7 @@ async def mode_feed(response: Response, mode_id: str):
                 rows, degraded = await _fetch_status(
                     public_feeds(), 'feed', mode=mode)
     except (TimeoutError, UpstreamProviderError) as exc:
-        raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
+        raise _upstream_http_error(exc) from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, '目录数据无效') from exc
     if degraded:

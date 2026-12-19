@@ -19,7 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
-from .provider_base import as_dict, as_list, bounded_int, image_url, string
+from .provider_base import as_dict, as_list, bounded_int, cover_url, is_private_row, string
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
 
@@ -63,8 +63,27 @@ def _save(obj):
 
 
 def _read():
-    try: return json.loads(_store_path().read_text())
-    except (OSError, ValueError): return None
+    """Saved credential, shape-validated. A malformed file (a
+    list, cookies as a string, non-string cookie values) used to
+    crash every reader with AttributeError/TypeError -- including
+    logout, which then never reached the unlink and could not
+    clear the bad file at all."""
+    try:
+        cred = json.loads(_store_path().read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cred, dict):
+        return None
+    cookies = cred.get('cookies')
+    if not isinstance(cookies, dict):
+        return None
+    cred = dict(cred)
+    cred['cookies'] = {str(k): v for k, v in cookies.items()
+                       if isinstance(k, str) and isinstance(v, str)}
+    if not isinstance(cred.get('user_id'), (str, int)) \
+            or isinstance(cred.get('user_id'), bool):
+        cred.pop('user_id', None)
+    return cred
 
 
 def account_identity():
@@ -164,10 +183,26 @@ async def _reverify_session():
 
 
 def _code(raw):
-    text = str(raw)
+    # "200" (string) is a healthy answer upstream sends for
+    # daily/personalized; strict int comparison degraded the
+    # whole chain. Bool is not a code (True == 1).
+    if isinstance(raw, bool):
+        raise ValueError('invalid response code')
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    text = str(raw).strip()
     if not text.removeprefix('-').isascii() or not text.removeprefix('-').isdigit() or len(text) > 9:
         raise ValueError('invalid response code')
     return int(text)
+
+
+def _code_is(raw, expected):
+    try:
+        return _code(raw) == expected
+    except ValueError:
+        return False
 
 
 def _extract_cookies(client):
@@ -356,18 +391,25 @@ async def logout() -> dict:
     _session_stale = False
     _degraded_streak = 0
     async with _lock:
-        if _flow: await _flow["client"].aclose(); _flow = None
-        cred = _read()
-        if cred:
-            async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred.get("cookies", {})) as c:
-                try: await _post(c, "/logout", {})
-                except (ValueError,httpx.HTTPError):
+        try:
+            if _flow: await _flow["client"].aclose(); _flow = None
+            cred = _read()
+            if cred and cred.get("cookies"):
+                try:
+                    async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, follow_redirects=False, cookies=cred["cookies"]) as c:
+                        await _post(c, "/logout", {})
+                except Exception:
                     # Local credentials are deleted either way; the
-                    # upstream session may outlive the logout.
+                    # upstream session may outlive the logout. Any
+                    # failure here (malformed saved shape included)
+                    # must not block clearing the local file.
                     log.warning('netease upstream logout failed',
                                 exc_info=True)
-        try: _store_path().unlink()
-        except FileNotFoundError: pass
+        finally:
+            # Unconditional: a malformed credential file must
+            # still be removable by logging out.
+            try: _store_path().unlink()
+            except FileNotFoundError: pass
         return {"configured": True, "connected": False, "status": "idle"}
 
 
@@ -391,12 +433,12 @@ def _song(row):
     names = " / ".join(string(x["name"]) for x in artists)
     first = artists[0] if artists else {}
     metadata = {"artist": string(first.get("name")),
-                "artist_id": string(first.get("id")) if string(first.get("id")).isdigit() and len(string(first.get("id"))) <= 20 else "",
+                "artist_id": string(first.get("id")) if string(first.get("id")).isascii() and string(first.get("id")).isdigit() and len(string(first.get("id"))) <= 20 else "",
                 "artists": names,
                 "album": string(album.get("name")),
-                "album_id": string(album.get("id")) if string(album.get("id")).isdigit() and len(string(album.get("id"))) <= 20 else ""}
+                "album_id": string(album.get("id")) if string(album.get("id")).isascii() and string(album.get("id")).isdigit() and len(string(album.get("id"))) <= 20 else ""}
     return CatalogItem(id=sid, provider="netease", kind="song", title=title, subtitle=names,
-        cover_url=image_url(album.get("picUrl")),
+        cover_url=cover_url(album.get("picUrl"), row.get("picUrl")),
         duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
         metadata={k: v for k, v in metadata.items() if v})
 
@@ -456,7 +498,7 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
             return None
         finally:
             absorb_cookies(_extract_cookies(client))
-    if data.get("code") != 200:
+    if not _code_is(data.get("code"), 200):
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
     # A malformed body (data as a list) used to raise AttributeError
@@ -479,16 +521,18 @@ def _playlist(row):
     if not isinstance(row, dict):
         return None
     pid = string(row.get("id"))
-    if not pid.isdigit() or len(pid) > 20 or pid.startswith("0"):
+    # isdigit() alone accepts Unicode digits (e.g. Arabic-Indic)
+    # that no detail endpoint can open.
+    if not pid.isascii() or not pid.isdigit() or len(pid) > 20 or pid.startswith("0"):
         return None
-    if row.get("privacy", 0) not in (0, "0"):
+    if is_private_row(row):
         return None
     creator = as_dict(row.get("creator"))
     return CatalogItem(
         id=pid, provider="netease", kind="playlist",
         title=string(row.get("name")),
         subtitle=string(creator.get("nickname")),
-        cover_url=image_url(row.get("coverImgUrl") or row.get("picUrl")),
+        cover_url=cover_url(row.get("coverImgUrl"), row.get("picUrl")),
         play_count=bounded_int(row.get("playCount")),
         track_count=bounded_int(row.get("trackCount")))
 
@@ -516,7 +560,7 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
             return None
         finally:
             absorb_cookies(_extract_cookies(client))
-    if data.get("code") != 200:
+    if not _code_is(data.get("code"), 200):
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None
     found = {}

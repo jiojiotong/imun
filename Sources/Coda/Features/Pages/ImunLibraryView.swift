@@ -356,6 +356,9 @@ struct ImunPersonalLists: View {
     }
 
     private func rename(_ list: ImunPersonalList, to rawTitle: String) {
+        // No busy guard here let a rename race a delete/add (and a
+        // second rename) on the same list.
+        guard !busy else { return }
         let name = Self.limitedTitle(
             rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !name.isEmpty else {
@@ -365,7 +368,9 @@ struct ImunPersonalLists: View {
         guard name != list.title else { return }
         guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
         let revision = api.tokenRevision
+        busy = true
         Task { @MainActor in
+            defer { busy = false }
             do {
                 let renamed = try await api.renameList(list.id, title: name)
                 guard revision == api.tokenRevision else { return }
@@ -396,6 +401,16 @@ struct ImunPersonalLists: View {
                     if let selected {
                         guard let song else {
                             report("当前歌曲来源无法识别，无法加入已有歌单；新建歌单将创建空歌单")
+                            return
+                        }
+                        // No membership check: re-adding a song the
+                        // list already held duplicated it. If the
+                        // check itself fails, do not add blind.
+                        let existing = try await api.personalSongs(selected.id)
+                        guard revision == api.tokenRevision else { return }
+                        if existing.contains(where: { $0.provider == song.provider && $0.id == song.id }) {
+                            report("「\(selected.title)」已包含这首歌")
+                            dismiss()
                             return
                         }
                         try await api.addSong(song, to: selected.id)
@@ -476,6 +491,11 @@ struct ImunPersonalListDetail: View {
     /// ends with the last order the user made.
     @State private var reorderTask: Task<Void, Never>?
     @State private var reorderGeneration = 0
+    /// Songs deleted here whose DELETE may not have landed yet.
+    /// A reorder PUT or a refresh snapshot from before the delete
+    /// must not resurrect them, so both filter these keys out;
+    /// a failed delete unmarks and reloads.
+    @State private var deletedKeys: Set<String> = []
     /// Load generation: the refresh button and the initial task can
     /// overlap, and the older response must not overwrite the newer.
     @State private var loadGeneration = 0
@@ -540,7 +560,7 @@ struct ImunPersonalListDetail: View {
             let rows = try await api.personalSongs(list.id)
             guard revision == api.tokenRevision,
                   generation == loadGeneration else { return }
-            songs = rows
+            songs = rows.filter { !deletedKeys.contains($0.key) }
             loaded = true
             message = ""
         } catch is CancellationError {
@@ -555,6 +575,7 @@ struct ImunPersonalListDetail: View {
     private func deleteSongs(at offsets: IndexSet) {
         let removed = offsets.map { songs[$0] }
         songs.remove(atOffsets: offsets)
+        deletedKeys.formUnion(removed.map(\.key))
         let revision = api.tokenRevision
         Task { @MainActor in
             do {
@@ -567,6 +588,9 @@ struct ImunPersonalListDetail: View {
                 return
             } catch {
                 guard revision == api.tokenRevision else { return }
+                // The delete did not land: unmark so the reload
+                // below shows the songs that are still there.
+                deletedKeys.subtract(removed.map(\.key))
                 message = error.localizedDescription
                 await load()
             }
@@ -585,7 +609,11 @@ struct ImunPersonalListDetail: View {
             // resurrect an older arrangement.
             await previous?.value
             do {
-                try await api.reorderSongs(ordered, in: list.id)
+                // Filter at send time, not capture time: a song
+                // deleted while this save queued behind an earlier
+                // one would otherwise be written back by the PUT.
+                try await api.reorderSongs(
+                    ordered.filter { !deletedKeys.contains($0.key) }, in: list.id)
             } catch is CancellationError {
                 return
             } catch {

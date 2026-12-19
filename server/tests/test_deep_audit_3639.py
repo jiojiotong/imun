@@ -75,7 +75,11 @@ def exercise():
     try:
         verdict = audio_sources.probe_media(
             'https://example.invalid/x.mp3')
-        assert verdict['ok'], verdict
+        # No 500; the unparseable length is unknown size, and a
+        # 43-byte body read to the end is a placeholder (pass 35:
+        # unknown total no longer passes as playable).
+        assert not verdict['ok'], verdict
+        assert verdict['kind'] == 'placeholder', verdict
     finally:
         audio_sources.fetch_public = original_fetch
     assert clean_url('https://x/a b') == ''
@@ -89,8 +93,9 @@ def exercise():
         '/admin/api/audio-sources/3/state') < script_limit
     assert _BodyLimit._limit(
         '/admin/api/audio-sourcesXYZ') < script_limit
+    # Order limit scales with the playlist song cap (pass 38).
     assert _BodyLimit._limit('/v1/me/playlists/3/songs/order') \
-        == 1024 * 1024
+        == max(1024 * 1024, 10000 * 384)
     assert _BodyLimit._limit('/anything/songs/order') < 1024 * 1024
 
     with TestClient(app, base_url='https://testserver',
@@ -193,16 +198,23 @@ def exercise():
     assert outcomes.count(409) == 3, outcomes
 
     # --- 40: pending probes under concurrency ------------------
-    tokens = []
+    # Capacity refuses explicitly (429) instead of silently
+    # evicting the oldest token (pass 35).
+    tokens, refusals = [], []
     def prepare():
-        tokens.append(audio_sources.create_pending_probe(
-            fake_script(), 'n', '1', ''))
+        try:
+            tokens.append(audio_sources.create_pending_probe(
+                fake_script(), 'n', '1', ''))
+        except audio_sources.ScriptError as exc:
+            refusals.append(exc.status)
     threads = [threading.Thread(target=prepare) for _ in range(40)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(set(tokens)) == 40
+    assert len(tokens) + len(refusals) == 40
+    assert all(status == 429 for status in refusals)
+    assert len(set(tokens)) == len(tokens)
     assert len(audio_sources._pending_probes) <= 32
 
     # --- 37: health excludes non-verdicts ----------------------

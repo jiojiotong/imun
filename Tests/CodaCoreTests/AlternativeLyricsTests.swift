@@ -230,6 +230,26 @@ import Testing
         } catch is CancellationError { }
     }
 
+    @Test func automaticTransientFailureIsNotNoMatch() async throws {
+        // Every provider failing transiently (network blip) must
+        // not read as "no lyrics anywhere": resolve() negative-
+        // caches noMatch for 15 minutes, so automatic throws
+        // invalidResponse instead and the next play retries.
+        do {
+            _ = try await AlternativeLyricsAPI.automatic(track: try track()) { _ in
+                throw AlternativeLyricsAPI.Failure.invalidResponse
+            }
+            Issue.record("A transient failure must not create a selection")
+        } catch AlternativeLyricsAPI.Failure.invalidResponse { }
+        // A definitive no-match from every provider stays noMatch.
+        do {
+            _ = try await AlternativeLyricsAPI.automatic(track: try track()) { _ in
+                throw AlternativeLyricsAPI.Failure.noMatch
+            }
+            Issue.record("An empty search must not create a selection")
+        } catch AlternativeLyricsAPI.Failure.noMatch { }
+    }
+
     @Test func autoIsDefaultAndManualSelectionsAreRememberedPerTrack() throws {
         let name = "coda-lyrics-test-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))

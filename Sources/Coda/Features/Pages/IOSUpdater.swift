@@ -30,6 +30,15 @@ final class IOSUpdater: NSObject, ObservableObject {
 
     private var downloadTask: URLSessionDownloadTask?
     private var progressContinuation: CheckedContinuation<URL, Error>?
+    /// Single-flight guards. Re-entering check() raced two tasks
+    /// whose completions overwrote each other's phase (the slower
+    /// older check won last); re-entering download() overwrote
+    /// progressContinuation, leaking the first continuation
+    /// forever and cross-wiring progress/completion.
+    private var checkGeneration = 0
+    private var checkTask: Task<Void, Never>?
+    private var downloadInFlight = false
+    private var installInFlight = false
     /// Destination filename for the current download. Set on the main actor in
     /// `download(_:)` before the task starts, then read once from the download
     /// delegate queue — the download is single-flight, so this hand-off is safe.
@@ -38,11 +47,19 @@ final class IOSUpdater: NSObject, ObservableObject {
     func check(interactive: Bool) {
         // Keep a network update sheet from stealing input during transition UI tests.
         if !interactive && ProcessInfo.processInfo.environment["CODA_PLAYER_TRANSITION_DIAGNOSTICS"] == "1" { return }
+        // A download/install in flight owns the phase; a stray
+        // auto-check must not stomp it back to .checking.
+        if downloadInFlight || installInFlight { return }
+        checkGeneration += 1
+        let generation = checkGeneration
+        checkTask?.cancel()
         phase = .checking
         if interactive { showSheet = true }
-        Task {
+        checkTask = Task {
             do {
                 let latest = try await ReleaseChecker.latest()
+                guard generation == checkGeneration, !Task.isCancelled
+                else { return }
                 if ReleaseChecker.isNewer(latest.version, than: ReleaseChecker.currentVersion) {
                     phase = .available(latest)
                     showSheet = true
@@ -51,6 +68,8 @@ final class IOSUpdater: NSObject, ObservableObject {
                     if !interactive { showSheet = false }
                 }
             } catch {
+                guard generation == checkGeneration, !Task.isCancelled
+                else { return }
                 phase = .failed(error.localizedDescription)
             }
         }
@@ -66,6 +85,7 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// relaunches; if it is not, `open` fails and we point the user at the
     /// manual download.
     func installViaTrollStore(_ release: ReleaseChecker.Release) {
+        guard !installInFlight, !downloadInFlight else { return }
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
             return
@@ -79,8 +99,10 @@ final class IOSUpdater: NSObject, ObservableObject {
             phase = .failed(String(localized: "无法构造安装链接"))
             return
         }
+        installInFlight = true
         UIApplication.shared.open(url) { [weak self] success in
             Task { @MainActor in
+                self?.installInFlight = false
                 self?.phase = success
                     ? .handedOff
                     : .failed(String(localized: "无法唤起 TrollStore，请改用「下载 IPA」手动侧载"))
@@ -92,13 +114,16 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// Files app under On My iPhone ▸ imun), then open the share sheet so the
     /// user can Save to Files or hand it straight to a signing app.
     func download(_ release: ReleaseChecker.Release) {
+        guard !downloadInFlight, !installInFlight else { return }
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
             return
         }
+        downloadInFlight = true
         pendingDownloadFilename = "imun-\(release.version).ipa"
         phase = .downloading(0)
         Task {
+            defer { downloadInFlight = false }
             do {
                 let localURL = try await downloadIPA(from: ipaURL)
                 phase = .readyToInstall(localURL)
@@ -182,6 +207,10 @@ extension IOSUpdater: URLSessionDownloadDelegate {
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
                                 didCompleteWithError error: Error?) {
+        // The per-download session retains its delegate (self)
+        // until invalidated; without this every download leaked
+        // a session.
+        session.finishTasksAndInvalidate()
         guard let error else { return }
         Task { @MainActor in
             self.progressContinuation?.resume(throwing: error)

@@ -68,7 +68,11 @@ CTYPE_EXT = {v: k for k, v in EXT_MEDIA.items()}
 CTYPE_EXT.update({"audio/x-flac": "flac", "audio/mp4a-latm": "m4a",
                   "audio/x-m4a": "m4a", "audio/wave": "wav"})
 MAX_SONG_BYTES = 256 * 1024 * 1024
-SIGN_SECONDS = 6 * 3600
+# Signed stream URLs are bearer credentials (AVPlayer cannot
+# send the auth header): 6 hours was far longer than a play
+# session needs. An hour covers prefetch-to-play and a
+# paused track; an expired URL re-resolves on the next tap.
+SIGN_SECONDS = 60 * 60
 _FILENAME = re.compile(
     r"^(wy|qs|tx|kg|kw|mg)_([A-Za-z0-9_-]{1,80})_"
     r"(flac24bit|flac|320k|128k)_([0-9a-f]{16})\.([a-z0-9]{2,5})$")
@@ -85,6 +89,18 @@ _download_executor = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="song-download")
 _sync_executor = ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="song-sync")
+# Set by shutdown() from the lifespan handler. Pool threads are
+# non-daemon and joined at interpreter exit: a NAS copy/download
+# still running at SIGTERM used to hold the process until docker
+# escalated to SIGKILL. Workers check this between chunks/files
+# and queued work is cancelled outright.
+_shutdown = threading.Event()
+
+
+def shutdown():
+    _shutdown.set()
+    for executor in (_download_executor, _sync_executor):
+        executor.shutdown(wait=False, cancel_futures=True)
 _inflight = set()
 _lock = threading.Lock()
 # (digest, url) -> monotonic retry-after. A download that failed
@@ -93,6 +109,16 @@ _lock = threading.Lock()
 # different address retries at once.
 _DOWNLOAD_BACKOFF_SECONDS = 600.0
 _download_failed = {}
+# (digest, url) -> (actual quality, retry-after monotonic). A
+# claimed-flac address whose bytes land as 128k used to be
+# re-downloaded whole on every play: finish() re-ensures the
+# download at the claimed tier, the existing-file check wants
+# claimed-or-better, the 128k file never satisfies it, so the
+# same URL was fetched and re-landed forever. Remembering what
+# the URL actually serves lets the re-ensure stop once a file
+# at that actual tier is on disk (a different URL still tries).
+_DOWNLOAD_ACTUAL_SECONDS = 6 * 3600.0
+_download_actual = {}
 # NAS sync / pull-back bookkeeping. A failed copy used to vanish
 # into `except OSError: pass`: nothing logged it, nothing retried
 # it, and the archive silently diverged from local disk until the
@@ -139,8 +165,49 @@ def _local_dir():
     return Path(settings.song_cache_dir)
 
 
+_nas_alias_checked = {}      # (local, nas) -> bool same directory
+_nas_alias_warned = set()
+
+
 def _nas_dir():
-    return Path(settings.song_cache_nas_dir) if settings.song_cache_nas_dir else None
+    """NAS archive dir, or None when unconfigured -- or when it
+    IS the local dir. A config pointing both at one directory
+    (or a symlink alias of it) made prune treat the local file
+    as its own archive copy (_same_file_verified: same inode)
+    and delete the only copy once over cap, while sync/pull-
+    back copied files onto themselves. Checked here, on every
+    path that asks (startup warm/sync included), so the
+    misconfiguration degrades to local-only with one warning
+    instead of data loss."""
+    if not settings.song_cache_nas_dir:
+        return None
+    nas = Path(settings.song_cache_nas_dir)
+    if _nas_is_local_alias():
+        return None
+    return nas
+
+
+def _nas_is_local_alias():
+    if not settings.song_cache_nas_dir:
+        return False
+    nas = Path(settings.song_cache_nas_dir)
+    local = _local_dir()
+    key = (str(local), str(nas))
+    same = _nas_alias_checked.get(key)
+    if same is None:
+        try:
+            same = os.path.realpath(local) == os.path.realpath(nas)
+        except OSError:
+            same = os.path.abspath(local) == os.path.abspath(nas)
+        if len(_nas_alias_checked) >= 16:
+            _nas_alias_checked.clear()
+        _nas_alias_checked[key] = same
+    if same and key not in _nas_alias_warned:
+        _nas_alias_warned.add(key)
+        log.warning("song cache NAS dir %s is the local dir; "
+                    "treating NAS archive as unconfigured and "
+                    "sparing prune until fixed", nas)
+    return same
 
 
 log = logging.getLogger("imun.song_cache")
@@ -608,6 +675,8 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
 # --- background download / sync ---------------------------------------------
 
 def _schedule(fn, *args, executor=None, max_pending=None):
+    if _shutdown.is_set():
+        return False
     first = args[0] if args else ""
     if isinstance(first, dict):
         # Downloads dedupe per digest+quality: a 128k download
@@ -743,6 +812,35 @@ def schedule_pull_back(filename):
                      max_pending=_MAX_PENDING_SYNCS)
 
 
+def _download_actual_quality(digest, url):
+    """Tier this URL was last measured serving, or None."""
+    with _lock:
+        record = _download_actual.get((digest, url))
+        if record is None:
+            return None
+        quality, retry_after = record
+        if retry_after <= time.monotonic():
+            _download_actual.pop((digest, url), None)
+            return None
+        return quality
+
+
+def _actual_already_on_disk(digest, url):
+    """The URL's measured tier is already cached: re-downloading
+    it can only land the same bytes again."""
+    actual = _download_actual_quality(digest, url)
+    if actual is None:
+        return False
+    local = _local_dir()
+    if not _ready(local):
+        return False
+    try:
+        return _indexed_pick(local, digest, actual,
+                             exact_or_better=True) is not None
+    except Exception:
+        return False
+
+
 def schedule_download(url, digest, platform, song_id, quality,
                       title, artist, duration_ms, source_name):
     """Queue a whole-song download into the local cache + NAS sync."""
@@ -755,6 +853,8 @@ def schedule_download(url, digest, platform, song_id, quality,
         retry_after = _download_failed.get((digest, url), 0.0)
         if retry_after > time.monotonic():
             return False
+    if _actual_already_on_disk(digest, url):
+        return False
     # No queue-full pre-check: _schedule evicts the oldest queued
     # download to admit this newer one, dropping only when every
     # pending download is already running.
@@ -874,6 +974,15 @@ def _download(meta):
         # re-ensure was the one path that could heal it.
         schedule_sync(existing["filename"])
         return True
+    actual = _download_actual_quality(meta["digest"], meta["url"])
+    if actual is not None:
+        landed = _indexed_pick(local, meta["digest"], actual,
+                               exact_or_better=True)
+        if landed:
+            # This URL already landed at its measured tier;
+            # fetching it again lands the same bytes.
+            schedule_sync(landed["filename"])
+            return True
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta["song_id"] or "song"))[:80]
     stem = f"{meta['platform']}_{safe_id}_{meta['quality']}_{meta['digest']}"
     # Unique part name: a fixed one let a concurrent copy of the
@@ -883,6 +992,8 @@ def _download(meta):
     digest = hashlib.sha256()
     total = 0
     ext = ""
+    declared = ""
+    content_encoding = ""
     try:
         current = audio_sources.validate_public_url(meta["url"])
         for _ in range(4):
@@ -913,11 +1024,16 @@ def _download(meta):
                 # below (_magic_ext). Failing here discarded
                 # playable addresses whose URL/mime named no type.
                 declared = response.headers.get("content-length") or ""
+                content_encoding = (
+                    response.headers.get("content-encoding") or ""
+                ).strip().lower()
                 if declared.isdigit() and int(declared) > MAX_SONG_BYTES:
                     return fail("too-large")
                 head = bytearray()
                 with open(part, "wb") as sink:
                     for chunk in response.iter_bytes(256 * 1024):
+                        if _shutdown.is_set():
+                            return fail("shutdown")
                         if len(head) < 64:
                             head.extend(chunk[:64 - len(head)])
                             if len(head) >= 16 and not \
@@ -949,7 +1065,14 @@ def _download(meta):
         # floors as probe_media), size matches Content-Length when
         # the upstream declared one (iter_bytes raises on truncation
         # for length-framed bodies; this is the belt to that brace).
-        if declared.isdigit() and total != int(declared):
+        # A content-encoded body (gzip/br) declares the COMPRESSED
+        # length while iter_bytes yields decompressed bytes, so
+        # the comparison could never match and every such
+        # download failed size-mismatch deterministically; the
+        # decoder's own truncation error plus the floors below
+        # are the integrity check there.
+        if content_encoding in ("", "identity") \
+                and declared.isdigit() and total != int(declared):
             return fail("size-mismatch")
         magic_ext = _magic_ext(head)
         if magic_ext and magic_ext != ext:
@@ -980,6 +1103,18 @@ def _download(meta):
                      title, meta["quality"], quality, ext, total)
             stem = (f"{meta['platform']}_{safe_id}_{quality}_"
                     f"{meta['digest']}")
+        with _lock:
+            if TOKEN_RANK.get(quality, 0) \
+                    < TOKEN_RANK.get(meta["quality"], 0):
+                if len(_download_actual) >= 500:
+                    _download_actual.pop(
+                        next(iter(_download_actual)), None)
+                _download_actual[(meta["digest"], meta["url"])] = (
+                    quality,
+                    time.monotonic() + _DOWNLOAD_ACTUAL_SECONDS)
+            else:
+                _download_actual.pop(
+                    (meta["digest"], meta["url"]), None)
         filename = f"{stem}.{ext}"
         os.replace(part, local / filename)
         sidecar = {**{k: meta[k] for k in
@@ -1036,6 +1171,8 @@ def _copy_verified(source, target, deadline_seconds=None):
                     break
                 writer.write(chunk)
                 copied += len(chunk)
+                if _shutdown.is_set():
+                    raise OSError("copy aborted at shutdown")
                 if time.monotonic() > deadline:
                     raise OSError(
                         f"copy deadline exceeded {copied}/{size} bytes")
@@ -1192,6 +1329,12 @@ def _prune_local(keep="", force=True):
             if time.monotonic() - _prune_last < 30:
                 return
             _prune_last = time.monotonic()
+    if _nas_is_local_alias():
+        # Every local file is its own "archive copy" under this
+        # misconfiguration; pruning to cap would delete the
+        # only copy of songs the operator believes archived.
+        # Spare everything until the dirs are separated.
+        return
     local = _local_dir()
     cap = settings.song_cache_max_bytes
     now = time.time()
@@ -1357,6 +1500,56 @@ def _alias(meta):
         schedule_sync(filename)
 
 
+_startup_sync_running = False
+_STARTUP_SYNC_POLL_SECONDS = 2.0
+
+
+def _sync_missing_worker(names):
+    """Feed startup syncs in batches under the pending cap.
+
+    schedule_sync drops past _MAX_PENDING_SYNCS, so a backlog
+    over 64 files used to lose the tail at startup with no
+    retry until the next restart (or a lucky lookup). This
+    worker holds the tail and queues the next batch as slots
+    free; a name schedule_sync refuses for a real reason
+    (already verified, backed off, in flight) is done, not
+    retried."""
+    global _startup_sync_running
+    remaining = list(names)
+    queued = 0
+    try:
+        while remaining and not _shutdown.is_set():
+            if _nas_dir() is None or not _nas_ready():
+                log.warning("song cache startup sync stopped: NAS "
+                            "not ready, %d files left "
+                            "(lookup-triggered sync will heal)",
+                            len(remaining))
+                break
+            if _pending_count("_sync_to_nas") >= _MAX_PENDING_SYNCS:
+                time.sleep(_STARTUP_SYNC_POLL_SECONDS)
+                continue
+            name = remaining[0]
+            if schedule_sync(name):
+                queued += 1
+                remaining.pop(0)
+            elif _pending_count("_sync_to_nas") \
+                    >= _MAX_PENDING_SYNCS - 8:
+                # Possibly lost the race for the last slot
+                # (queue drained a little since the refusal);
+                # keep the name and wait for the next batch.
+                # A refusal for a real reason pops once the
+                # queue is comfortably below the cap.
+                time.sleep(_STARTUP_SYNC_POLL_SECONDS)
+            else:
+                remaining.pop(0)
+    finally:
+        with _lock:
+            _startup_sync_running = False
+        log.info("song cache startup sync queued=%d of %d local "
+                 "files, %d left", queued, len(names),
+                 len(remaining))
+
+
 def sync_missing_to_nas():
     """Startup catch-up: push local files the NAS does not have yet
     (e.g. downloaded while the NAS mount was down). Scheduled on
@@ -1364,6 +1557,9 @@ def sync_missing_to_nas():
     serially on the caller's thread, where a big backlog blocked
     a default-executor thread for the whole relay copy and raced
     scheduled syncs into the same part files."""
+    global _startup_sync_running
+    if _shutdown.is_set():
+        return
     local, nas = _local_dir(), _nas_dir()
     if nas is None or not _ready(local):
         return
@@ -1376,6 +1572,17 @@ def sync_missing_to_nas():
     except OSError as exc:
         log.warning("song cache startup sync scan failed: %s", exc)
         return
-    queued = sum(1 for name in names if schedule_sync(name))
-    log.info("song cache startup sync queued=%d of %d local files",
-             queued, len(names))
+    with _lock:
+        if _startup_sync_running:
+            log.info("song cache startup sync already running, "
+                     "skipping %d files", len(names))
+            return
+        _startup_sync_running = True
+    try:
+        threading.Thread(
+            target=_sync_missing_worker, args=(names,),
+            name="song-cache-startup-sync", daemon=True).start()
+    except RuntimeError:
+        with _lock:
+            _startup_sync_running = False
+        log.warning("song cache startup sync spawn failed")

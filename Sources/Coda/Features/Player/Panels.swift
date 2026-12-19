@@ -94,6 +94,12 @@ struct LyricsPanel: View {
             }
         } else if player.lyrics?.isInstrumental == true {
             EmptyStateView(icon: "music.quarternote.3", title: "纯音乐", subtitle: "请欣赏")
+        } else if player.lyrics != nil {
+            // Loaded but empty: not a load in progress.
+            EmptyStateView(icon: "quote.bubble", title: "暂无歌词")
+        } else if player.lyricsLoadFailed {
+            EmptyStateView(icon: "quote.bubble", title: "歌词加载失败",
+                           subtitle: "切换歌词来源或稍后重试")
         } else if player.hasCurrentTrack {
             VStack(spacing: Theme.Spacing.control) {
                 ProgressView().controlSize(.small)

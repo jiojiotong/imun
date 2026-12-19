@@ -15,6 +15,12 @@ struct AboutSections: View {
             if let url = info.websiteURL {
                 AboutLinkRow(title: "官网", systemImage: "globe", detail: AppAboutInfo.displayAddress(url), url: url)
             }
+            // The licenses destination was registered in
+            // Navigation but nothing ever pushed it: the page
+            // (AGPL text + third-party notices) was unreachable.
+            NavigationLink(value: Destination.openSourceLicenses) {
+                Label("开源许可与致谢", systemImage: "doc.text")
+            }
 
         } header: {
             Text("关于")

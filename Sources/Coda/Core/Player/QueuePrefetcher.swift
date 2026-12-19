@@ -48,7 +48,9 @@ struct QueuePrefetchSource {
 @MainActor
 final class QueuePrefetcher {
     typealias Resolver = (Track, String) async throws -> QueuePrefetchSource?
-    typealias Downloader = (URLRequest) async throws -> (URL, URLResponse)
+    /// The byte cap is the window budget left for this song: the
+    /// transfer aborts at it instead of downloading in full first.
+    typealias Downloader = (URLRequest, Int64) async throws -> (URL, URLResponse)
     private let cache: AudioCache
     private let resolver: Resolver
     private let download: Downloader
@@ -174,8 +176,15 @@ final class QueuePrefetcher {
                 guard isCurrent(ticket) else { return }
                 // A song the cache could never hold is skipped; one the window
                 // has no room for ends the window.
-                guard CachingAudioResourceLoader.canCache(contentLength: max(source.byteCount, 1), maximumSizeMB: limitMB) else { continue }
-                guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
+                // byteCount is 0 when the server did not say (the
+                // usual case): the budget check must not pass on
+                // that and only discover the real size after a full
+                // download. Unknown sizes are bounded by the cap
+                // handed to the transfer below.
+                if source.byteCount > 0 {
+                    guard CachingAudioResourceLoader.canCache(contentLength: source.byteCount, maximumSizeMB: limitMB) else { continue }
+                    guard source.byteCount <= limits.bytes - windowBytes else { windowStopped = true; return }
+                }
                 let remainingBytes = limits.bytes - windowBytes
                 guard remainingBytes > 0 else { windowStopped = true; return }
                 let stored = try await store(source, track: track, quality: request.quality,
@@ -270,7 +279,12 @@ final class QueuePrefetcher {
         urlRequest.timeoutInterval = 30
         urlRequest.allowsExpensiveNetworkAccess = false
         urlRequest.allowsConstrainedNetworkAccess = false
-        let (temporary, response) = try await download(urlRequest)
+        // Cap the transfer at this song's remaining window budget
+        // (and the cache's per-entry ceiling): an unknown-size song
+        // used to download in full under the 64MB entry cap and
+        // only then be discarded for busting the window budget.
+        let cap = min(maximumEntryBytes, AudioCache.automaticPlaybackEntryMaximumBytes)
+        let (temporary, response) = try await download(urlRequest, cap)
         let fileManager = FileManager.default
         var kept = false
         defer { if !kept { try? fileManager.removeItem(at: temporary) } }
@@ -332,8 +346,7 @@ final class QueuePrefetcher {
     /// declared Content-Length or the received bytes exceed the
     /// largest entry the cache would ever keep, instead of pulling
     /// an unbounded body to disk and rejecting it afterwards.
-    static func boundedDownload(_ request: URLRequest) async throws -> (URL, URLResponse) {
-        let cap = AudioCache.automaticPlaybackEntryMaximumBytes
+    static func boundedDownload(_ request: URLRequest, cap: Int64) async throws -> (URL, URLResponse) {
         let box = BoundedDownloadBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

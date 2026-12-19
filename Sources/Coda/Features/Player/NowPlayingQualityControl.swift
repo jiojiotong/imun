@@ -93,7 +93,7 @@ struct NowPlayingQualityControl: View {
             // Keep the trigger separate from the scrubber gesture.
             if !title.isEmpty { qualityMenu }
         }
-        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope):\(player.currentUnblockSourceID?.rawValue ?? "")") {
+        .task(id: "\(player.currentTrack?.id ?? 0):\(account.offlineScope):\(player.currentUnblockSourceID?.rawValue ?? ""):\(player.unblockSource ?? "")") {
             await loadQualities()
         }
     }
@@ -178,6 +178,18 @@ struct NowPlayingQualityControl: View {
                   player.currentUnblockSourceID == source else { return }
             externalQualities = result
             loading = false
+            return
+        }
+        // An external stream whose source id is unknown (a cache
+        // hit recorded only the source name) or a source-only track
+        // has no platform tiers: fetching the platform's options
+        // here showed another catalog's qualities for this song.
+        // The served tier alone is the menu (see externalOptions).
+        if player.unblockSource != nil || track.platformSong?.lxPlatform != nil {
+            qualities = []
+            externalQualities = []
+            loading = false
+            failed = false
             return
         }
         let scope = account.offlineScope

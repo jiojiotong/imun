@@ -122,18 +122,35 @@ final class StorageSpaceModel: ObservableObject {
         return failed
     }
 
+    #if os(iOS)
+    /// Trim the song cache to the chosen limit, surfacing failure
+    /// on the page instead of swallowing it in the view's task.
+    func enforceAudioCacheLimit(_ limitMB: Int) async {
+        do { try await AudioCache.shared.enforce(maximumSizeMB: limitMB) }
+        catch { message = String(localized: "歌曲缓存裁剪失败，占用可能高于上限") }
+    }
+    #endif
+
     func reload(clearMessage: Bool = true) async {
         guard !isLoading else { return }
         if clearMessage { message = nil }
         isLoading = true
         defer { isLoading = false }
+        var trimFailed = false
         #if os(iOS)
         _ = TemporaryFileCleaner.purgeStale()
-        try? await images.enforceDiskLimit()
+        // A failed trim used to be swallowed: the page kept
+        // showing an over-limit image cache with no hint why
+        // reopening storage never shrank it.
+        do { try await images.enforceDiskLimit() }
+        catch { trimFailed = true }
         #endif
         do {
             let files = try await audio.storageFiles()
             snapshot = await reader.read(audioFiles: files, accountScope: accountScope())
+            if trimFailed, message == nil {
+                message = String(localized: "图片缓存裁剪失败，占用可能高于上限")
+            }
         } catch {
             // Image usage remains useful when the audio index cannot be read.
             var result = await reader.read(audioFiles: [], accountScope: accountScope())
@@ -162,11 +179,15 @@ final class StorageSpaceModel: ObservableObject {
                 try await AudioCache.shared.clear()
                 #endif
                 let cutoff = Date().addingTimeInterval(-Self.inUseWindow)
-                _ = await Task.detached(priority: .userInitiated) {
+                let removeFailed = await Task.detached(priority: .userInitiated) {
                     Self.remove([QishuiAudio.directory], keepingModifiedAfter: cutoff)
                 }.value
                 await DownloadManager.shared.refreshCachedTracks()
-                message = String(localized: "歌曲缓存已清除")
+                // The staged-audio sweep's failure used to be
+                // discarded and the page still claimed 已清除.
+                message = removeFailed
+                    ? String(localized: "部分歌曲缓存未能删除")
+                    : String(localized: "歌曲缓存已清除")
             default: return
             }
         } catch { message = String(localized: "缓存清除失败") }
