@@ -1713,7 +1713,13 @@ final class PlayerService: ObservableObject {
                     return seconds.isFinite && seconds >= 0 ? seconds : -1
                 }
                 group.addTask {
-                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { }
+                    // 1.5s cap: past it the asset plays unmeasured
+                    // anyway, so a longer cap only delays 起播 on a
+                    // slow CDN (the server already probe-verified
+                    // the address; this check only catches spoken
+                    // notices, which report their short duration
+                    // as soon as metadata lands).
+                    do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { }
                     return -1
                 }
                 defer { group.cancelAll() }

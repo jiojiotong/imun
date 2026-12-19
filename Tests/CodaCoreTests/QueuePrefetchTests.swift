@@ -80,6 +80,14 @@ struct PlaybackQueuePlanTests {
         #expect(fm.map(\.track.id) == Array(queue.prefix(limit)).map(\.id))
     }
 
+    @Test func playbackWindowCoversTheNextThreeTracks() throws {
+        // Matching the server warm-up: skipping twice must still
+        // land on a file already on the phone.
+        #expect(PrefetchLimits.playback.tracks == 3)
+        #expect(PrefetchLimits.playback.window(
+            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
+    }
+
     @Test func countAndDurationLimitsStopAtFirstExcess() throws {
         let limits = PrefetchLimits()
         #expect(limits.window(try (1...8).map { try queueTrack($0) }).count == 5)

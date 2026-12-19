@@ -117,5 +117,77 @@ class AccountSearchTest(unittest.TestCase):
         account = QishuiAccount()
         self.assertIsNone(asyncio.run(account.search_songs("晴天", 30)))
 
+
+class AccountModeFeedTest(unittest.TestCase):
+    """熟悉模式 page: signed POST /luna/pc/feed/song-tab with the
+    account cookie (Swift signedPCPost shape). The anonymous request
+    cannot personalize preference_mode=familiar (measured 2026-12-19:
+    0/29 vs 9/29 recently-played-artist songs)."""
+
+    def _account(self, sign_error=False):
+        account = QishuiAccount()
+        account._logged_in = True
+
+        class Context:
+            async def cookies(self):
+                return [{"name": "sessionid", "value": "x"}]
+
+        account.context = Context()
+        sign_calls = []
+
+        async def fake_sign(url, headers, method="GET", body=""):
+            if sign_error:
+                raise RuntimeError("signer down")
+            sign_calls.append((url, headers, method, body))
+            return {"x-helios": "h", "x-medusa": "m", "_ms_token": "tok"}
+
+        account._sign = fake_sign
+        return account, sign_calls
+
+    def test_signed_cookie_familiar_page(self):
+        import hashlib
+        from unittest.mock import patch
+        import httpx
+
+        account, sign_calls = self._account()
+        payload = {"is_first_request": True, "played_media": [],
+                   "feed_preference": {"preference_mode": "familiar"}}
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"items": [track(1, "晴天")],
+                                             "has_more": True})
+
+        real_client = httpx.AsyncClient
+        with patch.object(httpx, "AsyncClient",
+                          lambda **kw: real_client(
+                              transport=httpx.MockTransport(handler))):
+            rows = asyncio.run(account.mode_feed_page(payload))
+
+        self.assertEqual([x.title for x in rows], ["晴天"])
+        url, headers, method, body = sign_calls[0]
+        self.assertEqual(method, "POST")
+        self.assertIn("/luna/pc/feed/song-tab?", url)
+        self.assertIn("device_id=", url)
+        self.assertIn("version_name=3.3.0", url)
+        self.assertEqual(headers["Cookie"], "sessionid=x")
+        self.assertEqual(json.loads(body), payload)
+        self.assertEqual(headers["X-SS-STUB"],
+                         hashlib.md5(body.encode()).hexdigest().upper())
+        sent = requests[0]
+        self.assertEqual(sent.headers["x-helios"], "h")
+        self.assertEqual(sent.headers["cookie"], "sessionid=x")
+        self.assertIn("msToken=tok", str(sent.url))
+
+    def test_signer_down_returns_none_for_anonymous_fallback(self):
+        account, _ = self._account(sign_error=True)
+        self.assertIsNone(asyncio.run(account.mode_feed_page(
+            {"feed_preference": {"preference_mode": "familiar"}})))
+
+    def test_logged_out_returns_none(self):
+        account = QishuiAccount()
+        self.assertIsNone(asyncio.run(account.mode_feed_page({})))
+
 if __name__ == "__main__":
     unittest.main()

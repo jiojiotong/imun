@@ -493,12 +493,31 @@ def exercise():
         response, _ = resolve({**prefetch_song, 'quality': 'flac'})
         assert response.json()['attempts'][-1]['reason'] == '缓存命中'
         assert counters['count'] == before + 1
-        # Already cached: reported, not re-queued (bare-list shape).
-        response = client.post('/v1/me/prefetch', headers=auth,
-                               json=[prefetch_song])
-        assert response.status_code == 202, response.text
-        assert response.json()['cached'] == 1
-        assert response.json()['queued'] == 0
+        # Address-only is NOT cached: no file ever landed for this
+        # song in this environment (the fake CDN download fails), so
+        # a repeat prefetch queues again -- the resolve hits the
+        # address cache without re-racing and re-ensures the file
+        # download. Counting it cached used to leave prefetched
+        # songs address-only forever, streaming from upstream.
+        download_calls = []
+        real_schedule = song_cache.schedule_download
+        song_cache.schedule_download = (
+            lambda *a, **kw: download_calls.append(a) or True)
+        try:
+            response = client.post('/v1/me/prefetch', headers=auth,
+                                   json=[prefetch_song])
+            assert response.status_code == 202, response.text
+            assert response.json()['cached'] == 0, response.text
+            assert response.json()['queued'] == 1, response.text
+            deadline = time.monotonic() + 5
+            while not download_calls:
+                assert time.monotonic() < deadline, \
+                    'address hit did not re-ensure the file download'
+                time.sleep(0.05)
+            assert download_calls[0][5] == '预取歌', download_calls
+            assert counters['count'] == before + 1  # still no re-race
+        finally:
+            song_cache.schedule_download = real_schedule
 
         # lx runtime: background calls yield to foreground; a broken
         # script's load failure is negatively cached.
@@ -687,12 +706,92 @@ def exercise():
                 resolve_module._health.pop(sid, None)
             resolve_module._flush_health()
 
+        # --- identity negative cache: catalog absence is not
+        # re-searched by prefetch, but a tap always searches fresh
+        search_calls = {'n': 0}
+
+        async def counting_search(source, platform, action, info,
+                                  timeout=None, background=False):
+            search_calls['n'] += 1
+            return {'results': search_hits.get(source['id'], [])}
+        resolve_module.pool = SimpleNamespace(call=counting_search)
+        try:
+            search_hits[9103] = [{'name': '负缓存歌', 'singer': '别人',
+                                  'id': 'tx900', 'interval': '01:00'}]
+            miss_req = resolve_module.ResolveRequest(
+                title='负缓存歌', artists=['甲'], duration_ms=269000,
+                platform='wy', platform_id='w10')
+            pick = _asyncio.run(resolve_module._search_identity(
+                miss_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is None and search_calls['n'] > 0
+            calls_after_miss = search_calls['n']
+            pick = _asyncio.run(resolve_module._search_identity(
+                miss_req, [search_source(9103)], search_caps, ['tx'],
+                2.0, background=True))
+            assert pick is None
+            assert search_calls['n'] == calls_after_miss, search_calls
+            # Foreground ignores the negative cache.
+            search_hits[9103] = [{'name': '负缓存歌', 'singer': '甲',
+                                  'id': 'tx901', 'interval': '04:29'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                miss_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'tx901', pick
+            assert search_calls['n'] > calls_after_miss
+        finally:
+            resolve_module.pool = real_pool
+            resolve_module._health.pop(9103, None)
+            resolve_module._flush_health()
+
+        # Winner tracking actually reaches the global (the nested
+        # finish() used to assign a local, so _last_winner stayed
+        # None forever and winner ordering never applied).
+        assert isinstance(resolve_module._last_winner, int), \
+            resolve_module._last_winner
+
+        # --- a tap does not wait out an old background leader:
+        # it races its own resolve alongside (production: a tap
+        # joined a starved prefetch leader, waited out its losing
+        # budget, then raced again -- resolve_ms=10456)
+        real_inner = resolve_module._resolve_track_inner
+
+        async def slow_leader():
+            await _asyncio.sleep(5)
+            return 404, {'detail': 'leader lost', 'attempts': []}
+
+        async def fast_inner(req, user_id, background=False,
+                             upgrade=False):
+            return 200, {'url': 'https://cdn.example/own.flac',
+                         'attempts': []}
+        leader_req = resolve_module.ResolveRequest(
+            title='老领队歌', artists=['甲'], platform='wy',
+            platform_id='leader1', quality='flac')
+        leader_key = resolve_module._dedupe_key(leader_req)
+
+        async def old_leader_pair():
+            leader_task = _asyncio.create_task(slow_leader())
+            resolve_module._inflight[leader_key] = (
+                leader_task, True, time.monotonic() - 10)
+            resolve_module._resolve_track_inner = fast_inner
+            try:
+                started = time.monotonic()
+                status, body = await resolve_module._resolve_track(
+                    leader_req, any_log.user_id, log=False)
+                return status, body, time.monotonic() - started
+            finally:
+                resolve_module._resolve_track_inner = real_inner
+                resolve_module._inflight.pop(leader_key, None)
+                leader_task.cancel()
+        status, body, elapsed = _asyncio.run(old_leader_pair())
+        assert status == 200 and body['url'].endswith('own.flac'), body
+        assert elapsed < 2.0, elapsed
+
         # --- fallback phase: sibling gets a grace, not the 9s budget
         real_search = resolve_module._search_identity
         real_build = resolve_module._build_buckets
         real_race = resolve_module._race_buckets
         real_load = resolve_module._load_sources
         real_grace = resolve_module.FALLBACK_GRACE
+        real_phase_grace = resolve_module.PHASE_FALLBACK_GRACE
         real_download = song_cache.schedule_download
         fb_candidate = resolve_module._Candidate(
             {'id': 9201, 'name': 'fb-src'}, 'wy', '128k', {})
@@ -719,6 +818,7 @@ def exercise():
             'capabilities': {'wy': {'actions': ['musicUrl'],
                                     'qualitys': ['128k']}}}]
         resolve_module.FALLBACK_GRACE = 0.3
+        resolve_module.PHASE_FALLBACK_GRACE = 0.3
         song_cache.schedule_download = lambda *a, **kw: False
 
         async def fake_warm(source):
@@ -739,6 +839,7 @@ def exercise():
             resolve_module._race_buckets = real_race
             resolve_module._load_sources = real_load
             resolve_module.FALLBACK_GRACE = real_grace
+            resolve_module.PHASE_FALLBACK_GRACE = real_phase_grace
             song_cache.schedule_download = real_download
             resolve_module.pool = real_pool
         assert status == 200 and body['url'].endswith('fb.flac'), body
@@ -765,6 +866,34 @@ def exercise():
         finally:
             song_cache.lookup = real_lookup
             resolve_module.LOOKUP_TIMEOUT = real_lookup_timeout
+
+        # --- a warm address does not wait out slow file lookups:
+        # three capped NAS lookups in front of a resolved hit cost
+        # 2401ms in production, indistinguishable from no prefetch.
+        warm_req = resolve_module.ResolveRequest(
+            title='暖地址歌', artists=['甲'], platform='wy',
+            platform_id='warm1', quality='flac')
+        resolve_module._store_resolved(
+            warm_req,
+            resolve_module._Candidate(
+                {'id': 9301, 'name': 'warm-src'}, 'wy', 'flac',
+                {'songmid': 'warm1'}),
+            'https://cdn.example/warm.flac', confirmed=True)
+        song_cache.lookup = lambda digest, quality: (
+            time.sleep(2), None)[1]
+        real_schedule = song_cache.schedule_download
+        song_cache.schedule_download = lambda *a, **kw: True
+        try:
+            started = time.monotonic()
+            status, body = _asyncio.run(resolve_module._resolve_track(
+                warm_req, any_log.user_id, log=False))
+            elapsed = time.monotonic() - started
+        finally:
+            song_cache.lookup = real_lookup
+            song_cache.schedule_download = real_schedule
+        assert status == 200, body
+        assert body['url'] == 'https://cdn.example/warm.flac', body
+        assert elapsed < 1.0, elapsed
 
         # --- prefetch queue is bounded, overflow dropped + reported
         fakes = {f'fake-{i}' for i in range(

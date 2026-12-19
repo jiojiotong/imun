@@ -101,10 +101,13 @@ struct PrefetchLimits: Equatable {
     var seconds: TimeInterval = 20 * 60
     var bytes: Int64 = 100_000_000
 
-    /// Conservative limits for automatic online playback caching. The player
-    /// may keep a small next-track head start, but must not fill the cache
-    /// with several complete high-bitrate songs.
-    static let playback = Self(tracks: 1, seconds: 8 * 60, bytes: 64_000_000)
+    /// The next three tracks, matching the server warm-up window:
+    /// with only the next track downloaded, skipping twice landed on
+    /// a song that existed at best as a server-side address, not as
+    /// a file on the phone, so it buffered like a cold song. The
+    /// byte budget holds three lossless files; the cache's own LRU
+    /// limit still bounds total storage.
+    static let playback = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
 
     func window(_ candidates: [Track]) -> [Track] {
         var result: [Track] = []

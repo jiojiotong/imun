@@ -1,6 +1,11 @@
-"""Public, anonymous playlist metadata. No user sessions or audio links."""
+"""Qishui catalog: public anonymous playlists/radios, plus mode feeds
+(熟悉/新鲜/默认推荐/场景) through the server's logged-in account when
+one is connected — feed_preference only personalizes for a request
+upstream can attribute to the account (see account_qishui.mode_feed_page).
+No audio links."""
 import asyncio
 from collections import OrderedDict
+import logging
 import re
 import time
 import unicodedata
@@ -12,6 +17,8 @@ from .provider_base import CatalogProvider, as_dict, as_list, first_text, string
 from .provider_qishui_data import discover_playlists, qishui_playlist, qishui_song, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
+
+log = logging.getLogger('imun.qishui_feed')
 
 
 def _term(s: str) -> str:
@@ -248,6 +255,28 @@ class QishuiCatalog(CatalogProvider):
             return songs
         return await self._mode_feed(mode)
 
+    async def account_feed_page(self, mode, payload) -> list[CatalogItem] | None:
+        """Logged-in page for a mode feed, or None to fall back to the
+        anonymous public page. 熟悉模式 used to go out anonymous with
+        only aid/app_name/region: upstream cannot attribute
+        preference_mode=familiar to anyone, so it served generic
+        mainstream songs (0/29 by recently-played artists, measured
+        2026-12-19) instead of the account's familiar stream (9/29,
+        3 exact recent tracks, signed+cookie). Bounded so a slow
+        signer/restore cannot eat the whole catalog timeout."""
+        try:
+            from . import account_qishui
+            async with asyncio.timeout(8):
+                page = await account_qishui.mode_feed_page(payload)
+        except Exception:
+            log.warning('qishui mode feed account page failed mode=%s',
+                        mode['id'], exc_info=True)
+            return None
+        if page:
+            log.info('qishui mode feed via account mode=%s songs=%d',
+                     mode['id'], len(page))
+        return page
+
     async def _mode_feed(self, mode) -> list[CatalogItem]:
         # Serialize per mode: two overlapping requests filtering against
         # the same seen ring would both serve the same fresh batch.
@@ -280,7 +309,13 @@ class QishuiCatalog(CatalogProvider):
                            'played_media': played,
                            **self._mode_preference(mode)}
                 try:
-                    page = await self._feed_page('song-tab', payload)
+                    page = await self.account_feed_page(mode, payload)
+                    if not page:
+                        # Not logged in / signer down: anonymous public
+                        # page keeps the mode playable, just generic.
+                        log.warning('qishui mode feed anonymous fallback '
+                                    'mode=%s', mode['id'])
+                        page = await self._feed_page('song-tab', payload)
                 except UpstreamProviderError:
                     # A later page failing must not 502 away fresh songs
                     # already assembled (and already marked seen).

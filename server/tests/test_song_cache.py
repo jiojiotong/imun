@@ -210,6 +210,47 @@ def exercise():
                                headers=auth)
         assert response.json()['quality'] == 'flac', response.text
 
+        # A failed download backs off per (digest, url): re-ensuring
+        # it on every tap/prefetch must not re-hit the CDN, while a
+        # different address for the same song retries at once. The
+        # failure is logged with its reason (it used to be silent,
+        # so prefetch-done with no file landing was invisible).
+        import logging as _logging2
+        dl_records = []
+        dl_handler = _logging2.Handler()
+        dl_handler.emit = lambda record: dl_records.append(
+            record.getMessage())
+        song_cache.log.addHandler(dl_handler)
+        old_level = song_cache.log.level
+        song_cache.log.setLevel(_logging2.INFO)
+        try:
+            fail_digest = 'f' * 16
+            # duration_ms huge -> bitrate floor failure.
+            assert song_cache.schedule_download(
+                'https://cdn.example/fail1.flac', fail_digest, 'wy',
+                'fail1', 'flac', '失败歌', '甲', 3_600_000, 'src')
+            wait_for(lambda: (fail_digest,
+                              'https://cdn.example/fail1.flac')
+                     in song_cache._download_failed,
+                     'download failure recorded')
+            count_after_fail = downloads['count']
+            assert not song_cache.schedule_download(
+                'https://cdn.example/fail1.flac', fail_digest, 'wy',
+                'fail1', 'flac', '失败歌', '甲', 3_600_000, 'src')
+            time.sleep(0.3)
+            assert downloads['count'] == count_after_fail
+            assert song_cache.schedule_download(
+                'https://cdn.example/fail2.flac', fail_digest, 'wy',
+                'fail1', 'flac', '失败歌', '甲', 3_600_000, 'src')
+            wait_for(lambda: downloads['count'] > count_after_fail,
+                     'different address retries')
+            assert any('song download failed' in r
+                       and '失败歌' in r and 'bitrate-floor' in r
+                       for r in dl_records), dl_records
+        finally:
+            song_cache.log.removeHandler(dl_handler)
+            song_cache.log.setLevel(old_level)
+
         # LRU: cap below two songs, oldest local file is pruned,
         # the NAS archive keeps both.
         other = {**song, 'title': '另一首', 'platform_id': 'song2'}
@@ -226,6 +267,50 @@ def exercise():
         assert not cached_file.exists(), 'LRU should prune oldest local'
         assert (nas / cached_file.name).is_file(), 'NAS must keep archive'
         assert list(local.glob('wy_song2_flac_*.flac'))
+
+        # Expired NAS index: served stale, refreshed in the
+        # background. Production NAS listdir takes ~2s; the old
+        # synchronous rebuild (no single-flight) made three digest
+        # lookups burn 0.8s caps serially in front of every tap
+        # (2401ms for a prefetched song).
+        nas_digest = cached_file.name.rsplit('_', 1)[1].split('.')[0]
+        assert song_cache.lookup(nas_digest, 'auto') is not None
+        wait_for(lambda: cached_file.is_file(), 'pull-back before expiry')
+        cached_file.unlink()
+        song_cache._invalidate_index(local)
+        nas_key = str(nas)
+        with song_cache._lock:
+            _exp, by_digest = song_cache._index[nas_key]
+            song_cache._index[nas_key] = (0.0, by_digest)  # TTL expiry
+        real_listdir = os.listdir
+        listdir_calls = {'nas': 0}
+
+        def slow_listdir(path):
+            if str(path) == nas_key:
+                listdir_calls['nas'] += 1
+                time.sleep(2.0)  # production CIFS relay listdir
+            return real_listdir(path)
+        os.listdir = slow_listdir
+        try:
+            started = time.monotonic()
+            for _ in range(3):
+                assert song_cache.lookup(nas_digest, 'auto') is not None
+            elapsed = time.monotonic() - started
+        finally:
+            os.listdir = real_listdir
+        assert elapsed < 0.5, elapsed
+        # One background refresh, not one listdir per lookup.
+        wait_for(lambda: listdir_calls['nas'] >= 1, 'index refresh')
+        time.sleep(0.2)
+        assert listdir_calls['nas'] == 1, listdir_calls
+
+        # Incremental add: a just-synced NAS file is findable
+        # without invalidating the index into a re-listdir.
+        added = nas / 'kw_MUSIC_9_flac_0123456789abcdef.flac'
+        added.write_bytes(AUDIO)
+        song_cache._index_add(nas, added.name)
+        hit = song_cache.lookup('0123456789abcdef', 'auto')
+        assert hit is not None and hit[1] == 'nas', hit
 
     print('song cache ok')
 

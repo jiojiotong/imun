@@ -43,6 +43,14 @@ class FakeUpstream:
 
         catalog._read = fake_read
 
+        async def no_account_page(mode, payload):
+            return None
+
+        # Session tests exercise the anonymous fallback path; the
+        # logged-in page has its own tests below and in
+        # test_qishui_catalog.AccountModeFeedTest.
+        catalog.account_feed_page = no_account_page
+
     @property
     def payloads(self):
         return [payload for _, payload in self.calls]
@@ -130,6 +138,11 @@ class ModeSessionTest(unittest.TestCase):
             return page(pages[0])
 
         catalog._read = fake_read
+
+        async def no_account_page(mode, payload):
+            return None
+
+        catalog.account_feed_page = no_account_page
         served = asyncio.run(catalog.feed(mode=FAMILIAR))
         self.assertEqual([x.id for x in served], [str(i) for i in range(1, 11)])
 
@@ -178,6 +191,43 @@ class ModeSessionTest(unittest.TestCase):
         self.assertEqual(len(seen), QishuiCatalog._FEED_SEEN_LIMIT)
         self.assertNotIn('1', seen)
         self.assertIn('330', seen)
+
+
+class AccountModeFeedTest(unittest.TestCase):
+    """熟悉模式 must come from the logged-in account stream, not the
+    anonymous public page (2026-12-19: anonymous familiar returned
+    generic songs, 0/29 by recently-played artists)."""
+
+    def test_account_page_preferred_over_anonymous(self):
+        from app.schemas import CatalogItem
+        catalog = QishuiCatalog()
+        upstream = FakeUpstream(catalog, [range(1, 31)])
+        seen_payloads = []
+
+        async def account_page(mode, payload):
+            seen_payloads.append((mode['id'], payload))
+            return [CatalogItem(id=str(i), provider='qishui', kind='song',
+                                title=f'熟{i}', duration_ms=200000)
+                    for i in range(101, 131)]
+
+        catalog.account_feed_page = account_page
+        served = asyncio.run(catalog.feed(mode=FAMILIAR))
+        self.assertEqual([x.id for x in served],
+                         [str(i) for i in range(101, 131)])
+        # Anonymous upstream never touched.
+        self.assertEqual(upstream.calls, [])
+        self.assertEqual(seen_payloads[0][0], 'familiar')
+        self.assertEqual(seen_payloads[0][1]['feed_preference'],
+                         {'preference_mode': 'familiar'})
+        self.assertTrue(seen_payloads[0][1]['is_first_request'])
+
+    def test_anonymous_fallback_when_account_unavailable(self):
+        catalog = QishuiCatalog()
+        upstream = FakeUpstream(catalog, [range(1, 31)])
+        # FakeUpstream stubs account_feed_page to None (not logged in).
+        served = asyncio.run(catalog.feed(mode=FAMILIAR))
+        self.assertEqual(len(served), 30)
+        self.assertEqual(len(upstream.calls), 1)
 
 
 class ModeFeedCacheTest(unittest.TestCase):

@@ -903,27 +903,34 @@ class QishuiAccount:
         if await self.page.evaluate("async (securitySeed) => {" + BOOTSTRAP + "}", seed) is not True:
             raise RuntimeError('汽水登录组件未就绪')
 
-    async def _sign(self, url, headers):
+    async def _sign(self, url, headers, method="GET", body=""):
         """App signature (x-helios/x-medusa) from the host signer service:
         official bdms.node (metasecml) under Wine, 127.0.0.1 only. The web
         bdms.js a_bogus is not enough for /luna/pc/search/* — measured
         2026-12-18: a_bogus+msToken+login cookie still answers an empty
         body / empty_search, in CN and US egress alike; with helios/medusa
-        the same request returns 20 tracks."""
+        the same request returns 20 tracks. msToken/a_bogus, when the
+        signer returns them, ride along as _ms_token/_a_bogus for the
+        caller to append to the query (Swift signedPCRequest shape)."""
         import httpx
         signer = os.getenv("QISHUI_SIGNER_URL", "http://127.0.0.1:18125/sign")
         token = os.getenv("QISHUI_SIGNER_TOKEN", "")
-        payload = {"url": url, "method": "GET", "body": "", "headers": headers,
+        payload = {"url": url, "method": method, "body": body, "headers": headers,
                    "ts_ms": int(time.time() * 1000)}
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.post(signer, json=payload, headers=(
                 {"Authorization": f"Bearer {token}"} if token else {}))
         r.raise_for_status()
-        signed = r.json().get("headers") or {}
+        reply = r.json()
+        signed = reply.get("headers") or {}
         signed = {str(k).lower(): str(v) for k, v in signed.items()}
         if not signed.get("x-helios") or not signed.get("x-medusa"):
             raise RuntimeError("qishui signer incomplete")
-        return {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
+        result = {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
+        for field, key in (("ms_token", "_ms_token"), ("a_bogus", "_a_bogus")):
+            if reply.get(field):
+                result[key] = str(reply[field])
+        return result
 
     async def search_songs(self, query, limit, offset=0) -> list[CatalogItem] | None:
         """Logged-in account search: GET /luna/pc/search/track with the
@@ -970,6 +977,8 @@ class QishuiAccount:
                 log.warning("qishui search signer unavailable")
                 return None
             send = {k: v for k, v in headers.items() if k != 'Cookie'}
+            signed.pop('_ms_token', None)
+            signed.pop('_a_bogus', None)
             send.update(signed)
             r = await self.context.request.get(url, headers=send)
             if r.status != 200:
@@ -998,6 +1007,87 @@ class QishuiAccount:
             cursor = nxt
         rows = list(found.values())
         return rows[offset:offset + limit] or None
+
+    async def mode_feed_page(self, payload) -> list[CatalogItem] | None:
+        """One logged-in mode-feed page: POST /luna/pc/feed/song-tab with
+        the Swift client's signedPCPost shape (full PC query, account
+        cookie, x-helios/x-medusa, X-SS-STUB). This is the official
+        熟悉/新鲜/默认推荐 stream: feed_preference in the payload only
+        personalizes when upstream can see the account. Measured
+        2026-12-19 against the production login, 5 pages each: the old
+        anonymous minimal-parameter request returned 0/29 songs by
+        artists in the account's recent 50 plays; this signed+cookie
+        familiar request returned 9/29 (3 exact recent tracks), fresh
+        0 exact recent tracks. Returns None when not logged in or the
+        signer/upstream fails, so the caller falls back to the public
+        anonymous feed."""
+        if not self._logged_in:
+            return None
+        if not self.context:
+            await self._open()
+        cookie = "; ".join(f"{c['name']}={c['value']}"
+                            for c in await self.context.cookies())
+        if not cookie:
+            return None
+        params = [
+            ('aid', '386088'), ('app_name', 'luna_pc'), ('region', 'cn'),
+            ('geo_region', 'cn'), ('os_region', 'cn'), ('sim_region', ''),
+            ('device_id', self.device_id), ('cdid', ''), ('iid', self.install_id),
+            ('version_name', '3.3.0'), ('version_code', '30030000'),
+            ('channel', 'official'), ('build_mode', 'master'),
+            ('network_carrier', ''), ('ac', 'wifi'), ('tz_name', 'Asia/Shanghai'),
+            ('resolution', ''), ('device_platform', 'windows'),
+            ('device_type', 'Windows'), ('os_version', 'Windows 11'),
+            ('fp', self.device_id),
+        ]
+        params.sort()
+        url = ORIGIN + '/luna/pc/feed/song-tab?' + urlencode(params, quote_via=quote)
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                          separators=(',', ':'))
+        headers = {
+            'User-Agent': 'LunaPC/3.3.0(359450208)',
+            'x-luna-background-type': 'foreground',
+            'x-luna-is-background-req': '0', 'x-luna-is-local-user': '1',
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-SS-STUB': hashlib.md5(body.encode()).hexdigest().upper(),
+            'Cookie': cookie,
+        }
+        try:
+            signed = await self._sign(url, headers, method='POST', body=body)
+        except Exception:
+            log.warning("qishui mode feed signer unavailable")
+            return None
+        for key, name in (('_ms_token', 'msToken'), ('_a_bogus', 'a_bogus')):
+            value = signed.pop(key, None)
+            if value:
+                url += f"&{name}={quote(value, safe='')}"
+        headers.update(signed)
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
+                r = await client.post(url, content=body.encode(), headers=headers)
+        except Exception:
+            log.warning("qishui mode feed upstream unavailable")
+            return None
+        if r.status_code != 200 or not r.content:
+            log.warning("qishui mode feed upstream http=%s len=%s",
+                        r.status_code, len(r.content))
+            return None
+        try:
+            data = unwrap(r.json())
+        except Exception:
+            return None
+        if data.get('status_code') not in (None, 0, '0'):
+            log.warning("qishui mode feed upstream status_code=%s",
+                        data.get('status_code'))
+            return None
+        songs = {}
+        for row in data.get('items') or []:
+            if isinstance(row, dict):
+                item = qishui_song(track_entity(row))
+                if item:
+                    songs.setdefault(item.id, item)
+        return list(songs.values()) or None
 
 # Module-level async facade preserves the legacy account(port, action) call style.
 _default: QishuiAccount | None = None
@@ -1081,17 +1171,41 @@ async def recommendations(count):
     return await _default.recommendations(count) if _default else None
 
 
+_restore_lock = asyncio.Lock()
+
+
+async def _ensure_account():
+    """The shared logged-in account, restoring the saved session on
+    first use; None when no session is saved or it no longer verifies.
+    Serialized: mode feed pages and search can arrive together and must
+    not both launch a restore browser."""
+    global _default
+    async with _restore_lock:
+        if not _default:
+            if not STATE.exists():
+                return None
+            _default = QishuiAccount()
+        if not _default._logged_in:
+            info = await _default.restore()
+            if not info.get('connected'):
+                return None
+        return _default
+
+
 async def search_songs(query, limit, offset=0):
     """Account search for catalog aggregation; None when not logged in
     (caller falls back to the public playlist corpus). Restores the
     saved session on first use, like check() does."""
-    global _default
-    if not _default:
-        if not STATE.exists():
-            return None
-        _default = QishuiAccount()
-    if not _default._logged_in:
-        info = await _default.restore()
-        if not info.get('connected'):
-            return None
-    return await _default.search_songs(query, limit, offset)
+    account = await _ensure_account()
+    if not account:
+        return None
+    return await account.search_songs(query, limit, offset)
+
+
+async def mode_feed_page(payload):
+    """One logged-in mode-feed page for the catalog provider; None when
+    not logged in (caller falls back to the anonymous public feed)."""
+    account = await _ensure_account()
+    if not account:
+        return None
+    return await account.mode_feed_page(payload)
