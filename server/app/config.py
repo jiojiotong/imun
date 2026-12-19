@@ -9,6 +9,17 @@ class Settings(BaseSettings):
     jwt_secret: SecretStr = SecretStr('')
     jwt_issuer: str = 'imun-server'
     access_token_minutes: int = Field(default=60 * 24 * 14, ge=1, le=525600)
+    # Absolute cap on a login chain: sliding refresh may renew the
+    # 14-day token, but never past this many days from the original
+    # login; after that the user must sign in again.
+    refresh_absolute_days: int = Field(default=90, ge=1, le=3650)
+    # Request-body caps enforced by middleware before parsing: ordinary
+    # JSON vs the admin endpoints that carry a whole LX script.
+    body_limit_bytes: int = Field(default=64 * 1024, ge=1024)
+    script_body_limit_bytes: int = Field(default=6 * 1024 * 1024, ge=1024)
+    # Without an Idempotency-Key, a same-title playlist create inside
+    # this window is treated as a double-submit retry.
+    playlist_dedupe_seconds: int = Field(default=10, ge=0, le=3600)
     request_timeout_seconds: float = Field(default=6.0, gt=0, le=30)
     register_enabled: bool = True
     max_favorites_per_user: int = Field(default=10000, ge=1)

@@ -134,6 +134,8 @@ class QishuiAccount:
         self.executable = executable
         self.token = None; self.expires = 0.0; self.last_poll = 0.0; self.scanned = False
         self._logged_in = False
+        self._account_id = None
+        self._last_persist_at = -3600.0
         self._sign_failed_at = -3600.0
         # query -> (expires, rows, exhausted): one upstream ranking
         # snapshot per query, so page 2 slices the same list page 1
@@ -293,6 +295,51 @@ class QishuiAccount:
         await self.context.storage_state(path=str(tmp))
         tmp.replace(STATE)
         os.chmod(STATE, 0o600)
+
+    async def _persist_throttled(self):
+        """Save rotated session cookies after account API calls.
+
+        context.request calls rotate cookies into the browser jar
+        only; without a periodic storage_state dump a restart
+        restored the pre-rotation state and the session died early.
+        Throttled: shelf/feed draws are frequent, rotation is not."""
+        if not self._logged_in or not self.context:
+            return
+        if not hasattr(self.context, 'storage_state'):
+            return
+        now = time.monotonic()
+        if now - self._last_persist_at < 300:
+            return
+        self._last_persist_at = now
+        try:
+            await self._save()
+        except Exception:
+            log.warning('qishui rotated session persist failed',
+                        exc_info=True)
+
+    async def _absorb_response_cookies(self, response):
+        """Signed feed goes through httpx, not the browser jar, so
+        its Set-Cookie rotation never reached the saved state."""
+        try:
+            jar = response.cookies
+            pairs = {name: jar[name] for name in jar
+                     if name in self.SESSION_COOKIES}
+        except Exception:
+            pairs = {}
+        if pairs and self.context \
+                and hasattr(self.context, 'add_cookies'):
+            try:
+                await self.context.add_cookies([
+                    {'name': name, 'value': value,
+                     'domain': '.qishui.com', 'path': '/',
+                     'secure': True}
+                    for name, value in pairs.items() if value])
+            except Exception:
+                log.warning('qishui feed cookie absorb failed',
+                            exc_info=True)
+                return
+            self._last_persist_at = -3600.0
+            await self._persist_throttled()
 
     async def _passport(self, address, method="POST", headers=None, body=None):
         # Let the real browser manage origin, cookies, UA and verification.
@@ -843,6 +890,7 @@ class QishuiAccount:
         uid = info.get('id') if isinstance(info, dict) else None
         if self.last_error_code or type(uid) not in (str, int) or str(uid).strip() in ('', '0', '-1'):
             self._logged_in = False
+            self._account_id = None
             if restoring:
                 return _result('unverified', message='未能验证已保存的汽水账号。')
             if soft:
@@ -851,22 +899,36 @@ class QishuiAccount:
             if self.profile_attempts >= 4:
                 return _result('failed', message='手机已确认，但汽水账号资料校验未通过。')
             return _result('processing', message='手机已确认，正在核实汽水账号。')
-        if not restoring:
-            self.last_stage = 'persist'
+        self._account_id = str(uid).strip()
+        self.last_stage = 'persist'
+        # Persist on restore too: /luna/pc/me rotates session cookies
+        # into the browser jar, and only saving at QR login left the
+        # on-disk state aging out behind the live session. Best
+        # effort: a persist failure must not fail a verified login.
+        try:
             await self._save()
+            self._last_persist_at = time.monotonic()
+        except Exception:
+            log.warning('qishui session persist failed', exc_info=True)
+            if not restoring and not soft:
+                raise
+        if not restoring:
             self.token = None
         self._logged_in = True
+        _note_healthy()
         return _result('connected', nickname=str(info.get('nickname') or info.get('name') or '汽水音乐用户'))
 
     async def restore(self) -> dict[str, Any]:
         self.restoring = True
         self._logged_in = False
+        self._account_id = None
         await self._open()
         return await self._verify(restoring=True)
 
     async def logout(self) -> dict[str, Any]:
         self._search_cache.clear()
         self._logged_in = False
+        self._account_id = None
         if self.context:
             await self.context.clear_cookies()
         self.token = None; self.scanned = False
@@ -916,7 +978,45 @@ class QishuiAccount:
             # that (measured 2026-12-19); this api.qishui.com shape is
             # the one that can attribute the request to the account.
             log.warning("qishui recommendations empty (session may be stale)")
+        if rows:
+            _note_healthy()
+            await self._persist_throttled()
         return rows or None
+
+    async def playlist_detail(self, remote_id, cursor='', count=50):
+        """One playlist-detail page through the logged-in context.
+
+        The anonymous detail page cannot see account-only tracks
+        (and answers a shell for some playlists); the cookie shape
+        is the same endpoint the shelf's playlists came from.
+        Returns the unwrapped body, or None to fall back anonymous."""
+        if not self._logged_in:
+            return None
+        if not self.context:
+            await self._open()
+        r = await self.context.request.get(
+            ORIGIN + "/luna/pc/playlist/detail",
+            params={"aid": "386088", "playlist_id": remote_id,
+                    "cursor": cursor, "count": count,
+                    "app_name": "luna_pc", "device_platform": "windows",
+                    "version_code": "30030000"}, timeout=7000)
+        if r.status != 200:
+            log.warning("qishui playlist detail http=%s", r.status)
+            return None
+        try:
+            data = unwrap(await r.json())
+        except Exception:
+            log.warning("qishui playlist detail unparseable",
+                        exc_info=True)
+            return None
+        if data.get('status_code') not in (None, 0, '0') \
+                or data.get('error_code') not in (None, 0, '0'):
+            log.warning("qishui playlist detail status_code=%s",
+                        data.get('status_code'))
+            return None
+        _note_healthy()
+        await self._persist_throttled()
+        return data
 
     async def discover_mix(self, channel) -> dict | None:
         """Logged-in pc discover/mix page (radios channel -2, playlists
@@ -949,6 +1049,8 @@ class QishuiAccount:
             log.warning("qishui discover/mix channel=%s status_code=%s",
                         channel, data.get('status_code'))
             return None
+        _note_healthy()
+        await self._persist_throttled()
         return data
 
     async def _ensure_page(self):
@@ -1116,6 +1218,8 @@ class QishuiAccount:
         self._search_cache[cache_key] = (
             time.monotonic() + 300, rows, exhausted,
             '' if exhausted else cursor, search_id)
+        _note_healthy()
+        await self._persist_throttled()
         return rows[offset:offset + limit]
 
     async def signed_feed_page_full(self, path, payload):
@@ -1204,6 +1308,9 @@ class QishuiAccount:
                     songs.setdefault(item.id, item)
         if not songs:
             log.warning("qishui feed %s returned no songs", path)
+        else:
+            _note_healthy()
+        await self._absorb_response_cookies(r)
         cursor = str(data.get('next_cursor') or data.get('cursor') or '')
         has_more = str(data.get('has_more')).lower() in ('true', '1')
         return list(songs.values()), cursor, has_more
@@ -1235,6 +1342,74 @@ last_http = last_error_code = None
 # failed restore, search/feed fall back to anonymous for 60s instead
 # of relaunching Chromium on every call. -3600 = no backoff.
 _restore_failed_at = -3600.0
+# Consecutive degraded (anonymous-fallback) answers: at 3, one
+# throttled profile reverify runs so a silently expired session is
+# detected (and its rotation persisted) without an admin visit.
+_degraded_streak = 0
+_last_reverify_at = -3600.0
+_reverify_task = None
+
+
+def _note_healthy():
+    global _degraded_streak
+    _degraded_streak = 0
+
+
+def account_identity():
+    """Stable id of the logged-in account, None when logged out or
+    not yet restored. Feed/shelf state keys off this so an A->B
+    switch (connected throughout) still resets personalization."""
+    account = _default
+    if account is not None and account._logged_in:
+        return account._account_id or f'obj:{id(account)}'
+    return None
+
+
+def note_degraded():
+    global _degraded_streak, _last_reverify_at, _reverify_task
+    if _default is None and not STATE.exists():
+        return
+    _degraded_streak += 1
+    if _degraded_streak < 3:
+        return
+    now = time.monotonic()
+    if now - _last_reverify_at < 300:
+        return
+    if _reverify_task is not None and not _reverify_task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _last_reverify_at = now
+    _degraded_streak = 0
+    _reverify_task = loop.create_task(_reverify_session())
+    _reverify_task.add_done_callback(
+        lambda task: task.exception()
+        if not task.cancelled() else None)
+
+
+async def _reverify_session():
+    global _restore_failed_at
+    account = _default
+    if account is not None and account._logged_in and account.context:
+        try:
+            result = await account._verify(restoring=True)
+        except Exception:
+            log.warning('qishui session reverify failed', exc_info=True)
+            return
+        if result.get('connected'):
+            _restore_failed_at = -3600.0
+            log.info('qishui session reverify ok after degraded streak')
+        else:
+            _restore_failed_at = time.monotonic()
+            log.warning('qishui session no longer verifies after '
+                        'degraded streak; account answers stay degraded')
+        return
+    # Not restored yet: a restore attempt is the reverify.
+    restored = await _ensure_account()
+    if restored is None:
+        log.warning('qishui session restore failed after degraded streak')
 
 
 def _snapshot(obj):
@@ -1405,3 +1580,12 @@ async def radio_feed_page_full(payload):
     if not account:
         return None
     return await account.radio_feed_page_full(payload)
+
+
+async def playlist_detail(remote_id, cursor='', count=50):
+    """One logged-in playlist-detail page; None when not logged in
+    (caller falls back to the anonymous public page)."""
+    account = await _ensure_account()
+    if not account:
+        return None
+    return await account.playlist_detail(remote_id, cursor, count)

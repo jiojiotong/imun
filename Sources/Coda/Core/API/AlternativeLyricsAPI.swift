@@ -46,7 +46,7 @@ extension LyricsSource {
 }
 
 enum AlternativeLyricsAPI {
-    enum Failure: LocalizedError {
+    enum Failure: LocalizedError, Equatable {
         case noMatch, invalidResponse
         var errorDescription: String? {
             switch self {
@@ -59,19 +59,60 @@ enum AlternativeLyricsAPI {
     static func resolve(track: Track, source: LyricsSource,
                         onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil) async throws -> LyricsSelection {
         try Task.checkCancellation()
-        if source == .automatic {
-            if let cached = await LyricsSelectionCache.shared.value(for: track) { return cached }
-            let selection = try await automatic(track: track, onUpdate: onUpdate) { source in
-                try await candidates(track: track, source: source)
+        // Positive and negative (no-match) answers are cached for
+        // 15 minutes per track+source, manual sources included:
+        // replaying a song or re-picking a source must not refetch
+        // six providers, and a song with no lyrics must not be
+        // re-searched on every play. Transient errors are not
+        // cached, so a network blip never poisons the next retry.
+        switch await LyricsResolveCache.shared.value(for: track, source: source) {
+        case .hit(let selection): return selection
+        case .miss: throw Failure.noMatch
+        case .none: break
+        }
+        do {
+            let selection: LyricsSelection
+            if source == .automatic {
+                selection = try await automatic(track: track, onUpdate: onUpdate) { source in
+                    try await candidates(track: track, source: source)
+                }
+            } else {
+                let results = try await candidates(track: track, source: source)
+                try Task.checkCancellation()
+                guard let best = LyricsMatching.best(results, for: track) else {
+                    throw Failure.noMatch
+                }
+                selection = best
             }
             try Task.checkCancellation()
-            await LyricsSelectionCache.shared.store(selection, for: track)
+            await LyricsResolveCache.shared.store(selection, for: track, source: source)
             return selection
+        } catch Failure.noMatch {
+            await LyricsResolveCache.shared.storeMiss(for: track, source: source)
+            throw Failure.noMatch
         }
-        let results = try await candidates(track: track, source: source)
-        try Task.checkCancellation()
-        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
-        return selection
+    }
+
+    /// Stable cache identity for a track. The old cache keyed on the
+    /// whole `Track` value, so the same song arriving with a
+    /// different cover URL or credit spelling missed every time.
+    /// Platform handles win; metadata is the fallback.
+    static func cacheKey(for track: Track, source: LyricsSource) -> String {
+        let identity: String
+        if let song = track.platformSong,
+           let platform = song.lxPlatform, let id = song.lxPlatformID, !id.isEmpty {
+            identity = "lx:\(platform):\(id)"
+        } else if let song = track.platformSong {
+            identity = song.identityKey
+        } else if track.id > 0 {
+            identity = "netease-\(track.id)"
+        } else {
+            let title = LyricsMatching.normalized(track.name)
+            let artists = track.artists.map { LyricsMatching.normalized($0.name) }
+                .filter { !$0.isEmpty }.sorted().joined(separator: ",")
+            identity = "meta:\(title)|\(artists)|\(Int(track.duration / 2))"
+        }
+        return "\(source.rawValue)|\(identity)"
     }
 
     /// Each provider runs independently with a deadline. Arrival order does not
@@ -569,5 +610,45 @@ enum AlternativeLyricsAPI {
         return rows.map { row in
             ((row as? [Any])?.first as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+    }
+}
+
+/// 15-minute positive/negative cache for lyrics resolves, keyed by
+/// the stable identity above (per source, automatic included).
+actor LyricsResolveCache {
+    static let shared = LyricsResolveCache()
+    enum Entry {
+        case hit(LyricsSelection)
+        case miss
+        case none
+    }
+    private var entries: [String: (date: Date, selection: LyricsSelection?)] = [:]
+    private let ttl: TimeInterval = 900
+
+    func value(for track: Track, source: LyricsSource) -> Entry {
+        let key = AlternativeLyricsAPI.cacheKey(for: track, source: source)
+        guard let entry = entries[key], Date().timeIntervalSince(entry.date) < ttl else {
+            entries[key] = nil
+            return .none
+        }
+        return entry.selection.map(Entry.hit) ?? .miss
+    }
+
+    func store(_ selection: LyricsSelection, for track: Track, source: LyricsSource) {
+        put(selection, for: track, source: source)
+    }
+
+    func storeMiss(for track: Track, source: LyricsSource) {
+        put(nil, for: track, source: source)
+    }
+
+    private func put(_ selection: LyricsSelection?, for track: Track, source: LyricsSource) {
+        let now = Date()
+        entries = entries.filter { now.timeIntervalSince($0.value.date) < ttl }
+        if entries.count >= 80,
+           let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
+            entries[oldest] = nil
+        }
+        entries[AlternativeLyricsAPI.cacheKey(for: track, source: source)] = (now, selection)
     }
 }

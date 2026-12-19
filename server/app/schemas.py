@@ -19,6 +19,49 @@ def clean_url(value: str) -> str:
     return value if len(value) <= 4096 and value.startswith(("https://", "http://")) else ""
 
 
+# --- Shared sanitize-then-store rules for favorites & playlist songs ---
+# Both surfaces store client-supplied display data; they used to disagree
+# (favorites rejected what playlists truncated/filtered, so the same song
+# could be savable in one place and 422 in the other). One rule now:
+# clean control characters, truncate overlong display fields, drop
+# unknown/empty metadata keys, and only reject what cannot be stored at
+# all (an empty remote id, a provider/kind mismatch) -- with a reason.
+import re as _re
+
+_CONTROL_CHARS = _re.compile(r"[\x00-\x1f\x7f]+")
+METADATA_KEYS = {'artist', 'artists', 'album', 'artist_id', 'album_id',
+                 'duration_ms', 'track_count', 'play_count',
+                 'qq_mid', 'qq_media_mid', 'kugou_hash',
+                 'kugou_album_audio_id', 'bodian_music_id'}
+
+
+def clean_text(value: str, limit: int) -> str:
+    return _CONTROL_CHARS.sub(" ", value).strip()[:limit]
+
+
+def clean_remote_id(value: str) -> str:
+    # Special characters are allowed (some platforms mint ids with
+    # punctuation); control/whitespace characters are stripped and the
+    # result truncated to the column width instead of rejected.
+    cleaned = _CONTROL_CHARS.sub("", value).strip()[:256]
+    if not cleaned:
+        raise ValueError("歌曲编号不能为空")
+    return cleaned
+
+
+def clean_title(value: str) -> str:
+    return clean_text(value, 512) or "未知标题"
+
+
+def clean_subtitle(value: str) -> str:
+    return clean_text(value, 1024)
+
+
+def clean_metadata(data: dict) -> dict:
+    return {k: clean_text(v, 1024) for k, v in data.items()
+            if k in METADATA_KEYS and isinstance(v, str) and v.strip()}
+
+
 class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
@@ -62,30 +105,24 @@ class FavoriteCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     provider: FavoriteProvider
     kind: FavoriteKind
-    remote_id: str = Field(pattern=r"^[A-Za-z0-9_\-:.]{1,128}$")
-    title: str = Field(min_length=1, max_length=512)
-    subtitle: str = Field(default="", max_length=1024)
+    remote_id: str
+    title: str
+    subtitle: str = ""
     cover_url: str = ""
     metadata: dict[str, str] = Field(
         default_factory=dict, validation_alias=AliasChoices("metadata", "payload")
     )
 
     _valid_cover = field_validator("cover_url")(clean_url)
-
-
-    @field_validator('metadata')
-    @classmethod
-    def validate_metadata(cls, data):
-        allowed = {'artist', 'artists', 'album', 'artist_id', 'album_id', 'duration_ms', 'track_count', 'play_count',
-                   'qq_mid', 'qq_media_mid', 'kugou_hash', 'kugou_album_audio_id', 'bodian_music_id'}
-        if set(data) - allowed or any(len(v) > 1024 for v in data.values()):
-            raise ValueError('Invalid metadata')
-        return data
+    _clean_remote_id = field_validator("remote_id")(clean_remote_id)
+    _clean_title = field_validator("title")(clean_title)
+    _clean_subtitle = field_validator("subtitle")(clean_subtitle)
+    _clean_metadata = field_validator("metadata")(clean_metadata)
 
     @model_validator(mode='after')
     def catalog_kinds_stay_catalog_providers(self):
         if self.provider not in ('netease', 'qishui') and self.kind != 'song':
-            raise ValueError('Only songs can be favorited from this provider')
+            raise ValueError('该平台只能收藏歌曲，不能收藏歌单/专辑/歌手/电台')
         return self
 
 

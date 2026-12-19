@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import secrets
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ from .db import db_session
 from .ops import AdminSession, Operator, event
 from .security import hash_password, verify_password
 
+log = logging.getLogger('imun.admin_auth')
 router = APIRouter(prefix='/admin')
 ASSETS = Path(__file__).parent / 'web'
 COOKIE = 'imun_admin_session'
@@ -139,6 +141,8 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
     code = digest(values.code.get_secret_value().strip())
     op = db.get(Operator,1)
     if not op or op.password_hash or not hmac.compare_digest(code,op.activation_digest) or op.valid_until < time.time():
+        log.warning('admin activation rejected client=%s',
+                    request.client.host if request.client else 'unknown')
         raise HTTPException(403,'激活码无效或已过期')
     password = values.password.get_secret_value()
     if password != password.strip() or not 10 <= len(password) <= 128 or password == values.code.get_secret_value().strip():
@@ -156,7 +160,11 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
 def login(values: Login,request: Request,response: Response,db: Session=Depends(db_session)):
     op = db.get(Operator,1)
     if not op or not op.password_hash or not verify_password(values.password.get_secret_value(),op.password_hash):
+        log.warning('admin login failed client=%s',
+                    request.client.host if request.client else 'unknown')
         raise HTTPException(401,'管理员密码不正确')
+    log.info('admin login ok client=%s',
+             request.client.host if request.client else 'unknown')
     return sign_in(request,response,db,'管理员登录')
 
 
@@ -164,6 +172,8 @@ def login(values: Login,request: Request,response: Response,db: Session=Depends(
 def change(values: Change,request: Request,response: Response,db: Session=Depends(db_session)):
     op = db.get(Operator,1)
     if not op or not verify_password(values.current.get_secret_value(),op.password_hash):
+        log.warning('admin password change rejected: bad current client=%s',
+                    request.client.host if request.client else 'unknown')
         raise HTTPException(403,'原密码不正确')
     if values.password.get_secret_value() != values.password.get_secret_value().strip() or not 10 <= len(values.password.get_secret_value()) <= 128 or values.password == values.current:
         raise HTTPException(422,'新密码须为 10 到 128 位、不要带首尾空格且须与原密码不同')

@@ -2166,7 +2166,13 @@ struct NowPlayingScrubber: View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !updatesContinuously)) { _ in
             let duration = isDragging ? dragDuration : player.duration
             let position = isDragging ? dragProgress : player.livePlaybackTime
-            let elapsed = position.isFinite ? max(position, 0) : clock.progress
+            // Clamp elapsed to the track length too, not just the
+            // fraction: the clock can run past the end between
+            // tracks, and the label must not read past the total.
+            let rawElapsed = position.isFinite ? position : clock.progress
+            let elapsed = rawElapsed.isFinite
+                ? min(max(rawElapsed, 0), duration.isFinite && duration > 0 ? duration : .infinity)
+                : 0
             let fraction = duration.isFinite && duration > 0 ? min(elapsed / duration, 1) : 0
             scrubber(fraction: fraction, elapsed: elapsed)
         }

@@ -5,6 +5,7 @@
 import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import ImageIO
 
 // Keep async results reference-backed and scalar-aligned. SIMD3<Double> in
 // the SwiftUI task result triggers a task-allocation abort on device runtimes.
@@ -47,12 +48,20 @@ actor DetailArtworkProvider {
         return cache
     }()
 
+    /// URLs whose artwork failed to load/decode, with the failure
+    /// time: a bad cover must not be refetched on every appearance
+    /// of the page. Retried after 15 minutes.
+    private var failures: [URL: Date] = [:]
+
     func cachedAssets(for url: URL) -> DetailArtworkAssets? {
         cache.object(forKey: url as NSURL)?.assets
     }
 
     func assets(for url: URL) async -> DetailArtworkAssets? {
         if let cached = cache.object(forKey: url as NSURL) { return cached.assets }
+        if let failedAt = failures[url], Date().timeIntervalSince(failedAt) < 900 {
+            return nil
+        }
         do {
             var requestURL = url
             if url.host?.hasSuffix(".music.126.net") == true,
@@ -65,7 +74,12 @@ actor DetailArtworkProvider {
             }
             let (data, _) = try await URLSession.shared.data(from: requestURL)
             try Task.checkCancellation()
-            guard var image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+            // Decode bounded to the size actually used (160px):
+            // non-CDN covers can be multi-megapixel originals, and
+            // CIImage(data:) would decode them at full size on iOS
+            // before the scale below ever runs.
+            guard var image = Self.boundedImage(data: data, maxPixelSize: 160) else {
+                failures[url] = Date()
                 return nil
             }
             let dimension = max(image.extent.width, image.extent.height)
@@ -101,12 +115,28 @@ actor DetailArtworkProvider {
                                                    green: green * sourceWeight + neutral,
                                                    blue: blue * sourceWeight + neutral,
                                                    isDark: isDark, blurredImage: blurred)
+            failures[url] = nil
             cache.setObject(Box(assets), forKey: url as NSURL,
                             cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
             return assets
         } catch {
+            if !Task.isCancelled { failures[url] = Date() }
             return nil
         }
+    }
+
+    /// Thumbnail-decode image bytes with a hard pixel bound, or nil
+    /// when the bytes are not a decodable image.
+    private static func boundedImage(data: Data, maxPixelSize: Int) -> CIImage? {
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else { return nil }
+        return CIImage(cgImage: bitmap)
     }
 }
 

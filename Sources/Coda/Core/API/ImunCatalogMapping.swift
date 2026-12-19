@@ -138,7 +138,11 @@ extension ImunCatalogItem {
     }
 
     func related(_ type: String) -> ImunCatalogItem? {
-        guard type == "artist" || type == "album", let id = metadata[type + "_id"], !id.isEmpty,
+        // Album/artist favorites only open for NetEase/Qishui (the
+        // server detail route); QQ/KuGou/Bodian rows get no such
+        // entry instead of a favorite that can never be opened.
+        guard provider == "netease" || provider == "qishui",
+              type == "artist" || type == "album", let id = metadata[type + "_id"], !id.isEmpty,
               let title = metadata[type], !title.isEmpty else { return nil }
         let name = type == "album" ? subtitle : ""
         return .init(id: id, provider: provider, kind: type, title: title, subtitle: name,

@@ -582,6 +582,10 @@ struct PlayerPlayPauseButton: View {
             .foregroundStyle(tint)
         }
         .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
-        .accessibilityLabel(isLoading ? "正在加载" : (isPlaying ? "暂停" : "播放"))
+        // The spinner must not hide that tapping still pauses:
+        // loading replaces the pause glyph, not the action.
+        .accessibilityLabel(isLoading
+            ? (isPlaying ? "正在加载，点按暂停" : "正在加载")
+            : (isPlaying ? "暂停" : "播放"))
     }
 }

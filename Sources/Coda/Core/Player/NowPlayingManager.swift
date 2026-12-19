@@ -36,17 +36,30 @@ final class NowPlayingManager {
             return .success
         }
         center.nextTrackCommand.addTarget { [weak player] _ in
-            player?.next()
+            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+            player.next()
             return .success
         }
         center.previousTrackCommand.addTarget { [weak player] _ in
-            player?.previous()
+            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+            player.previous()
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak player] event in
-            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            player?.seek(to: event.positionTime)
+            guard let player, player.hasCurrentTrack,
+                  let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            player.seek(to: event.positionTime)
             return .success
+        }
+        // Explicitly enabled: a command left disabled by a previous
+        // session/state shows dead buttons on the lock screen.
+        for command in [center.playCommand, center.pauseCommand,
+                        center.togglePlayPauseCommand, center.nextTrackCommand,
+                        center.previousTrackCommand,
+                        center.changePlaybackPositionCommand,
+                        center.changeShuffleModeCommand,
+                        center.changeRepeatModeCommand] {
+            command.isEnabled = true
         }
 
         // Like feedback (Control Center long-press / CarPlay; isActive = hearted)
@@ -162,6 +175,10 @@ final class NowPlayingManager {
         let rate = sameTrack
             ? (info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? (player?.isPlaying == true ? 1.0 : 0.0))
             : (player?.isPlaying == true ? 1.0 : 0.0)
+        // Same track: keep the artwork already published instead of
+        // dropping it and re-downloading on every duration refresh
+        // (the lock screen flickered to a placeholder each time).
+        let retainedArtwork = sameTrack ? info[MPMediaItemPropertyArtwork] : nil
         metadataTrackID = track.id
         info = [
             MPMediaItemPropertyTitle: track.name,
@@ -174,17 +191,27 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        if let retainedArtwork {
+            info[MPMediaItemPropertyArtwork] = retainedArtwork
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         refreshLikeState()
 
+        if retainedArtwork != nil { return }
         artworkTask?.cancel()
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
+        let artworkTrackID = track.id
         artworkTask = Task { [weak self] in
             let apply: ImageCache.CachedImageHandler = { [weak self] image in
-                guard let self, !Task.isCancelled else { return }
+                // Track check, not just cancellation: a cached-image
+                // callback can already be queued when the next song
+                // replaces the metadata, and must not paint the old
+                // cover onto it.
+                guard let self, !Task.isCancelled,
+                      self.metadataTrackID == artworkTrackID else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
@@ -196,6 +223,9 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        // No metadata published (cleared / never started): publishing
+        // an elapsed-only dict resurrects a blank lock-screen item.
+        guard metadataTrackID != nil, !info.isEmpty else { return }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info

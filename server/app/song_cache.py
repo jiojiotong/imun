@@ -32,6 +32,22 @@ from .config import secret_value, settings
 router = APIRouter()
 
 QUALITY_RANK = {"flac": 0, "flac24bit": 1, "320k": 2, "128k": 3}
+# Token rank (128k < 320k < flac < flac24bit): the explicit-tier
+# ceiling. QUALITY_RANK is the AUTO preference (flac before
+# flac24bit, smaller lossless first); using it for the explicit
+# ceiling served a flac24bit file to an explicit flac request,
+# while the race tokens and resolved-address cache both refuse
+# above-tier -- three calibers for one rule.
+TOKEN_RANK = {"128k": 0, "320k": 1, "flac": 2, "flac24bit": 3}
+DOWNLOAD_DEADLINE_SECONDS = 300.0   # whole-song download cap: a
+                              # drip-feeding CDN used to pin a
+                              # download worker (read timeout only
+                              # bounds silence between chunks)
+DOWNLOAD_MIN_RATE_BYTES = 64 * 1024  # average floor after grace
+DOWNLOAD_MIN_RATE_GRACE_SECONDS = 30.0
+COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
+                              # shutil.copyfile over a hung relay
+                              # pinned a sync worker indefinitely
 AUDIO_EXTS = {"flac", "mp3", "m4a", "aac", "wav", "ape", "wma"}
 EXT_MEDIA = {
     "flac": "audio/flac", "mp3": "audio/mpeg", "m4a": "audio/mp4",
@@ -223,27 +239,34 @@ def _scan(directory, digest):
 def _pick(candidates, quality, exact_or_better=False):
     """Best candidate for a request.
 
-    Serving (default): auto takes the best tier on disk; an
-    explicit tier takes its own tier or below, never above --
-    the same rule the resolved-address cache and the race
-    tokens follow (a 128k request served a 50MB flac file was
-    the odd one out). exact_or_better is the download-existing
-    check: a file at or above the tier about to be downloaded
-    makes the download redundant, a lower tier does not."""
+    Serving (default): auto takes the best tier on disk by auto
+    preference (flac > flac24bit > 320k > 128k); an explicit
+    tier takes its own tier or below, never above -- the same
+    rule the resolved-address cache and the race tokens follow
+    (an explicit flac request served a flac24bit file was the
+    odd one out), closest to the requested tier first.
+    exact_or_better is the download-existing check: a file at
+    or above the tier about to be downloaded (token rank) makes
+    the download redundant, a lower tier does not."""
     if not candidates:
         return None
-    candidates.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
-    if quality == "auto":
+    if quality == "auto" and not exact_or_better:
+        candidates.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
         return candidates[0]
-    want = QUALITY_RANK.get(quality, 0)
-    for candidate in candidates:
-        rank = QUALITY_RANK.get(candidate["quality"], 9)
-        if exact_or_better:
-            if rank <= want:
-                return candidate
-        elif rank >= want:
-            return candidate
-    return None
+    want = TOKEN_RANK.get(quality, 0)
+    if exact_or_better:
+        acceptable = [c for c in candidates
+                      if TOKEN_RANK.get(c["quality"], -1) >= want]
+        if not acceptable:
+            return None
+        acceptable.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
+        return acceptable[0]
+    acceptable = [c for c in candidates
+                  if TOKEN_RANK.get(c["quality"], 9) <= want]
+    if not acceptable:
+        return None
+    acceptable.sort(key=lambda c: -TOKEN_RANK.get(c["quality"], -1))
+    return acceptable[0]
 
 
 def _index_lock_for(key):
@@ -447,9 +470,9 @@ def _nas_better_pick(digest, quality, local_hit):
     # there, but then a lower NAS tier might still beat local:
     # filter to acceptable tiers first.
     if quality != "auto":
-        want = QUALITY_RANK.get(quality, 0)
+        want = TOKEN_RANK.get(quality, 0)
         better = [info for info in better
-                  if QUALITY_RANK.get(info["quality"], 9) >= want]
+                  if TOKEN_RANK.get(info["quality"], 9) <= want]
         if not better:
             return None
     candidates = []
@@ -570,7 +593,12 @@ def _schedule(fn, *args, executor=None, max_pending=None):
         # in flight used to swallow the flac upgrade download
         # for the same song (reported scheduled, never ran).
         first = first.get("digest", "")
-        if fn.__name__ == "_download" and args[0].get("quality"):
+        if fn.__name__ in ("_download", "_alias") \
+                and args[0].get("quality"):
+            # Alias dedupe per quality too: a queued 128k alias
+            # used to swallow the flac alias for the same digest
+            # (reported scheduled, never ran), shadowing the
+            # high-tier fallback behind the low one.
             first = f"{first}|{args[0]['quality']}"
     key = (fn.__name__, str(first))
     with _lock:
@@ -732,6 +760,43 @@ def _magic_ext(head):
     return ""
 
 
+def _flac_bits_per_sample(head):
+    """Bits per sample from a FLAC STREAMINFO block, or 0.
+    Layout: fLaC + block header (4) + STREAMINFO: block sizes
+    (4) + frame sizes (6), then 20 bits sample rate, 3 bits
+    channels, 5 bits bps-1."""
+    if len(head) < 20 or not head.startswith(b"fLaC"):
+        return 0
+    if head[4] & 0x7F != 0:  # first block is not STREAMINFO
+        return 0
+    return (((head[18] & 0x01) << 4) | (head[19] >> 4)) + 1
+
+
+def _actual_quality(claimed, ext, head, total, duration_ms):
+    """Tier the landed bytes actually are, not the tier the
+    source claimed. A "flac" address serving 128k MP3 bytes
+    used to land as a flac file: auto then served it as the
+    best tier forever and no upgrade ever re-raced. Container
+    decides lossless vs lossy; measured bitrate (size/duration)
+    decides the lossy tier; FLAC STREAMINFO decides 24-bit.
+    Unknown duration keeps the claimed lossy tier but still
+    caps a lossy container below lossless."""
+    if ext in ("flac", "wav", "ape"):
+        if ext == "flac" and _flac_bits_per_sample(head) > 16:
+            return "flac24bit"
+        return "flac"
+    # Lossy container (mp3/aac/m4a/wma).
+    if duration_ms:
+        bitrate = total * 8 / (duration_ms / 1000)
+        # Thresholds sit between tiers with room for VBR and
+        # duration-metadata jitter: a true 320k file measures
+        # ~310-330k, a 192k file must not pass as 320k.
+        return "320k" if bitrate >= 240_000 else "128k"
+    if claimed in ("flac", "flac24bit"):
+        return "320k"
+    return claimed if claimed in TOKEN_RANK else "128k"
+
+
 def _download(meta):
     """Download one song into the local cache. Every exit is
     logged: landed (title/bytes/ms) or failed (title/reason), so
@@ -802,10 +867,11 @@ def _download(meta):
                 head = bytearray()
                 with open(part, "wb") as sink:
                     for chunk in response.iter_bytes(256 * 1024):
-                        if len(head) < 16:
-                            head.extend(chunk[:16 - len(head)])
+                        if len(head) < 64:
+                            head.extend(chunk[:64 - len(head)])
                             if len(head) >= 16 and not \
-                                    audio_sources._audio_magic(bytes(head)):
+                                    audio_sources._audio_magic(
+                                        bytes(head[:16])):
                                 # A .flac URL serving an HTML/JSON
                                 # error page must not enter the
                                 # archive as a song.
@@ -813,6 +879,16 @@ def _download(meta):
                         total += len(chunk)
                         if total > MAX_SONG_BYTES:
                             return fail("too-large")
+                        elapsed = time.monotonic() - started
+                        if elapsed > DOWNLOAD_DEADLINE_SECONDS:
+                            return fail("download-deadline")
+                        if elapsed > DOWNLOAD_MIN_RATE_GRACE_SECONDS \
+                                and total / elapsed \
+                                < DOWNLOAD_MIN_RATE_BYTES:
+                            # Drip-feed: at this rate the song
+                            # lands long after anyone wants it,
+                            # pinning a download worker meanwhile.
+                            return fail("download-too-slow")
                         digest.update(chunk)
                         sink.write(chunk)
                 break
@@ -837,11 +913,23 @@ def _download(meta):
         if meta["duration_ms"] and total * 8 / (meta["duration_ms"] / 1000) \
                 < audio_sources.PROBE_MIN_BITRATE:
             return fail("bitrate-floor")
+        # Land under the tier the bytes actually are (see
+        # _actual_quality): filename, sidecar and log all carry
+        # the corrected tier, so auto/upgrade logic sees truth.
+        quality = _actual_quality(meta["quality"], ext, bytes(head),
+                                  total, meta["duration_ms"])
+        if quality != meta["quality"]:
+            log.info("song download quality corrected title=%s "
+                     "claimed=%s actual=%s ext=%s bytes=%d",
+                     title, meta["quality"], quality, ext, total)
+            stem = (f"{meta['platform']}_{safe_id}_{quality}_"
+                    f"{meta['digest']}")
         filename = f"{stem}.{ext}"
         os.replace(part, local / filename)
         sidecar = {**{k: meta[k] for k in
-                      ("title", "artist", "platform", "song_id", "quality",
+                      ("title", "artist", "platform", "song_id",
                        "duration_ms", "source_name")},
+                   "quality": quality,
                    "filename": filename, "size": total,
                    "sha256": digest.hexdigest(),
                    "cached_at": int(time.time())}
@@ -856,7 +944,7 @@ def _download(meta):
         _index_add(local, filename)
         _prune_local(keep=filename, force=False)
         log.info("song download landed title=%s quality=%s bytes=%d ms=%d",
-                 title, meta["quality"], total,
+                 title, quality, total,
                  int((time.monotonic() - started) * 1000))
         # NAS sync on its own pool: the download worker is free
         # for the next prefetched song as soon as the file lands.
@@ -871,15 +959,31 @@ def _download(meta):
             pass
 
 
-def _copy_verified(source, target):
-    """Copy via a unique part file; replace only a size-exact
-    copy. Raises OSError on any failure (callers log + back off);
-    the part file never survives a failure."""
+def _copy_verified(source, target, deadline_seconds=None):
+    """Copy via a unique part file, in chunks with a total
+    deadline; replace only a size-exact copy. Raises OSError
+    on any failure (callers log + back off); the part file
+    never survives a failure. Chunked because shutil.copyfile
+    over a hung NAS relay pinned a sync worker with no way to
+    give up."""
     size = source.stat().st_size
     part = target.parent / f"{target.name}.{uuid.uuid4().hex[:8]}.part"
+    deadline = time.monotonic() + (
+        COPY_DEADLINE_SECONDS if deadline_seconds is None
+        else deadline_seconds)
     try:
-        shutil.copyfile(source, part)
-        if part.stat().st_size != size:
+        copied = 0
+        with open(source, "rb") as reader, open(part, "wb") as writer:
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                copied += len(chunk)
+                if time.monotonic() > deadline:
+                    raise OSError(
+                        f"copy deadline exceeded {copied}/{size} bytes")
+        if copied != size or part.stat().st_size != size:
             raise OSError(
                 f"copy size mismatch {part.stat().st_size} != {size}")
         os.replace(part, target)
@@ -891,9 +995,43 @@ def _copy_verified(source, target):
     return size
 
 
-def _ensure_sidecar(source, target):
+def _sidecar_sha(path):
+    """sha256 recorded in the file's .json sidecar, or ""."""
+    try:
+        data = json.loads(path.with_suffix(".json").read_text(
+            encoding="utf-8"))
+        return str(data.get("sha256") or "")
+    except Exception:
+        return ""
+
+
+def _same_file_verified(source, target):
+    """Target already holds source's bytes? Same size alone is
+    not proof: a torn/replaced same-size file (different take
+    landed under the same name) used to be treated as synced
+    forever. When both sidecars carry a sha256 they must
+    agree; a missing sidecar on either side falls back to the
+    size check (legacy files, and hashing the whole NAS file
+    to verify would cost more than the copy)."""
+    try:
+        if not target.is_file() \
+                or target.stat().st_size != source.stat().st_size:
+            return False
+    except OSError:
+        return False
+    source_sha = _sidecar_sha(source)
+    target_sha = _sidecar_sha(target)
+    if source_sha and target_sha and source_sha != target_sha:
+        log.warning("song cache same-size sha mismatch file=%s "
+                    "recopying", target.name)
+        return False
+    return True
+
+
+def _ensure_sidecar(source, target, force=False):
     """Copy the .json sidecar next to a synced/pulled/aliased
-    audio file when the target lacks one. Pull-back never
+    audio file when the target lacks one (or force, after a
+    sha-mismatch recopy replaced the audio). Pull-back never
     copied it at all, and the same-size sync shortcut skipped
     it, so fallback-digest duration checks degraded to
     "unknown, accept" for exactly the files that came back
@@ -901,7 +1039,8 @@ def _ensure_sidecar(source, target):
     try:
         sidecar = source.with_suffix(".json")
         target_sidecar = target.with_suffix(".json")
-        if sidecar.is_file() and not target_sidecar.is_file():
+        if sidecar.is_file() and (force
+                                  or not target_sidecar.is_file()):
             shutil.copyfile(sidecar, target_sidecar)
     except OSError as exc:
         log.warning("song cache sidecar copy failed file=%s: %s",
@@ -918,14 +1057,13 @@ def _sync_to_nas(filename):
     source = _local_dir() / filename
     target = nas / filename
     try:
-        if target.is_file() \
-                and target.stat().st_size == source.stat().st_size:
+        if _same_file_verified(source, target):
             _index_add(nas, filename)
             _ensure_sidecar(source, target)
         else:
             _copy_verified(source, target)
             _index_add(nas, filename)
-            _ensure_sidecar(source, target)
+            _ensure_sidecar(source, target, force=True)
     except OSError as exc:
         _mark_sync_failed("sync", filename,
                           f"{type(exc).__name__}: {exc}")
@@ -946,8 +1084,7 @@ def _pull_back(filename):
         return
     source, target = nas / filename, local / filename
     try:
-        if target.is_file() \
-                and target.stat().st_size == source.stat().st_size:
+        if _same_file_verified(source, target):
             _index_add(local, filename)
             _ensure_sidecar(source, target)
             with _lock:
@@ -955,7 +1092,7 @@ def _pull_back(filename):
             return
         _copy_verified(source, target)
         _index_add(local, filename)
-        _ensure_sidecar(source, target)
+        _ensure_sidecar(source, target, force=True)
         _prune_local(keep=filename, force=False)
     except OSError as exc:
         _mark_sync_failed("pull", filename,
@@ -1038,10 +1175,11 @@ def _prune_local(keep="", force=True):
                 with _lock:
                     synced = name in _sync_ok
                 if not synced:
-                    try:
-                        synced = (nas / name).stat().st_size == size
-                    except OSError:
-                        synced = False
+                    # Same size is not proof the archive holds
+                    # these bytes (sidecar sha must agree too),
+                    # or prune could delete the only good copy.
+                    synced = _same_file_verified(local / name,
+                                                 nas / name)
                 if not synced:
                     schedule_sync(name)
                     log.info("song cache prune spared unsynced "
@@ -1099,17 +1237,20 @@ def _alias(meta):
             continue
         source, target = directory / meta["filename"], directory / filename
         try:
-            if target.is_file() and target.stat().st_size > 0:
+            if not source.is_file() or source.stat().st_size == 0:
+                continue
+            if _same_file_verified(source, target):
                 _index_add(directory, filename)
                 _ensure_sidecar(source, target)
                 continue
-            if not source.is_file() or source.stat().st_size == 0:
-                continue
+            # Target missing, wrong size, or same size with a
+            # different sidecar sha: replace it. A stale alias
+            # file used to shadow the real one forever.
             try:
                 os.link(source, target)
             except OSError:
                 _copy_verified(source, target)
-            _ensure_sidecar(source, target)
+            _ensure_sidecar(source, target, force=True)
             _index_add(directory, filename)
         except OSError as exc:
             log.warning("song cache alias failed file=%s dir=%s: %s",

@@ -23,6 +23,10 @@ if settings.database_is_sqlite:
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.execute("PRAGMA synchronous=NORMAL")
+            # FK enforcement is per-connection in SQLite and off by
+            # default: without this the ondelete=CASCADE declarations
+            # below were decoration and orphans could be written.
+            cursor.execute("PRAGMA foreign_keys=ON")
         finally:
             cursor.close()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -66,6 +70,34 @@ class Playlist(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     title: Mapped[str] = mapped_column(String(512))
+    # NULL on rows created before this column existed (migration
+    # below); the same-title double-submit dedupe only trusts rows
+    # that carry a real creation time.
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime, default=datetime.utcnow, nullable=True)
+
+
+class PlaylistIdempotency(Base):
+    """One row per (user, Idempotency-Key) playlist create.
+
+    A retry carrying the same key returns the playlist the first
+    attempt created instead of a duplicate. The fingerprint binds the
+    key to its original request shape; reusing the key for a different
+    title/song is a 409, not a silent replay of the wrong playlist.
+    Deleting the playlist cascades the key away, so a later create
+    with the same key starts fresh.
+    """
+
+    __tablename__ = "playlist_idempotency"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    playlist_id: Mapped[int] = mapped_column(
+        ForeignKey("playlists.id", ondelete="CASCADE"), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, nullable=False)
 
 
 class PlaylistSong(Base):
@@ -145,33 +177,74 @@ class PlaybackLog(Base):
                                                  nullable=False, index=True)
 
 
-def init_db(bind=None) -> None:
-    bind = bind or engine
-    Base.metadata.create_all(bind)
-    # Migration for databases created before audio_sources.capabilities:
-    # create_all never alters existing tables, so add the column by hand.
-    # Existing rows keep NULL (= capability unknown) until re-probed.
-    columns = {column["name"] for column in inspect(bind).get_columns("audio_sources")}
-    if "capabilities" not in columns:
+def _add_column(bind, table, column, ddl):
+    columns = {c["name"] for c in inspect(bind).get_columns(table)}
+    if column not in columns:
         with bind.begin() as connection:
-            connection.execute(
-                text("ALTER TABLE audio_sources ADD COLUMN capabilities TEXT"))
-    log_columns = {c["name"] for c in inspect(bind).get_columns("playback_logs")}
+            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
+
+
+# Hand-rolled migrations, registered by name in imun_schema_migrations
+# so what has run on a given database is auditable instead of implied
+# by column sniffing. Every step stays idempotent (column/index checks)
+# so a database that received a change before the registry existed --
+# or a registry row lost in a restore -- converges instead of crashing.
+# New schema changes: append a (name, step) pair; never rename a name.
+def _migration_0001(bind):
+    # audio_sources.capabilities: existing rows keep NULL (= capability
+    # unknown) until re-probed.
+    _add_column(bind, "audio_sources", "capabilities", "capabilities TEXT")
+
+
+def _migration_0002(bind):
     for column in ("duration_ms", "resolve_ms"):
-        if column not in log_columns:
-            with bind.begin() as connection:
-                connection.execute(text(
-                    f"ALTER TABLE playback_logs ADD COLUMN {column} INTEGER"))
-    song_columns = {c["name"] for c in inspect(bind).get_columns("playlist_songs")}
-    if "position" not in song_columns:
-        with bind.begin() as connection:
-            connection.execute(text(
-                "ALTER TABLE playlist_songs ADD COLUMN position INTEGER NOT NULL DEFAULT 0"))
+        _add_column(bind, "playback_logs", column, f"{column} INTEGER")
+
+
+def _migration_0003(bind):
+    _add_column(bind, "playlist_songs", "position",
+                "position INTEGER NOT NULL DEFAULT 0")
     # create_all does not add indexes to pre-existing tables either.
     with bind.begin() as connection:
         connection.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_playlist_songs_playlist_id "
             "ON playlist_songs (playlist_id)"))
+
+
+def _migration_0004(bind):
+    _add_column(bind, "playlists", "created_at", "created_at DATETIME")
+
+
+MIGRATIONS = (
+    ("0001_audio_source_capabilities", _migration_0001),
+    ("0002_playback_log_durations", _migration_0002),
+    ("0003_playlist_song_position", _migration_0003),
+    ("0004_playlist_created_at", _migration_0004),
+)
+
+
+def init_db(bind=None) -> None:
+    bind = bind or engine
+    Base.metadata.create_all(bind)
+    with bind.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE IF NOT EXISTS imun_schema_migrations ("
+            "name VARCHAR(128) PRIMARY KEY, applied_at DATETIME)"))
+        applied = {row[0] for row in connection.execute(text(
+            "SELECT name FROM imun_schema_migrations"))}
+    for name, step in MIGRATIONS:
+        if name in applied:
+            continue
+        step(bind)
+        insert = ("INSERT OR IGNORE INTO imun_schema_migrations "
+                  "(name, applied_at) VALUES (:name, :at)"
+                  if bind.dialect.name == "sqlite" else
+                  "INSERT INTO imun_schema_migrations "
+                  "(name, applied_at) VALUES (:name, :at) "
+                  "ON CONFLICT (name) DO NOTHING")
+        with bind.begin() as connection:
+            connection.execute(text(insert),
+                               {"name": name, "at": datetime.utcnow()})
 
 
 def db_session() -> Generator[Session, None, None]:

@@ -6,6 +6,13 @@ import Combine
 
 enum AudioPlaybackState: Equatable { case idle, loading, paused, playing }
 
+/// Load failure is reported exactly once, through the load result:
+/// `onFailure` only fires for a stream that had already loaded, so
+/// the caller never races a delegate retry against its own fallback
+/// for the same failure. A `false` result with the caller's
+/// generation still current is a failure; superseded loads also
+/// return false but their generation has moved on.
+
 @MainActor
 final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onStateChanged: (() -> Void)?
@@ -24,6 +31,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private(set) var channelCount: AVAudioChannelCount = 2
     private var player: AudioPlayer?
     private var loadContinuation: CheckedContinuation<Bool, Never>?
+    private var loadTimeoutTask: Task<Void, Never>?
+    /// A load that neither plays nor errors within this window is a
+    /// failure, not a permanent spinner.
+    static let loadTimeout: Duration = .seconds(15)
     private var source: URL?
     private var finishedPosition: TimeInterval?
     private var currentEntryID: AudioEntryId?
@@ -98,6 +109,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8) async -> Bool {
         clear()
         endedNaturally = false
+        let deadline = ContinuousClock.now + Self.loadTimeout
         let id = UUID()
         itemID = id
         itemIdentifier = identifier
@@ -122,10 +134,53 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         if let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
-        return await withCheckedContinuation { continuation in
-            loadContinuation = continuation
-            player.play(url: source)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                loadContinuation = continuation
+                loadTimeoutTask?.cancel()
+                loadTimeoutTask = Task { @MainActor [weak self] in
+                    // 15s from load entry, format probe included.
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    guard !Task.isCancelled, let self, self.itemID == id,
+                          self.loadContinuation != nil else { return }
+                    self.failLoad(id: id, error: URLError(.timedOut))
+                }
+                player.play(url: source)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.itemID == id else { return }
+                self.loadTimeoutTask?.cancel()
+                self.loadTimeoutTask = nil
+                self.loadContinuation?.resume(returning: false)
+                self.loadContinuation = nil
+            }
         }
+    }
+
+    /// Settles a load as failed: the player is detached first so a
+    /// late delegate event cannot also report the same failure
+    /// through `onFailure` (the double-path race).
+    private func failLoad(id: UUID, error: Error) {
+        guard itemID == id, let continuation = loadContinuation else { return }
+        loadContinuation = nil
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+        self.error = error
+        isSeeking = false
+        wantsPlayback = false
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        transition(to: .paused)
+        continuation.resume(returning: false)
+    }
+
+    private func settleLoad(_ result: Bool) {
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+        loadContinuation?.resume(returning: result)
+        loadContinuation = nil
     }
 
     func play() {
@@ -143,6 +198,9 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     func play(atRate rate: Float) { self.rate = rate }
 
     func pause() {
+        // Intent first: a load still in flight settles paused
+        // (state handler checks wantsPlayback) instead of starting
+        // to play into an interruption.
         wantsPlayback = false
         // A muted seek keeps decoding until it can settle at the requested sample.
         if !isSeeking {
@@ -152,6 +210,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func seek(to seconds: TimeInterval) {
+        // Still loading: retarget the initial seek the deck applies
+        // when playback starts, instead of seeking a player that has
+        // not started (which lost the target or restarted buffering).
+        if loadContinuation != nil {
+            initialSeek = max(seconds, 0)
+            return
+        }
         guard let player else { initialSeek = max(seconds, 0); return }
         isSeeking = true
         finishedPosition = nil
@@ -183,8 +248,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         wantsPlayback = false
         playbackRate = 1
         error = nil
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
+        settleLoad(false)
         transition(to: .idle)
     }
 
@@ -213,8 +277,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             if !wantsPlayback { player.pause() }
             player.volume = outputVolume
             transition(to: wantsPlayback ? .playing : .paused)
-            loadContinuation?.resume(returning: true)
-            loadContinuation = nil
+            settleLoad(true)
             if completedSeek { onSeekCompleted?() }
         case .bufferring, .running:
             transition(to: .loading)
@@ -231,23 +294,32 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         zzTrace("deck.didFinish reason=\(stopReason) progress=\(progress) duration=\(duration) same=\(player === self.player) entryMatch=\(currentEntryID == entryId)")
         #endif
         guard player === self.player, currentEntryID == entryId, stopReason == .eof else { return }
+        // EOF before the load settled is a load failure (a notice or
+        // truncated file), reported once through the load result;
+        // only a loaded item ends through `onEnded`.
+        if loadContinuation != nil, let id = itemID {
+            failLoad(id: id, error: URLError(.cannotDecodeContentData))
+            return
+        }
         endedNaturally = true
         finishedPosition = progress
         isSeeking = false
         wantsPlayback = false
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
         transition(to: .paused)
         onEnded?()
     }
     func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError) {
         guard player === self.player else { return }
+        // During load the result is the single failure path; after
+        // load, `onFailure` is.
+        if loadContinuation != nil, let id = itemID {
+            failLoad(id: id, error: error)
+            return
+        }
         self.error = error
         isSeeking = false
         wantsPlayback = false
         transition(to: .paused)
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
         onFailure?(error)
     }
     func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {}

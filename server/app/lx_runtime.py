@@ -35,6 +35,15 @@ IDLE_SECONDS = 1800.0
 PING_GRACE = 1.5             # pong deadline after a cancelled call
 MAX_WORKERS = 32
 MAX_PENDING_CALLS = 32
+FOREGROUND_RESERVE_CALLS = 8   # pending slots background calls may
+                              # never take: prefetch fan-out used to
+                              # fill all 32 and the tap got 音源繁忙
+MAX_PENDING_REQUESTS_PER_WORKER = 64  # lx.request forwards per worker
+MAX_PENDING_FORWARDS = 128     # forwards across all workers; the
+                              # forward executor queue is bounded by
+                              # this, not by script behaviour
+FOREGROUND_FORWARD_RESERVE = 32  # forward slots background-owned
+                              # requests may never take
 LOAD_FAILURE_TTL = 60.0      # broken script is not respawned every resolve
 BACKGROUND_YIELD_AT = 4      # prefetch calls wait past this many fg calls
 # probe_request/probe_media are blocking httpx; dedicated pools keep
@@ -50,6 +59,7 @@ FORWARD_EXECUTOR = ThreadPoolExecutor(max_workers=32,
 # loop: a script may legally answer search with a fat payload, and
 # json.loads of a multi-MB line is milliseconds of loop stall.
 _LARGE_MESSAGE_BYTES = 256 * 1024
+_forward_pending = 0           # counted forwards in flight (all workers)
 
 
 def _debug(message):
@@ -162,12 +172,14 @@ class _Worker:
         self.ready = asyncio.Event()
         self.dead = False
         self.calls = {}              # call id -> Future
+        self.call_background = {}    # call id -> background flag
         self.requests = {}           # reqId -> Task (lx.request forwards)
         self.request_calls = {}      # reqId -> owning call id
         self.pongs = {}              # ping id -> Future
         self.last_used = time.monotonic()
         self._fg_calls = 0
         self._checking_alive = False
+        self._forward_error_sends = 0
         self._reader = None
         self._stderr_drain = None
         self._write_lock = asyncio.Lock()
@@ -225,6 +237,7 @@ class _Worker:
             if not future.done():
                 future.set_exception(LXError("音源脚本进程已退出"))
         self.calls.clear()
+        self.call_background.clear()
         self.pongs.clear()
         for task in list(self.requests.values()):
             task.cancel()
@@ -319,11 +332,7 @@ class _Worker:
                             future.set_exception(
                                 LXError(str(message.get("error") or "音源没有返回有效地址")[:300]))
                 elif kind == "request":
-                    req_id = str(message.get("reqId") or "")
-                    if req_id and req_id not in self.requests:
-                        self.request_calls[req_id] = message.get("callId")
-                        self.requests[req_id] = asyncio.create_task(
-                            self._forward_request(message))
+                    self._handle_request_message(message)
                 elif kind == "cancelRequest":
                     task = self.requests.pop(str(message.get("reqId") or ""), None)
                     self.request_calls.pop(str(message.get("reqId") or ""), None)
@@ -340,7 +349,44 @@ class _Worker:
             if not self.dead:
                 asyncio.create_task(self.kill())
 
-    async def _forward_request(self, message):
+    def _handle_request_message(self, message):
+        """Accept one lx.request forward, bounded per worker and
+        globally, with forward slots reserved for foreground-owned
+        requests. Excess requests get an error response at once
+        (the script callback fires) instead of queueing without
+        bound behind the forward executor."""
+        global _forward_pending
+        req_id = str(message.get("reqId") or "")
+        if not req_id or req_id in self.requests:
+            return False
+        owner = message.get("callId")
+        background = bool(self.call_background.get(owner, False))
+        limit = MAX_PENDING_FORWARDS - (
+            FOREGROUND_FORWARD_RESERVE if background else 0)
+        if len(self.requests) >= MAX_PENDING_REQUESTS_PER_WORKER \
+                or _forward_pending >= limit:
+            # Error replies are bounded too: a flooding script
+            # must not pile unbounded send tasks on the write
+            # lock. Dropped excess requests hang until the
+            # call timeout/cancel, which is the script's doing.
+            if self._forward_error_sends < 8:
+                self._forward_error_sends += 1
+                task = asyncio.create_task(self._send_quiet({
+                    "type": "response", "reqId": req_id,
+                    "error": "上游请求过多"}))
+                task.add_done_callback(
+                    lambda _t: setattr(
+                        self, "_forward_error_sends",
+                        max(0, self._forward_error_sends - 1)))
+            return False
+        _forward_pending += 1
+        self.request_calls[req_id] = owner
+        self.requests[req_id] = asyncio.create_task(
+            self._forward_request(message, counted=True))
+        return True
+
+    async def _forward_request(self, message, counted=False):
+        global _forward_pending
         req_id = str(message.get("reqId") or "")
         try:
             body = message.get("body")
@@ -398,6 +444,8 @@ class _Worker:
             await self._send_quiet({"type": "response", "reqId": req_id,
                                     "error": "上游请求失败"})
         finally:
+            if counted:
+                _forward_pending = max(0, _forward_pending - 1)
             self.requests.pop(req_id, None)
             self.request_calls.pop(req_id, None)
 
@@ -433,7 +481,12 @@ class _Worker:
                 if time.monotonic() >= wait_deadline:
                     raise LXError("音源繁忙")
                 await asyncio.sleep(0.1)
-        if len(self.calls) >= MAX_PENDING_CALLS:
+        # Background calls may not take the foreground reserve:
+        # a prefetch fan-out filling every pending slot made the
+        # tap itself fail busy on a healthy source.
+        pending_limit = MAX_PENDING_CALLS - (
+            FOREGROUND_RESERVE_CALLS if background else 0)
+        if len(self.calls) >= pending_limit:
             raise LXError("音源繁忙")
         self.last_used = time.monotonic()
         if not background:
@@ -441,6 +494,7 @@ class _Worker:
         call_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.calls[call_id] = future
+        self.call_background[call_id] = background
         try:
             await self._send({"type": "call", "id": call_id, "source": platform,
                               "action": action, "info": info})
@@ -453,6 +507,7 @@ class _Worker:
             raise
         finally:
             self.calls.pop(call_id, None)
+            self.call_background.pop(call_id, None)
             if not background:
                 self._fg_calls -= 1
             self.last_used = time.monotonic()
@@ -578,7 +633,12 @@ class LXPool:
     async def _start(self, worker):
         try:
             await worker.start()
-            self._load_failures.pop(worker.source_id, None)
+            # Only clear a load failure recorded for THIS script:
+            # a newer worker's failure must not be wiped by an
+            # older start finishing late.
+            failed = self._load_failures.get(worker.source_id)
+            if failed is not None and failed[0] == worker.script_hash:
+                self._load_failures.pop(worker.source_id, None)
         except LXError as exc:
             self._load_failures[worker.source_id] = (
                 worker.script_hash,
@@ -589,7 +649,14 @@ class LXPool:
             self._forget(worker)
             raise
         finally:
-            self._starting.pop(worker.source_id, None)
+            # Only pop OUR starting entry: after a script-hash
+            # change a newer worker may already be registered
+            # under the same source id, and popping its entry
+            # made worker_for treat it as ready while it was
+            # still starting (or spawn a duplicate).
+            if self._starting.get(worker.source_id) is \
+                    asyncio.current_task():
+                self._starting.pop(worker.source_id, None)
 
     def peek(self, source_id):
         worker = self._workers.get(source_id)

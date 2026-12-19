@@ -407,6 +407,230 @@ def exercise():
             song_cache._invalidate_index(_plocal)
             song_cache._invalidate_index(_pnas)
 
+        # --- 50-pass audit A: explicit-tier file caliber matches
+        # race/address (explicit flac never serves flac24bit).
+        assert song_cache._pick(
+            [{'quality': 'flac24bit'}, {'quality': '320k'}],
+            'flac')['quality'] == '320k'
+        assert song_cache._pick(
+            [{'quality': 'flac24bit'}, {'quality': 'flac'}],
+            'flac24bit')['quality'] == 'flac24bit'
+        assert song_cache._pick(
+            [{'quality': 'flac24bit'}, {'quality': 'flac'}],
+            'auto')['quality'] == 'flac'
+        assert song_cache._pick(
+            [{'quality': 'flac'}], 'flac24bit',
+            exact_or_better=True) is None
+        assert song_cache._pick(
+            [{'quality': 'flac24bit'}], 'flac',
+            exact_or_better=True)['quality'] == 'flac24bit'
+
+        # --- download tier verification: container + bitrate +
+        # FLAC bits-per-sample decide the landed tier.
+        flac24_head = bytearray(64)
+        flac24_head[:4] = b'fLaC'
+        flac24_head[18] = 0x01
+        flac24_head[19] = 0x70  # bps-1 = 23 -> 24-bit
+        assert song_cache._actual_quality(
+            'flac', 'mp3', b'ID3' + b'\x00' * 61,
+            128000 * 20 // 8, 20000) == '128k'
+        assert song_cache._actual_quality(
+            '128k', 'mp3', b'ID3' + b'\x00' * 61,
+            320000 * 20 // 8, 20000) == '320k'
+        assert song_cache._actual_quality(
+            'flac', 'flac', bytes(flac24_head), 1000000, 20000) \
+            == 'flac24bit'
+        assert song_cache._actual_quality(
+            '320k', 'flac', b'fLaC' + b'\x00' * 60,
+            1000000, 20000) == 'flac'
+        assert song_cache._actual_quality(
+            'flac', 'm4a', b'\x00' * 64, 1000000, 0) == '320k'
+
+        # A claimed-flac download serving MP3 bytes lands as 128k.
+        mp3_audio = b'ID3' + b'\x00' * (320000 - 3)
+        real_client = audio_sources._shared_probe_client
+
+        def mp3_handler(request):
+            return httpx.Response(
+                200, content=mp3_audio,
+                headers={'content-type': 'audio/mpeg',
+                         'content-length': str(len(mp3_audio))})
+
+        audio_sources._shared_probe_client = httpx.Client(
+            transport=httpx.MockTransport(mp3_handler),
+            follow_redirects=False)
+        try:
+            assert song_cache._download({
+                'url': 'https://cdn.example/fake.flac',
+                'digest': 'a' * 16, 'platform': 'wy',
+                'song_id': 'fakeflac', 'quality': 'flac',
+                'title': '假无损歌', 'artist': '甲',
+                'duration_ms': 20000, 'source_name': 'src'})
+            landed = list(local.glob('wy_fakeflac_*_aaaaaaaaaaaaaaaa.*'))
+            landed = [f for f in landed if f.suffix != '.json']
+            assert len(landed) == 1, landed
+            assert '_128k_' in landed[0].name, landed[0].name
+            assert landed[0].suffix == '.mp3', landed[0].name
+            # Download deadline + minimum rate kill a drip-feed.
+            saved_deadline = song_cache.DOWNLOAD_DEADLINE_SECONDS
+            song_cache.DOWNLOAD_DEADLINE_SECONDS = -1
+            try:
+                assert not song_cache._download({
+                    'url': 'https://cdn.example/slow.flac',
+                    'digest': 'b' * 16, 'platform': 'wy',
+                    'song_id': 'slowdl', 'quality': 'flac',
+                    'title': '慢下载歌', 'artist': '甲',
+                    'duration_ms': 20000, 'source_name': 'src'})
+            finally:
+                song_cache.DOWNLOAD_DEADLINE_SECONDS = saved_deadline
+            saved_grace = song_cache.DOWNLOAD_MIN_RATE_GRACE_SECONDS
+            saved_rate = song_cache.DOWNLOAD_MIN_RATE_BYTES
+            song_cache.DOWNLOAD_MIN_RATE_GRACE_SECONDS = -1
+            song_cache.DOWNLOAD_MIN_RATE_BYTES = 10 ** 12
+            try:
+                assert not song_cache._download({
+                    'url': 'https://cdn.example/slow2.flac',
+                    'digest': 'c' * 16, 'platform': 'wy',
+                    'song_id': 'slowdl2', 'quality': 'flac',
+                    'title': '慢下载歌2', 'artist': '甲',
+                    'duration_ms': 20000, 'source_name': 'src'})
+            finally:
+                song_cache.DOWNLOAD_MIN_RATE_GRACE_SECONDS = saved_grace
+                song_cache.DOWNLOAD_MIN_RATE_BYTES = saved_rate
+        finally:
+            audio_sources._shared_probe_client = real_client
+            for pattern in ('wy_fakeflac_*', 'wy_slowdl*'):
+                for path in local.glob(pattern):
+                    path.unlink(missing_ok=True)
+            song_cache._invalidate_index(local)
+
+        # --- NAS copy deadline + same-size sidecar sha recopy
+        # (sync, pull, alias).
+        copy_src = root / 'copy-src.bin'
+        copy_dst = root / 'copy-dst.bin'
+        copy_src.write_bytes(AUDIO)
+        try:
+            song_cache._copy_verified(copy_src, copy_dst,
+                                      deadline_seconds=-1)
+            raise AssertionError('copy deadline not enforced')
+        except OSError:
+            pass
+        assert not copy_dst.exists()
+        assert not list(root.glob('copy-dst.bin.*.part'))
+
+        import hashlib as _hashlib
+        import json as _json2
+
+        def write_with_sidecar(path, data):
+            path.write_bytes(data)
+            path.with_suffix('.json').write_text(_json2.dumps({
+                'sha256': _hashlib.sha256(data).hexdigest(),
+                'duration_ms': 20000}), encoding='utf-8')
+
+        sha_name = 'wy_sha1_flac_1111111111111111.flac'
+        good = b'fLaC' + b'\x01' * 100000
+        bad = b'fLaC' + b'\x02' * 100000  # same size, other bytes
+        write_with_sidecar(local / sha_name, good)
+        write_with_sidecar(nas / sha_name, bad)
+        song_cache._sync_failed.pop(('sync', sha_name), None)
+        song_cache._sync_ok.pop(sha_name, None)
+        song_cache._sync_to_nas(sha_name)
+        assert (nas / sha_name).read_bytes() == good, 'sync kept bad copy'
+        # Pull-back likewise replaces a same-size bad local copy.
+        write_with_sidecar(local / sha_name, bad)
+        song_cache._sync_failed.pop(('pull', sha_name), None)
+        song_cache._pull_back(sha_name)
+        assert (local / sha_name).read_bytes() == good, 'pull kept bad copy'
+        # Alias target same-size bad copy is replaced too.
+        alias_name = 'wy_sha1_flac_2222222222222222.flac'
+        write_with_sidecar(local / alias_name, bad)
+        song_cache._alias({
+            'platform': 'wy', 'song_id': 'sha1', 'quality': 'flac',
+            'digest': '2' * 16, 'from_digest': '1' * 16,
+            'ext': 'flac', 'filename': sha_name})
+        assert (local / alias_name).read_bytes() == good, \
+            'alias kept bad copy'
+        for name in (sha_name, alias_name):
+            for directory in (local, nas):
+                (directory / name).unlink(missing_ok=True)
+                (directory / name).with_suffix('.json').unlink(
+                    missing_ok=True)
+        song_cache._invalidate_index()
+
+        # --- alias dedupe key carries quality: a queued low
+        # alias does not swallow the high-tier alias.
+        import threading as _threading
+        alias_gate = _threading.Event()
+        real_alias = song_cache._alias
+
+        def blocking_alias(meta):
+            alias_gate.wait(5)
+
+        blocking_alias.__name__ = '_alias'
+        song_cache._alias = blocking_alias
+        try:
+            info128 = {'platform': 'wy', 'song_id': 'al1',
+                       'quality': '128k', 'digest': '4' * 16,
+                       'ext': 'mp3',
+                       'filename': 'wy_al1_128k_' + '4' * 16 + '.mp3'}
+            info_flac = {**info128, 'quality': 'flac', 'ext': 'flac',
+                         'filename': 'wy_al1_flac_' + '4' * 16 + '.flac'}
+            assert song_cache.schedule_alias(info128, '3' * 16)
+            assert song_cache.schedule_alias(info_flac, '3' * 16), \
+                'flac alias swallowed by queued 128k alias'
+            assert not song_cache.schedule_alias(info_flac, '3' * 16)
+        finally:
+            alias_gate.set()
+            song_cache._alias = real_alias
+            wait_for(lambda: not any(
+                name == '_alias' for name, _key
+                in list(song_cache._inflight)), 'alias drain')
+
+        # --- auto + only a 320k file triggers an upgrade race
+        # (longer spell), landing flac for the next play.
+        song320 = {'title': '三二零升档歌', 'artists': ['丁'],
+                   'duration_ms': 20000, 'platform': 'wy',
+                   'platform_id': 'song320'}
+        req320 = resolve_module.ResolveRequest(**song320)
+        digest320 = resolve_module._song_digest(req320)
+        (local / f'wy_song320_320k_{digest320}.mp3').write_bytes(AUDIO)
+        song_cache._invalidate_index()
+        response = client.post('/v1/me/resolve', json=song320,
+                               headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json()['quality'] == '320k', response.text
+        wait_for(lambda: list(local.glob('wy_song320_flac_*.flac')),
+                 '320k upgrade race downloads flac')
+        attempt = resolve_module._upgrade_attempts.get(digest320)
+        assert attempt is not None and attempt[1] == \
+            resolve_module.UPGRADE_RETRY_SECONDS_320K, attempt
+        response = client.post('/v1/me/resolve', json=song320,
+                               headers=auth)
+        assert response.json()['quality'] == 'flac', response.text
+
+        # --- low-tier primary alias does not shadow a high-tier
+        # fallback file.
+        shadow_song = {'title': '遮蔽歌', 'artists': ['戊'],
+                       'duration_ms': 269000, 'platform': 'wy',
+                       'platform_id': 'shadow1'}
+        shadow_req = resolve_module.ResolveRequest(**shadow_song)
+        shadow_primary = resolve_module._song_digest(shadow_req)
+        shadow_fallback = resolve_module._song_digest(
+            shadow_req, include_duration=False)
+        assert shadow_primary != shadow_fallback
+        (local / f'wy_shadow1_128k_{shadow_primary}.mp3') \
+            .write_bytes(AUDIO)
+        fallback_file = local / f'wy_shadow1_flac_{shadow_fallback}.flac'
+        fallback_file.write_bytes(AUDIO)
+        fallback_file.with_suffix('.json').write_text(
+            '{"duration_ms": 269000}', encoding='utf-8')
+        song_cache._invalidate_index()
+        response = client.post('/v1/me/resolve', json=shadow_song,
+                               headers=auth)
+        assert response.status_code == 200, response.text
+        assert response.json()['quality'] == 'flac', response.text
+        assert response.json()['source_name'] == '缓存', response.text
+
     print('song cache ok')
 
 

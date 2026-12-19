@@ -1,4 +1,9 @@
-"""Playback-log reporting + admin summary, isolated temp SQLite."""
+"""Playback-log storage + admin summary, isolated temp SQLite.
+
+Verdicts are recorded server-side by the resolve pipeline; there is
+no client report endpoint (it let any user forge source health).
+This test seeds through playback_logs.record, the same entry point
+resolve uses, and asserts the old POST route is gone."""
 import os
 from pathlib import Path
 import secrets
@@ -38,7 +43,9 @@ def exercise():
     from app.db import PlaybackLog, SessionLocal, engine
     from app.main import app
     from app.ops import Operator
-    from app.playback_logs import MAX_ROWS
+    from app import playback_logs
+    from app.playback_logs import MAX_ROWS, PlaybackLogBatch
+    from pydantic import ValidationError
 
     root = Path(os.environ['TEST_PLAYBACK_DIR'])
     assert Path(engine.url.database) == root / 'ops.db'
@@ -52,31 +59,39 @@ def exercise():
         auth = {'Authorization': 'Bearer ' + user['access_token']}
         path = '/v1/me/playback-logs'
 
-        # Unauthenticated reports are refused.
-        assert c.post(path, json={'items': [entry()]}).status_code == 401
+        # The forgeable client-report endpoint is gone, logged in or not.
+        assert c.post(path, json={'items': [entry()]}).status_code == 404
+        assert c.post(path, json={'items': [entry()]},
+                      headers=auth).status_code == 404
+
+        def record(items):
+            with SessionLocal() as db:
+                return playback_logs.record(
+                    db, user['user_id'],
+                    PlaybackLogBatch(items=items))
 
         # A mixed batch records both verdicts.
-        batch = {'items': [
+        assert record([
             entry(),
             entry(source_name='非常刀', source_managed_id=5,
                   result='fail', reason='HTTP 410'),
-        ]}
-        response = c.post(path, json=batch, headers=auth)
-        assert response.status_code == 200, response.text
-        assert response.json() == {'recorded': 2}
+        ]) == 2
 
-        # Nothing URL-shaped or oversized can be stored.
-        assert c.post(path, headers=auth, json={'items': [
-            entry(url='https://cdn.example/song.mp3')]}).status_code == 422
-        assert c.post(path, headers=auth, json={'items': [
-            entry(result='fail', reason='https://cdn.example/x')]}).status_code == 422
-        assert c.post(path, headers=auth, json={'items': [
-            entry(result='ok')]}).status_code == 422
-        assert c.post(path, headers=auth, json={'items': [
-            entry(title='x' * 513)]}).status_code == 422
-        assert c.post(path, headers=auth, json={'items': [
-            entry()] * 21}).status_code == 422
-        assert c.post(path, headers=auth, json={'items': []}).status_code == 422
+        # Nothing URL-shaped or oversized can be stored, and a managed
+        # id beyond SQLite int64 is a validation error, not a 500.
+        for bad in ([entry(url='https://cdn.example/song.mp3')],
+                    [entry(result='fail', reason='https://cdn.example/x')],
+                    [entry(result='ok')],
+                    [entry(title='x' * 513)],
+                    [entry(source_managed_id=2**63)],
+                    [entry()] * 21,
+                    []):
+            try:
+                PlaybackLogBatch(items=bad)
+            except ValidationError:
+                pass
+            else:
+                raise AssertionError(f'accepted bad batch: {bad!r}')
 
         # Admin summary: totals, per-source counts, newest first.
         with SessionLocal() as db:
@@ -89,6 +104,10 @@ def exercise():
                       json={'code': code, 'password': admin_secret}).status_code == 200
         data = c.get('/admin/api/playback-logs').json()
         assert data['total'] == 2 and data['success'] == 1 and data['fail'] == 1
+        # Counting bases are labelled: raw rows vs deduped attempts.
+        assert '原始日志行数' in data['counting']['total']
+        assert '歌曲尝试' in data['counting']['source_health']
+        assert data['attempt_total'] == 2
         by_source = {row['source_name']: row for row in data['by_source']}
         assert by_source['fish_music'] == {
             'source_name': 'fish_music', 'success': 1, 'fail': 0, 'success_p50_ms': None}
@@ -113,7 +132,7 @@ def exercise():
             entry(title='另一首', quality='128k', result='fail',
                   reason='HTTP 404', duration_ms=500),
         ]}
-        assert c.post(path, json=tiers, headers=auth).status_code == 200
+        assert record(tiers['items']) == 5
         health = {row['source_name']: row for row in
                   c.get('/admin/api/playback-logs').json()['source_health']}
         fish = health['fish_music']
@@ -156,8 +175,7 @@ def exercise():
                                    source_name='bulk', result='fail',
                                    reason='超时'))
             db.commit()
-        assert c.post(path, headers=auth,
-                      json={'items': [entry(title='新歌')]}).status_code == 200
+        assert record([entry(title='新歌')]) == 1
         data = c.get('/admin/api/playback-logs').json()
         assert data['total'] == MAX_ROWS, data['total']
         assert data['items'][0]['title'] == '新歌'
@@ -165,5 +183,6 @@ def exercise():
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     exercise()
     print('playback log tests OK')

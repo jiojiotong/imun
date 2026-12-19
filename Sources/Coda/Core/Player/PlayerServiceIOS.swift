@@ -16,15 +16,18 @@ enum RepeatMode: String, CaseIterable {
     }
 }
 
-/// The transport row's single loop button: one of three modes, no off.
-/// Derived from the two underlying switches (repeatMode + shuffleEnabled) so
-/// the "…" menu, CarPlay and lock-screen commands — which still read those
-/// two switches — stay in sync with the button.
+/// The transport row's single loop button. Derived from the two underlying
+/// switches (repeatMode + shuffleEnabled) so the "…" menu, CarPlay and
+/// lock-screen commands — which still read those two switches — stay in
+/// sync with the button. `.off` is reported truthfully (repeat off, no
+/// shuffle — e.g. inside FM or after the menu turned repeat off) instead
+/// of masquerading as sequential loop.
 enum LoopMode {
-    case one, shuffle, all
+    case off, one, shuffle, all
 
     var icon: String {
         switch self {
+        case .off: return "repeat"
         case .one: return "repeat.1"
         case .shuffle: return "shuffle"
         case .all: return "repeat"
@@ -33,6 +36,7 @@ enum LoopMode {
 
     var title: String {
         switch self {
+        case .off: return "顺序播放"
         case .one: return "单曲循环"
         case .shuffle: return "随机循环"
         case .all: return "顺序循环"
@@ -146,10 +150,26 @@ final class PlayerService: ObservableObject {
         else { UserDefaults.standard.set(steps, forKey: key) }
     }
     private var playbackAccountID: Int?
+    /// Queue snapshot taken by `resetForMusicAccountChange`, restored
+    /// by `activateAccount` when the account that lands is the same
+    /// one that left — re-login must not lose the queue. A different
+    /// account (or guest) discards it.
+    private var accountResetSnapshot: (session: PlaybackSession, recents: [PlayContext], scopes: Set<String>)?
     @Published private(set) var source: PlaySource = .none
     private let qishuiContinuation = QishuiQueueContinuation()
     private var qishuiFeedDrained = false
     @Published private var isLoadingQishuiFeed = false
+    /// The in-flight Qishui load is a background continuation refill:
+    /// seek/pause/track changes must not cancel it, and a user "next"
+    /// that arrives while it runs is remembered, not swallowed.
+    private var qishuiBackgroundLoad = false
+    private var pendingUserAdvance = false
+    private var qishuiRefillFailures = 0
+    private var qishuiRefillNotBefore = Date.distantPast
+    /// FM top-up fetch in flight (the post-advance refill), plus a
+    /// next/trash that arrived while it runs.
+    private var fmRefillInFlight = false
+    private var fmAdvancePendingRefill = false
     @Published private(set) var pendingQishuiScene: QishuiListeningScene?
     @Published private var fmLoadID: UUID?
 
@@ -218,6 +238,36 @@ final class PlayerService: ObservableObject {
     }
 
     @Published private(set) var isFMMode = false
+    /// Repeat/shuffle as they were before FM forced them off; restored
+    /// when FM is left, so a漫游 session does not silently erase the
+    /// listener's standing loop preference.
+    private var preFMLoopPreference: (repeatMode: RepeatMode, shuffle: Bool)?
+    /// Where playback was before a play-next insert took over, newest
+    /// last. `previous()` walks this before the queue index, so going
+    /// back after an inserted song returns to the song it interrupted
+    /// instead of the queue neighbour of the insert.
+    private var playNextHistory: [(track: Track, queueIndex: Int)] = []
+
+    private func enterFMPreferences() {
+        guard !isFMMode else { return }
+        preFMLoopPreference = (repeatMode, shuffleEnabled)
+    }
+
+    private func leaveFMPreferences() {
+        guard isFMMode else { return }
+        isFMMode = false
+        if let saved = preFMLoopPreference {
+            repeatMode = saved.repeatMode
+            shuffleEnabled = saved.shuffle
+            preFMLoopPreference = nil
+        }
+    }
+
+    private func recordPlayNextHistory() {
+        guard let currentTrack else { return }
+        playNextHistory.append((currentTrack, currentIndex))
+        if playNextHistory.count > 50 { playNextHistory.removeFirst(playNextHistory.count - 50) }
+    }
     /// The QQ listening mode FM is playing; nil is the regular FM feed.
     @Published private(set) var qqFMSceneID: String?
     @Published private(set) var fmUpcoming: [Track] = []
@@ -241,18 +291,17 @@ final class PlayerService: ObservableObject {
     /// The list the player is walking through (shuffled or ordered).
     var activeQueue: [Track] { shuffleEnabled ? shuffledQueue : queue }
 
+    /// Derived from `nextCandidates()` — the same list advance, offline
+    /// scan and prefetch walk — so the panel shows FM's upcoming songs
+    /// and the repeat-all wrap-around instead of a second, divergent
+    /// derivation that hid both. Capped at 200 rows for display.
     var upcomingTracks: [Track] {
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList }
-        let rest = activeQueue.suffix(from: min(currentIndex + 1, activeQueue.count))
-        return playNextList + Array(rest.prefix(200))
+        Array(nextCandidates().prefix(200).map(\.track))
     }
 
     /// True upcoming count; `upcomingTracks` is capped at 200 rows for
     /// display, so headers must not count it directly.
-    var upcomingTrackCount: Int {
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList.count }
-        return playNextList.count + max(0, activeQueue.count - currentIndex - 1)
-    }
+    var upcomingTrackCount: Int { nextCandidates().count }
 
     /// The song a user-initiated "next" would start, when it can be known
     /// locally. Drives the interactive swipe-up page preview.
@@ -372,6 +421,11 @@ final class PlayerService: ObservableObject {
         /// a few seconds of spoken copyright notice for a track that
         /// should be minutes long. Nothing was played.
         case rejected
+        /// The engine could not load the asset (error, EOF before
+        /// start, or the deck's load timeout). Reported here only —
+        /// the deck does not also fire its failure delegate for a
+        /// load that never settled, so exactly one path handles it.
+        case failed
     }
 
     private init() {
@@ -496,12 +550,16 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    private var interruptionActive = false
 
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
         switch type {
         case .began:
+            interruptionActive = true
+            // Intent, not just state: a track still loading counts
+            // as playing for resume purposes.
             wasPlayingBeforeInterruption = isPlaying
             if isPlaying {
                 progress = livePlaybackTime
@@ -517,6 +575,7 @@ final class PlayerService: ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
             let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
+            interruptionActive = false
             guard shouldResume else { return }
             engine.play()
             isPlaying = engine.state == .playing || engine.state == .loading
@@ -552,22 +611,27 @@ final class PlayerService: ObservableObject {
         }
         tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         if let context { recordRecent(context) }
-        isFMMode = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         queue = tracks
         self.source = source
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
+        // A repeated song: the occurrence named by identity when the
+        // caller handed back a queue element, else the first copy.
+        let startIndex = tracks.firstIndex(of: startTrack)
+            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         if shuffleEnabled {
-            reshuffle(keeping: startTrack)
+            reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         } else {
-            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+            currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex])
         if let artist = startTrack.artists.first?.name {
             ImunListeningHistory.record(artists: [artist])
         }
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
     }
 
     /// Plays tracks found through custom-source search. The queue may mix
@@ -578,19 +642,22 @@ final class PlayerService: ObservableObject {
     func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
         guard !tracks.isEmpty else { return }
         tracks.forEach { PlatformMusicAPI.shared.restore($0) }
-        isFMMode = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         queue = tracks
         self.source = .none
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
+        let startIndex = tracks.firstIndex(of: startTrack)
+            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         if shuffleEnabled {
-            reshuffle(keeping: startTrack)
+            reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         } else {
-            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+            currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex])
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
     }
 
     func playQishuiScene(_ scene: QishuiListeningScene) {
@@ -619,16 +686,33 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    private func resetQishuiContinuation() {
+        qishuiContinuation.reset()
+        qishuiBackgroundLoad = false
+        isLoadingQishuiFeed = false
+        pendingUserAdvance = false
+    }
+
     private func cancelQishuiFeedLoad() {
+        // A background continuation refill survives seek/pause/track
+        // changes: cancelling it left the tail empty and the next
+        // advance waiting on a load that would never land. Only a
+        // foreground load (scene pick, explicit tail advance) cancels.
+        guard !qishuiBackgroundLoad else { return }
         qishuiContinuation.cancel()
         pendingQishuiScene = nil
         isLoadingQishuiFeed = false
+        pendingUserAdvance = false
     }
 
     func playTrack(_ track: Track) {
-        if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
+        // A repeated song plays its upcoming occurrence, not a copy
+        // already behind the playhead.
+        if let candidate = nextCandidates().first(where: { $0.track.id == track.id }) {
+            jumpToUpcomingCandidate(candidate)
+        } else if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
-            startPlaying(track)
+            startPlaying(activeQueue[idx])
         } else {
             play(tracks: [track], source: .none)
         }
@@ -652,6 +736,15 @@ final class PlayerService: ObservableObject {
     }
 
     func togglePlayPause() {
+        if interruptionActive {
+            // Record the intent; the interruption-end handler acts
+            // on it. Playing into an active call, or resuming after
+            // the user paused during it, are both wrong.
+            wasPlayingBeforeInterruption.toggle()
+            isPlaying = wasPlayingBeforeInterruption
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            return
+        }
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
             return
@@ -679,7 +772,10 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        wasPlayingBeforeInterruption = false
         fmLoadID = nil
+        fmAdvancePendingRefill = false
+        pendingUserAdvance = false
         cancelQishuiFeedLoad()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
             resolveGeneration += 1
@@ -701,6 +797,17 @@ final class PlayerService: ObservableObject {
     }
 
     func previous() {
+        // An inserted song interrupted something: back means that
+        // something, with its queue position restored so the following
+        // next/previous walk continues from there.
+        if !isFMMode, let last = playNextHistory.popLast() {
+            if activeQueue.indices.contains(last.queueIndex),
+               activeQueue[last.queueIndex].id == last.track.id {
+                currentIndex = last.queueIndex
+            }
+            startPlaying(last.track)
+            return
+        }
         guard let idx = PlaybackAdvancePlan.previousIndex(
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
@@ -1038,13 +1145,24 @@ final class PlayerService: ObservableObject {
 
     func toggleShuffle() {
         guard !isFMMode else { return }
+        let wasShuffled = shuffleEnabled
+        // Occurrence of the current copy among its duplicates in the
+        // order being left, so toggling does not teleport the playhead
+        // to the first copy of a repeated song.
+        let occurrence = currentTrack.map { current in
+            activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == current.id }.count - 1
+        } ?? 0
         shuffleEnabled.toggle()
         guard let current = currentTrack else { return }
         if shuffleEnabled {
-            reshuffle(keeping: current)
+            // Leaving the listed order: currentIndex is the exact
+            // queue occurrence being kept at the head.
+            reshuffle(keeping: current, atQueueIndex: wasShuffled ? nil : currentIndex)
             currentIndex = 0
         } else {
-            currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
+            let copies = queue.indices.filter { queue[$0].id == current.id }
+            currentIndex = copies.indices.contains(occurrence)
+                ? copies[occurrence] : (copies.first ?? 0)
         }
         persistState()
     }
@@ -1064,13 +1182,16 @@ final class PlayerService: ObservableObject {
         persistState()
     }
 
-    /// The transport row's loop mode, derived from the two switches.
-    /// Legacy `.off` (settable only from the "…" menu or CarPlay) reads as
-    /// sequential loop; the button itself never lands on off.
+    /// The transport row's loop mode, derived from the two switches,
+    /// reported truthfully: repeat off with no shuffle is `.off`, not
+    /// sequential loop.
     var loopMode: LoopMode {
         if shuffleEnabled { return .shuffle }
-        if repeatMode == .one { return .one }
-        return .all
+        switch repeatMode {
+        case .one: return .one
+        case .all: return .all
+        case .off: return .off
+        }
     }
 
     /// 单曲循环 → 随机循环 → 顺序循环 → 单曲循环…
@@ -1082,6 +1203,9 @@ final class PlayerService: ObservableObject {
     func cycleLoopMode() {
         guard !isFMMode else { return }
         switch loopMode {
+        case .off:
+            repeatMode = .all
+            if shuffleEnabled { toggleShuffle() }
         case .one:
             repeatMode = .all
             if !shuffleEnabled { toggleShuffle() }
@@ -1095,58 +1219,70 @@ final class PlayerService: ObservableObject {
         persistState()
     }
 
-    /// Jump to a track in the upcoming list (queue panel click).
+    /// Jump to a track in the upcoming list (queue panel click). A
+    /// repeated song jumps to its first upcoming occurrence — never a
+    /// copy already played, and never the current copy via wrap.
     func jumpTo(_ track: Track) {
-        if let nextIdx = playNextList.firstIndex(where: { $0.id == track.id }) {
-            playNextList.removeSubrange(0...nextIdx)
-            startPlaying(track)
+        if let candidate = nextCandidates().first(where: {
+            $0.track.id == track.id && $0.origin != .queue(currentIndex)
+        }) {
+            jumpToUpcomingCandidate(candidate)
             return
         }
         if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
-            startPlaying(track)
+            startPlaying(activeQueue[idx])
         }
     }
 
+    /// Removes the first upcoming occurrence of the song; copies behind
+    /// the playhead and the current copy stay.
     func removeFromUpcoming(_ track: Track) {
-        if let idx = playNextList.firstIndex(where: { $0.id == track.id }) {
-            playNextList.remove(at: idx)
-            persistState()
-            return
-        }
-        if let idx = queue.firstIndex(where: { $0.id == track.id }), idx != currentIndex || shuffleEnabled {
-            queue.remove(at: idx)
-        }
-        if let idx = shuffledQueue.firstIndex(where: { $0.id == track.id }) {
-            shuffledQueue.remove(at: idx)
-        }
+        guard let candidate = nextCandidates().first(where: {
+            $0.track.id == track.id && $0.origin != .queue(currentIndex)
+        }) else { return }
+        removeUpcomingCandidate(candidate)
         persistState()
+    }
+
+    private func jumpToUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
+        switch candidate.origin {
+        case .inserted(let offset):
+            recordPlayNextHistory()
+            playNextList.removeSubrange(0...offset)
+        case .queue(let offset):
+            if !playNextList.isEmpty { playNextList.removeAll() }
+            currentIndex = offset
+        case .fm(let offset):
+            fmUpcoming.removeSubrange(0...offset)
+        }
+        startPlaying(candidate.track)
+    }
+
+    private func removeUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
+        switch candidate.origin {
+        case .inserted(let offset): playNextList.remove(at: offset)
+        case .queue(let offset): removeQueueRow(at: offset, trackID: candidate.track.id)
+        case .fm(let offset): fmUpcoming.remove(at: offset)
+        }
     }
 
     /// Queue rows carry their occurrence, so a repeated song selects the row
     /// the listener clicked rather than its first occurrence.
     func jumpToUpcoming(at index: Int, matching trackID: Int) {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
-        switch selected.origin {
-        case .inserted(let offset):
-            playNextList.removeSubrange(0...offset)
-        case .queue(let offset):
-            if !playNextList.isEmpty { playNextList.removeAll() }
-            currentIndex = offset
-        case .fm: return
-        }
-        startPlaying(selected.track)
+        jumpToUpcomingCandidate(selected)
     }
 
     /// Removes the row itself: a repeated song leaves the occurrence the
     /// listener chose, not its first one, so the current index stays put.
     func removeUpcoming(at index: Int, matching trackID: Int) {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
-        switch selected.origin {
-        case .inserted(let offset): playNextList.remove(at: offset)
-        case .queue(let offset): removeQueueRow(at: offset, trackID: selected.track.id)
-        case .fm: return
-        }
+        // The wrap-around copy of the current song is the current
+        // occurrence itself; it cannot leave the future without
+        // removing what is playing.
+        guard selected.origin != .queue(currentIndex) else { return }
+        removeUpcomingCandidate(selected)
         persistState()
     }
 
@@ -1185,12 +1321,16 @@ final class PlayerService: ObservableObject {
             queue.remove(at: offset)
             if let idx = shuffledQueue.firstIndex(where: { $0.id == trackID }) { shuffledQueue.remove(at: idx) }
         }
+        // A repeat-all wrap row sits before the playhead in the active
+        // order; removing it shifts the current occurrence down one.
+        if offset < currentIndex { currentIndex -= 1 }
     }
 
-    /// The row at `index` of `upcomingTracks`, if it still shows `trackID`.
+    /// The row at `index` of `upcomingTracks`, if it still shows
+    /// `trackID` — same derivation as the displayed list, FM and
+    /// repeat-all wrap included.
     private func upcomingCandidate(at index: Int, matching trackID: Int) -> PlaybackQueueCandidate? {
-        let candidates = PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                                                fm: [], isFM: false, repeatAll: false, limit: max(0, index + 1))
+        let candidates = Array(nextCandidates().prefix(max(0, index + 1)))
         guard candidates.indices.contains(index), candidates[index].track.id == trackID else { return nil }
         return candidates[index]
     }
@@ -1206,9 +1346,11 @@ final class PlayerService: ObservableObject {
             if switchesScene { fmUpcoming = [] }
             qqFMSceneID = qqScene?.id
         }
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         recordRecent(.fm)
+        enterFMPreferences()
+        playNextHistory.removeAll()
         isFMMode = true
         shuffleEnabled = false
         repeatMode = .off
@@ -1239,6 +1381,13 @@ final class PlayerService: ObservableObject {
             advanceOffline()
             return
         }
+        // The top-up fetch is still running and nothing is queued yet:
+        // remember the advance instead of starting a second refill
+        // (which paused playback and raced the first fetch).
+        if fmUpcoming.isEmpty, fmRefillInFlight {
+            fmAdvancePendingRefill = true
+            return
+        }
         if fmUpcoming.isEmpty {
             pause()
             let requestID = UUID()
@@ -1252,11 +1401,17 @@ final class PlayerService: ObservableObject {
         let track = fmUpcoming.removeFirst()
         pendingAutoAdvance = true
         startPlaying(track)
-        if fmUpcoming.isEmpty {
+        if fmUpcoming.isEmpty, !fmRefillInFlight {
+            fmRefillInFlight = true
             let generation = resolveGeneration
-            if let more = try? await NeteaseAPI.personalFM(),
-               isFMMode, fmLoadID == nil, generation == resolveGeneration {
+            let more = try? await NeteaseAPI.personalFM()
+            fmRefillInFlight = false
+            if let more, isFMMode, fmLoadID == nil, generation == resolveGeneration {
                 fmUpcoming.append(contentsOf: more)
+            }
+            if fmAdvancePendingRefill {
+                fmAdvancePendingRefill = false
+                if isFMMode { await fmAdvance() }
             }
         }
     }
@@ -1278,6 +1433,7 @@ final class PlayerService: ObservableObject {
         case .personalFM:
             Task { await fmAdvance() }
         case .playNext:
+            recordPlayNextHistory()
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
             startPlaying(track)
@@ -1299,7 +1455,11 @@ final class PlayerService: ObservableObject {
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
                 persistState()
             }
-        case .waitForQishui, .idle:
+        case .waitForQishui:
+            // A background refill is running; the user's next lands
+            // when the batch does instead of being swallowed.
+            if userInitiated { pendingUserAdvance = true }
+        case .idle:
             break
         }
     }
@@ -1309,6 +1469,7 @@ final class PlayerService: ObservableObject {
     private func prefetchQishuiContinuationIfNeeded() {
         guard let feed = source.qishuiFeed, feed.isScene, !isLoadingQishuiFeed,
               pendingQishuiScene == nil, playNextList.isEmpty,
+              Date() >= qishuiRefillNotBefore,
               activeQueue.count - currentIndex <= 4 else { return }
         loadMoreQishui(feed, userInitiated: false, background: true)
     }
@@ -1327,27 +1488,50 @@ final class PlayerService: ObservableObject {
         if !background { pause() }
         qishuiFeedDrained = !background
         isLoadingQishuiFeed = true
+        qishuiBackgroundLoad = background
         qishuiContinuation.record(currentTrack, position: progress)
         let excluded = PlaybackAdvancePlan.qishuiExclusions(
             queue: queue, playNext: playNextList, current: currentTrack)
         qishuiContinuation.load(state, excluding: excluded) { [weak self] result in
             guard let self else { return }
             self.isLoadingQishuiFeed = false
+            self.qishuiBackgroundLoad = false
+            let pendingAdvance = self.pendingUserAdvance
+            self.pendingUserAdvance = false
             let message: String
             switch result {
             case .success(let batch):
+                self.qishuiRefillFailures = 0
                 self.source = self.source.withQishuiFeed(batch.state)
                 let tracks = batch.tracks
                 if !tracks.isEmpty {
                     self.queue.append(contentsOf: tracks)
                     if self.shuffleEnabled { self.shuffledQueue.append(contentsOf: tracks) }
-                    if !background { self.advanceToNext(userInitiated: userInitiated) }
+                    if !background || pendingAdvance {
+                        self.advanceToNext(userInitiated: userInitiated || pendingAdvance)
+                    }
                     return
                 }
-                if background { return }
+                if background, !pendingAdvance { return }
                 message = String(localized: "汽水暂时没有新的推荐歌曲")
             case .failure(let error):
-                if background { return }
+                // Background failures back off exponentially instead
+                // of re-firing on every queue change near the tail.
+                self.qishuiRefillFailures += 1
+                let delay = min(60.0, 5.0 * pow(2.0, Double(self.qishuiRefillFailures - 1)))
+                self.qishuiRefillNotBefore = Date().addingTimeInterval(delay)
+                if background, !pendingAdvance { return }
+                if pendingAdvance {
+                    // The user is waiting at the tail: one foreground
+                    // retry after the backoff, not silence.
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard let self, !self.isLoadingQishuiFeed,
+                              let feed = self.source.qishuiFeed else { return }
+                        self.loadMoreQishui(feed, userInitiated: true)
+                    }
+                    return
+                }
                 message = error.localizedDescription
             }
             self.persistState()
@@ -1536,16 +1720,19 @@ final class PlayerService: ObservableObject {
                             currentUnblockSourceID = .custom
                         }
                     }
-                    // A cached notice must not play either: fall through
-                    // to the official attempt instead of returning.
-                    if case .rejected = await installResolvedAsset(
+                    // A cached notice must not play either: evict it
+                    // (else every play retries the same bad copy) and
+                    // fall through to a fresh resolve.
+                    let cachedResult = await installResolvedAsset(
                         AVURLAsset(url: cached.fileURL),
                         for: track,
                         generation: generation,
                         durationMS: nil,
                         cacheLease: lease,
                         resumeAt: resumeAt
-                    ) {
+                    )
+                    if cachedResult == .rejected || cachedResult == .failed {
+                        try? await AudioCache.shared.evict(trackID: track.id)
                         currentUnblockSourceID = nil
                         unblockSource = nil
                         externalQualityTitle = nil
@@ -1569,19 +1756,6 @@ final class PlayerService: ObservableObject {
 
         // Platform APIs provide catalog metadata only. Every network stream,
         // including NetEase/VIP and Qishui tracks, comes from the music source.
-        let warmQuality = settings.preferredPlaybackQuality.rawValue
-        if let warm = await PlaybackSourceWarmCache.shared.take(trackID: track.id, quality: warmQuality) {
-            currentUnblockSourceID = warm.id
-            unblockSource = warm.displayName
-            externalQualityTitle = warm.title
-            externalBitrate = warm.bitrate
-            reportingBitrate = warm.bitrate.map { $0 / 1000 }
-            servedQuality = warm.quality?.rawValue
-            isTrial = false
-            let loaded = await loadResolvedURL(track, url: warm.url, durationMS: nil,
-                                               generation: generation, resumeAt: resumeAt)
-            if case .loaded = loaded { return }
-        }
         if await resolveAndLoadUnblocked(track, generation: generation, resumeAt: resumeAt) { return }
         guard generation == resolveGeneration else { return }
         if cacheEnabled, await loadFallbackCache(for: track, generation: generation, resumeAt: resumeAt) { return }
@@ -1603,37 +1777,49 @@ final class PlayerService: ObservableObject {
               !requiresActivePlayback || isPlaying
         else { return false }
 
-        let resolution = await UnblockResolver.resolveMusicSource(
-            track,
-            quality: SettingsManager.shared.preferredPlaybackQuality,
-            excluding: attemptedUnblockSources,
-            purpose: .playback
-        )
-        attemptedUnblockSources.formUnion(resolution.attemptedSources)
-        guard let unblocked = resolution.source else { return false }
-        guard generation == resolveGeneration,
-              !requiresActivePlayback || isPlaying
-        else { return false }
+        // A winner whose stream turns out to be a spoken notice or
+        // fails to load is excluded and the race re-runs once without
+        // it, instead of handing the song to handleUnplayable while
+        // other sources were never tried.
+        for _ in 0..<2 {
+            let resolution = await UnblockResolver.resolveMusicSource(
+                track,
+                quality: SettingsManager.shared.preferredPlaybackQuality,
+                excluding: attemptedUnblockSources,
+                purpose: .playback
+            )
+            attemptedUnblockSources.formUnion(resolution.attemptedSources)
+            guard let unblocked = resolution.source else { return false }
+            guard generation == resolveGeneration,
+                  !requiresActivePlayback || isPlaying
+            else { return false }
 
-        currentUnblockSourceID = unblocked.id
-        unblockSource = unblocked.displayName
-        externalQualityTitle = unblocked.title
-        externalBitrate = unblocked.bitrate
-        reportingBitrate = unblocked.bitrate.map { $0 / 1000 }
-        servedQishuiQualityOption = nil
-        servedQuality = unblocked.quality?.rawValue
-        isTrial = false
+            currentUnblockSourceID = unblocked.id
+            unblockSource = unblocked.displayName
+            externalQualityTitle = unblocked.title
+            externalBitrate = unblocked.bitrate
+            reportingBitrate = unblocked.bitrate.map { $0 / 1000 }
+            servedQishuiQualityOption = nil
+            servedQuality = unblocked.quality?.rawValue
+            isTrial = false
 
-        let loadResult = await loadResolvedURL(
-            track,
-            url: unblocked.url,
-            durationMS: nil,
-            generation: generation,
-            resumeAt: resumeAt
-        )
-        guard case .loaded = loadResult else { return false }
-
-        return true
+            let loadResult = await loadResolvedURL(
+                track,
+                url: unblocked.url,
+                durationMS: nil,
+                generation: generation,
+                resumeAt: resumeAt
+            )
+            if case .loaded = loadResult { return true }
+            guard loadResult == .rejected || loadResult == .failed,
+                  generation == resolveGeneration else { return false }
+            attemptedUnblockSources.insert(unblocked.id)
+            currentUnblockSourceID = nil
+            unblockSource = nil
+            externalQualityTitle = nil
+            servedQuality = nil
+        }
+        return false
     }
 
     private func handleUnplayable(_ track: Track, reason explicitReason: String? = nil) {
@@ -1727,17 +1913,23 @@ final class PlayerService: ObservableObject {
                     currentUnblockSourceID = .custom
                 }
             }
-            if case .rejected = await installResolvedAsset(
+            let result = await installResolvedAsset(
                 AVURLAsset(url: cached.fileURL),
                 for: track,
                 generation: generation,
                 durationMS: nil,
                 cacheLease: lease,
                 resumeAt: resumeAt
-            ) {
+            )
+            if result == .rejected || result == .failed {
+                try? await AudioCache.shared.evict(trackID: track.id)
+                currentUnblockSourceID = nil
+                unblockSource = nil
+                externalQualityTitle = nil
+                servedQuality = nil
                 return false
             }
-            return true
+            return result == .loaded
         } catch {
             print("Audio cache fallback lookup failed: \(error)")
             return false
@@ -1823,9 +2015,10 @@ final class PlayerService: ObservableObject {
         if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
             let writer = await StreamingAudioCacheWriter.make(
                 url: remoteURL, track: track,
-                requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
-                    ? (servedQuality ?? SettingsManager.shared.preferredPlaybackQuality.rawValue)
-                    : SettingsManager.shared.preferredPlaybackQuality.rawValue,
+                // Always the requested (preferred) tier as the key:
+                // writing the served tier under always-highest made
+                // the entry invisible to the jymaster read key.
+                requestedQuality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
                 servedQuality: servedQuality,
                 source: unblockSource.map(AudioCacheSource.unblock) ?? .netease,
                 servedBitrate: unblockSource == nil ? nil : externalBitrate,
@@ -1884,6 +2077,16 @@ final class PlayerService: ObservableObject {
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
                                        autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8)
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
+        if !loaded {
+            // Single failure path: release what this install took
+            // (stream cache writer, leases) and let the caller
+            // decide — evict, exclude the source, re-resolve, or
+            // handleUnplayable. The deck will not also delegate.
+            clearEngine()
+            releaseCurrentPlaybackResources()
+            isBuffering = false
+            return .failed
+        }
         if loaded {
             itemBecameReady(generation: generation)
             if track.platformSong?.source == .qishui, asset.url.isFileURL,
@@ -1896,7 +2099,7 @@ final class PlayerService: ObservableObject {
             if isPlaying { scrobbleStartIfNeeded() }
             zzTrace("install loaded t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
         }
-        return loaded ? .loaded : .superseded
+        return .loaded
     }
 
     private func handleUnblockItemFailure(
@@ -2006,7 +2209,11 @@ final class PlayerService: ObservableObject {
         zzTrace("itemFailure resumeAt=\(resumeAt) error=\(String(describing: error))")
         Task {
             if let twin {
-                _ = await loadResolvedURL(track, url: twin, durationMS: durationMS, generation: generation, resumeAt: resumeAt)
+                let result = await loadResolvedURL(track, url: twin, durationMS: durationMS, generation: generation, resumeAt: resumeAt)
+                if result == .rejected || result == .failed {
+                    guard generation == resolveGeneration else { return }
+                    await resolveAndLoad(track, generation: generation, skipsLocalCopies: true, resumeAt: resumeAt)
+                }
             } else {
                 await resolveAndLoad(track, generation: generation, skipsLocalCopies: remoteURL == nil, resumeAt: resumeAt)
             }
@@ -2115,7 +2322,10 @@ final class PlayerService: ObservableObject {
             lyricsLoadFailed = lyrics == nil
             // Keep the displayed lyrics and their selection if a replacement fails.
             if lyrics != nil { lyricsSource.save(for: track.id) }
-            if let message = source.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
+            // Automatic offline loads stay quiet: no network is not
+            // a lyrics failure worth a toast on every track change.
+            if userInitiated || !usesOfflineQueue,
+               let message = source.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
                 ToastCenter.shared.show(message)
             }
         }
@@ -2258,10 +2468,14 @@ final class PlayerService: ObservableObject {
            SettingsManager.shared.enableAudioCache,
            QueuePrefetcher.permits(network: networkState,
                                    lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) { return }
-        guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
-              let current = currentTrack,
+        guard SettingsManager.shared.enableAudioCache,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
+        // Paused: keep the existing window downloading instead of
+        // cancelling it and re-resolving every address on resume.
+        // The window is bounded and on an unmetered network; a queue
+        // change still replaces it through the next update.
+        guard isPlaying, !isBuffering, let current = currentTrack else { return }
         let upcoming = PrefetchLimits.playback.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let scope = offlineAccountScope
@@ -2296,9 +2510,21 @@ final class PlayerService: ObservableObject {
                                  resumeAt: TimeInterval = 0) async {
         servedQishuiQualityOption = nil
         servedQuality = AudioQualityCheck.localLevel(url: lease.url, reported: lease.descriptor.identity.quality)
-        _ = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
+        let result = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
                                        durationMS: Int(lease.descriptor.duration * 1000),
                                        offlineLease: lease, resumeAt: resumeAt)
+        // A downloaded notice/corrupt file used to return silently
+        // with isPlaying stuck true. Re-resolve online skipping the
+        // local copy; offline, report/skip like any missing song.
+        guard result == .rejected || result == .failed,
+              generation == resolveGeneration else { return }
+        servedQuality = nil
+        if usesOfflineQueue {
+            unavailableOffline(track, generation: generation)
+        } else {
+            await resolveAndLoad(track, generation: generation,
+                                 skipsLocalCopies: true, resumeAt: resumeAt)
+        }
     }
 
     /// The stream died for lack of network. A download of the same song picks
@@ -2383,7 +2609,9 @@ final class PlayerService: ObservableObject {
                 return
             }
             switch selected.candidate.origin {
-            case .inserted(let index): self.playNextList.removeSubrange(0...index)
+            case .inserted(let index):
+                self.recordPlayNextHistory()
+                self.playNextList.removeSubrange(0...index)
             case .queue(let index):
                 if !self.playNextList.isEmpty { self.playNextList.removeAll() }
                 self.currentIndex = index
@@ -2413,6 +2641,19 @@ final class PlayerService: ObservableObject {
     /// Downloads belong to one account. Audio leased under the previous
     /// account stops, and the offline queue scan starts over.
     func activateAccount(scope: String?) {
+        if let snapshot = accountResetSnapshot {
+            accountResetSnapshot = nil
+            if let scope, snapshot.scopes.contains(scope), currentTrack == nil {
+                offlineActivatedScope = scope
+                applyPlaybackSession(snapshot.session)
+                recentContexts = snapshot.recents
+                isPlaying = false
+                NowPlayingManager.shared.updateMetadata(for: snapshot.session.currentTrack, duration: duration)
+                persistState()
+                scheduleUpdatePrefetch()
+                return
+            }
+        }
         guard offlineActivatedScope != scope else { return }
         offlineActivatedScope = scope
         offlineScan?.cancel()
@@ -2463,9 +2704,15 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Shuffle helpers
 
-    private func reshuffle(keeping first: Track) {
+    private func reshuffle(keeping first: Track, atQueueIndex queueIndex: Int? = nil) {
         var rest = queue
-        if let index = rest.firstIndex(where: { $0.id == first.id }) { rest.remove(at: index) }
+        // Remove the exact occurrence being kept, not the first copy
+        // of a repeated song.
+        if let queueIndex, rest.indices.contains(queueIndex), rest[queueIndex].id == first.id {
+            rest.remove(at: queueIndex)
+        } else if let index = rest.firstIndex(where: { $0.id == first.id }) {
+            rest.remove(at: index)
+        }
         rest.shuffle()
         shuffledQueue = [first] + rest
     }
@@ -2568,7 +2815,7 @@ final class PlayerService: ObservableObject {
         currentTrack = session.currentTrack
         playbackAccountID = session.accountID
         playNextList = session.playNext
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         source = PlatformMusicAPI.shared.restoredPlaySource(session.source)
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
@@ -2599,15 +2846,28 @@ final class PlayerService: ObservableObject {
     }
 
     func resetForMusicAccountChange() {
+        // Snapshot before clearing: if this turns out to be the same
+        // account logging back in, activateAccount restores it.
+        if let session = playbackSession, let accountID = playbackAccountID {
+            accountResetSnapshot = (session, recentContexts, [
+                "imun:\(accountID)",
+                "\(MusicProviderContext.shared.current.rawValue):\(accountID)",
+            ])
+        } else {
+            accountResetSnapshot = nil
+        }
         suspendForAccountChange()
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none; fmUpcoming = []
         progress = 0; duration = 0
-        isPlaying = false; isBuffering = false; isFMMode = false
+        isPlaying = false; isBuffering = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         wasPlayingBeforeInterruption = false
+        interruptionActive = false
         offlineScan?.cancel(); offlineScan = nil; offlineScanID = UUID(); offlineIssue = nil
         playbackAccountID = nil
         sourceWarmTask?.cancel(); sourceWarmTask = nil
@@ -2633,20 +2893,21 @@ final class PlayerService: ObservableObject {
         guard let data = try? Data(contentsOf: Self.stateFileURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data)
         else { return }
+        // Recents outlive the queue: restore them before any guard
+        // that can bail out (account mismatch, empty queue), or the
+        // next played track persists an empty list over them and the
+        // Dock menu loses its history for good.
+        recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
         if ImunServerAPI.isConfigured {
             guard let saved = state.session, saved.accountID == ImunServerAPI.shared.userID,
                   (saved.queue + saved.orderedQueue + saved.playNext + [saved.currentTrack]).allSatisfy({ $0.platformSong?.lxPlatform != nil }) else { return }
         }
-        // Recents outlive the queue: restore them before bailing out on an
-        // empty queue, or the next played track persists an empty list over
-        // them and the Dock menu loses its history for good.
-        recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
         if let session = state.session {
             do {
                 try session.validate()
                 let currentTrack = session.currentTrack
                 let isSourceOnly = currentTrack.platformSong?.lxPlatform != nil
-                guard isSourceOnly || (currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { recentContexts = []; return }
+                guard isSourceOnly || (currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { return }
                 (session.queue + session.playNext + [currentTrack]).forEach { PlatformMusicAPI.shared.restore($0) }
                 applyPlaybackSession(session)
                 audioQualityBadgeState = state.audioQualityBadge

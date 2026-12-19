@@ -48,7 +48,12 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(first.json()['payload'],record['metadata'])
                     second = c.post(path, headers=a, json=record)
                     self.assertEqual(first.json(), second.json())
-            self.assertEqual(c.post(path, headers=a, json={**record, 'metadata':{'url':'rejected'}}).status_code,422)
+            # Unknown metadata keys are filtered, not rejected (same
+            # sanitize-then-store rule as playlist songs): the url
+            # never lands in the stored payload.
+            filtered = c.post(path, headers=a, json={**record, 'metadata':{'url':'rejected'}})
+            self.assertEqual(filtered.status_code,200)
+            self.assertNotIn('url', filtered.json()['payload'])
             self.assertEqual(c.get(path,headers=b).json(),[])
             self.assertEqual(c.delete(path+'/'+str(first.json()['id']),headers=b).status_code,404)
         with TestClient(self.app) as c:

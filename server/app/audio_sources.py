@@ -728,6 +728,9 @@ def fetch_public(url, method="GET", headers=None, body=None,
     if https_only and urlsplit(current).scheme != "https":
         raise ScriptError("只允许访问 https 地址")
     payload = body
+    # Copy: redirect handling below strips credential headers, and the
+    # caller's dict must not lose them for its next request.
+    headers = dict(headers) if headers else {}
     for _ in range(4):
         chunks, total = [], 0
         try:
@@ -740,12 +743,33 @@ def fetch_public(url, method="GET", headers=None, body=None,
                         location = response.headers.get("location")
                         if not location:
                             raise ScriptError("上游重定向无效", status=502)
-                        current = validate_public_url(urljoin(current, location))
-                        if https_only and urlsplit(current).scheme != "https":
+                        target = validate_public_url(urljoin(current, location))
+                        if https_only and urlsplit(target).scheme != "https":
                             raise ScriptError("脚本直链重定向到非 https 地址，已拒绝")
+                        # Credentials belong to the host they were
+                        # minted for: a redirect to another host (or a
+                        # downgrade to http) must not carry the
+                        # script's Authorization/Cookie along -- a
+                        # backend could otherwise bounce the fetch
+                        # somewhere that harvests them.
+                        before, after = urlsplit(current), urlsplit(target)
+                        if ((before.hostname or "").lower()
+                                != (after.hostname or "").lower()
+                                or (before.scheme == "https"
+                                    and after.scheme != "https")):
+                            headers = {
+                                name: value for name, value in headers.items()
+                                if name.lower() not in (
+                                    "authorization", "cookie",
+                                    "proxy-authorization")}
+                        current = target
                         if response.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
                             # URLSession turns these into a bodyless GET.
                             method, payload = "GET", None
+                            headers = {
+                                name: value for name, value in headers.items()
+                                if name.lower() not in (
+                                    "content-type", "content-length")}
                         continue
                     truncated = False
                     for chunk in response.iter_bytes(64 * 1024):

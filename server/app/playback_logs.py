@@ -29,7 +29,9 @@ class PlaybackLogEntry(BaseModel):
     artist: str = Field(default="", max_length=512)
     platform: str = Field(default="", max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
     source_name: str = Field(min_length=1, max_length=200)
-    source_managed_id: int | None = Field(default=None, ge=1)
+    # le caps at SQLite's int64: a bigger value used to reach the
+    # driver and 500 instead of failing validation.
+    source_managed_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
     result: Literal["success", "fail"]
     reason: str = Field(default="", max_length=200)
     quality: str = Field(default="", max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
@@ -272,13 +274,29 @@ def recent(db: Session, page: int, size: int = 20) -> dict:
             .group_by(PlaybackLog.source_name)
             .order_by(func.count(PlaybackLog.id).desc(), PlaybackLog.source_name))
     ]
+    health = source_health(db)
     return {
         "page": page,
         "pages": pages,
+        # Two counting bases live in this payload and used to look
+        # contradictory side by side: total/success/fail/by_source
+        # count raw log rows (one row per quality-tier attempt),
+        # while source_health and the attempt_* totals collapse each
+        # song's tiers into one attempt. The labels say which is
+        # which instead of silently mixing them.
+        "counting": {
+            "total": "原始日志行数（每个音质档位一行）",
+            "by_source": "按原始日志行数统计",
+            "source_health": "按歌曲尝试统计（同歌多档位合并为一次）",
+            "attempt_total": "按歌曲尝试统计（同歌多档位合并为一次）",
+        },
         "total": total,
         "success": success,
         "fail": total - success,
+        "attempt_total": sum(h["total"] for h in health),
+        "attempt_success": sum(h["success"] for h in health),
+        "attempt_fail": sum(h["fail"] for h in health),
         "by_source": by_source,
-        "source_health": source_health(db),
+        "source_health": health,
         "items": [serialize(row) for row in rows],
     }

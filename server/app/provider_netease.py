@@ -60,12 +60,35 @@ def _summary(row: dict) -> CatalogItem | None:
 
 class NeteaseCatalog(CatalogProvider):
     name = "netease"
+    _referer = "https://music.163.com/"
 
     def __init__(self):
-        # Read by catalog.py to cache degraded answers (anonymous
-        # shelf, /search/get fallback) only briefly.
+        # Legacy mirrors for admin/tests; catalog.py reads the
+        # (rows, degraded) tuple each fetch returns instead, so two
+        # concurrent draws cannot stamp each other's TTL/header.
         self.degraded_shelf = False
         self.degraded_search = False
+        self._account_key = None
+        self._account_key_seen = False
+
+    def _check_account_key(self):
+        """A->B switch: drop degraded mirrors keyed to the old
+        account. (Catalog cache invalidation rides platform_login's
+        identity observation; there is no seen ring here.)"""
+        try:
+            from . import account_netease
+            key = account_netease.account_identity()
+        except Exception:
+            key = None
+        if not self._account_key_seen:
+            self._account_key_seen = True
+            self._account_key = key
+        elif key != self._account_key:
+            self._account_key = key
+            self.degraded_shelf = False
+            self.degraded_search = False
+            log.info("netease account identity changed; degraded "
+                     "state reset")
 
     async def _get(self, path: str, cookies: dict | None = None,
                    **params: str | int) -> dict:
@@ -76,14 +99,32 @@ class NeteaseCatalog(CatalogProvider):
         if cookies:
             extra["headers"] = {"Cookie": "; ".join(
                 f"{key}={value}" for key, value in cookies.items())}
+        client = self.shared_client(settings.request_timeout_seconds)
         data = await request_json(
-            self.shared_client(settings.request_timeout_seconds),
-            self.name, "GET", _API + path, params=params, **extra)
+            client, self.name, "GET", _API + path, params=params, **extra)
+        if cookies:
+            # Set-Cookie rotation lands in the shared jar even
+            # though the account cookie rode as a header; persist
+            # it or the on-disk session ages out behind the jar.
+            try:
+                from . import account_netease
+                account_netease.absorb_cookies(
+                    {name: client.cookies[name]
+                     for name in client.cookies})
+            except Exception:
+                log.warning("netease cookie absorb failed",
+                            exc_info=True)
         if data.get("code") != 200:
             raise UpstreamProviderError(self.name, "NetEase public catalogue request rejected")
         return data
 
     async def playlists(self, limit: int = 30) -> list[CatalogItem]:
+        rows, _degraded = await self.playlists_with_status(limit)
+        return rows
+
+    async def playlists_with_status(
+            self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
+        self._check_account_key()
         # 推荐歌单 shelf: the logged-in account's personalized playlists
         # first (profile-verified in account_netease; anonymous/bogus
         # calls to that endpoint return generic playlists with code
@@ -100,17 +141,27 @@ class NeteaseCatalog(CatalogProvider):
         if rows:
             self.degraded_shelf = False
             log.info("netease shelf via account playlists=%d", len(rows))
-            return rows[:limit]
+            return rows[:limit], False
         self.degraded_shelf = True
+        from . import account_netease
+        account_netease.note_degraded()
         log.warning("netease shelf anonymous hot fallback")
         data = await self._get("/playlist/list", cat="全部", order="hot", limit=limit, offset=0)
         found = {}
         for row in _rows(data.get("playlists")):
             if (item := _summary(as_dict(row))):
                 found.setdefault(item.id, item)
-        return list(found.values())[:limit]
+        return list(found.values())[:limit], True
 
     async def search_songs(self, query: str, limit: int = 50, offset: int = 0) -> list[CatalogItem]:
+        rows, _degraded = await self.search_songs_with_status(
+            query, limit, offset)
+        return rows
+
+    async def search_songs_with_status(
+            self, query: str, limit: int = 50,
+            offset: int = 0) -> tuple[list[CatalogItem], bool]:
+        self._check_account_key()
         # Anonymous /search/get silently degrades: it answers 10
         # generic, unrelated songs for most queries (晴天/周杰伦/稻香
         # measured 2026-12-19) while the same request with the account
@@ -120,22 +171,41 @@ class NeteaseCatalog(CatalogProvider):
         # with cookies is only the fallback.
         from . import account_netease
         cookies = account_netease.saved_cookies()
-        self.degraded_search = False
+        # Cookie present != session alive: cloudsearch answers code
+        # 200 either way, so an expired MUSIC_U used to be cached as
+        # a healthy answer for the long TTL. Only a recently
+        # profile-verified session counts healthy; unverified/stale
+        # answers are degraded (short TTL + header) and feed the
+        # reverify streak. A known-stale cookie is not sent at all.
+        degraded = bool(cookies) and not account_netease.session_fresh()
+        if cookies and account_netease.session_stale():
+            cookies = {}
+        self.degraded_search = degraded
+        client = self.shared_client(settings.request_timeout_seconds)
         try:
             headers = {"Referer": "https://music.163.com/"}
             if cookies:
                 headers["Cookie"] = "; ".join(
                     f"{key}={value}" for key, value in cookies.items())
             data = await request_json(
-                self.shared_client(settings.request_timeout_seconds),
+                client,
                 self.name, "POST", _API + "/cloudsearch/pc",
                 data={"s": query, "type": "1", "limit": str(limit),
                       "offset": str(offset), "total": "true"},
                 headers=headers)
+            if cookies:
+                try:
+                    account_netease.absorb_cookies(
+                        {name: client.cookies[name]
+                         for name in client.cookies})
+                except Exception:
+                    log.warning("netease cookie absorb failed",
+                                exc_info=True)
             if data.get("code") != 200:
                 raise UpstreamProviderError(
                     self.name, "NetEase cloudsearch request rejected")
         except UpstreamProviderError:
+            degraded = True
             self.degraded_search = True
             log.warning("netease cloudsearch failed; /search/get fallback "
                         "logged_in=%s", bool(cookies), exc_info=True)
@@ -153,7 +223,10 @@ class NeteaseCatalog(CatalogProvider):
                 found.setdefault(item.id, item)
         items = list(found.values())[:limit]
         await self._fill_covers(items)
-        return items
+        self.degraded_search = degraded
+        if degraded:
+            account_netease.note_degraded()
+        return items, degraded
 
     async def _fill_covers(self, items: list[CatalogItem]) -> None:
         # /search/get albums carry only picId, never picUrl, so search
@@ -193,9 +266,37 @@ class NeteaseCatalog(CatalogProvider):
                 item.cover_url = cover
 
     async def playlist(self, remote_id: str) -> CatalogDetail:
+        detail, _degraded = await self.playlist_with_status(remote_id)
+        return detail
+
+    async def playlist_with_status(
+            self, remote_id: str) -> tuple[CatalogDetail, bool]:
+        self._check_account_key()
         if not remote_id or _id(remote_id) != remote_id:
             raise ValueError("Invalid NetEase playlist ID")
-        data = await self._get("/v6/playlist/detail", id=remote_id, n=10, s=0)
+        # Account cookie first: anonymous detail answers a shell /
+        # truncated trackIds for some playlists the account can see
+        # whole. A known-stale cookie is withheld and the answer is
+        # degraded (short TTL), like search.
+        from . import account_netease
+        cookies = account_netease.saved_cookies()
+        degraded = bool(cookies) and not account_netease.session_fresh()
+        if cookies and account_netease.session_stale():
+            cookies = {}
+        try:
+            data = await self._get("/v6/playlist/detail",
+                                   cookies=cookies or None,
+                                   id=remote_id, n=10, s=0)
+        except UpstreamProviderError:
+            if not cookies:
+                raise
+            log.warning("netease playlist detail with account cookie "
+                        "failed; anonymous retry playlist=%s",
+                        remote_id, exc_info=True)
+            degraded = True
+            cookies = {}
+            data = await self._get("/v6/playlist/detail",
+                                   id=remote_id, n=10, s=0)
         row = as_dict(data.get("playlist"))
         summary = _summary(row)
         if not summary or summary.id != remote_id:
@@ -225,23 +326,40 @@ class NeteaseCatalog(CatalogProvider):
             async with semaphore:
                 query = json.dumps([{"id": int(i)} for i in batch],
                                    separators=(",", ":"))
-                details = await self._get("/v3/song/detail", c=query)
+                details = await self._get("/v3/song/detail",
+                                          cookies=cookies or None,
+                                          c=query)
                 wanted = set(batch)
                 return [song for raw in _rows(details.get("songs"))
                         if (song := _song(as_dict(raw)))
                         and song.id in wanted]
 
+        # One failed batch of a large playlist must not discard the
+        # dozens that succeeded: serve the partial list (track_count
+        # describes what is served) and only fail when nothing at
+        # all resolved.
+        failed_batches = 0
         for batch_result in await asyncio.gather(*(
                 batch_songs(missing[start:start + _BATCH])
-                for start in range(0, len(missing), _BATCH))):
+                for start in range(0, len(missing), _BATCH)),
+                return_exceptions=True):
+            if isinstance(batch_result, Exception):
+                failed_batches += 1
+                log.warning("netease playlist batch failed playlist=%s",
+                            remote_id, exc_info=batch_result)
+                continue
             for song in batch_result:
                 songs[song.id] = song
+        if failed_batches:
+            degraded = True
         items = [songs[i] for i in ids if i in songs]
         if ids and not items:
             raise UpstreamProviderError(self.name, "Incomplete public song metadata")
         if len(items) != len(ids):
             log.warning("netease playlist songs unavailable playlist=%s "
                         "served=%d of %d", remote_id, len(items), len(ids))
+        if degraded:
+            account_netease.note_degraded()
         return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
-                             track_count=len(items), items=items)
+                             track_count=len(items), items=items), degraded

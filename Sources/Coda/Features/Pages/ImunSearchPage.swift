@@ -10,6 +10,10 @@ struct ImunSearchPage: View {
     @State private var request = UUID()
     @State private var error: String?
     @State private var partial = ""
+    /// Offset whose page came back partial: it is retried as-is on
+    /// load-more instead of advancing past the failed platform's
+    /// first page of results.
+    @State private var partialOffset: Int?
     @Binding private var focusRequested: Bool
     @FocusState private var focused: Bool
     private let limit = 24
@@ -84,6 +88,7 @@ struct ImunSearchPage: View {
             offset = 0
             error = nil
             partial = ""
+            partialOffset = nil
             hasMore = false
             guard !keyword.isEmpty else { return }
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
@@ -96,20 +101,51 @@ struct ImunSearchPage: View {
         let id = UUID()
         request = id
         let term = keyword
-        let start = reset ? 0 : offset
+        var start = reset ? 0 : offset
+        // Retrying a partial offset must bypass the server cache
+        // too, or it replays the same one-platform page.
+        var pageForce = force || (!reset && partialOffset == start)
         loading = true
         error = nil
         defer { if id == request { loading = false } }
         do {
-            let page = try await ImunServerAPI.shared.searchSongs(query: term, limit: limit, offset: start, force: force)
-            guard request == id, keyword == term, !Task.isCancelled else { return }
-            let old = reset ? [] : queue.songs
-            let next = ImunSongQueue(old + page.items)
-            hasMore = page.hasMore && next.songs.count > old.count
-            queue = next
-            offset = start + limit
-            let names = page.unavailable.map { $0 == "qishui" ? "汽水音乐" : "网易云" }.joined(separator: "、")
-            partial = names.isEmpty ? "" : "\(names)暂时无法搜索，已显示其他来源。"
+            // A page that dedupes to nothing new (the same songs
+            // from both platforms, or a retry of a partial offset)
+            // must not end paging while the server still has more:
+            // keep fetching forward a few pages within this load.
+            var extraPages = 0
+            while true {
+                let page = try await ImunServerAPI.shared.searchSongs(
+                    query: term, limit: limit, offset: start, force: pageForce)
+                guard request == id, keyword == term, !Task.isCancelled else { return }
+                let old = reset && extraPages == 0 ? [] : queue.songs
+                let next = ImunSongQueue(old + page.items)
+                queue = next
+                let names = page.unavailable.map { $0 == "qishui" ? "汽水音乐" : "网易云" }
+                    .joined(separator: "、")
+                partial = names.isEmpty ? "" : "\(names)暂时无法搜索，已显示其他来源。"
+                if page.unavailable.isEmpty {
+                    partialOffset = nil
+                    offset = start + limit
+                    hasMore = page.hasMore
+                } else {
+                    // Do not advance: advancing would skip the failed
+                    // platform's results at this offset for good.
+                    // Load-more retries this offset (forced) until
+                    // the platform answers; the banner's 重新搜索
+                    // remains the way to start over.
+                    partialOffset = start
+                    offset = start
+                    hasMore = true
+                    return
+                }
+                if next.songs.count > old.count || !page.hasMore || extraPages >= 4 {
+                    return
+                }
+                extraPages += 1
+                start = offset
+                pageForce = false
+            }
         } catch {
             if request == id && keyword == term && !Task.isCancelled { self.error = error.localizedDescription }
         }

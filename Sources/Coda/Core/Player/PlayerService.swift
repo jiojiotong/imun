@@ -136,10 +136,17 @@ final class PlayerService: ObservableObject {
         else { UserDefaults.standard.set(steps, forKey: key) }
     }
     private var playbackAccountID: Int?
+    private var accountResetSnapshot: (session: PlaybackSession, recents: [PlayContext], scopes: Set<String>)?
     @Published private(set) var source: PlaySource = .none
     private let qishuiContinuation = QishuiQueueContinuation()
     private var qishuiFeedDrained = false
     @Published private var isLoadingQishuiFeed = false
+    private var qishuiBackgroundLoad = false
+    private var pendingUserAdvance = false
+    private var qishuiRefillFailures = 0
+    private var qishuiRefillNotBefore = Date.distantPast
+    private var fmRefillInFlight = false
+    private var fmAdvancePendingRefill = false
     @Published private(set) var pendingQishuiScene: QishuiListeningScene?
     @Published private var fmLoadID: UUID?
 
@@ -218,6 +225,33 @@ final class PlayerService: ObservableObject {
     }
 
     @Published private(set) var isFMMode = false
+    /// Repeat/queue-order as they were before FM forced them off;
+    /// restored when FM is left.
+    private var preFMLoopPreference: (repeatMode: RepeatMode, queueOrder: QueueOrder)?
+    /// Where playback was before a play-next insert took over.
+    private var playNextHistory: [(track: Track, queueIndex: Int)] = []
+
+    private func enterFMPreferences() {
+        guard !isFMMode else { return }
+        preFMLoopPreference = (repeatMode, queueOrder)
+    }
+
+    private func leaveFMPreferences() {
+        guard isFMMode else { return }
+        isFMMode = false
+        if let saved = preFMLoopPreference {
+            repeatMode = saved.repeatMode
+            queueOrder = saved.queueOrder
+            syncQueueOrderSelector()
+            preFMLoopPreference = nil
+        }
+    }
+
+    private func recordPlayNextHistory() {
+        guard let currentTrack else { return }
+        playNextHistory.append((currentTrack, currentIndex))
+        if playNextHistory.count > 50 { playNextHistory.removeFirst(playNextHistory.count - 50) }
+    }
     /// The QQ listening mode FM is playing; nil is the regular FM feed.
     @Published private(set) var qqFMSceneID: String?
     @Published private(set) var fmUpcoming: [Track] = []
@@ -246,17 +280,14 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Derived from `nextCandidates()` so FM upcoming and the
+    /// repeat-all wrap show in the panel, capped at 200 rows.
     var upcomingTracks: [Track] {
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList }
-        let rest = activeQueue.suffix(from: min(currentIndex + 1, activeQueue.count))
-        return playNextList + Array(rest.prefix(200))
+        Array(nextCandidates().prefix(200).map(\.track))
     }
 
     /// True upcoming count; `upcomingTracks` is capped at 200 rows.
-    var upcomingTrackCount: Int {
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList.count }
-        return playNextList.count + max(0, activeQueue.count - currentIndex - 1)
-    }
+    var upcomingTrackCount: Int { nextCandidates().count }
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
@@ -540,24 +571,27 @@ final class PlayerService: ObservableObject {
         }
         tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         if let context { recordRecent(context) }
-        isFMMode = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         queue = tracks
         self.source = source
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
+        let startIndex = tracks.firstIndex(of: startTrack)
+            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         queueOrderSelector?.reset()
         switch queueOrder {
         case .listed:
-            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+            currentIndex = startIndex
         case .shuffled:
-            reshuffle(keeping: startTrack)
+            reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         case .autoMix:
-            reorderForAutoMix(keeping: startTrack)
+            reorderForAutoMix(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         }
         startPlaying(activeQueue[currentIndex])
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
     }
 
     /// Plays tracks found through custom-source search. The queue may mix
@@ -568,24 +602,27 @@ final class PlayerService: ObservableObject {
     func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
         guard !tracks.isEmpty else { return }
         tracks.forEach { PlatformMusicAPI.shared.restore($0) }
-        isFMMode = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         queue = tracks
         self.source = .none
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
+        let startIndex = tracks.firstIndex(of: startTrack)
+            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         queueOrderSelector?.reset()
         switch queueOrder {
         case .listed:
-            currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+            currentIndex = startIndex
         case .shuffled:
-            reshuffle(keeping: startTrack)
+            reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         case .autoMix:
-            reorderForAutoMix(keeping: startTrack)
+            reorderForAutoMix(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
         }
         startPlaying(activeQueue[currentIndex])
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
     }
 
     func playQishuiScene(_ scene: QishuiListeningScene) {
@@ -614,16 +651,27 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    private func resetQishuiContinuation() {
+        qishuiContinuation.reset()
+        qishuiBackgroundLoad = false
+        isLoadingQishuiFeed = false
+        pendingUserAdvance = false
+    }
+
     private func cancelQishuiFeedLoad() {
+        guard !qishuiBackgroundLoad else { return }
         qishuiContinuation.cancel()
         pendingQishuiScene = nil
         isLoadingQishuiFeed = false
+        pendingUserAdvance = false
     }
 
     func playTrack(_ track: Track) {
-        if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
+        if let candidate = nextCandidates().first(where: { $0.track.id == track.id }) {
+            jumpToUpcomingCandidate(candidate)
+        } else if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
-            startPlaying(track)
+            startPlaying(activeQueue[idx])
         } else {
             play(tracks: [track], source: .none)
         }
@@ -673,6 +721,8 @@ final class PlayerService: ObservableObject {
 
     func pause() {
         fmLoadID = nil
+        fmAdvancePendingRefill = false
+        pendingUserAdvance = false
         cancelQishuiFeedLoad()
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
             resolveGeneration += 1
@@ -720,6 +770,14 @@ final class PlayerService: ObservableObject {
     }
 
     func previous() {
+        if !isFMMode, let last = playNextHistory.popLast() {
+            if activeQueue.indices.contains(last.queueIndex),
+               activeQueue[last.queueIndex].id == last.track.id {
+                currentIndex = last.queueIndex
+            }
+            startPlaying(last.track)
+            return
+        }
         guard let idx = PlaybackAdvancePlan.previousIndex(
             queueCount: activeQueue.count, currentIndex: currentIndex,
             isFM: isFMMode, repeatMode: repeatMode) else { return }
@@ -1016,6 +1074,12 @@ final class PlayerService: ObservableObject {
     func setQueueOrder(_ order: QueueOrder) {
         guard !isFMMode, queueOrder != order else { return }
         let current = currentTrack
+        // Occurrence of the current copy among duplicates in the
+        // order being left (before queueOrder flips activeQueue).
+        let occurrence = current.map { track in
+            activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == track.id }.count - 1
+        } ?? 0
+        let listedIndex = queueOrder == .listed ? currentIndex : nil
         queueOrder = order
         syncQueueOrderSelector()
         autoMixPickCommitted = false
@@ -1024,17 +1088,19 @@ final class PlayerService: ObservableObject {
             shuffledQueue = []
             autoMixQueue = []
             if let current {
-                currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
+                let copies = queue.indices.filter { queue[$0].id == current.id }
+                currentIndex = copies.indices.contains(occurrence)
+                    ? copies[occurrence] : (copies.first ?? 0)
             }
         case .shuffled:
             autoMixQueue = []
             guard let current else { break }
-            reshuffle(keeping: current)
+            reshuffle(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
         case .autoMix:
             shuffledQueue = []
             guard let current else { break }
-            reorderForAutoMix(keeping: current)
+            reorderForAutoMix(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
         }
         persistState()
@@ -1056,63 +1122,62 @@ final class PlayerService: ObservableObject {
         schedulePrefetch()
     }
 
-    /// Jump to a track in the upcoming list (queue panel click).
+    /// Jump to the first upcoming occurrence (queue panel click).
     func jumpTo(_ track: Track) {
-        if let nextIdx = playNextList.firstIndex(where: { $0.id == track.id }) {
-            playNextList.removeSubrange(0...nextIdx)
-            startPlaying(track)
+        if let candidate = nextCandidates().first(where: {
+            $0.track.id == track.id && $0.origin != .queue(currentIndex)
+        }) {
+            jumpToUpcomingCandidate(candidate)
             return
         }
         if let idx = activeQueue.firstIndex(where: { $0.id == track.id }) {
             currentIndex = idx
-            startPlaying(track)
+            startPlaying(activeQueue[idx])
         }
     }
 
     func removeFromUpcoming(_ track: Track) {
-        if let idx = playNextList.firstIndex(where: { $0.id == track.id }) {
-            playNextList.remove(at: idx)
-            return
+        guard let candidate = nextCandidates().first(where: {
+            $0.track.id == track.id && $0.origin != .queue(currentIndex)
+        }) else { return }
+        removeUpcomingCandidate(candidate)
+    }
+
+    private func jumpToUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
+        switch candidate.origin {
+        case .inserted(let offset):
+            recordPlayNextHistory()
+            playNextList.removeSubrange(0...offset)
+        case .queue(let offset):
+            if !playNextList.isEmpty { playNextList.removeAll() }
+            currentIndex = offset
+        case .fm(let offset):
+            fmUpcoming.removeSubrange(0...offset)
         }
-        if let idx = queue.firstIndex(where: { $0.id == track.id }),
-           idx != currentIndex || queueOrder != .listed {
-            queue.remove(at: idx)
+        startPlaying(candidate.track)
+    }
+
+    private func removeUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
+        switch candidate.origin {
+        case .inserted(let offset): playNextList.remove(at: offset)
+        case .queue(let offset): removeQueueRow(at: offset, trackID: candidate.track.id)
+        case .fm(let offset): fmUpcoming.remove(at: offset)
         }
-        if let idx = shuffledQueue.firstIndex(where: { $0.id == track.id }) {
-            shuffledQueue.remove(at: idx)
-        }
-        if let idx = autoMixQueue.firstIndex(where: { $0.id == track.id }), idx != currentIndex {
-            autoMixQueue.remove(at: idx)
-        }
-        // The chain may have been planning around the track that just left.
-        refreshAutoMixLookahead(force: true)
-        schedulePrefetch()
     }
 
     /// Queue rows carry their occurrence, so a repeated song selects the row
     /// the listener clicked rather than its first occurrence.
     func jumpToUpcoming(at index: Int, matching trackID: Int) {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
-        switch selected.origin {
-        case .inserted(let offset):
-            playNextList.removeSubrange(0...offset)
-        case .queue(let offset):
-            if !playNextList.isEmpty { playNextList.removeAll() }
-            currentIndex = offset
-        case .fm: return
-        }
-        startPlaying(selected.track)
+        jumpToUpcomingCandidate(selected)
     }
 
     /// Removes the row itself: a repeated song leaves the occurrence the
     /// listener chose, not its first one, so the current index stays put.
     func removeUpcoming(at index: Int, matching trackID: Int) {
         guard let selected = upcomingCandidate(at: index, matching: trackID) else { return }
-        switch selected.origin {
-        case .inserted(let offset): playNextList.remove(at: offset)
-        case .queue(let offset): removeQueueRow(at: offset, trackID: selected.track.id)
-        case .fm: return
-        }
+        guard selected.origin != .queue(currentIndex) else { return }
+        removeUpcomingCandidate(selected)
     }
 
     @discardableResult
@@ -1151,6 +1216,7 @@ final class PlayerService: ObservableObject {
         if queueOrder != .listed, let idx = queue.firstIndex(where: { $0.id == trackID }) { queue.remove(at: idx) }
         if queueOrder != .shuffled, let idx = shuffledQueue.firstIndex(where: { $0.id == trackID }) { shuffledQueue.remove(at: idx) }
         if queueOrder != .autoMix, let idx = autoMixQueue.firstIndex(where: { $0.id == trackID }) { autoMixQueue.remove(at: idx) }
+        if offset < currentIndex { currentIndex -= 1 }
         // The chain may have been planning around the track that just left.
         refreshAutoMixLookahead(force: true)
         schedulePrefetch()
@@ -1158,8 +1224,7 @@ final class PlayerService: ObservableObject {
 
     /// The row at `index` of `upcomingTracks`, if it still shows `trackID`.
     private func upcomingCandidate(at index: Int, matching trackID: Int) -> PlaybackQueueCandidate? {
-        let candidates = PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                                                fm: [], isFM: false, repeatAll: false, limit: max(0, index + 1))
+        let candidates = Array(nextCandidates().prefix(max(0, index + 1)))
         guard candidates.indices.contains(index), candidates[index].track.id == trackID else { return nil }
         return candidates[index]
     }
@@ -1175,9 +1240,11 @@ final class PlayerService: ObservableObject {
             if switchesScene { fmUpcoming = [] }
             qqFMSceneID = qqScene?.id
         }
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         recordRecent(.fm)
+        enterFMPreferences()
+        playNextHistory.removeAll()
         isFMMode = true
         queueOrder = .listed
         syncQueueOrderSelector()
@@ -1210,6 +1277,10 @@ final class PlayerService: ObservableObject {
             advanceOffline()
             return
         }
+        if fmUpcoming.isEmpty, fmRefillInFlight {
+            fmAdvancePendingRefill = true
+            return
+        }
         if fmUpcoming.isEmpty {
             pause()
             let requestID = UUID()
@@ -1223,11 +1294,17 @@ final class PlayerService: ObservableObject {
         let track = fmUpcoming.removeFirst()
         pendingAutoAdvance = true
         startPlaying(track)
-        if fmUpcoming.isEmpty {
+        if fmUpcoming.isEmpty, !fmRefillInFlight {
+            fmRefillInFlight = true
             let generation = resolveGeneration
-            if let more = try? await NeteaseAPI.personalFM(),
-               isFMMode, fmLoadID == nil, generation == resolveGeneration {
+            let more = try? await NeteaseAPI.personalFM()
+            fmRefillInFlight = false
+            if let more, isFMMode, fmLoadID == nil, generation == resolveGeneration {
                 fmUpcoming.append(contentsOf: more)
+            }
+            if fmAdvancePendingRefill {
+                fmAdvancePendingRefill = false
+                if isFMMode { await fmAdvance() }
             }
         }
     }
@@ -1249,6 +1326,7 @@ final class PlayerService: ObservableObject {
         case .personalFM:
             Task { await fmAdvance() }
         case .playNext:
+            recordPlayNextHistory()
             let track = playNextList.removeFirst()
             pendingAutoAdvance = !userInitiated
             startPlaying(track)
@@ -1266,7 +1344,9 @@ final class PlayerService: ObservableObject {
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             }
-        case .waitForQishui, .idle:
+        case .waitForQishui:
+            if userInitiated { pendingUserAdvance = true }
+        case .idle:
             break
         }
     }
@@ -1276,6 +1356,7 @@ final class PlayerService: ObservableObject {
     private func prefetchQishuiContinuationIfNeeded() {
         guard let feed = source.qishuiFeed, feed.isScene, !isLoadingQishuiFeed,
               pendingQishuiScene == nil, playNextList.isEmpty,
+              Date() >= qishuiRefillNotBefore,
               activeQueue.count - currentIndex <= 4 else { return }
         loadMoreQishui(feed, userInitiated: false, background: true)
     }
@@ -1284,15 +1365,20 @@ final class PlayerService: ObservableObject {
         if !background { pause() }
         qishuiFeedDrained = !background
         isLoadingQishuiFeed = true
+        qishuiBackgroundLoad = background
         qishuiContinuation.record(currentTrack, position: progress)
         let excluded = PlaybackAdvancePlan.qishuiExclusions(
             queue: queue, playNext: playNextList, current: currentTrack)
         qishuiContinuation.load(state, excluding: excluded) { [weak self] result in
             guard let self else { return }
             self.isLoadingQishuiFeed = false
+            self.qishuiBackgroundLoad = false
+            let pendingAdvance = self.pendingUserAdvance
+            self.pendingUserAdvance = false
             let message: String
             switch result {
             case .success(let batch):
+                self.qishuiRefillFailures = 0
                 self.source = self.source.withQishuiFeed(batch.state)
                 let tracks = batch.tracks
                 if !tracks.isEmpty {
@@ -1302,13 +1388,27 @@ final class PlayerService: ObservableObject {
                     case .shuffled: self.shuffledQueue.append(contentsOf: tracks)
                     case .autoMix: self.autoMixQueue.append(contentsOf: tracks)
                     }
-                    if !background { self.advanceToNext(userInitiated: userInitiated) }
+                    if !background || pendingAdvance {
+                        self.advanceToNext(userInitiated: userInitiated || pendingAdvance)
+                    }
                     return
                 }
-                if background { return }
+                if background, !pendingAdvance { return }
                 message = String(localized: "汽水暂时没有新的推荐歌曲")
             case .failure(let error):
-                if background { return }
+                self.qishuiRefillFailures += 1
+                let delay = min(60.0, 5.0 * pow(2.0, Double(self.qishuiRefillFailures - 1)))
+                self.qishuiRefillNotBefore = Date().addingTimeInterval(delay)
+                if background, !pendingAdvance { return }
+                if pendingAdvance {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(delay))
+                        guard let self, !self.isLoadingQishuiFeed,
+                              let feed = self.source.qishuiFeed else { return }
+                        self.loadMoreQishui(feed, userInitiated: true)
+                    }
+                    return
+                }
                 message = error.localizedDescription
             }
             self.persistState()
@@ -3096,7 +3196,10 @@ final class PlayerService: ObservableObject {
                   currentTrack?.id == track.id else { return }
             if lyrics != nil { lyricsSource.save(for: track.id) }
             else { lyrics = ParsedLyrics() }
-            if let message = source.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
+            // Automatic offline loads stay quiet: no network is not
+            // a lyrics failure worth a toast on every track change.
+            if userInitiated || !usesOfflineQueue,
+               let message = source.failureToast(for: error, userInitiated: userInitiated, keptLyrics: !(lyrics?.isEmpty ?? true)) {
                 ToastCenter.shared.show(message)
             }
         }
@@ -3580,7 +3683,9 @@ final class PlayerService: ObservableObject {
                 return
             }
             switch selected.candidate.origin {
-            case .inserted(let index): self.playNextList.removeSubrange(0...index)
+            case .inserted(let index):
+                self.recordPlayNextHistory()
+                self.playNextList.removeSubrange(0...index)
             case .queue(let index):
                 if !self.playNextList.isEmpty { self.playNextList.removeAll() }
                 self.currentIndex = index
@@ -3604,6 +3709,18 @@ final class PlayerService: ObservableObject {
     /// Downloads belong to one account. Audio leased under the previous
     /// account stops, and the offline queue scan starts over.
     func activateAccount(scope: String?) {
+        if let snapshot = accountResetSnapshot {
+            accountResetSnapshot = nil
+            if let scope, snapshot.scopes.contains(scope), currentTrack == nil {
+                offlineActivatedScope = scope
+                applyPlaybackSession(snapshot.session)
+                recentContexts = snapshot.recents
+                isPlaying = false
+                NowPlayingManager.shared.updateMetadata(for: snapshot.session.currentTrack, duration: duration)
+                persistState()
+                return
+            }
+        }
         guard offlineActivatedScope != scope else { return }
         offlineActivatedScope = scope
         offlineScan?.cancel()
@@ -3655,9 +3772,13 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Shuffle helpers
 
-    private func reshuffle(keeping first: Track) {
+    private func reshuffle(keeping first: Track, atQueueIndex queueIndex: Int? = nil) {
         var rest = queue
-        if let index = rest.firstIndex(where: { $0.id == first.id }) { rest.remove(at: index) }
+        if let queueIndex, rest.indices.contains(queueIndex), rest[queueIndex].id == first.id {
+            rest.remove(at: queueIndex)
+        } else if let index = rest.firstIndex(where: { $0.id == first.id }) {
+            rest.remove(at: index)
+        }
         rest.shuffle()
         shuffledQueue = [first] + rest
     }
@@ -3665,8 +3786,16 @@ final class PlayerService: ObservableObject {
     /// The AutoMix order's equivalent: the same "current track first, the rest
     /// behind it" contract shuffle has, except the rest keeps list order —
     /// nothing is decided yet, and predev §2.1 forbids pretending otherwise.
-    private func reorderForAutoMix(keeping first: Track) {
-        autoMixQueue = [first] + queue.filter { $0.id != first.id }
+    private func reorderForAutoMix(keeping first: Track, atQueueIndex queueIndex: Int? = nil) {
+        // Remove only the kept occurrence; filtering by id dropped
+        // every duplicate of the song from the AutoMix order.
+        var rest = queue
+        if let queueIndex, rest.indices.contains(queueIndex), rest[queueIndex].id == first.id {
+            rest.remove(at: queueIndex)
+        } else if let index = rest.firstIndex(where: { $0.id == first.id }) {
+            rest.remove(at: index)
+        }
+        autoMixQueue = [first] + rest
     }
 
     // MARK: - AutoMix queue order (predev §2.2 / §2.4)
@@ -4248,7 +4377,7 @@ final class PlayerService: ObservableObject {
         currentTrack = session.currentTrack
         playbackAccountID = session.accountID
         playNextList = session.playNext
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         source = PlatformMusicAPI.shared.restoredPlaySource(session.source)
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
@@ -4281,14 +4410,24 @@ final class PlayerService: ObservableObject {
     }
 
     func resetForMusicAccountChange() {
+        if let session = playbackSession, let accountID = playbackAccountID {
+            accountResetSnapshot = (session, recentContexts, [
+                "imun:\(accountID)",
+                "\(MusicProviderContext.shared.current.rawValue):\(accountID)",
+            ])
+        } else {
+            accountResetSnapshot = nil
+        }
         suspendForAccountChange()
-        qishuiContinuation.reset()
+        resetQishuiContinuation()
         qishuiFeedDrained = false
         queue = []; shuffledQueue = []; autoMixQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none
         progress = 0; duration = 0
-        isPlaying = false; isBuffering = false; isFMMode = false
+        isPlaying = false; isBuffering = false
+        leaveFMPreferences()
+        playNextHistory.removeAll()
         showNowPlaying = false
         audioQualityBadgeState = nil
         lyricsRequestID = UUID()
@@ -4315,7 +4454,7 @@ final class PlayerService: ObservableObject {
         if let session = state.session {
             do {
                 try session.validate()
-                guard (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { recentContexts = []; return }
+                guard (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { return }
                 session.queue.forEach { PlatformMusicAPI.shared.restore($0) }
                 applyPlaybackSession(session)
                 audioQualityBadgeState = state.audioQualityBadge

@@ -322,17 +322,57 @@ private struct ImunFavoriteCreate: Encodable {
     let subtitle: String
     let coverURL: String
     let metadata: [String: String]
-    init(_ item: ImunCatalogItem) {
+
+    /// Metadata keys the client itself writes and reads back (see
+    /// `ImunCatalogItem.from`/`track()`). Anything else riding along
+    /// in a catalog item -- upstream extras, stale handles -- is
+    /// dropped instead of being persisted into the favorite.
+    private static let allowedMetadataKeys: Set<String> = [
+        "album", "artist", "artists", "album_id", "artist_id",
+        "qq_mid", "qq_media_mid", "kugou_hash", "kugou_album_audio_id",
+        "bodian_music_id", "duration_ms", "track_count", "play_count",
+    ]
+
+    /// Truncate by unicode scalars, the way the server counts
+    /// length, so a grapheme-heavy title cannot pass here and 422
+    /// there.
+    private static func capped(_ value: String, _ limit: Int) -> String {
+        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(limit))))
+    }
+
+    /// Client-side precheck mirroring the server's bounds: a favorite
+    /// that cannot be stored (empty title/remote ID, an album/artist
+    /// from a provider whose detail pages the client cannot open)
+    /// fails here with a readable reason instead of a server 422.
+    init?(_ item: ImunCatalogItem) {
+        let providers = ["netease", "qishui", "qq", "kugou", "bodian"]
+        let kinds = ["song", "playlist", "radio", "album", "artist"]
+        let remoteID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard providers.contains(item.provider), kinds.contains(item.kind),
+              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256,
+              remoteID.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              !title.isEmpty else { return nil }
+        // Album/artist favorites only open for NetEase/Qishui (the
+        // detail route); saving one from QQ/KuGou/Bodian would store
+        // an entry that can never be opened.
+        if item.kind == "album" || item.kind == "artist" {
+            guard item.provider == "netease" || item.provider == "qishui" else { return nil }
+        }
         provider = item.provider
         kind = item.kind
-        remoteID = item.id
-        // Server bounds (FavoriteCreate): truncate instead of
-        // failing the whole favorite on a long credit string.
-        title = String(item.title.prefix(512))
-        subtitle = String(item.subtitle.prefix(1024))
-        coverURL = item.coverURL
-        var values = item.metadata.mapValues { String($0.prefix(1024)) }
-        if let duration = item.durationMS { values["duration_ms"] = String(duration) }
+        self.remoteID = remoteID
+        self.title = Self.capped(title, 512)
+        subtitle = Self.capped(item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines), 1024)
+        let cover = item.coverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        coverURL = (cover.hasPrefix("https://") || cover.hasPrefix("http://"))
+            ? Self.capped(cover, 2048) : ""
+        var values: [String: String] = [:]
+        for (key, value) in item.metadata where Self.allowedMetadataKeys.contains(key) {
+            let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { values[key] = Self.capped(cleaned, 1024) }
+        }
+        if let duration = item.durationMS, duration > 0 { values["duration_ms"] = String(duration) }
         if item.trackCount > 0 { values["track_count"] = String(item.trackCount) }
         if item.playCount > 0 { values["play_count"] = String(item.playCount) }
         metadata = values
@@ -406,6 +446,9 @@ final class ImunServerAPI: ObservableObject {
     @Published private(set) var tokenRevision = UUID()
     private var loginAttempt = UUID()
     private var refreshInFlight = false
+    /// Last platform-degraded notice shown (header value + time), so
+    /// a degraded platform toasts once instead of on every request.
+    private var degradedNotice: (value: String, date: Date)?
     private var lastRefreshAttempt: Date?
     /// In-memory catalog cache: home/search/playlist views used to
     /// refetch everything on every appearance (4 requests, 0 hits).
@@ -540,11 +583,24 @@ final class ImunServerAPI: ObservableObject {
 
     func logout() {
         cancelAuthentication()
+        let session = loginState
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
+        // Revoke the token server-side too, so a copied token dies
+        // with the logout. Local state is already cleared above and
+        // stays cleared whatever the server answers; the captured
+        // token rides along explicitly since loginState is gone.
+        if let session, session.expiry > Date() {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = try? await self.send("v1/auth/logout", method: "POST",
+                                         body: Data("{}".utf8), authenticated: true,
+                                         timeout: 8, bearerOverride: session.token)
+            }
+        }
     }
 
     struct Mode: Decodable, Identifiable, Sendable {
@@ -554,7 +610,8 @@ final class ImunServerAPI: ObservableObject {
 
     func modes(force: Bool = false) async throws -> [Mode] {
         if !force, let hit: [Mode] = cached("modes", ttl: 900) { return hit }
-        let (data, _) = try await send("v1/catalog/modes")
+        let (data, _) = try await send("v1/catalog/modes",
+            query: force ? [.init(name: "refresh", value: "true")] : [])
         return store("modes", try decode(data) as [Mode])
     }
 
@@ -622,10 +679,15 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func addFavorite(_ item: ImunCatalogItem) async throws -> ImunFavorite {
-        let body = try JSONEncoder().encode(ImunFavoriteCreate(item))
+        guard let create = ImunFavoriteCreate(item) else {
+            throw ImunAPIError.server("这项内容信息不完整，暂时无法收藏")
+        }
+        let body = try JSONEncoder().encode(create)
         let (data, _) = try await send("v1/me/favorites", method: "POST", body: body, authenticated: true)
         let result: ImunFavorite = try decode(data)
-        guard result.key == item.key else { throw ImunAPIError.decoding }
+        guard result.key == "\(item.provider)/\(item.kind)/\(create.remoteID)" else {
+            throw ImunAPIError.decoding
+        }
         return result
     }
 
@@ -636,8 +698,9 @@ final class ImunServerAPI: ObservableObject {
     /// Seconds a server resolve may take before the client gives
     /// up. A cache hit answers in well under a second; a miss runs
     /// the server's own source race inside its 9-second budget, so
-    /// the cap sits just above that and still bounds a hung server.
-    nonisolated static let serverResolveTimeout: TimeInterval = 10
+    /// the cap sits above that (plus network jitter on mobile data)
+    /// and still bounds a hung server.
+    nonisolated static let serverResolveTimeout: TimeInterval = 14
 
     /// Asks the server to resolve one song through the account's
     /// managed sources (`POST v1/me/resolve`) — the only playback
@@ -688,6 +751,45 @@ final class ImunServerAPI: ObservableObject {
         }
     }
 
+    private static func transportMessage(for code: URLError.Code) -> String {
+        switch code {
+        case .timedOut: return "请求超时，请稍后重试"
+        case .notConnectedToInternet: return "网络未连接，请检查网络后重试"
+        case .networkConnectionLost: return "网络连接中断，请稍后重试"
+        case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            return "无法连接 imun 服务器，请稍后重试"
+        case .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid:
+            return "与 imun 服务器的安全连接失败"
+        case .dataNotAllowed, .internationalRoamingOff:
+            return "当前网络不允许使用数据，请检查网络设置"
+        default: return "网络请求失败，请稍后重试"
+        }
+    }
+
+    /// The server flags answers served while a platform is degraded
+    /// (`X-Imun-Platform-Degraded: netease,qishui`). Surface it once
+    /// per distinct value (re-arming after half an hour) instead of
+    /// silently showing a thinner catalog.
+    private func notePlatformDegraded(_ response: HTTPURLResponse) {
+        guard let value = response.value(forHTTPHeaderField: "X-Imun-Platform-Degraded"),
+              !value.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        if let notice = degradedNotice, notice.value == value,
+           Date().timeIntervalSince(notice.date) < 1800 { return }
+        degradedNotice = (value, Date())
+        let names = value.split(separator: ",").map { raw -> String in
+            switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "netease": return "网易云"
+            case "qishui": return "汽水音乐"
+            case "qq": return "QQ音乐"
+            case "kugou": return "酷狗音乐"
+            case "bodian": return "波点音乐"
+            default: return String(raw)
+            }
+        }
+        ToastCenter.shared.show("\(names.joined(separator: "、"))暂时不可用，已显示其他来源结果")
+    }
+
     private func decode<T: Decodable>(_ data: Data) throws -> T {
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw ImunAPIError.decoding }
@@ -695,7 +797,9 @@ final class ImunServerAPI: ObservableObject {
 
     private func send(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
                       body: Data? = nil, authenticated: Bool = false,
-                      timeout: TimeInterval = 28) async throws -> (Data, HTTPURLResponse) {
+                      timeout: TimeInterval = 28,
+                      extraHeaders: [String: String] = [:],
+                      bearerOverride: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let baseURL, var parts = URLComponents(url: baseURL.appendingPathComponent(path),
                                                        resolvingAgainstBaseURL: false) else { throw ImunAPIError.invalidServerURL }
         if !query.isEmpty {
@@ -709,22 +813,49 @@ final class ImunServerAPI: ObservableObject {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if authenticated {
+        for (field, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        if let bearerOverride {
+            request.setValue("Bearer \(bearerOverride)", forHTTPHeaderField: "Authorization")
+        } else if authenticated {
             guard let session = loginState else { throw ImunAPIError.unauthorized }
             guard session.expiry > Date() else { logout(); throw ImunAPIError.unauthorized }
             request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
             refreshSessionIfNeeded()
         }
-        let (data, raw) = try await network.data(for: request)
+        let data: Data
+        let raw: URLResponse
+        do {
+            (data, raw) = try await network.data(for: request)
+        } catch let error as URLError {
+            // Transport failures read as raw NSURLError text in
+            // toasts otherwise; name the actual problem in Chinese.
+            if error.code == .cancelled { throw CancellationError() }
+            throw ImunAPIError.server(Self.transportMessage(for: error.code))
+        }
         try Task.checkCancellation()
         if authenticated && revision != tokenRevision { throw CancellationError() }
         guard let response = raw as? HTTPURLResponse else { throw ImunAPIError.decoding }
-        if authenticated && response.statusCode == 401 { logout(); throw ImunAPIError.unauthorized }
+        if authenticated && bearerOverride == nil && response.statusCode == 401 {
+            logout(); throw ImunAPIError.unauthorized
+        }
+        notePlatformDegraded(response)
         guard (200..<300).contains(response.statusCode) else {
             struct Message: Decodable { let detail: String }
-            let fallback = response.statusCode == 429 ? "操作太频繁，请稍后重试" : "请求失败（\(response.statusCode)）"
+            let detail = (try? JSONDecoder().decode(Message.self, from: data))?.detail
+            if response.statusCode == 429 {
+                // Honor the server's Retry-After instead of a vague
+                // "try later": the user can tell a 5-second wait
+                // from a minute-long one.
+                let wait = response.value(forHTTPHeaderField: "Retry-After")
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                let hint = wait.map { "操作太频繁，请约 \($0) 秒后重试" }
+                    ?? "操作太频繁，请稍后重试"
+                throw ImunAPIError.serverStatus(429, wait == nil ? (detail ?? hint) : hint)
+            }
             throw ImunAPIError.serverStatus(response.statusCode,
-                (try? JSONDecoder().decode(Message.self, from: data))?.detail ?? fallback)
+                detail ?? "请求失败（\(response.statusCode)）")
         }
         return (data, response)
     }
@@ -740,19 +871,25 @@ extension ImunServerAPI {
         let (data, _) = try await send("v1/me/playlists", authenticated: true)
         return try decode(data)
     }
-    func createList(_ title: String) async throws -> ImunPersonalList {
+    /// One idempotency key per create intent: the caller mints it
+    /// when the user taps create and reuses it on retry, so a lost
+    /// response cannot mint a duplicate list.
+    func createList(_ title: String, idempotencyKey: String = UUID().uuidString) async throws -> ImunPersonalList {
         let (data, _) = try await send("v1/me/playlists", method: "POST",
-            body: JSONEncoder().encode(["title": title]), authenticated: true)
+            body: JSONEncoder().encode(["title": title]), authenticated: true,
+            extraHeaders: ["Idempotency-Key": idempotencyKey])
         return try decode(data)
     }
     private struct PlaylistWithSongBody: Encodable {
         let title: String
         let song: ImunCatalogItem
     }
-    func createList(_ title: String, with song: ImunCatalogItem) async throws -> ImunPersonalList {
+    func createList(_ title: String, with song: ImunCatalogItem,
+                    idempotencyKey: String = UUID().uuidString) async throws -> ImunPersonalList {
         let body = try JSONEncoder().encode(PlaylistWithSongBody(title: title, song: song))
         let (data, _) = try await send("v1/me/playlists/with-song", method: "POST",
-            body: body, authenticated: true)
+            body: body, authenticated: true,
+            extraHeaders: ["Idempotency-Key": idempotencyKey])
         return try decode(data)
     }
     func renameList(_ id: Int, title: String) async throws -> ImunPersonalList {

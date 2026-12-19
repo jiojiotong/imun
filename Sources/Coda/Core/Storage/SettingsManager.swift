@@ -12,6 +12,24 @@ enum AudioQuality: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Highest tier in the unified (cross-platform) menu/badge
+    /// vocabulary. Playback's "always highest" preference resolves
+    /// to `.jymaster` (see `preferredPlaybackQuality`), but menus
+    /// and badges speak unified tiers, where everything above
+    /// lossless-plus reads as this one tier -- menu and badge must
+    /// agree on it instead of the menu checking `.hires` while the
+    /// badge shows an unmapped master tier.
+    static let unifiedHighest: AudioQuality = .hires
+
+    /// This tier in unified vocabulary: master/surround tiers fold
+    /// into `unifiedHighest`, the rest pass through.
+    var unifiedTier: AudioQuality {
+        switch self {
+        case .jyeffect, .sky, .jymaster: return Self.unifiedHighest
+        default: return self
+        }
+    }
+
     var displayName: String {
         switch self {
         case .standard: return String(localized: "标准")

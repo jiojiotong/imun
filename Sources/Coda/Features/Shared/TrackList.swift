@@ -26,6 +26,12 @@ private final class TrackRowPlaybackState: ObservableObject {
         var trackID: Int?
         var isPlaying: Bool
         var showNowPlaying: Bool
+        /// Queue position + listed queue identity, so a list that
+        /// contains the same song twice lights only the occurrence
+        /// actually playing instead of every duplicate row.
+        var currentIndex: Int
+        var queueIDs: [Int]
+        var listedOrder: Bool
     }
 
     static let shared = TrackRowPlaybackState()
@@ -34,14 +40,29 @@ private final class TrackRowPlaybackState: ObservableObject {
 
     private init() {
         let player = PlayerService.shared
+        #if os(iOS)
+        let listedOrder = player.$shuffleEnabled.map { !$0 }.eraseToAnyPublisher()
+        #else
+        let listedOrder = player.$queueOrder.map { $0 == .listed }.eraseToAnyPublisher()
+        #endif
         snapshot = Snapshot(trackID: player.currentTrack?.id, isPlaying: player.isPlaying,
-                            showNowPlaying: player.showNowPlaying)
+                            showNowPlaying: player.showNowPlaying,
+                            currentIndex: player.currentIndex,
+                            queueIDs: player.queue.map(\.id),
+                            listedOrder: !player.shuffleEnabled)
         subscription = Publishers.CombineLatest3(
-            player.$currentTrack.map { $0?.id }.removeDuplicates(),
-            player.$isPlaying.removeDuplicates(),
-            player.$showNowPlaying.removeDuplicates()
+            Publishers.CombineLatest3(
+                player.$currentTrack.map { $0?.id }.removeDuplicates(),
+                player.$isPlaying.removeDuplicates(),
+                player.$showNowPlaying.removeDuplicates()),
+            Publishers.CombineLatest3(
+                player.$currentIndex.removeDuplicates(),
+                player.$queue.map { $0.map(\.id) }.removeDuplicates(),
+                listedOrder.removeDuplicates()),
+            Just(())
         )
-        .map { Snapshot(trackID: $0.0, isPlaying: $0.1, showNowPlaying: $0.2) }
+        .map { Snapshot(trackID: $0.0.0, isPlaying: $0.0.1, showNowPlaying: $0.0.2,
+                        currentIndex: $0.1.0, queueIDs: $0.1.1, listedOrder: $0.1.2) }
         .removeDuplicates()
         .sink { [weak self] in self?.snapshot = $0 }
     }
@@ -72,6 +93,11 @@ struct TrackRow: View {
     var onRemoved: (() -> Void)?
     var onRecommendationReduced: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    /// This row's position and its list's track IDs, set only when
+    /// the list contains duplicate songs: the playing indicator
+    /// then matches the exact occurrence, not just the song ID.
+    var listIndex: Int?
+    var listTrackIDs: [Int]?
     let onPlay: () -> Void
 
     private let player = PlayerService.shared
@@ -97,11 +123,14 @@ struct TrackRow: View {
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
-         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
+         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil,
+         listIndex: Int? = nil, listTrackIDs: [Int]? = nil, onPlay: @escaping () -> Void) {
         self.chartGrowthRatio = chartGrowthRatio
         self.chartRank = chartRank
         self.previousChartRank = previousChartRank
         self.onDeleteFromCloud = onDeleteFromCloud
+        self.listIndex = listIndex
+        self.listTrackIDs = listTrackIDs
         self.track = track
         self.index = index
         self.style = style
@@ -119,7 +148,19 @@ struct TrackRow: View {
         _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
 
-    private var isCurrent: Bool { playback.snapshot.trackID == track.id }
+    private var isCurrent: Bool {
+        let snapshot = playback.snapshot
+        // Duplicate rows in the playing list: only the occurrence
+        // at the queue's current index is current. Any other list
+        // (or shuffled order, where the index walks a different
+        // arrangement) falls back to song identity.
+        if let listIndex, let listTrackIDs, snapshot.listedOrder,
+           listTrackIDs == snapshot.queueIDs,
+           snapshot.queueIDs.indices.contains(snapshot.currentIndex) {
+            return listIndex == snapshot.currentIndex
+        }
+        return snapshot.trackID == track.id
+    }
     private var isHovering: Bool { hoveredTrackID == track.id }
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }
     private var isOffline: Bool { downloadState.isOffline }
@@ -802,7 +843,7 @@ struct TrackListView: View {
             LazyHGrid(rows: Array(repeating: GridItem(.fixed(horizontalLayout.rowHeight), spacing: rowSpacing),
                                  count: max(1, horizontalLayout.rows)), alignment: .top, spacing: Theme.Spacing.group) {
                 ForEach(tracks.indices.prefix(displayLimit ?? tracks.count), id: \.self) { index in
-                    row(at: index)
+                    row(at: index, listIDs: duplicateListIDs)
                         .frame(width: horizontalLayout.columnWidth)
                 }
             }
@@ -812,7 +853,7 @@ struct TrackListView: View {
                 if columns > 1 {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: showsColumnSeparator ? MusicLibraryTrackLayout.dividedColumnSpacing : Theme.Spacing.component), count: columns),
                               alignment: .leading, spacing: rowSpacing) {
-                        rows(in: tracks.indices)
+                        rows(in: tracks.indices, listIDs: duplicateListIDs)
                     }
                     .overlay {
                         if showsColumnSeparator {
@@ -826,25 +867,33 @@ struct TrackListView: View {
                         }
                     }
                 } else {
-                    LazyVStack(spacing: rowSpacing) { rows(in: tracks.indices) }
+                    LazyVStack(spacing: rowSpacing) { rows(in: tracks.indices, listIDs: duplicateListIDs) }
                 }
             #if os(macOS)
             case .singleRow(let index):
                 // The native table already provides one reusable cell. A keyed
                 // ForEach here would discard the entire row graph on every reuse.
-                row(at: index)
+                row(at: index, listIDs: duplicateListIDs)
             #endif
             }
         }
     }
 
-    private func rows(in range: Range<Int>) -> some View {
+    /// The list's track IDs, only when it contains the same song
+    /// more than once -- the only case rows need occurrence
+    /// identity for the playing indicator.
+    private var duplicateListIDs: [Int]? {
+        let ids = tracks.map(\.id)
+        return Set(ids).count == ids.count ? nil : ids
+    }
+
+    private func rows(in range: Range<Int>, listIDs: [Int]?) -> some View {
         ForEach(range.map { (index: $0, id: rowIDs?[$0] ?? String(tracks[$0].id)) }, id: \.id) { index, _ in
-            row(at: index)
+            row(at: index, listIDs: listIDs)
         }
     }
 
-    private func row(at index: Int) -> some View {
+    private func row(at index: Int, listIDs: [Int]?) -> some View {
         let track = tracks[index]
         let recommendationHandler = onRecommendationReduced
         let row = TrackRow(
@@ -859,7 +908,9 @@ struct TrackListView: View {
             onRecommendationReduced: recommendationContext == nil || recommendationHandler == nil
                 ? nil
                 : { replacement in recommendationHandler?(track, replacement) },
-            onDeleteFromCloud: onDeleteFromCloud
+            onDeleteFromCloud: onDeleteFromCloud,
+            listIndex: listIDs == nil ? nil : index,
+            listTrackIDs: listIDs
         ) {
             player.play(tracks: tracks, source: source, startAt: track,
                         context: context)

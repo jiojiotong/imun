@@ -31,7 +31,11 @@ struct NowPlayingQualityControl: View {
     }
 
     private func qualityTitle(_ quality: AudioQuality) -> String {
-        account.provider == .qishui ? quality.displayName : AudioQualityOption.unifiedTitle(quality: quality)
+        // Unified vocabulary folds master/surround into the unified
+        // highest tier; without this the badge read plain "音质"
+        // for exactly the streams "总是最高" produces.
+        account.provider == .qishui ? quality.displayName
+            : AudioQualityOption.unifiedTitle(quality: quality.unifiedTier)
     }
 
     private var badgeQuality: AudioQuality? {
@@ -50,9 +54,13 @@ struct NowPlayingQualityControl: View {
     private var externalOptions: [AudioQualityOption] {
         var options = externalQualities
         if let currentQuality {
-            let served = AudioQualityOption(quality: currentQuality, title: player.externalQualityTitle
-                ?? AudioQualityOption.unifiedTitle(quality: currentQuality))
-            if let index = options.firstIndex(where: { $0.quality == currentQuality }) {
+            // The served tier in unified vocabulary, so a master-tier
+            // stream lands on the menu's highest row instead of
+            // being dropped by `unified()` as an unknown tier.
+            let servedTier = currentQuality.unifiedTier
+            let served = AudioQualityOption(quality: servedTier, title: player.externalQualityTitle
+                ?? AudioQualityOption.unifiedTitle(quality: servedTier))
+            if let index = options.firstIndex(where: { $0.quality == servedTier }) {
                 if player.externalQualityTitle != nil { options[index] = served }
             } else {
                 options.append(served)
@@ -130,7 +138,11 @@ struct NowPlayingQualityControl: View {
     private var qualityOptions: some View {
         ForEach(options) { option in
             Toggle(option.title, isOn: Binding(
-                get: { !settings.alwaysHighestAudioQuality && settings.audioQuality == option.quality },
+                // Compare in unified vocabulary: a stored master
+                // tier is the menu's highest row, not "nothing
+                // selected".
+                get: { !settings.alwaysHighestAudioQuality
+                    && settings.audioQuality.unifiedTier == option.quality.unifiedTier },
                 set: { selected in
                     guard selected else { return }
                     Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false) }
@@ -146,7 +158,9 @@ struct NowPlayingQualityControl: View {
         Toggle("总是最高", isOn: Binding(
             get: { settings.alwaysHighestAudioQuality },
             set: { selected in
-                Task { await player.switchAudioQuality(to: selected ? nil : settings.audioQuality, alwaysHighest: selected) }
+                Task { await player.switchAudioQuality(
+                    to: selected ? nil : settings.audioQuality.unifiedTier,
+                    alwaysHighest: selected) }
             }
         ))
     }

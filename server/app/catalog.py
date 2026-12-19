@@ -20,6 +20,12 @@ _cache = OrderedDict()
 _pending = {}
 _permits = asyncio.Semaphore(8)
 _qishui_search_failed_at = -3600.0
+# Search legs run serially for qishui (account, then corpus
+# fallback) inside the _cached budget: the legs must sum to less
+# than the budget or the fallback is truncated mid-flight.
+_SEARCH_ACCOUNT_TIMEOUT = 12
+_SEARCH_UPSTREAM_TIMEOUT = 12
+_SEARCH_BUDGET = 28
 
 
 def _adapter(name):
@@ -29,7 +35,39 @@ def _adapter(name):
     return backend(name)
 
 
-async def _cached(key, seconds, fetch, refresh=False):
+_LEGACY_DEGRADED = {'playlists': 'degraded_shelf',
+                    'radios': 'degraded_radios',
+                    'modes': 'degraded_modes',
+                    'search_songs': 'degraded_search'}
+
+
+async def _fetch_status(adapter, base, *args, **kwargs):
+    """(rows, degraded) from one fetch.
+
+    The degraded verdict travels with the result instead of via a
+    shared provider flag: two concurrent draws (account shelf +
+    anonymous shelf) used to stamp each other's cache TTL/header
+    depending on which finished last. Licensed adapters and
+    test doubles only implement the plain method; their legacy
+    flag (if any) is read immediately after their own call."""
+    method = getattr(adapter, base + '_with_status', None)
+    if method is None or base in vars(adapter):
+        rows = await getattr(adapter, base)(*args, **kwargs)
+        flag = _LEGACY_DEGRADED.get(base)
+        return rows, bool(getattr(adapter, flag, False)) if flag else False
+    return await method(*args, **kwargs)
+
+
+def _degraded_header(response, names):
+    names = list(dict.fromkeys(n for n in names if n))
+    if names:
+        # Same style as X-Imun-Unavailable/X-Imun-More: lets the
+        # client prompt re-login instead of silently showing the
+        # generic/anonymous draw as personalized.
+        response.headers['X-Imun-Platform-Degraded'] = ','.join(names)
+
+
+async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     epoch = runtime.version
     key = (epoch, *key)
     hit = _cache.get(key)
@@ -40,13 +78,17 @@ async def _cached(key, seconds, fetch, refresh=False):
         # Without this the refresh button only bypassed the phone's
         # own cache and the server handed back the same shelf/detail
         # for the whole shelf_seconds/detail_seconds window.
-        age = time.monotonic() - hit[2]
+        age = time.monotonic() - hit[2] if len(hit) > 2 else 999
         if not refresh or age < 30:
             _cache.move_to_end(key)
             return hit[1]
     # Playlist details are immutable enough for a stale-if-error fallback:
     # one transient Qishui 502 must not blank an already loaded shelf.
     stale = hit[1] if hit and len(key) >= 3 and key[1:3] == ('qishui', 'detail') else None
+    if stale is not None and not (isinstance(stale, tuple)
+                                  and len(stale) == 2):
+        # Pre-(rows,degraded) cache shape: serving it is degraded.
+        stale = (stale, True)
     if key in _pending:
         return await asyncio.shield(_pending[key])
     if len(_pending) >= 32:
@@ -54,7 +96,7 @@ async def _cached(key, seconds, fetch, refresh=False):
 
     async def perform():
         try:
-            async with asyncio.timeout(18):
+            async with asyncio.timeout(timeout):
                 async with _permits:
                     result = await fetch()
             if epoch != runtime.version:
@@ -87,35 +129,63 @@ async def _cached(key, seconds, fetch, refresh=False):
 
 
 _store_tasks: set = set()
+_STORE_TASK_LIMIT = 32
+
+
+def _store_done(task):
+    _store_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        # library.run already swallows SQL errors; anything else
+        # used to vanish into an unretrieved task exception.
+        log.warning('music index store task failed', exc_info=exc)
 
 
 def _store_later(*args):
     """Index persistence is a fallback cache, not part of the answer:
     the in-memory _cached layer already serves repeats. Awaiting the
     SQLite store put a contended write (busy timeout up to 5s) in
-    front of every shelf/detail/search response."""
+    front of every shelf/detail/search response. Bounded: a store
+    backlog (contended DB) must not accumulate unbounded tasks
+    holding whole shelves in memory; dropping a fallback-cache
+    write is always safe."""
+    if len(_store_tasks) >= _STORE_TASK_LIMIT:
+        log.warning('music index store backlog full (%d); dropping '
+                    'store for %s/%s', len(_store_tasks),
+                    args[0] if args else '?',
+                    args[1] if len(args) > 1 else '?')
+        return False
     task = asyncio.create_task(library.run(library.store, *args))
     _store_tasks.add(task)
-    task.add_done_callback(_store_tasks.discard)
+    task.add_done_callback(_store_done)
+    return True
 
 
 async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
+    """fetch() -> (value, degraded); returns the same pair.
+
+    The local snapshot is only the stale-if-error / empty-result
+    fallback (fresh_local=False at both call sites), and serving
+    it is a degraded answer: short TTL + degraded header, never
+    pinned as the healthy shelf/detail."""
     name=adapter.name
     if adapter is not PROVIDERS[name]:
         return await fetch()
     if fresh_local:
         local=await library.run(library.read,name,remote,limit)
         if local:
-            return local
+            return local, True
     try:
         async with asyncio.timeout(16):
-            value=await fetch()
+            value, degraded = await fetch()
     except (TimeoutError,UpstreamProviderError) as exc:
         if isinstance(exc,UpstreamProviderError) and exc.status_code and exc.status_code<500:
             raise
         previous=await library.run(library.read,name,remote,limit,True)
         if previous:
-            return previous
+            return previous, True
         raise
     if not (value if kind=='list' else value.items):
         # A playlist the upstream now reports as empty (track_count
@@ -123,17 +193,23 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
         # hid every song removal. Empty-with-a-count is the degraded
         # shape that still falls back.
         if kind=='detail' and not value.track_count:
-            return value
+            return value, degraded
         previous=await library.run(library.read,name,remote,limit,True)
         if previous:
-            return previous
+            return previous, True
     if value if kind=='list' else value.items:
-        _store_later(name,kind,value,limit)
-    return value
+        # A degraded (anonymous/generic) shelf must not overwrite
+        # the account shelf snapshot: it is the stale-if-error
+        # fallback, and one account hiccup would pin generic
+        # playlists there for the snapshot's whole life.
+        if not (kind=='list' and degraded):
+            _store_later(name,kind,value,limit)
+    return value, degraded
 
 
 @router.get('/playlists', response_model=list[CatalogItem])
-async def playlists(provider: str, limit: int = Query(30, ge=1, le=100),
+async def playlists(response: Response, provider: str,
+                    limit: int = Query(30, ge=1, le=100),
                     refresh: bool = False):
     adapter = _adapter(provider)
     count = min(limit, settings.catalog_max_limit)
@@ -141,13 +217,21 @@ async def playlists(provider: str, limit: int = Query(30, ge=1, le=100),
     # which hid the refresh button and would keep serving the old
     # anonymous shelf after the account shelf landed. The snapshot
     # remains the stale-if-error fallback inside indexed().
-    return await _cached((provider, 'list', count),
-                         lambda rows: 60 if getattr(adapter, 'degraded_shelf', False) else runtime.controls.shelf_seconds,
-                         lambda: indexed(adapter,'list',lambda: adapter.playlists(count),limit=count,fresh_local=False), refresh=refresh)
+    rows, degraded = await _cached(
+        (provider, 'list', count),
+        lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
+        lambda: indexed(adapter, 'list',
+                        lambda: _fetch_status(adapter, 'playlists', count),
+                        limit=count, fresh_local=False),
+        refresh=refresh)
+    if degraded:
+        _degraded_header(response, [provider])
+    return rows
 
 
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
-async def playlist(provider: str, remote_id: str, refresh: bool = False):
+async def playlist(response: Response, provider: str, remote_id: str,
+                   refresh: bool = False):
     adapter = _adapter(provider)
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
         raise HTTPException(422, '歌单编号格式无效')
@@ -157,7 +241,17 @@ async def playlist(provider: str, remote_id: str, refresh: bool = False):
     # detail_seconds response cache expired (measured: upstream
     # never re-asked). The snapshot remains the stale-if-error /
     # empty-result fallback inside indexed().
-    return await _cached((provider, 'detail', remote_id), runtime.controls.detail_seconds, lambda: indexed(adapter,'detail',lambda: adapter.playlist(remote_id),remote_id,fresh_local=False), refresh=refresh)
+    detail, degraded = await _cached(
+        (provider, 'detail', remote_id),
+        lambda pair: 60 if pair[1] else runtime.controls.detail_seconds,
+        lambda: indexed(adapter, 'detail',
+                        lambda: _fetch_status(adapter, 'playlist',
+                                              remote_id),
+                        remote_id, fresh_local=False),
+        refresh=refresh)
+    if degraded:
+        _degraded_header(response, [provider])
+    return detail
 
 
 @router.get('/search/songs', response_model=list[CatalogItem])
@@ -199,7 +293,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                 # why 晴天 found no Qishui results at all.
                 try:
                     from . import account_qishui
-                    async with asyncio.timeout(12):
+                    async with asyncio.timeout(_SEARCH_ACCOUNT_TIMEOUT):
                         rows = await account_qishui.search_songs(text, count, offset)
                 except Exception:
                     globals()['_qishui_search_failed_at'] = time.monotonic()
@@ -213,6 +307,13 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                     if rows:
                         _store_later('qishui', 'songs', rows)
                     return rows, len(rows) >= count, False
+                # None (not logged in / signer down / session stale)
+                # cools down exactly like an exception: without this
+                # every search re-paid the restore+signer failure
+                # before reaching the corpus fallback.
+                globals()['_qishui_search_failed_at'] = time.monotonic()
+                from . import account_qishui
+                account_qishui.note_degraded()
                 log.warning('qishui account search unavailable; corpus fallback')
             if adapter is not PROVIDERS[adapter.name]:
                 rows = await adapter.search_songs(text, count, offset)
@@ -225,8 +326,15 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
             # generic songs) or without covers kept being served after
             # the upstream path was fixed.
             try:
-                async with asyncio.timeout(16):
-                    result = await adapter.search_songs(text, count, offset)
+                # Budget: account search (12s) + this upstream leg
+                # (12s) run serially for qishui inside _cached's
+                # 28s search budget, so the corpus/local fallback
+                # is actually reachable. The old 12+16 inside an
+                # 18s outer timeout truncated the fallback leg
+                # mid-flight and 502'd the whole search.
+                async with asyncio.timeout(_SEARCH_UPSTREAM_TIMEOUT):
+                    result, degraded = await _fetch_status(
+                        adapter, 'search_songs', text, count, offset)
             except (TimeoutError, UpstreamProviderError):
                 if local:
                     log.warning('%s search upstream failed; local index '
@@ -236,8 +344,7 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                 raise
             _store_later(adapter.name, 'songs', result)
             deduped = list({x.id: x for x in result}.values())
-            degraded = bool(getattr(adapter, 'degraded_search', False)
-                            or adapter.name == 'qishui')
+            degraded = bool(degraded or adapter.name == 'qishui')
             # Fill only the first page, and only top up a nonempty
             # healthy page (or any degraded page): fill rows repeat
             # across offsets, and a healthy empty page is a real
@@ -248,9 +355,10 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
                            + [x for x in local if x.id not in seen])[:count]
             return deduped, len(result) >= count, degraded
 
-        rows, full, _degraded = await _cached(
-            key, lambda r: 60 if r[2] else 300, lookup, refresh=refresh)
-        return rows, full
+        rows, full, degraded = await _cached(
+            key, lambda r: 60 if r[2] else 300, lookup,
+            refresh=refresh, timeout=_SEARCH_BUDGET)
+        return rows, full, degraded
 
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
@@ -258,6 +366,9 @@ async def search(response: Response, q: str = Query(min_length=1, max_length=200
         raise HTTPException(502, '搜索暂不可用，请稍后重试')
     if failed or disabled:
         response.headers['X-Imun-Unavailable'] = ','.join(failed + disabled)
+    _degraded_header(response, [
+        a.name for a, p in zip(adapters, results)
+        if isinstance(p, tuple) and p[2]])
     pages = [p[0] for p in results if isinstance(p, tuple)]
     response.headers['X-Imun-More'] = (
         '1' if any(p[1] for p in results if isinstance(p, tuple)) else '0')
@@ -271,16 +382,22 @@ def public_feeds():
 
 
 @router.get('/radios', response_model=list[CatalogItem])
-async def radios(refresh: bool = False):
+async def radios(response: Response,
+                 limit: int = Query(100, ge=1, le=100),
+                 refresh: bool = False):
     feeds = public_feeds()
-    return await _cached(
-        ('qishui', 'radios'),
-        lambda rows: 60 if feeds.degraded_radios else runtime.controls.shelf_seconds,
-        feeds.radios, refresh=refresh)
+    rows, degraded = await _cached(
+        ('qishui', 'radios', limit),
+        lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
+        lambda: _fetch_status(feeds, 'radios', limit),
+        refresh=refresh)
+    if degraded:
+        _degraded_header(response, ['qishui'])
+    return rows
 
 
 @router.get('/radios/{remote_id}', response_model=CatalogDetail)
-async def radio(remote_id: str):
+async def radio(response: Response, remote_id: str):
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20:
         raise HTTPException(422, '电台编号无效')
     # No shared cache: the 120s cache handed the identical radio batch
@@ -289,27 +406,36 @@ async def radio(remote_id: str):
     try:
         async with asyncio.timeout(25):
             async with _permits:
-                results = await public_feeds().feed(radio=remote_id)
+                results, degraded = await _fetch_status(
+                    public_feeds(), 'feed', radio=remote_id)
     except (TimeoutError, UpstreamProviderError) as exc:
         raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
+    if degraded:
+        _degraded_header(response, ['qishui'])
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
                          items=results, track_count=len(results))
 
 
 @router.get('/modes')
-async def modes(refresh: bool = False):
+async def modes(response: Response = None, refresh: bool = False):
     feeds = public_feeds()
-    return await _cached(
+    rows, degraded = await _cached(
         ('qishui', 'modes'),
         # A degraded mode list (no scene modes parsed) must not pin
         # the scene modes away for the full 30 minutes.
-        lambda rows: 120 if feeds.degraded_modes else 1800,
-        feeds.modes, refresh=refresh)
+        lambda pair: 120 if pair[1] else 1800,
+        lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
+    if degraded and response is not None:
+        _degraded_header(response, ['qishui'])
+    return rows
 
 
 @router.get('/modes/{mode_id}', response_model=list[CatalogItem])
-async def mode_feed(mode_id: str):
-    mode = next((m for m in await modes() if m['id'] == mode_id), None)
+async def mode_feed(response: Response, mode_id: str):
+    mode_rows = await modes()
+    if isinstance(mode_rows, tuple):
+        mode_rows = mode_rows[0]
+    mode = next((m for m in mode_rows if m['id'] == mode_id), None)
     if not mode:
         raise HTTPException(404, '此模式已下线')
     # No shared cache here: a mode feed is a stateful session (request
@@ -320,8 +446,12 @@ async def mode_feed(mode_id: str):
     try:
         async with asyncio.timeout(25):
             async with _permits:
-                return await public_feeds().feed(mode=mode)
+                rows, degraded = await _fetch_status(
+                    public_feeds(), 'feed', mode=mode)
     except (TimeoutError, UpstreamProviderError) as exc:
         raise HTTPException(502, '该平台的公开目录暂时无法访问') from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, '目录数据无效') from exc
+    if degraded:
+        _degraded_header(response, ['qishui'])
+    return rows

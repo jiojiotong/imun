@@ -186,7 +186,7 @@ def exercise():
     resolve_module._record_health(
         990001, True, kind='search', script_hash='old')
     assert resolve_module._health[990001]['streak'] == 9
-    assert resolve_module._search_health_score(990001, 'old') == 2
+    assert abs(resolve_module._search_health_score(990001, 'old') - 2) < 0.01
     resolve_module._health_entry(990001, 'new')
     assert resolve_module._health[990001]['streak'] == 0
     del resolve_module._health[990001]
@@ -821,7 +821,7 @@ def exercise():
             return 404, {'detail': 'leader lost', 'attempts': []}
 
         async def fast_inner(req, user_id, background=False,
-                             upgrade=False):
+                             upgrade=False, budget_seconds=None):
             return 200, {'url': 'https://cdn.example/own.flac',
                          'attempts': []}
         leader_req = resolve_module.ResolveRequest(
@@ -1305,9 +1305,11 @@ def exercise():
                 entry))
             assert entry in resolve_module._resolved_cache.values()
             resolve_module._probe = dead_probe
+            # The timeout scheduled the one delayed re-probe
+            # (attempt=1); a definitive verdict there evicts.
             _asyncio.run(resolve_module._confirm_unconfirmed(
                 unc_req2, unc_cand2, 'https://cdn.example/u.flac',
-                entry))
+                entry, _attempt=1))
             assert entry not in resolve_module._resolved_cache.values()
         finally:
             resolve_module._probe = real_probe2
@@ -1331,6 +1333,540 @@ def exercise():
             assert health.get('streak', 0) == 0, health
         finally:
             resolve_module._run_candidate = real_run_candidate
+        # --- 50-pass audit A: version markers / artist identity
+        for title, tag in [
+                ('晴天 (粤语版)', 'cantonese'), ('晴天 (国语版)', 'mandarin'),
+                ('晴天 (英文版)', 'english'), ('晴天 (日语版)', 'japanese'),
+                ('晴天 (韩语版)', 'korean'), ('晴天 (女版)', 'female'),
+                ('晴天 (男版)', 'male'), ('晴天 (钢琴)', 'piano'),
+                ('晴天 吉他', 'guitar'), ('晴天 (小提琴)', 'violin'),
+                ('晴天 KTV版', 'ktv'), ('晴天 1.5倍速', 'speed'),
+                ('晴天 (铃声)', 'ringtone'), ('晴天 (片段)', 'clip'),
+                ('晴天 Live版', 'live')]:
+            assert resolve_module._version_tag(title) == tag, title
+        assert resolve_module._version_tag('晴天 (粤语版)') != \
+            resolve_module._version_tag('晴天 (国语版)')
+        # English singer matching is token-boundary, not substring.
+        assert not resolve_module._artist_matches(['Ann Lee'], 'Ann Leech')
+        assert not resolve_module._artist_matches(['Al'], 'Alan Walker')
+        assert resolve_module._artist_matches(['Al'], 'Al Green')
+        assert resolve_module._artist_matches(
+            ['Taylor Swift'], 'Taylor Swift feat. Ed Sheeran')
+        assert resolve_module._artist_matches(['周杰伦'], '周杰伦 Jay Chou')
+        # Multi-artist coverage: one of two is not coverage.
+        assert resolve_module._artist_matches(['甲', '乙'], '甲')
+        assert not resolve_module._artist_coverage(['甲', '乙'], '甲')
+        assert resolve_module._artist_coverage(['甲', '乙'], '乙/甲')
+
+        # --- winner boost: same platform only, never demoted;
+        # search health decays with age.
+        saved_winner = (resolve_module._last_winner,
+                        resolve_module._last_winner_platform)
+        try:
+            resolve_module._health[9401] = {
+                's': 5, 'f': 0, 'streak': 0, 'last_fail': 0.0,
+                'last_ok': time.time(), 'ss': 10.0, 'sf': 0.0,
+                'last_search': time.time() - 14 * 86400, 'hash': 'h1'}
+            # Two half-lives: ss 10 -> score ~5, not 20.
+            assert abs(resolve_module._search_health_score(9401, 'h1')
+                       - 5.0) < 0.2
+            resolve_module._set_last_winner(9401, 'wy')
+            assert resolve_module._winner_bonus(9401, 'wy', 'h1') == 1000
+            assert resolve_module._winner_bonus(9401, 'tx', 'h1') == 0
+            resolve_module._health[9401].update(
+                streak=9, last_fail=time.time())
+            assert resolve_module._winner_bonus(9401, 'wy', 'h1') == 0
+        finally:
+            resolve_module._health.pop(9401, None)
+            (resolve_module._last_winner,
+             resolve_module._last_winner_platform) = saved_winner
+            resolve_module._flush_health()
+
+        # --- identity cacheable: far duration / partial duet
+        # serve once but never cache; dead pick eviction.
+        id_hits = {}
+
+        async def id_search_call(source, platform, action, info,
+                                 timeout=None, background=False):
+            return {'results': id_hits.get(source['id'], [])}
+
+        resolve_module.pool = SimpleNamespace(call=id_search_call)
+        try:
+            far_req = resolve_module.ResolveRequest(
+                title='远时长歌', artists=['甲'], duration_ms=269000,
+                platform='wy', platform_id='far1')
+            id_hits[9103] = [{'name': '远时长歌', 'singer': '甲',
+                              'id': 'txFar', 'interval': '01:00'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                far_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'txFar', pick
+            assert resolve_module._identity_cache_key(
+                far_req, ['tx']) not in resolve_module._identity_cache
+            duet_req = resolve_module.ResolveRequest(
+                title='合唱歌', artists=['甲', '乙'], duration_ms=269000,
+                platform='wy', platform_id='duet1')
+            id_hits[9103] = [{'name': '合唱歌', 'singer': '甲',
+                              'id': 'txDuet', 'interval': '04:29'}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None, pick
+            assert resolve_module._identity_cache_key(
+                duet_req, ['tx']) not in resolve_module._identity_cache
+            # Unknown duration + full coverage still caches.
+            id_hits[9103] = [{'name': '合唱歌', 'singer': '甲/乙',
+                              'id': 'txDuet2', 'interval': ''}]
+            pick = _asyncio.run(resolve_module._search_identity(
+                duet_req, [search_source(9103)], search_caps, ['tx'], 2.0))
+            assert pick is not None and pick['id'] == 'txDuet2', pick
+            assert resolve_module._identity_cache_key(
+                duet_req, ['tx']) in resolve_module._identity_cache
+            # Dead-pick eviction drops only the exact pick.
+            assert not resolve_module._evict_identity_pick(
+                duet_req, ['tx'], {'platform': 'tx', 'id': 'other'})
+            assert resolve_module._evict_identity_pick(
+                duet_req, ['tx'], {'platform': 'tx', 'id': 'txDuet2'})
+            assert resolve_module._identity_cache_key(
+                duet_req, ['tx']) not in resolve_module._identity_cache
+        finally:
+            resolve_module.pool = real_pool
+            resolve_module._health.pop(9103, None)
+            resolve_module._flush_health()
+
+        # --- resolved-cache stale probe: per-entry dedupe and
+        # one total foreground budget across tiers.
+        probe_req = resolve_module.ResolveRequest(
+            title='探活歌', artists=['甲'], duration_ms=269000,
+            platform='wy', platform_id='probe1', quality='flac')
+        stale_cand = resolve_module._Candidate(
+            {'id': 9402, 'name': 'stale-src'}, 'wy', 'flac',
+            {'songmid': 'probe1'})
+        stale_entry = resolve_module._store_resolved(
+            probe_req, stale_cand, 'https://cdn.example/stale.flac',
+            confirmed=True)
+        stale_entry['verified_at'] = (
+            time.monotonic() - resolve_module.RESOLVED_FRESH_SECONDS - 1)
+        probe_calls = {'n': 0, 'timeouts': []}
+
+        async def timeout_probe2(url, duration_ms, timeout):
+            probe_calls['n'] += 1
+            probe_calls['timeouts'].append(timeout)
+            return {'ok': False, 'kind': 'timeout'}
+
+        real_probe3 = resolve_module._probe
+        resolve_module._probe = timeout_probe2
+        try:
+            hit = _asyncio.run(
+                resolve_module._resolved_cache_hit(probe_req))
+            assert hit is None, hit
+            # Primary + alias keys point at one entry: one probe.
+            assert probe_calls['n'] == 1, probe_calls
+            assert probe_calls['timeouts'][0] <= 1.0
+            # Three stale tiers, slow probes: total budget caps
+            # the serial probing (third tier never probed).
+            for token in ('320k', '128k'):
+                entry = resolve_module._store_resolved(
+                    probe_req,
+                    resolve_module._Candidate(
+                        {'id': 9402, 'name': 'stale-src'}, 'wy', token,
+                        {'songmid': 'probe1'}),
+                    f'https://cdn.example/stale-{token}.flac',
+                    confirmed=True)
+                entry['verified_at'] = (
+                    time.monotonic()
+                    - resolve_module.RESOLVED_FRESH_SECONDS - 1)
+            probe_calls.update(n=0, timeouts=[])
+
+            async def slow_timeout_probe(url, duration_ms, timeout):
+                probe_calls['n'] += 1
+                probe_calls['timeouts'].append(timeout)
+                await _asyncio.sleep(min(timeout, 0.8))
+                return {'ok': False, 'kind': 'timeout'}
+
+            resolve_module._probe = slow_timeout_probe
+            started = time.monotonic()
+            hit = _asyncio.run(
+                resolve_module._resolved_cache_hit(probe_req))
+            elapsed = time.monotonic() - started
+            assert hit is None, hit
+            assert probe_calls['n'] in (2, 3), probe_calls
+            assert elapsed <= resolve_module.RESOLVED_PROBE_BUDGET + 0.4, \
+                elapsed
+        finally:
+            resolve_module._probe = real_probe3
+            for entry in list(resolve_module._resolved_cache.values()):
+                if (entry.get('source') or {}).get('id') == 9402:
+                    resolve_module._evict_resolved(entry)
+
+        # --- LRU + expiry: resolved and identity caches.
+        saved_limit = resolve_module.CACHE_LIMIT
+        resolve_module.CACHE_LIMIT = 4
+        try:
+            lru_reqs = []
+            for index in range(3):
+                req = resolve_module.ResolveRequest(
+                    title=f'LRU歌{index}', artists=['甲'],
+                    duration_ms=200000 + index * 60000,
+                    platform='wy', platform_id=f'lru{index}',
+                    quality='flac')
+                lru_reqs.append(req)
+                if index < 2:
+                    resolve_module._store_resolved(
+                        req,
+                        resolve_module._Candidate(
+                            {'id': 9403, 'name': 'lru'}, 'wy', 'flac', {}),
+                        f'https://cdn.example/lru{index}.flac',
+                        confirmed=True)
+            # Touch the first entry; storing the third must
+            # evict the second (LRU), not the first.
+            hit = _asyncio.run(
+                resolve_module._resolved_cache_hit(lru_reqs[0]))
+            assert hit is not None and hit[2] is True, hit
+            resolve_module._store_resolved(
+                lru_reqs[2],
+                resolve_module._Candidate(
+                    {'id': 9403, 'name': 'lru'}, 'wy', 'flac', {}),
+                'https://cdn.example/lru2.flac', confirmed=True)
+            assert resolve_module._cache_key(
+                lru_reqs[0], quality='flac') in resolve_module._resolved_cache
+            assert resolve_module._cache_key(
+                lru_reqs[1], quality='flac') not in resolve_module._resolved_cache
+            # Expired entries are pruned, not left to evict live ones.
+            expired_req = lru_reqs[2]
+            key = resolve_module._cache_key(expired_req, quality='flac')
+            resolve_module._resolved_cache[key]['expires'] = (
+                time.monotonic() - 1)
+            resolve_module._prune_resolved()
+            assert key not in resolve_module._resolved_cache
+            # Identity peek deletes expired picks.
+            id_req = resolve_module.ResolveRequest(
+                title='过期歌', artists=['甲'], duration_ms=200000)
+            id_key = resolve_module._identity_cache_key(id_req, ['tx'])
+            resolve_module._identity_cache[id_key] = (
+                time.monotonic() - 1,
+                {'platform': 'tx', 'id': 'x', 'singer': '甲'})
+            assert resolve_module._identity_cache_peek(
+                id_req, ['tx']) is None
+            assert id_key not in resolve_module._identity_cache
+        finally:
+            resolve_module.CACHE_LIMIT = saved_limit
+            for entry in list(resolve_module._resolved_cache.values()):
+                if (entry.get('source') or {}).get('id') == 9403:
+                    resolve_module._evict_resolved(entry)
+        # --- unconfirmed hit continues confirm + download, and
+        # only the confirmation makes its source the winner.
+        unc_hit_req = resolve_module.ResolveRequest(
+            title='续确认歌', artists=['甲'], duration_ms=200000,
+            platform='wy', platform_id='unc-hit', quality='flac')
+        unc_hit_cand = resolve_module._Candidate(
+            {'id': 9404, 'name': 'unc-hit-src'}, 'wy', '320k',
+            {'songmid': 'unc-hit'})
+        unc_hit_entry = resolve_module._store_resolved(
+            unc_hit_req, unc_hit_cand,
+            'https://cdn.example/unc-hit.flac', confirmed=False)
+        saved_winner = (resolve_module._last_winner,
+                        resolve_module._last_winner_platform)
+        resolve_module._last_winner = None
+        resolve_module._last_winner_platform = None
+        download_calls = []
+        real_schedule_dl = song_cache.schedule_download
+        song_cache.schedule_download = (
+            lambda *a, **kw: download_calls.append(a) or True)
+        real_probe4 = resolve_module._probe
+
+        async def live_probe2(url, duration_ms, timeout):
+            return {'ok': True}
+
+        resolve_module._probe = live_probe2
+        try:
+            async def unc_hit_run():
+                status, body = await resolve_module._resolve_track(
+                    unc_hit_req, any_log.user_id, log=False,
+                    background=True)
+                if resolve_module._spawned:
+                    await _asyncio.gather(
+                        *list(resolve_module._spawned),
+                        return_exceptions=True)
+                return status, body
+            status, body = _asyncio.run(unc_hit_run())
+            assert status == 200, body
+            # Served as unconfirmed, not dressed up as confirmed.
+            assert body['attempts'][-1]['reason'] == '验活未确认', body
+            assert download_calls, 'unconfirmed hit did not re-ensure download'
+            assert unc_hit_entry['confirmed'] is True
+            assert resolve_module._last_winner == 9404
+            assert resolve_module._last_winner_platform == 'wy'
+        finally:
+            song_cache.schedule_download = real_schedule_dl
+            resolve_module._probe = real_probe4
+            resolve_module._evict_resolved(unc_hit_entry)
+            (resolve_module._last_winner,
+             resolve_module._last_winner_platform) = saved_winner
+            resolve_module._flush_health()
+
+        # --- confirm timeout: one delayed re-probe, then stop.
+        retry_req = resolve_module.ResolveRequest(
+            title='重探歌', artists=['甲'], duration_ms=200000,
+            platform='wy', platform_id='retry1', quality='flac')
+        retry_cand = resolve_module._Candidate(
+            {'id': 9405, 'name': 'retry-src'}, 'wy', 'flac',
+            {'songmid': 'retry1'})
+        retry_entry = resolve_module._store_resolved(
+            retry_req, retry_cand, 'https://cdn.example/retry.flac',
+            confirmed=False)
+        verdicts = [{'ok': False, 'kind': 'timeout'}, {'ok': True}]
+        real_probe5 = resolve_module._probe
+        real_delay = resolve_module.CONFIRM_RETRY_DELAY
+        resolve_module.CONFIRM_RETRY_DELAY = 0.01
+
+        async def sequence_probe(url, duration_ms, timeout):
+            return verdicts.pop(0) if verdicts else {'ok': False,
+                                                      'kind': 'timeout'}
+
+        resolve_module._probe = sequence_probe
+        try:
+            async def retry_run():
+                await resolve_module._confirm_unconfirmed(
+                    retry_req, retry_cand,
+                    'https://cdn.example/retry.flac', retry_entry)
+                if resolve_module._spawned:
+                    await _asyncio.gather(
+                        *list(resolve_module._spawned),
+                        return_exceptions=True)
+            _asyncio.run(retry_run())
+            assert retry_entry['confirmed'] is True
+            assert verdicts == [], 'delayed re-probe did not run'
+        finally:
+            resolve_module._probe = real_probe5
+            resolve_module.CONFIRM_RETRY_DELAY = real_delay
+            resolve_module._evict_resolved(retry_entry)
+
+        # --- candidate that never issued pool.call records no
+        # health failure; one that did and hung does.
+        never_cand = resolve_module._Candidate(
+            {'id': 9406, 'name': 'never'}, 'wy', 'flac', {})
+        never_cand.delay = 5.0
+        outcome = _asyncio.run(resolve_module._race_buckets(
+            {0: [never_cand]}, unc_req2, time.monotonic() + 0.2, []))
+        assert outcome is None
+        assert resolve_module._health.get(9406, {}).get('f', 0) == 0
+
+        async def hanging_call(source, platform, action, info,
+                               timeout=None, background=False):
+            await _asyncio.sleep(5)
+            return {'url': 'https://cdn.example/hang.flac'}
+
+        resolve_module.pool = SimpleNamespace(call=hanging_call)
+        try:
+            hang_cand = resolve_module._Candidate(
+                {'id': 9407, 'name': 'hang-src'}, 'wy', 'flac', {})
+            outcome = _asyncio.run(resolve_module._race_buckets(
+                {0: [hang_cand]}, unc_req2,
+                time.monotonic() + 0.2, []))
+            assert outcome is None and hang_cand.called
+            assert resolve_module._health.get(9407, {}).get('f', 0) >= 1
+        finally:
+            resolve_module.pool = real_pool
+            for sid in (9406, 9407):
+                resolve_module._health.pop(sid, None)
+            resolve_module._flush_health()
+
+        # --- prefetch inflight key carries the user.
+        assert resolve_module._prefetch_key(studio, 1) != \
+            resolve_module._prefetch_key(studio, 2)
+        assert resolve_module._prefetch_key(studio, 1) != \
+            resolve_module._prefetch_key(
+                studio.model_copy(update={'quality': '128k'}), 1)
+
+        # --- slow background leader: follower races its own
+        # after the grace, capped to its remaining budget.
+        grace_budgets = []
+
+        async def grace_inner(req, user_id, background=False,
+                              upgrade=False, budget_seconds=None):
+            grace_budgets.append(budget_seconds)
+            return 200, {'url': 'https://cdn.example/grace.flac',
+                         'attempts': []}
+
+        real_grace_seconds = resolve_module.LEADER_GRACE_SECONDS
+        resolve_module.LEADER_GRACE_SECONDS = 0.2
+        grace_req = resolve_module.ResolveRequest(
+            title='慢领队歌', artists=['甲'], platform='wy',
+            platform_id='grace1', quality='flac')
+        grace_key = resolve_module._dedupe_key(grace_req)
+
+        async def grace_pair():
+            leader_task = _asyncio.create_task(slow_leader())
+            resolve_module._inflight[grace_key] = (
+                leader_task, True, time.monotonic())
+            resolve_module._resolve_track_inner = grace_inner
+            try:
+                started = time.monotonic()
+                status, body = await resolve_module._resolve_track(
+                    grace_req, any_log.user_id, log=False)
+                return status, body, time.monotonic() - started
+            finally:
+                resolve_module._resolve_track_inner = real_inner
+                resolve_module._inflight.pop(grace_key, None)
+                leader_task.cancel()
+        try:
+            status, body, elapsed = _asyncio.run(grace_pair())
+        finally:
+            resolve_module.LEADER_GRACE_SECONDS = real_grace_seconds
+        assert status == 200 and body['url'].endswith('grace.flac'), body
+        assert elapsed < 2.0, elapsed
+        assert grace_budgets and grace_budgets[0] is not None \
+            and grace_budgets[0] <= resolve_module.TOTAL_BUDGET
+
+        # --- lx worker: foreground pending reserve, bounded
+        # forwards with foreground reserve, _starting own-entry.
+        reserve_worker = lx_runtime._Worker(
+            {'id': 999010, 'name': 'reserve', 'script': '',
+             'version': ''})
+        for index in range(lx_runtime.MAX_PENDING_CALLS
+                           - lx_runtime.FOREGROUND_RESERVE_CALLS):
+            reserve_worker.calls[f'bg{index}'] = SimpleNamespace(
+                done=lambda: True)
+        try:
+            _asyncio.run(reserve_worker.call(
+                'wy', 'musicUrl', {}, timeout=1, background=True))
+            raise AssertionError('background took foreground reserve')
+        except lx_runtime.LXError as exc:
+            assert '繁忙' in str(exc)
+
+        async def reserve_fg():
+            async def _send(message):
+                for fut in list(reserve_worker.calls.values()):
+                    if not fut.done():
+                        fut.set_result(
+                            {'url': 'https://cdn.example/fg.flac'})
+            reserve_worker._send = _send
+            return await reserve_worker.call(
+                'wy', 'musicUrl', {}, timeout=5)
+        reply = _asyncio.run(reserve_fg())
+        assert reply['url'].endswith('fg.flac'), reply
+
+        async def forward_bound():
+            worker = lx_runtime._Worker(
+                {'id': 999011, 'name': 'fwd', 'script': '',
+                 'version': ''})
+            sent = []
+
+            async def capture_send(message):
+                sent.append(message)
+            worker._send_quiet = capture_send
+            for index in range(
+                    lx_runtime.MAX_PENDING_REQUESTS_PER_WORKER):
+                worker.requests[str(index)] = _asyncio.Future()
+            accepted = worker._handle_request_message(
+                {'reqId': 'overflow', 'callId': None})
+            await _asyncio.sleep(0.05)
+            assert accepted is False
+            assert sent and sent[0]['error'] == '上游请求过多', sent
+            # Global bound: background-owned forwards stop at the
+            # reserve line, foreground-owned still accepted.
+            worker.requests.clear()
+            worker.call_background['bg-call'] = True
+            saved_pending = lx_runtime._forward_pending
+            lx_runtime._forward_pending = (
+                lx_runtime.MAX_PENDING_FORWARDS
+                - lx_runtime.FOREGROUND_FORWARD_RESERVE)
+            try:
+                assert worker._handle_request_message(
+                    {'reqId': 'bg1', 'callId': 'bg-call'}) is False
+                await _asyncio.sleep(0.05)
+                # Foreground acceptance would spawn a real
+                # forward; stub it to a no-op coroutine.
+                async def noop_forward(message, counted=False):
+                    if counted:
+                        lx_runtime._forward_pending = max(
+                            0, lx_runtime._forward_pending - 1)
+                worker._forward_request = noop_forward
+                assert worker._handle_request_message(
+                    {'reqId': 'fg1', 'callId': 'fg-call'}) is True
+                await _asyncio.sleep(0.05)
+            finally:
+                lx_runtime._forward_pending = saved_pending
+        _asyncio.run(forward_bound())
+
+        async def starting_own_entry():
+            pool = lx_runtime.LXPool()
+
+            class StubWorker:
+                source_id = 999012
+                script_hash = 'stub'
+
+                async def start(self):
+                    return self
+            newer = _asyncio.create_task(_asyncio.sleep(5))
+            pool._starting[999012] = newer
+            try:
+                await pool._start(StubWorker())
+                # The finishing old start must not pop the newer
+                # worker's starting entry.
+                assert pool._starting.get(999012) is newer
+            finally:
+                newer.cancel()
+                pool._starting.pop(999012, None)
+        _asyncio.run(starting_own_entry())
+
+        # --- chained lx.request attribution: the second request
+        # (issued from the first response callback) belongs to
+        # the same call, so cancelling the call abandons it.
+        chain_script = """
+const {EVENT_NAMES, on, send, request} = globalThis.lx
+on(EVENT_NAMES.request, async () => {
+  await new Promise((resolve, reject) => request(
+    'https://chain.example/a', {}, (err) => err ? reject(err) : resolve()))
+  await new Promise((resolve, reject) => request(
+    'https://chain.example/b', {}, (err) => err ? reject(err) : resolve()))
+  return 'https://cdn.example/chain.flac'
+})
+send(EVENT_NAMES.inited, {sources: {
+  wy: {type: 'music', actions: ['musicUrl'], qualitys: ['flac']}}})
+"""
+        real_probe_request2 = audio_sources.probe_request
+
+        def chain_probe_request(url, method, headers, body, form,
+                                form_data=None, binary=False,
+                                timeout_ms=0):
+            if str(url).endswith('/b'):
+                time.sleep(3)
+            return {'status': 200, 'statusMessage': 'OK',
+                    'headers': {}, 'body': '{}', 'url': url,
+                    'truncated': False}
+
+        audio_sources.probe_request = chain_probe_request
+        try:
+            async def chain_run():
+                worker = await lx_runtime.pool.worker_for({
+                    'id': 999013, 'name': 'chain',
+                    'script': chain_script, 'version': ''})
+                call_task = _asyncio.create_task(worker.call(
+                    'wy', 'musicUrl', {}, timeout=10))
+                deadline = time.monotonic() + 5
+                while len(worker.requests) < 1 or not any(
+                        owner for owner
+                        in worker.request_calls.values()):
+                    assert time.monotonic() < deadline, \
+                        worker.request_calls
+                    await _asyncio.sleep(0.05)
+                # Wait for the chained /b request specifically:
+                # it is the one still pending after /a answered.
+                await _asyncio.sleep(0.5)
+                owners = list(worker.request_calls.values())
+                assert owners and all(owners), owners
+                call_task.cancel()
+                try:
+                    await call_task
+                except _asyncio.CancelledError:
+                    pass
+                await _asyncio.sleep(0.2)
+                assert not worker.requests, worker.requests
+                await worker.kill()
+                lx_runtime.pool._forget(worker)
+            _asyncio.run(chain_run())
+        finally:
+            audio_sources.probe_request = real_probe_request2
         # Fire-and-forget tasks keep a strong reference.
         async def _spawn_check():
             async def noop():

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 struct QueuePrefetchRequest: Equatable {
@@ -70,7 +71,7 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
-         download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
+         download: @escaping Downloader = QueuePrefetcher.boundedDownload,
          completion: @escaping (Track, String?) async -> Void = QueuePrefetcher.keepPlaybackData,
          retryDelay: Duration = .seconds(10)) {
         self.cache = cache
@@ -235,11 +236,22 @@ final class QueuePrefetcher {
         let tasks = candidates.map { track in
             (track.id, Task { try await resolver(track, quality) })
         }
-        var results: [Int: Result<QueuePrefetchSource?, Error>] = [:]
-        for (id, task) in tasks {
-            results[id] = await task.result
+        // Cancellation propagates to every resolve: awaiting results
+        // one by one used to let a replaced window's resolves run to
+        // completion (and compete with the new window's).
+        return await withTaskCancellationHandler {
+            var results: [Int: Result<QueuePrefetchSource?, Error>] = [:]
+            for (id, task) in tasks {
+                if Task.isCancelled || !isCurrent(ticket) {
+                    tasks.forEach { $0.1.cancel() }
+                    return [:]
+                }
+                results[id] = await task.result
+            }
+            return results
+        } onCancel: {
+            tasks.forEach { $0.1.cancel() }
         }
-        return results
     }
 
     /// Downloads one song into the cache. Returns its byte count, or nil when
@@ -261,10 +273,21 @@ final class QueuePrefetcher {
         guard isCurrent(ticket) else { return nil }
         let http = response as? HTTPURLResponse
         guard let http, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        // Declared length over the entry budget: never commit it
+        // (the bounded downloader already aborts mid-transfer).
+        if http.expectedContentLength > maximumEntryBytes { return nil }
         let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
         guard byteCount <= maximumEntryBytes,
               CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
+        // Duration probe: a spoken notice must not enter the cache
+        // as the song (playback would reject and evict it, but the
+        // window budget was spent fetching it).
+        if track.duration > 60 {
+            let seconds = (try? await AVURLAsset(url: temporary).load(.duration).seconds) ?? -1
+            guard isCurrent(ticket) else { return nil }
+            if seconds >= 0, seconds < 15 { return nil }
+        }
         let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
@@ -293,6 +316,27 @@ final class QueuePrefetcher {
         }
     }
 
+
+    /// Default transfer with a hard byte cap: aborts as soon as the
+    /// declared Content-Length or the received bytes exceed the
+    /// largest entry the cache would ever keep, instead of pulling
+    /// an unbounded body to disk and rejecting it afterwards.
+    static func boundedDownload(_ request: URLRequest) async throws -> (URL, URLResponse) {
+        let cap = AudioCache.automaticPlaybackEntryMaximumBytes
+        let box = BoundedDownloadBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = BoundedDownloadDelegate(cap: cap, continuation: continuation)
+                let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+                delegate.session = session
+                box.delegate = delegate
+                if box.cancelled { delegate.cancelTransfer() }
+                session.dataTask(with: request).resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
 
     private static func sanitized(_ fileExtension: String) -> String? {
         let value = fileExtension.lowercased()
@@ -326,5 +370,92 @@ final class QueuePrefetcher {
     static func keepPlaybackData(track: Track, scope: String?) async {
         guard let scope else { return }
         await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: scope)
+    }
+}
+
+/// Streams a prefetch body to a temp file, cancelling the moment it
+/// provably exceeds the cap. One-shot: the continuation resumes once.
+private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let cap: Int64
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var received: Int64 = 0
+    private var handle: FileHandle?
+    private var response: URLResponse?
+    private let fileURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("prefetch-\(UUID().uuidString).part")
+    var session: URLSession?
+    private let lock = NSLock()
+
+    init(cap: Int64, continuation: CheckedContinuation<(URL, URLResponse), Error>) {
+        self.cap = cap
+        self.continuation = continuation
+        super.init()
+        FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        handle = try? FileHandle(forWritingTo: fileURL)
+    }
+
+    func cancelTransfer() {
+        session?.invalidateAndCancel()
+        finish(.failure(CancellationError()))
+    }
+
+    private func finish(_ result: Result<(URL, URLResponse), Error>) {
+        lock.lock()
+        guard let continuation else { lock.unlock(); return }
+        self.continuation = nil
+        lock.unlock()
+        try? handle?.close()
+        handle = nil
+        session?.invalidateAndCancel()
+        session = nil
+        if case .failure = result { try? FileManager.default.removeItem(at: fileURL) }
+        continuation.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        self.response = response
+        if response.expectedContentLength > cap {
+            completionHandler(.cancel)
+            finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        received += Int64(data.count)
+        guard received <= cap else {
+            dataTask.cancel()
+            finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            return
+        }
+        try? handle?.write(contentsOf: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finish(.failure(error))
+        } else if let response {
+            finish(.success((fileURL, response)))
+        } else {
+            finish(.failure(URLError(.badServerResponse)))
+        }
+    }
+}
+
+private final class BoundedDownloadBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _delegate: BoundedDownloadDelegate?
+    private var _cancelled = false
+    var delegate: BoundedDownloadDelegate? {
+        get { lock.lock(); defer { lock.unlock() }; return _delegate }
+        set { lock.lock(); _delegate = newValue; lock.unlock() }
+    }
+    var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
+    func cancel() {
+        lock.lock(); _cancelled = true; let delegate = _delegate; lock.unlock()
+        delegate?.cancelTransfer()
     }
 }

@@ -1,7 +1,9 @@
 """Operator routes. The normal App access token never grants admin access."""
+import logging
 import os
 import re
 import threading
+from typing import Annotated
 from .ops import ProbeRecord
 from pydantic import ValidationError
 from datetime import date, datetime, timedelta, timezone
@@ -11,6 +13,7 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import Path as PathParam
 from sqlalchemy import select, func, delete, update
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, SecretStr, Field
@@ -19,11 +22,16 @@ from .config import settings
 from . import audio_sources, playback_logs
 from .audio_sources import ScriptError
 from .db import AudioSource, User, Favorite, db_session, engine
-from .ops import LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation
+from .ops import LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls
 from .security import hash_password
 from . import catalog
 
+log = logging.getLogger('imun.admin')
 router = APIRouter(prefix='/admin/api', dependencies=[Depends(admin_only)])
+
+# Path ids bounded to SQLite int64: bigger values 422 in validation
+# instead of overflowing the driver into a 500.
+IdPath = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 
 
 @router.post('/accounts/{provider}/{action}')
@@ -85,6 +93,15 @@ def overview(db: Session=Depends(db_session)):
                                     'route':route,'count':count,'at':last})
         today_breakdown.sort(key=lambda e:-e['count'])
     return {'users':users,'disabled':disabled,'new':new,'favorites':favorites,
+            # Counting scope, stated where the numbers are: traffic
+            # only ever counted App /v1 requests (admin console and
+            # probe-proxy traffic are excluded by design), errors are
+            # responses >= 400 within that same scope, and favorites
+            # counts rows by kind across all users.
+            'counting':{'traffic':'仅 App /v1 接口请求（不含后台与探活代理）',
+                        'errors':'上述范围内状态码 ≥400 的响应',
+                        'favorites':'全部用户的收藏行数，按类型分组',
+                        'new':'今日（北京时间）新注册用户'},
             'traffic':seven,'today_error_breakdown':today_breakdown,
             'errors':sorted(errors,key=lambda e:e['at'],reverse=True)[:30],
             'settings':controls(),'registration_locked':not settings.register_enabled,
@@ -255,7 +272,7 @@ def get_user(db,uid):
 
 
 @router.post('/users/{uid}/state')
-def user_state(uid:int, value:UserState, db:Session=Depends(db_session)):
+def user_state(uid:IdPath, value:UserState, db:Session=Depends(db_session)):
     u=get_user(db,uid)
     if u.is_active != value.active:
         u.is_active=value.active
@@ -264,11 +281,12 @@ def user_state(uid:int, value:UserState, db:Session=Depends(db_session)):
             db.merge(Revocation(user_id=uid, changed=secrets.token_hex(16)))
         event(db,'启用账号' if u.is_active else '禁用账号',f'用户 #{uid}')
         db.commit()
+        log.info('admin set user %s active=%s', uid, u.is_active)
     return {'ok':True}
 
 
 @router.post('/users/{uid}/password')
-def reset(uid:int,value:PasswordReset,db:Session=Depends(db_session)):
+def reset(uid:IdPath,value:PasswordReset,db:Session=Depends(db_session)):
     u=get_user(db,uid)
     if value.password.get_secret_value() != value.password.get_secret_value().strip():
         # The hash keeps the spaces but the user will type the
@@ -279,6 +297,7 @@ def reset(uid:int,value:PasswordReset,db:Session=Depends(db_session)):
     u.password_hash=hash_password(value.password.get_secret_value())
     event(db,'重置密码',f'用户 #{uid}')
     db.commit()
+    log.info('admin reset password for user %s', uid)
     return {'ok':True}
 
 
@@ -287,8 +306,30 @@ class SettingsPatch(BaseModel, extra='forbid'):
     expected: dict
 
 
+# Settings save is check-then-write against shared runtime state:
+# two console windows (or a double-submit) racing it could both pass
+# the optimistic-lock comparison against the same stale snapshot and
+# the second silently overwrite the first. The whole read-compare-
+# write-apply sequence runs under one lock, and the comparison base
+# is re-read from the database inside it.
+_settings_lock = threading.Lock()
+
+
 @router.post('/settings')
 def save(patch:SettingsPatch,db:Session=Depends(db_session)):
+    with _settings_lock:
+        return _save_settings(patch,db)
+
+
+def _save_settings(patch,db):
+    row=db.get(OptionStore,1)
+    if row is not None:
+        stored=sanitize_controls(
+            row.value,registration_default=settings.register_enabled)
+        if stored!=runtime.controls:
+            log.warning('stored controls differ from runtime; '
+                        'adopting stored values before settings save')
+            runtime.controls=stored
     current=controls()
     updates=patch.changes
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
@@ -322,6 +363,7 @@ def save(patch:SettingsPatch,db:Session=Depends(db_session)):
     runtime.controls=value
     runtime.version+=1
     catalog._cache.clear()
+    log.info('admin settings saved keys=%s', ','.join(sorted(updates)))
     return controls()
 
 
@@ -505,6 +547,7 @@ def get_source(db, source_id):
 
 def _source_event(db, action, source):
     event(db, action, f'音源 #{source.id} {source.name}'[:120])
+    log.info('admin audio-source write action=%s id=%s', action, source.id)
 
 
 def _drop_resolved(source_id):
@@ -549,9 +592,37 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
                      '要更新请编辑已有音源，或先改名/删除它')
 
 
+def _version_tuple(version):
+    parts = re.findall(r'\d+', version or '')
+    return tuple(int(p) for p in parts) if parts else None
+
+
+def _downgrade_warning(previous_version, version):
+    """(is_downgrade, warning) for a same-name upgrade import.
+
+    Only numeric version shapes are compared (1.9.0 -> 1.10.0 is an
+    upgrade, string compare would say otherwise); unparseable
+    versions never claim a downgrade they cannot prove."""
+    before, after = _version_tuple(previous_version), _version_tuple(version)
+    if before is None or after is None:
+        return False, ''
+    width = max(len(before), len(after))
+    before += (0,) * (width - len(before))
+    after += (0,) * (width - len(after))
+    if after < before:
+        return True, (f'新版本 {version} 低于原版本 {previous_version}，'
+                      '已按导入覆盖，请确认不是误导入旧版')
+    return False, ''
+
+
 def _store_imported(db, script, name, version, source_url, enabled,
                     capabilities=None):
-    """Store an imported/probed script; returns (source, updated).
+    """Store an imported/probed script; returns (source, updated, info).
+
+    info echoes what the admin needs to see after an in-place upgrade:
+    the enabled state that was preserved (the import switch does not
+    apply to an existing row) and a warning when the imported version
+    is older than the one it replaced.
 
     The exact same script bytes anywhere in the library is a 409 (already
     imported). A same-name source with a different script is upgraded in
@@ -572,6 +643,8 @@ def _store_imported(db, script, name, version, source_url, enabled,
         if same_name is None and row.name == name:
             same_name = row
     if same_name is not None:
+        previous_version = same_name.version or ''
+        downgrade, warning = _downgrade_warning(previous_version, version)
         same_name.script = script
         same_name.version = version
         same_name.source_url = source_url
@@ -584,7 +657,16 @@ def _store_imported(db, script, name, version, source_url, enabled,
         db.commit()
         db.refresh(same_name)
         _drop_resolved(same_name.id)
-        return same_name, True
+        log.info('audio source upgraded in place id=%s name=%s '
+                 'version %s -> %s enabled=%s downgrade=%s',
+                 same_name.id, same_name.name, previous_version, version,
+                 bool(same_name.enabled), downgrade)
+        return same_name, True, {
+            'enabled': bool(same_name.enabled),
+            'previous_version': previous_version,
+            'version_downgrade': downgrade,
+            'warning': warning,
+        }
     source = AudioSource(name=name, script=script, version=version,
                          enabled=enabled, source_url=source_url,
                          capabilities=capabilities)
@@ -593,7 +675,14 @@ def _store_imported(db, script, name, version, source_url, enabled,
     _source_event(db, '导入音源' if source_url else '创建音源', source)
     db.commit()
     db.refresh(source)
-    return source, False
+    log.info('audio source imported id=%s name=%s version=%s enabled=%s',
+             source.id, source.name, version, bool(source.enabled))
+    return source, False, {
+        'enabled': bool(source.enabled),
+        'previous_version': '',
+        'version_downgrade': False,
+        'warning': '',
+    }
 
 
 @router.get('/audio-sources')
@@ -626,9 +715,10 @@ def import_audio_source(value: AudioSourceImport, db: Session = Depends(db_sessi
     except ScriptError as exc:
         raise exc.http()
     checked = _validated(script)
-    source, updated = _store_imported(
+    source, updated, info = _store_imported(
         db, script, checked['name'], checked['version'], url, value.enabled)
-    return {**audio_sources.serialize(source, admin=True), 'updated': updated}
+    return {**audio_sources.serialize(source, admin=True),
+            'updated': updated, **info}
 
 
 def _direct_link_item(value, repo_error, db):
@@ -669,6 +759,13 @@ def _direct_link_item(value, repo_error, db):
         'imported': imported,
         'update': existing is not None and not imported,
         'existing_version': (existing.version or '') if existing else '',
+        # Preview of the in-place upgrade: the enabled state that
+        # would be preserved, and whether this is a version downgrade.
+        'existing_enabled': bool(existing.enabled) if existing else None,
+        'version_downgrade': _downgrade_warning(
+            existing.version if existing else '', checked['version'])[0],
+        'warning': _downgrade_warning(
+            existing.version if existing else '', checked['version'])[1],
     }
     return {'repo': '', 'direct': True, 'items': [item]}
 
@@ -733,7 +830,7 @@ def prepare_audio_source_probe(value: AudioSourceProbePrepare):
 
 
 @router.post('/audio-sources/{source_id}/reprobe')
-def prepare_audio_source_reprobe(source_id: int, value: EmptyBody,
+def prepare_audio_source_reprobe(source_id: IdPath, value: EmptyBody,
                                  db: Session = Depends(db_session)):
     # Re-probe an imported source: stash its stored script under a one-time
     # token bound to the source id + script hash. The browser sandbox runs
@@ -806,10 +903,11 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
     # forced import with no declaration observed stores NULL (unknown).
     # A same-name source with a different script is upgraded in place;
     # the exact same script is a 409.
-    source, updated = _store_imported(
+    source, updated, info = _store_imported(
         db, pending['script'], pending['name'], pending['version'],
         pending['source_url'], value.enabled, capabilities=capabilities)
-    return {**audio_sources.serialize(source, admin=True), 'updated': updated}
+    return {**audio_sources.serialize(source, admin=True),
+            'updated': updated, **info}
 
 
 @router.post('/audio-sources/probe-request')
@@ -838,7 +936,7 @@ def test_audio_source(value: AudioSourceTest):
 
 
 @router.post('/audio-sources/{source_id}')
-def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = Depends(db_session)):
+def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
     fields = value.model_fields_set
     # Addresses resolved by the old script (or while enabled) must
@@ -886,7 +984,7 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
 
 
 @router.post('/audio-sources/{source_id}/state')
-def audio_source_state(source_id: int, value: AudioSourceState, db: Session = Depends(db_session)):
+def audio_source_state(source_id: IdPath, value: AudioSourceState, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
     if source.enabled != value.enabled:
         source.enabled = value.enabled
@@ -900,7 +998,7 @@ def audio_source_state(source_id: int, value: AudioSourceState, db: Session = De
 
 
 @router.post('/audio-sources/{source_id}/delete')
-def delete_audio_source(source_id: int, value: EmptyBody, db: Session = Depends(db_session)):
+def delete_audio_source(source_id: IdPath, value: EmptyBody, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
     _source_event(db, '删除音源', source)
     db.delete(source)

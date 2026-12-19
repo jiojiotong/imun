@@ -31,6 +31,22 @@ _TIMEOUT = httpx.Timeout(8.0, connect=4.0)
 _lock = asyncio.Lock()
 log = logging.getLogger('imun.netease_account')
 _flow = None
+# Session freshness for catalog calls that ride the saved cookie
+# without a profile check (search, playlist detail): an expired
+# MUSIC_U still answers code 200 with generic rows, so "cookie
+# present" must not be cached as healthy for the long TTL. Verified
+# by _verified_client/check/login; stale once a profile check fails.
+_session_verified_at = -3600.0
+_session_stale = False
+_degraded_streak = 0
+_last_reverify_at = -3600.0
+_reverify_task = None
+_SESSION_FRESH_SECONDS = 1800.0
+# Cookie names worth absorbing back from a rotating upstream; the
+# shared catalog client jar also collects anonymous tracking cookies
+# that must not be persisted as account state.
+_ROTATING_COOKIES = {'MUSIC_U', 'MUSIC_R_T', 'MUSIC_A_T', '__csrf',
+                     'NMTID', 'sDeviceId'}
 last_stage = 'initialize'
 last_error_code = None
 last_message = ''
@@ -49,6 +65,102 @@ def _save(obj):
 def _read():
     try: return json.loads(_store_path().read_text())
     except (OSError, ValueError): return None
+
+
+def account_identity():
+    """Stable id of the saved account (None when logged out), so an
+    A->B switch is distinguishable from staying connected."""
+    cred = _read()
+    uid = str(cred.get('user_id') or '') if cred else ''
+    return uid or None
+
+
+def session_fresh() -> bool:
+    return (not _session_stale
+            and time.monotonic() - _session_verified_at
+            < _SESSION_FRESH_SECONDS)
+
+
+def session_stale() -> bool:
+    return _session_stale
+
+
+def _mark_verified():
+    global _session_verified_at, _session_stale, _degraded_streak
+    _session_verified_at = time.monotonic()
+    _session_stale = False
+    _degraded_streak = 0
+
+
+def _mark_stale():
+    global _session_stale
+    _session_stale = True
+
+
+def absorb_cookies(cookies) -> bool:
+    """Persist Set-Cookie rotation back into the saved credential.
+
+    Upstream rotates MUSIC_R_T/__csrf on ordinary calls; discarding
+    them left the on-disk session to age out while the live jar had
+    already moved on. Only known names merge, and only when a saved
+    account exists to attach them to."""
+    if not cookies:
+        return False
+    cred = _read()
+    if not cred or not cred.get('user_id'):
+        return False
+    merged = dict(cred.get('cookies') or {})
+    changed = False
+    for name, value in dict(cookies).items():
+        if name in _ROTATING_COOKIES and value \
+                and merged.get(name) != value:
+            merged[name] = value
+            changed = True
+    if not changed:
+        return False
+    try:
+        _save({**cred, 'cookies': merged})
+    except OSError:
+        log.warning('netease rotated cookie persist failed', exc_info=True)
+        return False
+    return True
+
+
+def note_degraded():
+    """Consecutive degraded answers trigger one profile reverify
+    (throttled): a silently expired session otherwise degrades
+    every shelf/search until someone opens the admin page."""
+    global _degraded_streak, _last_reverify_at, _reverify_task
+    if not _read():
+        return
+    _degraded_streak += 1
+    if _degraded_streak < 3:
+        return
+    now = time.monotonic()
+    if now - _last_reverify_at < 300:
+        return
+    if _reverify_task is not None and not _reverify_task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _last_reverify_at = now
+    _degraded_streak = 0
+    _reverify_task = loop.create_task(_reverify_session())
+    _reverify_task.add_done_callback(
+        lambda task: task.exception()
+        if not task.cancelled() else None)
+
+
+async def _reverify_session():
+    client = await _verified_client()
+    if client is not None:
+        await client.aclose()
+        log.info('netease session reverify ok after degraded streak')
+    else:
+        log.warning('netease session reverify failed after degraded '
+                    'streak; account answers stay degraded')
 
 
 def _code(raw):
@@ -179,8 +291,12 @@ async def check() -> dict:
                 return _result('idle')
             async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, cookies=saved['cookies']) as client:
                 user = await _profile(client)
+                rotated = _extract_cookies(client)
             if not user or str(user['userId']) != str(saved.get('user_id')):
+                _mark_stale()
                 return _result('unverified', message='未能验证已保存的网易云账号。')
+            absorb_cookies(rotated)
+            _mark_verified()
             return _result('connected', nickname=user.get('nickname', ''))
 
         f, now = _flow, time.monotonic()
@@ -229,11 +345,15 @@ async def check() -> dict:
         last_stage = 'persist'
         _save({'cookies': _extract_cookies(f['client']), 'user_id': person['userId'],
                'nickname': person.get('nickname', '')})
+        _mark_verified()
         return await _finish('connected', nickname=person.get('nickname', ''))
 
 
 async def logout() -> dict:
-    global _flow
+    global _flow, _session_verified_at, _session_stale, _degraded_streak
+    _session_verified_at = -3600.0
+    _session_stale = False
+    _degraded_streak = 0
     async with _lock:
         if _flow: await _flow["client"].aclose(); _flow = None
         cred = _read()
@@ -307,8 +427,11 @@ async def _verified_client():
     if not user or str(user.get("userId")) != str(cred.get("user_id")):
         log.warning("netease saved session no longer verifies; "
                     "personalized endpoints would serve generic content")
+        _mark_stale()
         await client.aclose()
         return None
+    absorb_cookies(_extract_cookies(client))
+    _mark_verified()
     return client
 
 
@@ -324,6 +447,8 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
             log.warning("netease daily recommendations request failed",
                         exc_info=True)
             return None
+        finally:
+            absorb_cookies(_extract_cookies(client))
     if data.get("code") != 200:
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
@@ -374,6 +499,8 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
             log.warning("netease personalized playlists request failed",
                         exc_info=True)
             return None
+        finally:
+            absorb_cookies(_extract_cookies(client))
     if data.get("code") != 200:
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None

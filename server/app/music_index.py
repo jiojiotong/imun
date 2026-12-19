@@ -4,7 +4,7 @@ import unicodedata
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from sqlalchemy import String, Text, Integer, JSON, select, func
+from sqlalchemy import String, Text, Integer, JSON, select, func, case
 from sqlalchemy.orm import mapped_column, Mapped
 from sqlalchemy.exc import SQLAlchemyError
 from .db import Base, SessionLocal
@@ -166,23 +166,51 @@ def matches(provider,kind,text,limit,offset,admin=False):
             order=(Entry.updated.desc(),Entry.provider,Entry.remote)
             items=[CatalogItem(**e.payload) for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))]
         else:
-            # Relevance before pagination: exact title, exact artist,
-            # title prefix, then freshest. Ordering by remote id (the
-            # old order) made fill/fallback pages arbitrary.
+            # Relevance ordering pushed into SQL, pagination after
+            # sorting: exact title, exact artist, title prefix, then
+            # freshest. The old shape truncated to the 500 freshest
+            # substring hits first and relevance-sorted only those,
+            # so an exact-title song older than 500 fresher partial
+            # matches never surfaced at all.
             needle=''.join(tokens)
-            rows=list(db.scalars(query.order_by(Entry.updated.desc()).limit(500)))
-            def rank(entry):
-                item=CatalogItem(**entry.payload)
-                title=''.join(unicodedata.normalize(
-                    'NFKC',item.title).casefold().split())
-                artist=''.join(unicodedata.normalize(
-                    'NFKC',item.subtitle).casefold().split())
-                return (title!=needle, artist!=needle,
-                        not title.startswith(needle), -entry.updated,
-                        entry.remote)
-            rows.sort(key=rank)
-            items=[CatalogItem(**e.payload)
-                   for e in rows[offset:offset+limit]]
+            dialect=db.bind.dialect.name if db.bind else ''
+            if dialect=='sqlite':
+                title=func.lower(func.replace(
+                    func.json_extract(Entry.payload,'$.title'),' ',''))
+                subtitle=func.lower(func.replace(
+                    func.json_extract(Entry.payload,'$.subtitle'),' ',''))
+            elif dialect=='postgresql':
+                title=func.lower(func.replace(
+                    Entry.payload['title'].astext,' ',''))
+                subtitle=func.lower(func.replace(
+                    Entry.payload['subtitle'].astext,' ',''))
+            else:
+                title=subtitle=None
+            if title is not None:
+                prefix=needle.replace('\\','\\\\').replace(
+                    '%','\\%').replace('_','\\_')+'%'
+                order=(
+                    case((title==needle,0),else_=1),
+                    case((subtitle==needle,0),else_=1),
+                    case((title.like(prefix,escape='\\'),0),else_=1),
+                    Entry.updated.desc(),Entry.remote)
+                rows=list(db.scalars(
+                    query.order_by(*order).limit(limit).offset(offset)))
+                items=[CatalogItem(**e.payload) for e in rows]
+            else:
+                rows=list(db.scalars(query))
+                def rank(entry):
+                    item=CatalogItem(**entry.payload)
+                    title_text=''.join(unicodedata.normalize(
+                        'NFKC',item.title).casefold().split())
+                    artist=''.join(unicodedata.normalize(
+                        'NFKC',item.subtitle).casefold().split())
+                    return (title_text!=needle, artist!=needle,
+                            not title_text.startswith(needle),
+                            -entry.updated, entry.remote)
+                rows.sort(key=rank)
+                items=[CatalogItem(**e.payload)
+                       for e in rows[offset:offset+limit]]
         if not admin:
             return items
         totals={k:n for k,n in db.execute(select(Entry.kind,func.count()).group_by(Entry.kind))}

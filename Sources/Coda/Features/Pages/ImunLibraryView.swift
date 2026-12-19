@@ -137,6 +137,23 @@ struct ImunPersonalLists: View {
     @State private var renamingList: ImunPersonalList?
     @State private var renameTitle = ""
     @State private var detailList: ImunPersonalList?
+    /// Idempotency key for the current create intent (title + song).
+    /// A retry after a lost response reuses it, so the server
+    /// returns the list it already made instead of a duplicate;
+    /// a different title/song is a new intent with a fresh key.
+    @State private var pendingCreateKey: String?
+    @State private var pendingCreateSignature: String?
+
+    private func createKey(title: String, song: ImunCatalogItem?) -> String {
+        let signature = title + "\u{1}" + (song?.key ?? "")
+        if pendingCreateSignature == signature, let pendingCreateKey {
+            return pendingCreateKey
+        }
+        let key = UUID().uuidString
+        pendingCreateSignature = signature
+        pendingCreateKey = key
+        return key
+    }
 
     /// The server caps playlist titles at 512 characters
     /// (PlaylistCreate/PlaylistWithSongCreate); count unicode
@@ -372,16 +389,20 @@ struct ImunPersonalLists: View {
                         let list: ImunPersonalList
                         let feedback: String
                         if let song {
-                            list = try await api.createList(name, with: song)
+                            list = try await api.createList(name, with: song,
+                                idempotencyKey: createKey(title: name, song: song))
                             feedback = "已创建歌单「\(list.title)」并添加歌曲"
                         } else {
                             // Degrade to an empty list rather than
                             // refusing the create the user asked for.
-                            list = try await api.createList(name)
+                            list = try await api.createList(name,
+                                idempotencyKey: createKey(title: name, song: nil))
                             feedback = "已创建空歌单「\(list.title)」，当前歌曲来源无法识别，未能加入"
                         }
                         guard revision == api.tokenRevision else { return }
                         title = ""
+                        pendingCreateKey = nil
+                        pendingCreateSignature = nil
                         pendingCreatedIDs.insert(list.id)
                         upsert(list)
                         report(feedback)
@@ -396,9 +417,12 @@ struct ImunPersonalLists: View {
                 } else {
                     let name = trimmedTitle
                     guard !name.isEmpty else { report("请输入歌单名称"); return }
-                    let list = try await api.createList(name)
+                    let list = try await api.createList(name,
+                                idempotencyKey: createKey(title: name, song: nil))
                     guard revision == api.tokenRevision else { return }
                     title = ""
+                    pendingCreateKey = nil
+                    pendingCreateSignature = nil
                     pendingCreatedIDs.insert(list.id)
                     upsert(list)
                     report("已创建歌单「\(list.title)」")
@@ -427,6 +451,11 @@ struct ImunPersonalListDetail: View {
     @State private var loading = false
     @State private var message = ""
     @State private var editing = false
+    /// Serializes reorder saves: rapid drags queue behind the
+    /// in-flight PUT instead of racing it, so the server always
+    /// ends with the last order the user made.
+    @State private var reorderTask: Task<Void, Never>?
+    @State private var reorderGeneration = 0
 
     var body: some View {
         VStack {
@@ -520,13 +549,24 @@ struct ImunPersonalListDetail: View {
     private func saveOrder() {
         let ordered = songs
         let revision = api.tokenRevision
-        Task { @MainActor in
+        reorderGeneration += 1
+        let generation = reorderGeneration
+        let previous = reorderTask
+        reorderTask = Task { @MainActor in
+            // Wait for the earlier save to land before sending this
+            // one; concurrent PUTs could arrive out of order and
+            // resurrect an older arrangement.
+            await previous?.value
             do {
                 try await api.reorderSongs(ordered, in: list.id)
             } catch is CancellationError {
                 return
             } catch {
                 guard revision == api.tokenRevision else { return }
+                // Only the newest save reports/reloads: a queued
+                // newer order is already on its way and reloading
+                // now would clobber the rows being dragged.
+                guard generation == reorderGeneration else { return }
                 message = error.localizedDescription
                 await load()
             }

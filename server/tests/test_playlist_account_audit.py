@@ -151,11 +151,13 @@ class PlaylistAccountAuditTests(unittest.TestCase):
             params={'provider': 'migu', 'remote_id': '9'}).status_code, 422)
 
         # Oversized song payloads are sanitized, not stored whole.
+        # (Fields stay oversized vs their stored bounds but inside the
+        # 64 KB request-body cap; beyond that the body limit 413s.)
         other = c.post('/v1/me/playlists', headers=b,
                        json={'title': '界'}).json()
-        huge = song(1, title='x' * 100000, subtitle='y' * 100000,
+        huge = song(1, title='x' * 5000, subtitle='y' * 5000,
                     duration_ms=-5, play_count=-1,
-                    metadata={f'k{i}': 'v' * 5000 for i in range(20)})
+                    metadata={f'k{i}': 'v' * 1000 for i in range(20)})
         stored = c.post(f"/v1/me/playlists/{other['id']}/songs",
                         headers=b, json=huge)
         self.assertEqual(stored.status_code, 200)

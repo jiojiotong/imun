@@ -141,7 +141,14 @@ actor AudioCache {
         requiresServedQuality: Bool = false
     ) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
-        guard entry.metadata.requestedQuality == requestedQuality else { return nil }
+        // Key match, or the stored file already meets the requested
+        // tier by served rank (written under a lower request, served
+        // higher): either is the song at an acceptable quality.
+        let keyMatches = entry.metadata.requestedQuality == requestedQuality
+        let servedMeetsRequest = entry.metadata.servedQuality.map {
+            Self.qualityRank($0) >= Self.qualityRank(requestedQuality)
+        } ?? false
+        guard keyMatches || servedMeetsRequest else { return nil }
         if requiresServedQuality {
             // At-or-above the requested tier serves: the server
             // race/file cache may legitimately win a better tier
@@ -150,12 +157,36 @@ actor AudioCache {
             // every play while the prefetcher counted it cached
             // and never refilled. Below the requested tier still
             // rejects online, so a fresh resolve can do better.
+            // An entry written for this exact request is the best
+            // tier that request produced (always-highest asks for
+            // jymaster and may legitimately be served lossless);
+            // rejecting it re-resolved the same song on every play
+            // and the cache never hit. Entries from other requests
+            // must still meet the tier by served rank.
             guard let served = entry.metadata.servedQuality,
                   Self.qualityRank(served) >= Self.qualityRank(requestedQuality)
+                    || keyMatches
             else { return nil }
         }
         try touch(entry.fileURL)
         return entry
+    }
+
+    /// Drops one track's entry (a spoken notice or corrupt file the
+    /// player rejected): without this the same bad copy was retried
+    /// on every play. A leased file is removed on release instead.
+    func evict(trackID: Int) throws {
+        guard let entry = try loadEntry(trackID: trackID) else { return }
+        if leases.values.contains(entry.fileURL) {
+            clearAfterRelease.insert(entry.fileURL)
+            // Metadata goes now so no new reader finds the entry.
+            let metadataURL = metadataURL(for: trackID)
+            if fileManager.fileExists(atPath: metadataURL.path) {
+                try fileManager.removeItem(at: metadataURL)
+            }
+        } else {
+            try removeEntry(entry)
+        }
     }
 
     func fallbackEntry(for trackID: Int) throws -> AudioCacheEntry? {

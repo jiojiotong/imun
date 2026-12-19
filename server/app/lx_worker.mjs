@@ -68,9 +68,15 @@ const bridge = (action, payload) => {
     }
     case 'timer': {
       const { id, delay, repeat } = JSON.parse(payload)
+      // Capture the owning call: a timer callback that issues
+      // lx.request must attribute it to that call, or cancel
+      // cannot abandon it.
+      const callId = als.getStore() || null
       const fire = () => {
         if (!repeat) hostTimers.delete(id)
-        if (dispatch) dispatch(dispatchKey, 'timer', String(id))
+        if (!dispatch) return
+        if (callId) als.run(callId, () => dispatch(dispatchKey, 'timer', String(id)))
+        else dispatch(dispatchKey, 'timer', String(id))
       }
       const handle = repeat ? setInterval(fire, delay) : setTimeout(fire, delay)
       if (handle.unref) handle.unref()
@@ -281,6 +287,15 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       }
     }
   }
+  // Two-phase: the host first asks which call owns this
+  // response (prepare), then re-dispatches the actual callback
+  // inside als.run(callId). Without that, a callback issuing a
+  // chained lx.request got callId=null: cancel could not
+  // abandon the chained request and it outlived its call.
+  const handleResponsePrepare = (data) => {
+    const pending = pendingRequests.get(data.reqId)
+    return pending ? (pending.callId || '') : null
+  }
   const handleResponse = (data) => {
     const pending = pendingRequests.get(data.reqId)
     if (!pending || !pendingRequests.delete(data.reqId)) return
@@ -465,6 +480,7 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       if (action === 'timer') return fireTimer(Number(payload))
       if (action === 'cancel') return handleCancel(payload)
       const data = JSON.parse(payload)
+      if (action === 'responsePrepare') return handleResponsePrepare(data)
       if (action === 'response') return handleResponse(data)
       if (action === 'call') return handleCall(data)
     },
@@ -517,11 +533,19 @@ rl.on('line', (line) => {
         return als.run(msg.id, () => dispatch(dispatchKey, 'call', JSON.stringify(msg)))
       }
       case 'cancel':
-        if (dispatch) dispatch(dispatchKey, 'cancel', String(msg.id))
+        // Cancel callbacks run under the cancelled call id, so
+        // a chained request they issue is refused as cancelled
+        // instead of escaping with callId=null.
+        if (dispatch) als.run(String(msg.id), () => dispatch(dispatchKey, 'cancel', String(msg.id)))
         return
-      case 'response':
-        if (dispatch) dispatch(dispatchKey, 'response', JSON.stringify(msg))
+      case 'response': {
+        if (!dispatch) return
+        const callId = dispatch(dispatchKey, 'responsePrepare', JSON.stringify(msg))
+        if (callId === null || callId === undefined) return
+        if (callId) als.run(callId, () => dispatch(dispatchKey, 'response', JSON.stringify(msg)))
+        else dispatch(dispatchKey, 'response', JSON.stringify(msg))
         return
+      }
       case 'ping': return send({ type: 'pong', id: msg.id })
       default: return
     }

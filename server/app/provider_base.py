@@ -13,6 +13,14 @@ class ProviderNotConfigured(RuntimeError):
 
 class CatalogProvider(ABC):
     name: str
+    # Browser-shaped defaults: the bare httpx UA / missing Referer is
+    # an easy bot signal for both upstreams and drew degraded/generic
+    # answers on otherwise identical anonymous requests. Subclasses
+    # point the Referer at their own web origin.
+    _user_agent = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                   "Version/17.0 Safari/605.1.15")
+    _referer = ""
 
     _shared_client: httpx.AsyncClient | None = None
     _shared_client_loop = None
@@ -29,8 +37,13 @@ class CatalogProvider(ABC):
         client = self._shared_client
         if client is None or client.is_closed \
                 or self._shared_client_loop is not loop:
+            headers = {"User-Agent": self._user_agent,
+                       "Accept-Language": "zh-CN,zh;q=0.9"}
+            if self._referer:
+                headers["Referer"] = self._referer
             client = httpx.AsyncClient(
                 timeout=timeout, trust_env=False, follow_redirects=False,
+                headers=headers,
                 limits=httpx.Limits(max_connections=32,
                                     max_keepalive_connections=16))
             self._shared_client = client

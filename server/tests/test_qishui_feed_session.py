@@ -108,7 +108,11 @@ class ModeSessionTest(unittest.TestCase):
         # seen ring, so the next request can still serve them.
         self.assertEqual([x.id for x in second], [str(i) for i in range(31, 61)])
 
-    def test_all_repeat_pages_return_empty_not_replay(self):
+    def test_all_repeat_pages_recycle_oldest_half(self):
+        # Seen exhaustion must not return [] forever: after a full
+        # page budget of pure repeats the oldest half of the ring
+        # is evicted and the session restarts, so those songs are
+        # eligible again in the same request.
         catalog = QishuiCatalog()
         upstream = FakeUpstream(catalog, [range(1, 31)])
 
@@ -116,13 +120,17 @@ class ModeSessionTest(unittest.TestCase):
             await catalog.feed(mode=FAMILIAR)
             return await catalog.feed(mode=FAMILIAR)
 
-        self.assertEqual(asyncio.run(main()), [])
-        # 1 page for the first batch + the full page budget paging past
-        # repeats; the session count kept advancing for the next retry.
-        self.assertEqual(len(upstream.calls), 1 + QishuiCatalog._FEED_MAX_PAGES)
+        second = asyncio.run(main())
+        self.assertEqual([x.id for x in second],
+                         [str(i) for i in range(1, 16)])
+        # 1 page first batch + 4 repeat pages + 4 recycle pages.
+        self.assertEqual(len(upstream.calls),
+                         1 + 2 * QishuiCatalog._FEED_MAX_PAGES)
         state = catalog._feed_sessions['familiar']
+        # Count restarted at the recycle, then advanced 4 pages.
         self.assertEqual(state['request_count'],
-                         1 + QishuiCatalog._FEED_MAX_PAGES)
+                         QishuiCatalog._FEED_MAX_PAGES)
+        self.assertEqual(len(state['seen']), 30)
 
 
     def test_later_page_error_returns_collected_fresh(self):
@@ -232,6 +240,7 @@ class AccountModeFeedTest(unittest.TestCase):
 
 class ModeFeedCacheTest(unittest.TestCase):
     def test_mode_feed_is_not_shared_cached(self):
+        from fastapi import Response
         from app import catalog as catalog_module
         from app.schemas import CatalogItem
 
@@ -252,8 +261,10 @@ class ModeFeedCacheTest(unittest.TestCase):
         catalog_module.public_feeds = lambda: FakeFeeds()
         try:
             async def main():
-                first = await catalog_module.mode_feed('familiar')
-                second = await catalog_module.mode_feed('familiar')
+                first = await catalog_module.mode_feed(
+                    Response(), 'familiar')
+                second = await catalog_module.mode_feed(
+                    Response(), 'familiar')
                 return first, second
 
             first, second = asyncio.run(main())
