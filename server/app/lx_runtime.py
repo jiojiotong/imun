@@ -541,7 +541,21 @@ class LXPool:
                 worker = None
             if worker is None:
                 if len(self._workers) >= MAX_WORKERS:
-                    raise LXError("音源数量过多")
+                    # Evict the idlest worker with no calls in
+                    # flight instead of refusing the new source
+                    # outright: the idle reaper only runs every
+                    # 30 minutes, so enabling a 33rd source (or
+                    # rotating sources) used to fail every resolve
+                    # for it until then, and the failure counted
+                    # as a health failure for a source never asked.
+                    idle = [w for w in self._workers.values()
+                            if not w.dead and not w.calls
+                            and w.source_id not in self._starting]
+                    if not idle:
+                        raise LXError("音源繁忙")
+                    victim = min(idle, key=lambda w: w.last_used)
+                    self._forget(victim)
+                    asyncio.create_task(victim.kill())
                 worker = _Worker(source, script_hash)
                 self._workers[source_id] = worker
                 starting = asyncio.create_task(self._start(worker))

@@ -424,6 +424,8 @@ def repo_source_list(repo):
         return [dict(item) for item in cached["items"]]
     branch, tree = fetch_repo_tree(repo)
     items = repo_items_from_tree(tree, repo, branch)
+    if len(_repo_cache) >= 64:
+        _repo_cache.pop(next(iter(_repo_cache)), None)
     _repo_cache[key] = {"at": now, "items": items}
     return [dict(item) for item in items]
 
@@ -547,6 +549,13 @@ def create_pending_probe(script, name, version, source_url, source_id=None):
     now = time.monotonic()
     for token in [t for t, p in _pending_probes.items() if p["expires"] < now]:
         del _pending_probes[token]
+    # Each pending probe pins a whole script (up to 5MB) for
+    # 10 minutes; repeated prepare clicks must not pin memory
+    # without bound. Oldest probes are dropped first.
+    while len(_pending_probes) >= 32:
+        oldest = min(_pending_probes,
+                     key=lambda t: _pending_probes[t]["expires"])
+        del _pending_probes[oldest]
     token = secrets.token_urlsafe(32)
     _pending_probes[token] = {
         "script": script, "name": name, "version": version,

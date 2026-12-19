@@ -247,12 +247,31 @@ async def logout() -> dict:
 
 
 def _song(row):
-    if not isinstance(row, dict) or row.get("id") is None: return None
-    album = row.get("al") or row.get("album") or {}; artists = row.get("ar") or row.get("artists") or []
-    names = " / ".join(x.get("name", "") for x in artists if isinstance(x, dict))
-    return CatalogItem(id=str(row["id"]), provider="netease", kind="song", title=str(row.get("name", "")), subtitle=names,
-        cover_url=image_url(album.get("picUrl")) if isinstance(album, dict) else "", duration_ms=row.get("dt"),
-        metadata={k:v for k,v in {"artist":names,"album":album.get("name", "") if isinstance(album,dict) else ""}.items() if v})
+    # Same identity bar as provider_netease._song: a daily row with a
+    # non-numeric id or no title is not a playable song, and metadata
+    # artist is the first artist (artists carries the joined names) —
+    # the joined string in `artist` broke identity matching keyed on
+    # the primary singer.
+    if not isinstance(row, dict): return None
+    sid = str(row.get("id") or "")
+    title = str(row.get("name") or "").strip()
+    if not sid.isascii() or not sid.isdigit() or sid.startswith("0") or not title:
+        return None
+    album = row.get("al") or row.get("album") or {}
+    if not isinstance(album, dict): album = {}
+    artists = [x for x in (row.get("ar") or row.get("artists") or [])
+               if isinstance(x, dict) and str(x.get("name") or "").strip()]
+    names = " / ".join(str(x["name"]).strip() for x in artists)
+    first = artists[0] if artists else {}
+    metadata = {"artist": str(first.get("name") or "").strip(),
+                "artist_id": str(first.get("id") or "") if str(first.get("id") or "").isdigit() else "",
+                "artists": names,
+                "album": str(album.get("name") or ""),
+                "album_id": str(album.get("id") or "") if str(album.get("id") or "").isdigit() else ""}
+    return CatalogItem(id=sid, provider="netease", kind="song", title=title, subtitle=names,
+        cover_url=image_url(album.get("picUrl")),
+        duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
+        metadata={k: v for k, v in metadata.items() if v})
 
 
 def saved_cookies() -> dict:
@@ -309,8 +328,13 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
     songs = (data.get("data") or {}).get("dailySongs") or []
-    rows = [item for row in songs[:max(0, min(int(count), 100))]
-            if (item := _song(row))]
+    # Parse/dedupe before slicing: slicing first let invalid or
+    # duplicate rows eat slots from the daily list.
+    found = {}
+    for row in songs:
+        if (item := _song(row)):
+            found.setdefault(item.id, item)
+    rows = list(found.values())[:max(0, min(int(count), 100))]
     return rows or None
 
 
@@ -353,9 +377,11 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
     if data.get("code") != 200:
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None
-    rows = [item for row in data.get("result") or []
-            if (item := _playlist(row)) and item.title]
-    return rows[:count] or None
+    found = {}
+    for row in data.get("result") or []:
+        if (item := _playlist(row)) and item.title:
+            found.setdefault(item.id, item)
+    return list(found.values())[:count] or None
 
 
 async def cancel_pending():

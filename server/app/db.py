@@ -73,10 +73,16 @@ class PlaylistSong(Base):
     __table_args__ = (UniqueConstraint("playlist_id", "provider", "remote_id", name="uq_playlist_song"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    playlist_id: Mapped[int] = mapped_column(ForeignKey("playlists.id", ondelete="CASCADE"))
+    playlist_id: Mapped[int] = mapped_column(ForeignKey("playlists.id", ondelete="CASCADE"), index=True)
     provider: Mapped[str] = mapped_column(String(32))
     remote_id: Mapped[str] = mapped_column(String(256))
     payload: Mapped[str] = mapped_column(Text)
+    # User order within the playlist. Legacy rows migrate to 0 and
+    # keep insertion order via the id tiebreak; new rows append at
+    # max(position)+1 and an explicit reorder rewrites 0..n-1.
+    # Deliberately unindexed: on old databases this column only
+    # appears via the init_db migration below.
+    position: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class AudioSource(Base):
@@ -156,6 +162,16 @@ def init_db(bind=None) -> None:
             with bind.begin() as connection:
                 connection.execute(text(
                     f"ALTER TABLE playback_logs ADD COLUMN {column} INTEGER"))
+    song_columns = {c["name"] for c in inspect(bind).get_columns("playlist_songs")}
+    if "position" not in song_columns:
+        with bind.begin() as connection:
+            connection.execute(text(
+                "ALTER TABLE playlist_songs ADD COLUMN position INTEGER NOT NULL DEFAULT 0"))
+    # create_all does not add indexes to pre-existing tables either.
+    with bind.begin() as connection:
+        connection.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_playlist_songs_playlist_id "
+            "ON playlist_songs (playlist_id)"))
 
 
 def db_session() -> Generator[Session, None, None]:

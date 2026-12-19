@@ -90,6 +90,10 @@ final class QishuiQueueContinuation {
             defer { if !Task.isCancelled { task = nil } }
             do {
                 let page = try await QishuiMusicAPI.shared.continueFeed(state, excluding: ids, played: played)
+                // A cancel that lands after the response must not deliver:
+                // the caller has already moved to another queue, and this
+                // batch would append to (or hijack) that queue.
+                try Task.checkCancellation()
                 try context.check(ticket)
                 completion(.success((try PlatformMusicAPI.shared.tracks(page.songs), page.state)))
             } catch {

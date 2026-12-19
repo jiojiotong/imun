@@ -2,9 +2,16 @@ from datetime import datetime
 import json
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 Provider = Literal["netease", "qishui"]
+# Favorites also accept songs carried by the other client platforms
+# (QQ/KuGou/Bodian): the heart button on such a track builds an item
+# under its own provider with playback handles in metadata, exactly
+# like personal playlists. Catalog kinds (playlist/album/artist/
+# radio) stay netease/qishui-only -- there is no detail route to
+# replay a QQ playlist favorite through.
+FavoriteProvider = Literal["netease", "qishui", "qq", "kugou", "bodian"]
 FavoriteKind = Literal["song", "playlist", "album", "artist", "radio"]
 
 
@@ -53,7 +60,7 @@ class CatalogDetail(BaseModel):
 
 class FavoriteCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    provider: Provider
+    provider: FavoriteProvider
     kind: FavoriteKind
     remote_id: str = Field(pattern=r"^[A-Za-z0-9_\-:.]{1,128}$")
     title: str = Field(min_length=1, max_length=512)
@@ -69,10 +76,17 @@ class FavoriteCreate(BaseModel):
     @field_validator('metadata')
     @classmethod
     def validate_metadata(cls, data):
-        allowed = {'artist', 'artists', 'album', 'artist_id', 'album_id', 'duration_ms', 'track_count', 'play_count'}
+        allowed = {'artist', 'artists', 'album', 'artist_id', 'album_id', 'duration_ms', 'track_count', 'play_count',
+                   'qq_mid', 'qq_media_mid', 'kugou_hash', 'kugou_album_audio_id', 'bodian_music_id'}
         if set(data) - allowed or any(len(v) > 1024 for v in data.values()):
             raise ValueError('Invalid metadata')
         return data
+
+    @model_validator(mode='after')
+    def catalog_kinds_stay_catalog_providers(self):
+        if self.provider not in ('netease', 'qishui') and self.kind != 'song':
+            raise ValueError('Only songs can be favorited from this provider')
+        return self
 
 
 class FavoriteResponse(BaseModel):

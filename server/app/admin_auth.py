@@ -35,12 +35,21 @@ def write_request(request: Request):
         raise HTTPException(403, '请求来源不匹配')
 
 
-def admin_only(request: Request, db: Session = Depends(db_session)):
+def admin_only(request: Request, response: Response, db: Session = Depends(db_session)):
     write_request(request)
     token = request.cookies.get(COOKIE,'')
     record = db.get(AdminSession, digest(token)) if token else None
     if not record or record.expires <= time.time():
         raise HTTPException(401, '请登录管理员账号')
+    if record.expires - time.time() < TTL // 2:
+        # Sliding renewal: an admin mid-probe at the 8h mark used
+        # to be bounced to login and lose the run. Extend the row
+        # and re-issue the cookie (its max-age would otherwise
+        # drop it at the original deadline regardless).
+        record.expires = int(time.time()) + TTL
+        db.commit()
+        response.set_cookie(COOKIE, token, max_age=TTL, path=cookie_path(request),
+                            httponly=True, secure=True, samesite='strict')
     return record
 
 
@@ -65,7 +74,12 @@ def sign_in(request, response, db, action):
 
 class AdminCredentials(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    password: SecretStr = Field(min_length=6, max_length=12)
+    # New/changed admin passwords: at least 10, up to 128. The old
+    # 6-12 window both allowed a 6-character console password and
+    # forbade a long passphrase. Login still accepts the existing
+    # password whatever its length (see Login), so this only bites
+    # at activation / password change.
+    password: SecretStr = Field(min_length=10, max_length=128)
 
 
 class Login(BaseModel):
@@ -127,8 +141,8 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
     if not op or op.password_hash or not hmac.compare_digest(code,op.activation_digest) or op.valid_until < time.time():
         raise HTTPException(403,'激活码无效或已过期')
     password = values.password.get_secret_value()
-    if not 6 <= len(password.strip()) <= 12 or password == values.code.get_secret_value().strip():
-        raise HTTPException(422,'管理员密码须为 6 到 12 位，且不能与激活码相同')
+    if password != password.strip() or not 10 <= len(password) <= 128 or password == values.code.get_secret_value().strip():
+        raise HTTPException(422,'管理员密码须为 10 到 128 位、不要带首尾空格，且不能与激活码相同')
     saved = hash_password(password)
     count = db.execute(update(Operator).where(Operator.id==1,Operator.password_hash=='',
                        Operator.activation_digest==code, Operator.valid_until>=int(time.time()))
@@ -151,8 +165,8 @@ def change(values: Change,request: Request,response: Response,db: Session=Depend
     op = db.get(Operator,1)
     if not op or not verify_password(values.current.get_secret_value(),op.password_hash):
         raise HTTPException(403,'原密码不正确')
-    if not 6 <= len(values.password.get_secret_value().strip()) <= 12 or values.password == values.current:
-        raise HTTPException(422,'新密码须为 6 到 12 位且须与原密码不同')
+    if values.password.get_secret_value() != values.password.get_secret_value().strip() or not 10 <= len(values.password.get_secret_value()) <= 128 or values.password == values.current:
+        raise HTTPException(422,'新密码须为 10 到 128 位、不要带首尾空格且须与原密码不同')
     op.password_hash = hash_password(values.password.get_secret_value())
     db.execute(delete(AdminSession))
     return sign_in(request,response,db,'更改管理员密码，已注销其他设备')

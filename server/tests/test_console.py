@@ -34,7 +34,7 @@ def exercise():
     assert Path(engine.url.database)==root/'ops.db'
     licensed.ROOT=root
     code=secrets.token_urlsafe(24)
-    admin_password=secrets.token_hex(3)
+    admin_password=secrets.token_hex(8)
     headers={'X-Imun-Console':'1','Origin':'https://testserver'}
     base='/admin/api/'
     with TestClient(app,base_url='https://testserver') as c:
@@ -121,10 +121,10 @@ def exercise():
         with sqlite3.connect(root/'backups'/details['file']) as db:
             assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
             assert db.execute('select count(*) from imun_admin_sessions').fetchone()[0]==0
-        for length in (5,13):
+        for length in (9,129):
             assert c.post(base+'password',headers=headers,json={'current':admin_password,'password':'a'*length}).status_code==422
         old_password=admin_password
-        admin_password=secrets.token_hex(6)
+        admin_password=secrets.token_hex(9)
         post('password',{'current':old_password,'password':admin_password})
         post('logout')
         assert c.get(base+'users').status_code==401

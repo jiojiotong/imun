@@ -128,6 +128,7 @@ final class PlayerService: ObservableObject {
 
     func setLyricsTiming(steps: Int) {
         guard let track = currentTrack else { return }
+        let steps = min(max(steps, -100), 100)
         lyricsTimingSteps = steps
         scheduleLyricsResync()
         let key = "lyrics.timing.\(track.id)"
@@ -249,6 +250,12 @@ final class PlayerService: ObservableObject {
         guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList }
         let rest = activeQueue.suffix(from: min(currentIndex + 1, activeQueue.count))
         return playNextList + Array(rest.prefix(200))
+    }
+
+    /// True upcoming count; `upcomingTracks` is capped at 200 rows.
+    var upcomingTrackCount: Int {
+        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList.count }
+        return playNextList.count + max(0, activeQueue.count - currentIndex - 1)
     }
 
     var hasCurrentTrack: Bool { currentTrack != nil }
@@ -1030,6 +1037,13 @@ final class PlayerService: ObservableObject {
             reorderForAutoMix(keeping: current)
             currentIndex = 0
         }
+        persistState()
+        schedulePrefetch()
+    }
+
+    func setRepeatMode(_ mode: RepeatMode) {
+        guard !isFMMode else { return }
+        repeatMode = mode
         persistState()
         schedulePrefetch()
     }

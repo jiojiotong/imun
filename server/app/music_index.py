@@ -1,5 +1,6 @@
 """Public catalog metadata only. Private libraries and licensed exports stay separate."""
 import time
+import unicodedata
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +29,14 @@ class Snapshot(Base):
     updated: Mapped[int] = mapped_column(Integer)
 
 
+def _words(data):
+    return unicodedata.normalize('NFKC', ' '.join([
+        data['title'], data['subtitle'],
+        data['metadata'].get('artist', ''),
+        data['metadata'].get('artists', ''),
+        data['metadata'].get('album', '')])).casefold()
+
+
 def clean(item):
     data=item.model_dump(exclude={'items'}) if isinstance(item,CatalogDetail) else item.model_dump()
     data['metadata']={k:v for k,v in item.metadata.items() if k in {'album','artists','artist','album_id','artist_id'}}
@@ -54,16 +63,42 @@ def store(provider,kind,value,limit=0):
                               payload={'info':summary,'ids':[i.id for i in rows]}))
         elif kind=='list':
             old=db.get(Snapshot,(provider,'shelf'))
-            if not old or old.payload['limit']<=len([1 for k,rid in data if k=='playlist']) or old.updated+86400<now:
+            if not old or (old.payload.get('limit') or 0)<=len([1 for k,rid in data if k=='playlist']) or old.updated+86400<now:
                 db.merge(Snapshot(provider=provider,remote='shelf',updated=now,
                                   payload={'limit':len([1 for k,rid in data if k=='playlist']),'ids':[rid for k,rid in data if k=='playlist']}))
+        # A poorer later sighting (search row whose cover fill failed,
+        # summary without duration) must not overwrite a richer
+        # indexed payload: keep existing cover/duration/subtitle/
+        # counts when the new row lacks them.
+        existing={}
+        keys=list(data)
+        for start in range(0,len(keys),500):
+            chunk=keys[start:start+500]
+            for entry in db.scalars(select(Entry).where(
+                    Entry.provider==provider,
+                    Entry.remote.in_([rid for _k,rid in chunk]))):
+                existing[entry.kind,entry.remote]=entry.payload
+        for key,old in existing.items():
+            new=data.get(key)
+            if not new or not isinstance(old,dict):
+                continue
+            for field in ('cover_url','subtitle'):
+                if not new.get(field) and old.get(field):
+                    new[field]=old[field]
+            if not new.get('duration_ms') and old.get('duration_ms'):
+                new['duration_ms']=old['duration_ms']
+            for field in ('play_count','track_count'):
+                if not new.get(field) and old.get(field):
+                    new[field]=old[field]
+            for field,value in (old.get('metadata') or {}).items():
+                new['metadata'].setdefault(field,value)
         from sqlalchemy.dialects import postgresql,sqlite
         insert=sqlite.insert if db.bind.dialect.name=='sqlite' else postgresql.insert
         stmt=insert(Entry)
         stmt=stmt.on_conflict_do_update(index_elements=['provider','kind','remote'],
             set_={k:getattr(stmt.excluded,k) for k in ('payload','words','updated')})
         db.execute(stmt,[dict(provider=provider,kind=k,remote=rid,payload=d,updated=now,
-            words=' '.join([d['title'],d['subtitle'],d['metadata'].get('artist',''),d['metadata'].get('album','')]).casefold())
+            words=_words(d))
             for (k,rid),d in data.items()])
 
 
@@ -71,11 +106,19 @@ def read(provider,remote,limit,expired=False):
     shelf=remote=='shelf'
     with SessionLocal() as db:
         row=db.get(Snapshot,(provider,remote))
-        if not row or (not expired and time.time()-row.updated>(86400 if shelf else 604800)):
+        if not row:
             return None
-        ids=row.payload['ids']
+        age=time.time()-row.updated
+        if not expired and age>(86400 if shelf else 604800):
+            return None
+        # Stale-if-error is a bridge over an outage, not a permanent
+        # archive: a months-old snapshot served on every upstream
+        # 5xx hides a deleted/changed playlist forever.
+        if expired and age>30*86400:
+            return None
+        ids=row.payload.get('ids') or []
         if shelf:
-            if not expired and limit>row.payload['limit']:
+            if not expired and limit>(row.payload.get('limit') or 0):
                 return None
             ids=ids[:limit]
         found={}
@@ -85,18 +128,61 @@ def read(provider,remote,limit,expired=False):
         if not ids or not all(key in found for key in ids):
             return None
         items=[found[key] for key in ids]
-        return items if shelf else CatalogDetail(**row.payload['info'],items=items)
+        if shelf:
+            return items
+        info=row.payload.get('info')
+        return CatalogDetail(**info,items=items) if info else None
+
+
+def delete_snapshot(provider,remote):
+    """Drop one stored list snapshot (e.g. the shelf).
+
+    The shelf snapshot is the logged-in account's personalized
+    playlists; after a platform logout/account switch it must not
+    resurface as the stale-if-error fallback. Song/playlist entries
+    stay: they are public catalog metadata and search still uses
+    them."""
+    from sqlalchemy import delete as sql_delete
+    with SessionLocal.begin() as db:
+        db.execute(sql_delete(Snapshot).where(
+            Snapshot.provider==provider,Snapshot.remote==remote))
 
 
 def matches(provider,kind,text,limit,offset,admin=False):
     query=select(Entry).where(Entry.kind==kind)
     if provider:
         query=query.where(Entry.provider==provider)
-    if text:
-        query=query.where(Entry.words.contains(text.casefold(),autoescape=True))
+    tokens=unicodedata.normalize('NFKC',text or '').casefold().split()
+    for token in tokens:
+        # Token AND, not whole-string contains: "周杰伦 晴天" never
+        # matched words stored as "晴天 周杰伦 ..." in title order.
+        query=query.where(Entry.words.contains(token,autoescape=True))
+    if not admin:
+        # The index never prunes; without a freshness bound, search
+        # fill/fallback resurrects songs deleted upstream long ago.
+        query=query.where(Entry.updated>int(time.time())-90*86400)
     with SessionLocal() as db:
-        order=(Entry.updated.desc(),Entry.provider,Entry.remote) if admin else (Entry.remote,)
-        items=[CatalogItem(**e.payload) for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))]
+        if admin:
+            order=(Entry.updated.desc(),Entry.provider,Entry.remote)
+            items=[CatalogItem(**e.payload) for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))]
+        else:
+            # Relevance before pagination: exact title, exact artist,
+            # title prefix, then freshest. Ordering by remote id (the
+            # old order) made fill/fallback pages arbitrary.
+            needle=''.join(tokens)
+            rows=list(db.scalars(query.order_by(Entry.updated.desc()).limit(500)))
+            def rank(entry):
+                item=CatalogItem(**entry.payload)
+                title=''.join(unicodedata.normalize(
+                    'NFKC',item.title).casefold().split())
+                artist=''.join(unicodedata.normalize(
+                    'NFKC',item.subtitle).casefold().split())
+                return (title!=needle, artist!=needle,
+                        not title.startswith(needle), -entry.updated,
+                        entry.remote)
+            rows.sort(key=rank)
+            items=[CatalogItem(**e.payload)
+                   for e in rows[offset:offset+limit]]
         if not admin:
             return items
         totals={k:n for k,n in db.execute(select(Entry.kind,func.count()).group_by(Entry.kind))}

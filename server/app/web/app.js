@@ -123,7 +123,7 @@ function showLogin(initialized,clearUI=false){
  if($('modal').open)$('modal').close();
  $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
  $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
- $('password').maxLength=initialized?128:12; $('password').placeholder=initialized?'请输入管理员密码':'6 到 12 位';
+ $('password').maxLength=128; $('password').minLength=initialized?6:10; $('password').placeholder=initialized?'请输入管理员密码':'10 到 128 位';
  $('password').autocomplete=initialized?'current-password':'new-password';
  $('authTitle').textContent=initialized?'管理员登录':'设置管理员密码';
  $('pwLabel').textContent=initialized?'管理员密码':'新密码';
@@ -152,7 +152,7 @@ $('operation').onsubmit=async e=>{
  try{const done=await confirmAction();$('modal').close();notify(typeof done==='string'&&done?done:'操作已完成');await refresh()}
  catch(err){$('opError').textContent=err.message}finally{$('confirmOp').disabled=$('cancel').disabled=false}
 };
-const passwordField=(id,text,min=6,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="${current||min===10?128:12}" placeholder="${current?'请输入原密码':min===10?'至少 10 位':'6 到 12 位'}"></label>`;
+const passwordField=(id,text,min=10,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="128" placeholder="${current?'请输入原密码':'至少 10 位'}"></label>`;
 const pair=min=>passwordField('newPass','新密码',min)+passwordField('repeat','确认新密码',min);
 function checkedPassword(){if($('newPass').value!==$('repeat').value)throw Error('两次密码不一致');return $('newPass').value}
 function savePatch(changes,label='设置已保存'){
@@ -199,6 +199,9 @@ function settings(d){
  return fold('accounts','平台账户',accountsSummary(),'<div class="account-grid"></div>','id="platformAccounts"')
  +fold('config','服务设置',s.registration?'开放注册':'关闭注册',`<form id="config">
  <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
+ ${Object.entries(providers).map(([k,name])=>{const info=d.providers?.[k]||{};const probe=info.probe?`上次目录测试：${esc(info.probe.detail||'')}（${stamp(info.probe.at)}）`:'尚未做目录测试';return `<label class="row"><div>${name}目录<small>${s[k]?'开放中':'已暂停，App 端该平台不可用'} · ${probe}</small></div><input type="checkbox" name="${k}" ${s[k]?'checked':''}></label>
+ <label class="row"><div>${name}授权目录<small>${info.available?'已配置有效的合作目录':'未配置有效的合作目录，不能开启'}</small></div><input type="checkbox" name="${k}_licensed" ${s[k+'_licensed']?'checked':''} ${!info.available&&!s[k+'_licensed']?'disabled':''}></label>
+ <div class="row"><div>${name}目录测试<small>抽查推荐歌单能否打开，暂停期间也可测</small></div>${button('providerCheck','测试目录','',k)}</div>`}).join('')}
  ${number('shelf_seconds','推荐缓存（秒）',30,3600)}${number('detail_seconds','歌单详情缓存（秒）',30,7200)}${number('per_minute','每个来源 IP 每分钟请求数',30,600)}<div class="actions"><button class="primary">保存设置</button></div></form>`)
  +fold('maintenance','维护',state.songCacheSummary||`缓存 ${fmt(d.cache_size)}/${fmt(d.cache_limit)} 条 · 备份 ${fmt(d.backups.length)} 份`,
   row('管理员密码','修改后其他设备将退出登录',button('password','修改'))
@@ -299,6 +302,14 @@ $('content').onsubmit=e=>{
     if(!el.disabled&&state.data.settings[el.name]!==next)s[el.name]=next;
   }
   if(!Object.keys(s).length)return notify('设置未更改');
+  // The server requires a platform's state and catalog mode in
+  // one submission; carry the unchanged partner along.
+  for(const k of Object.keys(providers)){
+   if((k in s)!==((k+'_licensed') in s)){
+    const partner=(k in s)?k+'_licensed':k;
+    s[partner]=state.data.settings[partner];
+   }
+  }
   modal('保存服务设置','新配置将立即生效，并刷新目录响应缓存。',savePatch(s,'服务设置已保存'));
  }
  if(form.id==='srcCreate'||form.id==='srcImport'||form.id==='srcRepo')submitSourceForm(form);
@@ -315,13 +326,20 @@ $('content').onclick=async e=>{
   return loadHistory(panel,Number(id)||1,input.value);
  }
  if(action==='platform'){state.scrollPlatform=true;jump('settings')}
+ if(action==='providerCheck'){
+  el.disabled=true;const label=el.textContent;el.textContent='测试中…';
+  try{const r=await api(`providers/${id}/check`,{});
+   notify(`${providers[id]||id}目录测试：${r.detail||(r.ok?'通过':'未通过')}`);await refresh();
+  }catch(err){notify(err.message);el.disabled=false;el.textContent=label}
+  return;
+ }
  if(action==='prev'||action==='next'){if($('refreshButton').disabled)return;
   const next=state.people.page+(action==='next'?1:-1);
   if(next<1||next>Math.ceil(state.people.total/20))return;
   document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword()});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
- if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(6),'保存');
+ if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(10),'保存');
  if(action.startsWith('src-'))sourceAction(action,id,el);
  if(action==='cache')modal('清空目录缓存','下次打开歌单会重新请求数据，个人收藏不会变化。',async()=>{await api('cache',{});return '目录缓存已清空'});
  if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',async()=>{await api('backup',{});return '数据库备份已创建'});

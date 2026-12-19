@@ -109,10 +109,15 @@ def logs(kind:str,day:date|None=None,page:int=Query(1,ge=1,le=100000),db:Session
         records=db.scalars(query.order_by(Audit.id.desc()).offset((page-1)*size).limit(size))
         items=[dict(action=x.action,target=x.target,at=x.at) for x in records]
     elif kind=='errors':
-        start=(datetime.now(LOCAL).date()-timedelta(days=6)).isoformat()
-        query=select(Traffic).where(Traffic.day>=start)
+        # Traffic rows are retained 30 days; an explicit day filter
+        # must reach all of them, not just the default 7-day window
+        # (picking a date 10 days ago returned an empty list while
+        # the row was still stored).
         if day:
-            query=query.where(Traffic.day==day.isoformat())
+            query=select(Traffic).where(Traffic.day==day.isoformat())
+        else:
+            start=(datetime.now(LOCAL).date()-timedelta(days=6)).isoformat()
+            query=select(Traffic).where(Traffic.day>=start)
         rows=[dict(route=k,count=v[0],at=v[1]) for r in db.scalars(query) for k,v in r.failures.items()]
         rows.sort(key=lambda x:(x['at'],x['route']),reverse=True)
         total=len(rows)
@@ -265,7 +270,11 @@ def user_state(uid:int, value:UserState, db:Session=Depends(db_session)):
 @router.post('/users/{uid}/password')
 def reset(uid:int,value:PasswordReset,db:Session=Depends(db_session)):
     u=get_user(db,uid)
-    if len(value.password.get_secret_value().strip())<10:
+    if value.password.get_secret_value() != value.password.get_secret_value().strip():
+        # The hash keeps the spaces but the user will type the
+        # password without them and never get in.
+        raise HTTPException(422,'密码不要带首尾空格')
+    if len(value.password.get_secret_value())<10:
         raise HTTPException(422,'密码至少 10 位')
     u.password_hash=hash_password(value.password.get_secret_value())
     event(db,'重置密码',f'用户 #{uid}')
@@ -321,7 +330,9 @@ async def probe(name:str,db:Session=Depends(db_session)):
     if name not in PROVIDERS:
         raise HTTPException(404,'未知平台')
     import asyncio
-    runtime.available(name)
+    # No runtime.available() gate: the admin tests a provider
+    # precisely while it is paused, before re-enabling it. The
+    # check only reads the catalog backend; it does not serve it.
     version=runtime.version
     started=time.monotonic()
     result={'ok':False,'count':0,'licensed':getattr(runtime.controls,name+'_licensed')}
@@ -496,6 +507,18 @@ def _source_event(db, action, source):
     event(db, action, f'音源 #{source.id} {source.name}'[:120])
 
 
+def _drop_resolved(source_id):
+    """Drop this source's cached resolved addresses (30-min TTL).
+
+    Disabling, replacing the script, or deleting a source used to
+    leave its already-resolved addresses serving until expiry, so
+    the admin action looked ineffective. Evicting here keeps the
+    resolve hit path DB-free. Lazy import: resolve is the heavier
+    module and admin loads first in main."""
+    from . import resolve
+    resolve.evict_resolved_for_source(source_id)
+
+
 def _validated(script, name=None, fallback_name=None):
     try:
         return audio_sources.validate_script(script, name=name, fallback_name=fallback_name)
@@ -515,10 +538,15 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
             continue
         if audio_sources.script_sha256(row.script) == digest:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
-        if version and row.version == version and row.name == name:
+        if row.name == name:
+            # Import upgrades a same-name source in place, so the
+            # library holds one row per name. Create/edit used to
+            # allow a second same-name row (different version),
+            # after which an import upgrade silently picked the
+            # first by id -- possibly the wrong copy.
             raise HTTPException(
-                409, f'已有同名同版本音源「{name}」{version}，未重复导入；'
-                     '要更新请编辑已有音源')
+                409, f'已有同名音源「{name}」{row.version or ""}，未重复导入；'
+                     '要更新请编辑已有音源，或先改名/删除它')
 
 
 def _store_imported(db, script, name, version, source_url, enabled,
@@ -530,10 +558,12 @@ def _store_imported(db, script, name, version, source_url, enabled,
     place — same row id, so clients see an update, not a second copy —
     taking the new script/version/source_url. Its enabled state is the
     admin's standing decision and survives the upgrade (the import
-    form's switch only applies to a brand-new row), and a known
-    capabilities label survives an upgrade that observed none (a plain
-    import never probes); freshly observed capabilities replace it.
-    Anything else creates a new row."""
+    form's switch only applies to a brand-new row). Capabilities
+    describe the old script's declaration, so an upgrade that
+    observed none (a plain import never probes) clears the label
+    back to unknown, exactly like editing the script; freshly
+    observed capabilities replace it. Anything else creates a
+    new row."""
     digest = audio_sources.script_sha256(script)
     same_name = None
     for row in db.scalars(select(AudioSource).order_by(AudioSource.id)):
@@ -545,13 +575,15 @@ def _store_imported(db, script, name, version, source_url, enabled,
         same_name.script = script
         same_name.version = version
         same_name.source_url = source_url
-        if capabilities is not None:
-            same_name.capabilities = capabilities
+        # The script always differs here (identical bytes 409 above),
+        # so unobserved capabilities clear to unknown: see docstring.
+        same_name.capabilities = capabilities
         # enabled deliberately untouched: see docstring.
         same_name.updated_at = datetime.utcnow()
         _source_event(db, '更新音源', same_name)
         db.commit()
         db.refresh(same_name)
+        _drop_resolved(same_name.id)
         return same_name, True
     source = AudioSource(name=name, script=script, version=version,
                          enabled=enabled, source_url=source_url,
@@ -730,6 +762,23 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
     if value.status != 'ok' and not value.force and not reprobe:
         # Not stored; the token stays valid so the admin can still force.
         raise HTTPException(422, '探活未通过，未入库')
+    if peeked is not None:
+        # Pre-check the failures _store_imported / the re-probe
+        # branch would raise after taking the token: a 409 used to
+        # consume the one-time token, so deleting the duplicate
+        # and confirming again answered 探活已过期 and the whole
+        # probe had to be re-run. The token now survives a 409.
+        if reprobe:
+            source = db.get(AudioSource, peeked['source_id'])
+            if source is None:
+                raise HTTPException(404, '音源不存在')
+            if audio_sources.script_sha256(source.script) != peeked['sha256']:
+                raise HTTPException(409, '脚本已变更，探活结果作废，请重新探活')
+        else:
+            for row in db.scalars(select(AudioSource)):
+                if audio_sources.script_sha256(row.script) == peeked['sha256']:
+                    raise HTTPException(
+                        409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
     pending = audio_sources.take_pending_probe(value.token)
     if pending is None:
         raise HTTPException(404, '探活已过期，请重新导入')
@@ -792,6 +841,10 @@ def test_audio_source(value: AudioSourceTest):
 def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = Depends(db_session)):
     source = get_source(db, source_id)
     fields = value.model_fields_set
+    # Addresses resolved by the old script (or while enabled) must
+    # not outlive a script change / disable; a rename, an enable,
+    # or re-saving identical bytes keeps the warm cache.
+    drop_resolved = False
     if 'script' in fields:
         if value.script is None:
             raise HTTPException(422, '脚本为空')
@@ -808,6 +861,7 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
             # script is unknown again until re-probed. Re-saving the same
             # bytes (the edit dialog always sends the script) keeps them.
             source.capabilities = None
+            drop_resolved = True
         source.script = value.script
         source.name = checked['name']
         source.version = checked['version']
@@ -819,11 +873,15 @@ def update_audio_source(source_id: int, value: AudioSourceUpdate, db: Session = 
                           exclude_id=source.id)
         source.name = name
     if 'enabled' in fields and value.enabled is not None:
+        if source.enabled and not value.enabled:
+            drop_resolved = True
         source.enabled = value.enabled
     source.updated_at = datetime.utcnow()
     _source_event(db, '更新音源', source)
     db.commit()
     db.refresh(source)
+    if drop_resolved:
+        _drop_resolved(source.id)
     return audio_sources.serialize(source, admin=True)
 
 
@@ -836,6 +894,8 @@ def audio_source_state(source_id: int, value: AudioSourceState, db: Session = De
         _source_event(db, '启用音源' if value.enabled else '禁用音源', source)
         db.commit()
         db.refresh(source)
+        if not value.enabled:
+            _drop_resolved(source.id)
     return audio_sources.serialize(source, admin=True)
 
 
@@ -845,4 +905,5 @@ def delete_audio_source(source_id: int, value: EmptyBody, db: Session = Depends(
     _source_event(db, '删除音源', source)
     db.delete(source)
     db.commit()
+    _drop_resolved(source_id)
     return {'ok': True}

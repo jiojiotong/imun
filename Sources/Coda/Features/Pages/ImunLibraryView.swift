@@ -134,6 +134,9 @@ struct ImunPersonalLists: View {
     @State private var title = ""
     @State private var busy = false
     @State private var message = ""
+    @State private var renamingList: ImunPersonalList?
+    @State private var renameTitle = ""
+    @State private var detailList: ImunPersonalList?""
 
     /// The server caps playlist titles at 512 characters
     /// (PlaylistCreate/PlaylistWithSongCreate); count unicode
@@ -159,6 +162,11 @@ struct ImunPersonalLists: View {
             HStack {
                 Text(track == nil ? "我的歌单" : "添加到歌单").font(.headline)
                 Spacer()
+                Button { loadLists() } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain).disabled(isLoadingLists)
+                .accessibilityLabel("刷新歌单列表")
                 Button("关闭") { dismiss() }
             }
             if let track {
@@ -188,10 +196,21 @@ struct ImunPersonalLists: View {
             }
             List {
                 ForEach(lists) { list in
-                    Button { perform(list) } label: {
-                        Label(list.title, systemImage: track == nil ? "play.fill" : "plus")
+                    Button {
+                        // Browsing opens the songs (play / remove /
+                        // reorder); adding keeps the one-tap add.
+                        if track == nil { detailList = list } else { perform(list) }
+                    } label: {
+                        Label(list.title, systemImage: track == nil ? "music.note.list" : "plus")
                     }
                     .contextMenu {
+                        if track == nil {
+                            Button("播放全部") { perform(list) }
+                        }
+                        Button("重命名") {
+                            renameTitle = list.title
+                            renamingList = list
+                        }
                         Button("删除歌单", role: .destructive) { delete(list) }
                     }
                 }
@@ -203,6 +222,19 @@ struct ImunPersonalLists: View {
         // Presented as a sheet from the library and the player; toasts
         // raised here must render above the sheet, not on the root.
         .modifier(ToastOverlay())
+        .sheet(item: $detailList) { list in
+            ImunPersonalListDetail(list: list)
+        }
+        .alert("重命名歌单", isPresented: Binding(
+            get: { renamingList != nil },
+            set: { if !$0 { renamingList = nil } })) {
+            TextField("歌单名称", text: $renameTitle)
+            Button("保存") {
+                if let list = renamingList { rename(list, to: renameTitle) }
+                renamingList = nil
+            }
+            Button("取消", role: .cancel) { renamingList = nil }
+        }
         .task(id: api.tokenRevision) {
             loadLists()
             await listTask?.value
@@ -290,6 +322,29 @@ struct ImunPersonalLists: View {
         }
     }
 
+    private func rename(_ list: ImunPersonalList, to rawTitle: String) {
+        let name = Self.limitedTitle(
+            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !name.isEmpty, name != list.title else { return }
+        guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
+        let revision = api.tokenRevision
+        Task { @MainActor in
+            do {
+                let renamed = try await api.renameList(list.id, title: name)
+                guard revision == api.tokenRevision else { return }
+                if let index = lists.firstIndex(where: { $0.id == list.id }) {
+                    lists[index] = renamed
+                }
+                report("已重命名为「\(renamed.title)」")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                report(error.localizedDescription)
+            }
+        }
+    }
+
     private func perform(_ selected: ImunPersonalList?) {
         guard !busy else { return }
         guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
@@ -353,6 +408,127 @@ struct ImunPersonalLists: View {
             } catch {
                 guard revision == api.tokenRevision else { return }
                 report(error.localizedDescription)
+            }
+        }
+    }
+}
+
+/// One personal playlist's songs: play, remove, and drag to
+/// reorder. Until now tapping a list only played it -- the
+/// server's delete-song endpoint had no client entry at all, and
+/// there was no way to see or fix a list's contents.
+@MainActor
+struct ImunPersonalListDetail: View {
+    let list: ImunPersonalList
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var api = ImunServerAPI.shared
+    @State private var songs: [ImunCatalogItem] = []
+    @State private var loaded = false
+    @State private var loading = false
+    @State private var message = ""
+    @State private var editing = false""
+
+    var body: some View {
+        VStack {
+            HStack {
+                Text(list.title).font(.headline).lineLimit(1)
+                Spacer()
+                Button(editing ? "完成" : "编辑") { editing.toggle() }
+                Button("关闭") { dismiss() }
+            }
+            HStack {
+                Button {
+                    ImunSongQueue(songs).play()
+                    dismiss()
+                } label: { Label("播放全部", systemImage: "play.fill") }
+                .disabled(songs.isEmpty)
+                Spacer()
+                Button { Task { await load() } } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }.disabled(loading)
+            }.font(.subheadline)
+            if loading { ProgressView() }
+            if !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+            if loaded && songs.isEmpty && !loading {
+                Text("歌单还是空的。长按歌曲选择「添加到歌单」即可加入。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            List {
+                ForEach(songs, id: \.key) { song in
+                    Button { ImunSongQueue(songs).play(song) } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(song.title).lineLimit(1)
+                            Text(song.subtitle).font(.caption)
+                                .foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
+                .onDelete { offsets in deleteSongs(at: offsets) }
+                .onMove { offsets, destination in
+                    songs.move(fromOffsets: offsets, toOffset: destination)
+                    saveOrder()
+                }
+            }
+            .environment(\.editMode, .constant(editing ? .active : .inactive))
+        }
+        .padding().frame(minWidth: 300, minHeight: 360)
+        .modifier(ToastOverlay())
+        .task { await load() }
+    }
+
+    private func load() async {
+        let revision = api.tokenRevision
+        loading = true
+        defer { loading = false }
+        do {
+            let rows = try await api.personalSongs(list.id)
+            guard revision == api.tokenRevision else { return }
+            songs = rows
+            loaded = true
+            message = ""
+        } catch is CancellationError {
+            return
+        } catch {
+            guard revision == api.tokenRevision else { return }
+            message = error.localizedDescription
+        }
+    }
+
+    private func deleteSongs(at offsets: IndexSet) {
+        let removed = offsets.map { songs[$0] }
+        songs.remove(atOffsets: offsets)
+        let revision = api.tokenRevision
+        Task { @MainActor in
+            do {
+                for song in removed {
+                    try await api.deleteSong(song, from: list.id)
+                }
+                guard revision == api.tokenRevision else { return }
+                ToastCenter.shared.show("已从歌单移除")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                message = error.localizedDescription
+                await load()
+            }
+        }
+    }
+
+    private func saveOrder() {
+        let ordered = songs
+        let revision = api.tokenRevision
+        Task { @MainActor in
+            do {
+                try await api.reorderSongs(ordered, in: list.id)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard revision == api.tokenRevision else { return }
+                message = error.localizedDescription
+                await load()
             }
         }
     }

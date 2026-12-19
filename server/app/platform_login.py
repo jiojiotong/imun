@@ -13,6 +13,32 @@ locks = {p: asyncio.Lock() for p in ('netease', 'qishui')}
 cleanup = {}
 deadlines = {}
 retries = {}
+# Last known connected state per provider, so a transition (login
+# completed, session expired, logout) can drop catalog answers
+# that were personalized for the previous account state. Without
+# this the shelf/detail/search caches kept serving the old
+# account's recommendations for their whole TTL after a logout or
+# account switch (measured: cache untouched by logout).
+_last_connected: dict[str, bool] = {}
+
+
+async def _observe_connected(p, connected):
+    connected = bool(connected)
+    if _last_connected.get(p) != connected:
+        _last_connected[p] = connected
+        await asyncio.to_thread(_drop_personalized, p)
+
+
+def _drop_personalized(p):
+    try:
+        from . import catalog, music_index
+        from .ops import runtime
+        runtime.version += 1
+        catalog._cache.clear()
+        music_index.delete_snapshot(p, 'shelf')
+    except Exception:
+        log.warning('platform_login provider=%s catalog cache drop failed', p,
+                    exc_info=True)
 PENDING = {'waiting', 'scanned', 'processing', 'verification_required'}
 STAGES = {'poll_begin', 'poll_request', 'poll_response', 'profile_request', 'profile_response',
           'qrcode_request', 'qrcode_response', 'browser_launch', 'browser_context', 'browser_page',
@@ -117,6 +143,10 @@ async def account(p, action, payload=None):
     try:
         if action in ('start', 'logout'):
             _forget(p)
+            # A new QR flow / a logout ends whatever account state
+            # the catalog caches were personalized for.
+            _last_connected[p] = False
+            await asyncio.to_thread(_drop_personalized, p)
         try:
             async with asyncio.timeout(20):
                 if action == 'test':
@@ -126,6 +156,7 @@ async def account(p, action, payload=None):
                                 'message': '扫码登录进行中，确认后再测试。',
                                 'ms': int((time.monotonic()-started)*1000)}
                     info = await module.check()
+                    await _observe_connected(p, info.get('connected'))
                     if not info.get('connected'):
                         return {'connected': False, 'ok': False,
                                 'status': info.get('status', 'idle'),
@@ -137,7 +168,11 @@ async def account(p, action, payload=None):
                             'recommendations': len(rows or []),
                             'ms': int((time.monotonic()-started)*1000)}
                 if action == 'recommendations':
-                    if p in cleanup or not (await module.check()).get('connected'):
+                    if p in cleanup:
+                        return {'connected': False, 'items': []}
+                    info = await module.check()
+                    await _observe_connected(p, info.get('connected'))
+                    if not info.get('connected'):
                         return {'connected': False, 'items': []}
                     rows = await module.recommendations(30)
                     return {'connected': True, 'items': rows or []}
@@ -162,6 +197,12 @@ async def account(p, action, payload=None):
             raise HTTPException(504 if transient else 502, f'{reason}（{detail}）') from None
         status = result.get('status', 'idle')
         _diagnose(p, action, module, status, started)
+        if status not in PENDING:
+            # Login completed / session found expired / logged out:
+            # catalog answers personalized for the previous state
+            # (including an anonymous shelf cached during the QR
+            # wait) must not outlive the transition.
+            await _observe_connected(p, result.get('connected'))
         if status in PENDING and result.get('expires_in'):
             # Start sets the QR deadline; verification extends it, so
             # reschedule cleanup whenever the flow reports more time.

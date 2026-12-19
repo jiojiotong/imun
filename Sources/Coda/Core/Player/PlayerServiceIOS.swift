@@ -136,6 +136,9 @@ final class PlayerService: ObservableObject {
 
     func setLyricsTiming(steps: Int) {
         guard let track = currentTrack else { return }
+        // ±10s is already far past any authored offset; unbounded steps
+        // persisted a cursor that could never highlight a line again.
+        let steps = min(max(steps, -100), 100)
         lyricsTimingSteps = steps
         scheduleLyricsResync()
         let key = "lyrics.timing.\(track.id)"
@@ -204,7 +207,9 @@ final class PlayerService: ObservableObject {
         didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat") }
     }
 
-    @Published private(set) var shuffleEnabled = false
+    @Published private(set) var shuffleEnabled = false {
+        didSet { UserDefaults.standard.set(shuffleEnabled, forKey: "player.shuffle") }
+    }
     @Published var volume: Float = 1 {
         didSet {
             engine.volume = volume
@@ -240,6 +245,13 @@ final class PlayerService: ObservableObject {
         guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList }
         let rest = activeQueue.suffix(from: min(currentIndex + 1, activeQueue.count))
         return playNextList + Array(rest.prefix(200))
+    }
+
+    /// True upcoming count; `upcomingTracks` is capped at 200 rows for
+    /// display, so headers must not count it directly.
+    var upcomingTrackCount: Int {
+        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList.count }
+        return playNextList.count + max(0, activeQueue.count - currentIndex - 1)
     }
 
     /// The song a user-initiated "next" would start, when it can be known
@@ -280,6 +292,7 @@ final class PlayerService: ObservableObject {
         return engine.currentPlaybackTime ?? progress
     }
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
+    private var seekTargetDuringLoad: (generation: Int, target: TimeInterval)?
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
     private var lyricsResync: Task<Void, Never>?
@@ -372,6 +385,10 @@ final class PlayerService: ObservableObject {
         engine.volume = volume
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
+        // Like repeatMode, shuffle is a standing preference: toggling it
+        // before anything plays (no session to persist) must survive a
+        // relaunch. A restored session overrides this in applyPlaybackSession.
+        shuffleEnabled = UserDefaults.standard.bool(forKey: "player.shuffle")
 
         #if os(iOS)
         do {
@@ -487,6 +504,7 @@ final class PlayerService: ObservableObject {
         case .began:
             wasPlayingBeforeInterruption = isPlaying
             if isPlaying {
+                progress = livePlaybackTime
                 // Freeze decoding too, so resume can restart the hardware after
                 // the system releases our audio session.
                 engine.pause()
@@ -618,10 +636,17 @@ final class PlayerService: ObservableObject {
 
     /// Insert a track right after the current one.
     func addToPlayNext(_ track: Track, playNow: Bool = false) {
+        // FM advancing never reads playNextList, so an insert here would
+        // silently never play and then be cleared by the next queue.
+        guard !isFMMode else {
+            ToastCenter.shared.show(String(localized: "私人漫游中不能添加下一首"))
+            return
+        }
         playNextList.append(track)
         if playNow || currentTrack == nil {
             advanceToNext(userInitiated: true)
         } else {
+            persistState()
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
         }
     }
@@ -663,6 +688,7 @@ final class PlayerService: ObservableObject {
             clearEngine()
             releaseCurrentPlaybackResources()
         }
+        if engine.hasCurrentItem { progress = livePlaybackTime }
         engine.pause()
         isPlaying = false
         AudioSpectrum.shared.reset()
@@ -735,6 +761,12 @@ final class PlayerService: ObservableObject {
         cloudHistoryReporter.discontinuity()
         kugouReporter.willSeek(position: engine.currentPlaybackTime ?? progress)
         let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
+        // Remember the target for a stream that is still resolving (no
+        // engine item yet) or being replaced (quality switch): the install
+        // below would otherwise resume at the pre-seek position and the
+        // seek would silently jump back. Cleared when a seek completes
+        // on the live item or a new track starts.
+        seekTargetDuringLoad = (resolveGeneration, target)
         zzTrace("seek target=\(target) item=\(engine.itemID != nil) state=\(engine.state) progress=\(progress)")
         progress = target
         guard let itemID = engine.itemID else {
@@ -906,6 +938,7 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         let completion = seekCompletion
         seekCompletion = nil
+        seekTargetDuringLoad = nil
         completion?()
         persistState()
     }
@@ -1013,11 +1046,22 @@ final class PlayerService: ObservableObject {
         } else {
             currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
         }
+        persistState()
     }
 
     func cycleRepeatMode() {
         guard !isFMMode else { return }
-        repeatMode = repeatMode.next
+        setRepeatMode(repeatMode.next)
+    }
+
+    /// Remote-command entry point: repeatMode's didSet only writes
+    /// UserDefaults, but a restored session's repeatMode overrides that,
+    /// so the session must be persisted too or the change reverts on
+    /// relaunch.
+    func setRepeatMode(_ mode: RepeatMode) {
+        guard !isFMMode else { return }
+        repeatMode = mode
+        persistState()
     }
 
     /// The transport row's loop mode, derived from the two switches.
@@ -1032,9 +1076,9 @@ final class PlayerService: ObservableObject {
     /// 单曲循环 → 随机循环 → 顺序循环 → 单曲循环…
     /// Sets the (repeatMode, shuffleEnabled) pair for the next mode:
     /// single = (.one, off), shuffle = (.all, on), sequential = (.all, off).
-    /// repeatMode persists via its didSet (UserDefaults "player.repeat");
-    /// shuffleEnabled restores from the playback session (L2094–2095).
-    /// No new persistence is needed.
+    /// Both switches persist (UserDefaults + session via persistState
+    /// below / toggleShuffle); the session copy wins on relaunch, so it
+    /// must be written even when only repeatMode changed.
     func cycleLoopMode() {
         guard !isFMMode else { return }
         switch loopMode {
@@ -1048,6 +1092,7 @@ final class PlayerService: ObservableObject {
             repeatMode = .one
             if shuffleEnabled { toggleShuffle() }
         }
+        persistState()
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -1066,6 +1111,7 @@ final class PlayerService: ObservableObject {
     func removeFromUpcoming(_ track: Track) {
         if let idx = playNextList.firstIndex(where: { $0.id == track.id }) {
             playNextList.remove(at: idx)
+            persistState()
             return
         }
         if let idx = queue.firstIndex(where: { $0.id == track.id }), idx != currentIndex || shuffleEnabled {
@@ -1074,6 +1120,7 @@ final class PlayerService: ObservableObject {
         if let idx = shuffledQueue.firstIndex(where: { $0.id == track.id }) {
             shuffledQueue.remove(at: idx)
         }
+        persistState()
     }
 
     /// Queue rows carry their occurrence, so a repeated song selects the row
@@ -1100,6 +1147,7 @@ final class PlayerService: ObservableObject {
         case .queue(let offset): removeQueueRow(at: offset, trackID: selected.track.id)
         case .fm: return
         }
+        persistState()
     }
 
     /// Match the displayed snapshot so a drag cannot edit a different row if
@@ -1245,8 +1293,11 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
                 isPlaying = false
+                isBuffering = false
+                advancingAfterFailure = false
                 endAutoAdvanceBackgroundTask()
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                persistState()
             }
         case .waitForQishui, .idle:
             break
@@ -1318,7 +1369,15 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        guard isPlaying else { return }
+        guard isPlaying else {
+            // EOF reached while paused (seek to the end, interruption at
+            // the boundary): pressing play replays this same engine item,
+            // so the EOF must not stay consumed or the replay would never
+            // advance at its end.
+            endedItemID = nil
+            endOfTrackClock = nil
+            return
+        }
 
         if repeatMode == .one, !isFMMode {
             // Replaying the same engine item starts a new completion cycle.
@@ -1379,6 +1438,7 @@ final class PlayerService: ObservableObject {
         clearEngine()
         releaseCurrentPlaybackResources()
         currentTrack = track
+        seekTargetDuringLoad = nil
         endedItemID = nil
         endOfTrackClock = nil
         warmAttempt = nil
@@ -1605,8 +1665,11 @@ final class PlayerService: ObservableObject {
         consecutiveFailures += 1
         ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(reason.map { "：\($0)" } ?? "")"))
         guard isPlaying else {
+            advancingAfterFailure = false
             clearEngine()
             releaseCurrentPlaybackResources()
+            endAutoAdvanceBackgroundTask()
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             return
         }
         if consecutiveFailures < 5 {
@@ -1614,6 +1677,13 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: false)
         } else {
             isPlaying = false
+            isBuffering = false
+            advancingAfterFailure = false
+            clearEngine()
+            releaseCurrentPlaybackResources()
+            endAutoAdvanceBackgroundTask()
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            persistState()
         }
     }
 
@@ -1804,7 +1874,10 @@ final class PlayerService: ObservableObject {
             NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
         }
         let length = durationMS.map { TimeInterval($0) / 1000 } ?? duration
-        let initialPosition = max(0, length > 0.1 ? min(resumeAt, length - 0.1) : resumeAt)
+        let wantedPosition = seekTargetDuringLoad?.generation == generation
+            ? seekTargetDuringLoad!.target : resumeAt
+        if seekTargetDuringLoad?.generation == generation { seekTargetDuringLoad = nil }
+        let initialPosition = max(0, length > 0.1 ? min(wantedPosition, length - 0.1) : wantedPosition)
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
@@ -2123,6 +2196,10 @@ final class PlayerService: ObservableObject {
         guard sourceWarmTask == nil,
               let current = currentTrack,
               isPlaying,
+              // Not while the current song itself is still resolving: the
+              // warm races would compete with the cold start they exist
+              // to make unnecessary. Buffering ending re-triggers this.
+              trackResolution == nil,
               !isBuffering,
               networkState.connected,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
@@ -2173,6 +2250,14 @@ final class PlayerService: ObservableObject {
     }
 
     private func updatePrefetch() {
+        // Buffering / still resolving the current song: keep the existing
+        // window instead of cancelling its downloads and restarting them
+        // (re-resolving every address) when playback settles. The
+        // isBuffering publisher re-runs this with the fresh queue then.
+        if isPlaying, isBuffering || trackResolution != nil,
+           SettingsManager.shared.enableAudioCache,
+           QueuePrefetcher.permits(network: networkState,
+                                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) { return }
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -2489,7 +2574,7 @@ final class PlayerService: ObservableObject {
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
         isFMMode = session.isFM
         fmUpcoming = []
-        progress = session.progress
+        progress = min(max(0, session.progress), max(0, session.currentTrack.duration))
         duration = session.currentTrack.duration
         scrobbled = true
     }

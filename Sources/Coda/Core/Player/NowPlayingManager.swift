@@ -11,6 +11,7 @@ final class NowPlayingManager {
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
+    private var metadataTrackID: Int?
 
     private init() {}
 
@@ -73,6 +74,13 @@ final class NowPlayingManager {
             guard let player,
                   let event = event as? MPChangeShuffleModeCommandEvent else { return .commandFailed }
             let wantOn = event.shuffleType != .off
+            if player.isFMMode {
+                // FM has no shuffle; put the system switch back where the
+                // player actually is instead of leaving it showing on.
+                center.changeShuffleModeCommand.currentShuffleType =
+                    player.shuffleEnabled ? .items : .off
+                return .success
+            }
             if player.shuffleEnabled != wantOn { player.toggleShuffle() }
             return .success
         }
@@ -86,7 +94,17 @@ final class NowPlayingManager {
                 case .all:  .all
                 default:    nil
             }
-            if let target, player.repeatMode != target { player.repeatMode = target }
+            if player.isFMMode {
+                // Setting repeatMode directly would bypass the FM guard in
+                // cycleRepeatMode and leak into the next queue after FM.
+                center.changeRepeatModeCommand.currentRepeatType = switch player.repeatMode {
+                case .off: .off
+                case .one: .one
+                case .all: .all
+                }
+                return .success
+            }
+            if let target, player.repeatMode != target { player.setRepeatMode(target) }
             return .success
         }
 
@@ -132,19 +150,32 @@ final class NowPlayingManager {
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
+        // A duration-only refresh for the same track (quality rollback,
+        // measured duration) must not rewind the lock screen to 0 or claim
+        // playback while paused; a new track starts from the player's own
+        // position/state (restored sessions are paused at their progress,
+        // resumed tracks start at resumeAt, not 0).
+        let sameTrack = metadataTrackID == track.id
+        // Not the preserved info value: republishing it would restart the
+        // system's extrapolation from a stale position.
+        let elapsed = player?.progress ?? 0
+        let rate = sameTrack
+            ? (info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? (player?.isPlaying == true ? 1.0 : 0.0))
+            : (player?.isPlaying == true ? 1.0 : 0.0)
+        metadataTrackID = track.id
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: rate,
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = .playing
+        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -175,6 +206,7 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkTask = nil
         info = [:]
+        metadataTrackID = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false

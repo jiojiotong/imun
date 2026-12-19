@@ -367,6 +367,46 @@ def exercise():
         assert not stale_part.exists(), 'stale part not swept'
         fresh.unlink()
 
+        # Explicit-tier pick never serves above the tier; the
+        # download-existing check is exact-or-better.
+        _cands = [{'quality': 'flac'}, {'quality': '128k'}]
+        assert song_cache._pick(list(_cands), '128k')['quality'] == '128k'
+        assert song_cache._pick(
+            list(_cands), 'flac', exact_or_better=True)['quality'] == 'flac'
+        assert song_cache._pick(
+            [{'quality': '320k'}], 'flac', exact_or_better=True) is None
+        # Prune counts hardlink aliases once and spares the
+        # last local copy the NAS does not hold. Isolated dirs:
+        # the shared local dir holds earlier test files.
+        _plocal = root / 'prune-local'
+        _pnas = root / 'prune-nas'
+        _plocal.mkdir(exist_ok=True)
+        _pnas.mkdir(exist_ok=True)
+        _orig = _plocal / 'kw_MUSIC_888_flac_dddddddddddddddd.flac'
+        _alias = _plocal / 'kw_MUSIC_888_flac_eeeeeeeeeeeeeeee.flac'
+        _orig.write_bytes(AUDIO)
+        os.link(_orig, _alias)
+        _old = time.time() - 7200
+        os.utime(_orig, (_old, _old))
+        _real_dirs = (settings.song_cache_dir,
+                      settings.song_cache_nas_dir)
+        settings.song_cache_dir = str(_plocal)
+        settings.song_cache_nas_dir = str(_pnas)
+        try:
+            settings.song_cache_max_bytes = len(AUDIO) + 1
+            song_cache._prune_local()
+            assert _orig.is_file() and _alias.is_file(), \
+                'hardlink aliases double-counted by prune'
+            settings.song_cache_max_bytes = 1
+            song_cache._prune_local()
+            assert _orig.is_file() or _alias.is_file(), \
+                'pruned the only copy the NAS does not hold'
+        finally:
+            settings.song_cache_max_bytes = real_cap
+            settings.song_cache_dir, settings.song_cache_nas_dir = _real_dirs
+            song_cache._invalidate_index(_plocal)
+            song_cache._invalidate_index(_pnas)
+
     print('song cache ok')
 
 

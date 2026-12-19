@@ -220,15 +220,28 @@ def _scan(directory, digest):
     return found
 
 
-def _pick(candidates, quality):
+def _pick(candidates, quality, exact_or_better=False):
+    """Best candidate for a request.
+
+    Serving (default): auto takes the best tier on disk; an
+    explicit tier takes its own tier or below, never above --
+    the same rule the resolved-address cache and the race
+    tokens follow (a 128k request served a 50MB flac file was
+    the odd one out). exact_or_better is the download-existing
+    check: a file at or above the tier about to be downloaded
+    makes the download redundant, a lower tier does not."""
     if not candidates:
         return None
     candidates.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
     if quality == "auto":
         return candidates[0]
     want = QUALITY_RANK.get(quality, 0)
-    for candidate in candidates:  # exact or better only
-        if QUALITY_RANK.get(candidate["quality"], 9) <= want:
+    for candidate in candidates:
+        rank = QUALITY_RANK.get(candidate["quality"], 9)
+        if exact_or_better:
+            if rank <= want:
+                return candidate
+        elif rank >= want:
             return candidate
     return None
 
@@ -394,13 +407,57 @@ def _invalidate_index(directory=None):
             _index_pending.pop(str(directory), None)
 
 
-def _indexed_pick(directory, digest, quality):
+def _indexed_pick(directory, digest, quality, exact_or_better=False):
     candidates = []
     for info in list(_index_for(directory).get(digest, [])):
         try:
             stat = info["path"].stat()
         except OSError:
             _index_drop(directory, info["filename"], digest)
+            continue
+        if stat.st_size > 0:
+            candidates.append({**info, "size": stat.st_size,
+                               "mtime": stat.st_mtime})
+    return _pick(candidates, quality, exact_or_better=exact_or_better)
+
+
+def _nas_better_pick(digest, quality, local_hit):
+    """NAS candidate strictly better than the local hit, or None.
+
+    Local-first used to return a local 128k without ever asking
+    the archive, so an auto request re-raced an upgrade (or
+    streamed 128k) while a flac copy sat on the NAS. Only the
+    already-built NAS index is consulted (a cold index build is
+    a ~2s listdir and must not land on a local hit), and the
+    candidate is stat-verified before it is served."""
+    nas = _nas_dir()
+    if nas is None or not _nas_ready():
+        return None
+    with _lock:
+        cached = _index.get(str(nas))
+    if cached is None:
+        return None
+    local_rank = QUALITY_RANK.get(local_hit["quality"], 9)
+    better = [info for info in list(cached[1].get(digest, []))
+              if QUALITY_RANK.get(info["quality"], 9) < local_rank]
+    if not better:
+        return None
+    # _pick applies the explicit-tier ceiling; a better-than-
+    # local tier that is above an explicit request is refused
+    # there, but then a lower NAS tier might still beat local:
+    # filter to acceptable tiers first.
+    if quality != "auto":
+        want = QUALITY_RANK.get(quality, 0)
+        better = [info for info in better
+                  if QUALITY_RANK.get(info["quality"], 9) >= want]
+        if not better:
+            return None
+    candidates = []
+    for info in better:
+        try:
+            stat = info["path"].stat()
+        except OSError:
+            _index_drop(nas, info["filename"], digest)
             continue
         if stat.st_size > 0:
             candidates.append({**info, "size": stat.st_size,
@@ -417,6 +474,10 @@ def lookup(digest, quality):
     if _ready(local):
         hit = _indexed_pick(local, digest, quality)
         if hit:
+            nas_better = _nas_better_pick(digest, quality, hit)
+            if nas_better is not None:
+                schedule_pull_back(nas_better["filename"])
+                return nas_better, "nas"
             # LRU touch, hour granularity: a metadata write on
             # every lookup bought nothing.
             if time.time() - hit.get("mtime", 0) > 3600:
@@ -502,13 +563,24 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
 
 # --- background download / sync ---------------------------------------------
 
-def _schedule(fn, *args, executor=None):
+def _schedule(fn, *args, executor=None, max_pending=None):
     first = args[0] if args else ""
     if isinstance(first, dict):
+        # Downloads dedupe per digest+quality: a 128k download
+        # in flight used to swallow the flac upgrade download
+        # for the same song (reported scheduled, never ran).
         first = first.get("digest", "")
+        if fn.__name__ == "_download" and args[0].get("quality"):
+            first = f"{first}|{args[0]['quality']}"
     key = (fn.__name__, str(first))
     with _lock:
         if key in _inflight:
+            return False
+        if max_pending is not None and sum(
+                1 for name, _ in _inflight
+                if name == fn.__name__) >= max_pending:
+            # Checked under the lock: the callers' pre-checks
+            # raced each other and the bound was advisory.
             return False
         _inflight.add(key)
 
@@ -577,7 +649,8 @@ def schedule_sync(filename):
                  filename)
         return False
     return _schedule(_sync_to_nas, filename,
-                     executor=_sync_executor)
+                     executor=_sync_executor,
+                     max_pending=_MAX_PENDING_SYNCS)
 
 
 def schedule_pull_back(filename):
@@ -590,7 +663,8 @@ def schedule_pull_back(filename):
                  filename)
         return False
     return _schedule(_pull_back, filename,
-                     executor=_sync_executor)
+                     executor=_sync_executor,
+                     max_pending=_MAX_PENDING_SYNCS)
 
 
 def schedule_download(url, digest, platform, song_id, quality,
@@ -615,7 +689,8 @@ def schedule_download(url, digest, platform, song_id, quality,
         "url": url, "digest": digest, "platform": platform,
         "song_id": song_id, "quality": quality, "title": title,
         "artist": artist, "duration_ms": duration_ms,
-        "source_name": source_name}, executor=_download_executor)
+        "source_name": source_name}, executor=_download_executor,
+        max_pending=_MAX_PENDING_DOWNLOADS)
 
 
 def _ext_for(url, content_type):
@@ -680,7 +755,8 @@ def _download(meta):
     if not _ready(local):
         return fail("local-dir-not-ready")
     # Index pick, not a listdir scan per download.
-    existing = _indexed_pick(local, meta["digest"], meta["quality"])
+    existing = _indexed_pick(local, meta["digest"], meta["quality"],
+                             exact_or_better=True)
     if existing:
         # Already cached at this quality or better. Still ensure
         # the NAS copy: the sync that should have followed the
@@ -815,6 +891,23 @@ def _copy_verified(source, target):
     return size
 
 
+def _ensure_sidecar(source, target):
+    """Copy the .json sidecar next to a synced/pulled/aliased
+    audio file when the target lacks one. Pull-back never
+    copied it at all, and the same-size sync shortcut skipped
+    it, so fallback-digest duration checks degraded to
+    "unknown, accept" for exactly the files that came back
+    from the archive. Best effort: audio is the archive."""
+    try:
+        sidecar = source.with_suffix(".json")
+        target_sidecar = target.with_suffix(".json")
+        if sidecar.is_file() and not target_sidecar.is_file():
+            shutil.copyfile(sidecar, target_sidecar)
+    except OSError as exc:
+        log.warning("song cache sidecar copy failed file=%s: %s",
+                    target.name, exc)
+
+
 def _sync_to_nas(filename):
     nas = _nas_dir()
     if nas is None:
@@ -828,12 +921,11 @@ def _sync_to_nas(filename):
         if target.is_file() \
                 and target.stat().st_size == source.stat().st_size:
             _index_add(nas, filename)
+            _ensure_sidecar(source, target)
         else:
             _copy_verified(source, target)
             _index_add(nas, filename)
-            sidecar = source.with_suffix(".json")
-            if sidecar.is_file():
-                shutil.copyfile(sidecar, nas / sidecar.name)
+            _ensure_sidecar(source, target)
     except OSError as exc:
         _mark_sync_failed("sync", filename,
                           f"{type(exc).__name__}: {exc}")
@@ -857,9 +949,13 @@ def _pull_back(filename):
         if target.is_file() \
                 and target.stat().st_size == source.stat().st_size:
             _index_add(local, filename)
+            _ensure_sidecar(source, target)
+            with _lock:
+                _sync_failed.pop(("pull", filename), None)
             return
         _copy_verified(source, target)
         _index_add(local, filename)
+        _ensure_sidecar(source, target)
         _prune_local(keep=filename, force=False)
     except OSError as exc:
         _mark_sync_failed("pull", filename,
@@ -912,19 +1008,58 @@ def _prune_local(keep="", force=True):
             except OSError:
                 continue
             entries.append((stat.st_mtime, stat.st_size, name,
-                            info["digest"]))
-            total += stat.st_size
+                            info["digest"], stat.st_dev, stat.st_ino))
+        # Alias hardlinks share one inode: production counted
+        # 41 names / 1346MB for 27 inodes / 820MB of real disk,
+        # so the cap pruned songs long before the disk was
+        # actually at the cap. Count each inode once, and only
+        # credit freed bytes when its last local name goes.
+        links = {}
+        for _mtime, size, _name, _digest, dev, ino in entries:
+            links.setdefault((dev, ino), [0, size])
+            links[(dev, ino)][0] += 1
+        total = sum(size for _count, size in links.values())
         entries.sort()
-        for mtime, size, name, digest in entries:
+        pruned = set()
+        nas = _nas_dir()
+        for mtime, size, name, digest, dev, ino in entries:
             if total <= cap:
                 break
             if name == keep or now - mtime < 600:
                 continue
+            if links[(dev, ino)][0] == 1 and nas is not None:
+                # Last local copy: never prune a song the NAS
+                # archive does not verifiably hold. The 600s
+                # grace only covered a sync that had not run
+                # yet; a sync failing for longer (NAS down,
+                # backoff) left local as the only copy and
+                # prune deleted it anyway. Re-ensure the sync
+                # and spare the file this round.
+                with _lock:
+                    synced = name in _sync_ok
+                if not synced:
+                    try:
+                        synced = (nas / name).stat().st_size == size
+                    except OSError:
+                        synced = False
+                if not synced:
+                    schedule_sync(name)
+                    log.info("song cache prune spared unsynced "
+                             "file=%s", name)
+                    continue
             try:
                 (local / name).unlink()
-                (local / f"{name.rsplit('.', 1)[0]}.json").unlink(
-                    missing_ok=True)
-                total -= size
+                # Same-stem files in another container share one
+                # sidecar name; only drop it with the last stem.
+                stem = name.rsplit(".", 1)[0]
+                if not any(other != name and other not in pruned
+                           and other.rsplit(".", 1)[0] == stem
+                           for _m, _s, other, _d, _v, _i in entries):
+                    (local / f"{stem}.json").unlink(missing_ok=True)
+                pruned.add(name)
+                links[(dev, ino)][0] -= 1
+                if links[(dev, ino)][0] == 0:
+                    total -= size
                 # Drop just this entry: invalidating the whole
                 # local index after every download forced a
                 # re-listdir on the next lookup for nothing.
@@ -950,7 +1085,8 @@ def schedule_alias(info, new_digest):
                  new_digest)
         return False
     return _schedule(_alias, {**info, "digest": new_digest,
-                              "from_digest": info["digest"]})
+                              "from_digest": info["digest"]},
+                     max_pending=_MAX_PENDING_SYNCS)
 
 
 def _alias(meta):
@@ -965,6 +1101,7 @@ def _alias(meta):
         try:
             if target.is_file() and target.stat().st_size > 0:
                 _index_add(directory, filename)
+                _ensure_sidecar(source, target)
                 continue
             if not source.is_file() or source.stat().st_size == 0:
                 continue
@@ -972,10 +1109,7 @@ def _alias(meta):
                 os.link(source, target)
             except OSError:
                 _copy_verified(source, target)
-            sidecar = source.with_suffix(".json")
-            if sidecar.is_file():
-                shutil.copyfile(
-                    sidecar, target.with_suffix(".json"))
+            _ensure_sidecar(source, target)
             _index_add(directory, filename)
         except OSError as exc:
             log.warning("song cache alias failed file=%s dir=%s: %s",
@@ -983,8 +1117,18 @@ def _alias(meta):
             continue
     # Through the deduped scheduler, not a direct call: a direct
     # sync here could copy the same filename concurrently with a
-    # scheduled sync on the other sync worker.
-    schedule_sync(filename)
+    # scheduled sync on the other sync worker. A NAS-only alias
+    # (source file only in the archive) needs the opposite
+    # direction: syncing it tried to stat a local file that
+    # does not exist, marked the sync failed, and the alias
+    # never landed locally.
+    local_file = _local_dir() / filename
+    nas = _nas_dir()
+    if nas is not None and not local_file.is_file() \
+            and (nas / filename).is_file():
+        schedule_pull_back(filename)
+    else:
+        schedule_sync(filename)
 
 
 def sync_missing_to_nas():

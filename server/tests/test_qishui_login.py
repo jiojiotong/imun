@@ -237,6 +237,111 @@ class QishuiLoginTests(unittest.TestCase):
                          {'aid': '386088'})
 
 
+class FakeFacadeAccount:
+    """Module-facade stand-in: no browser, scripted restore/check."""
+
+    def __init__(self, restore_result=None, check_result=None,
+                 start_result=None):
+        self.token = None
+        self._logged_in = False
+        self.last_stage = 'initialize'
+        self.last_http = self.last_error_code = None
+        self.restore_result = restore_result or {'status': 'unverified',
+                                                 'connected': False}
+        self.check_result = check_result or {'status': 'expired',
+                                             'connected': False}
+        self.start_result = start_result or {'status': 'waiting',
+                                             'qr': 'fake-qr'}
+        self.disposed = False
+        self.restore_calls = 0
+
+    async def restore(self):
+        self.restore_calls += 1
+        if self.restore_result.get('connected'):
+            self._logged_in = True
+        return dict(self.restore_result)
+
+    async def check(self):
+        return dict(self.check_result)
+
+    async def start(self):
+        return dict(self.start_result)
+
+    async def _dispose_browser(self):
+        self.disposed = True
+
+
+class RestoreBackoffFacadeTests(unittest.TestCase):
+    """check() unverified used to close the browser without stamping
+    _restore_failed_at, so the next search/feed restore relaunched
+    Chromium, alternating with every admin status check."""
+
+    def setUp(self):
+        import time
+        self.time = time
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_state = account_qishui.STATE
+        self.old_dir = account_qishui.STATE_DIR
+        self.old_default = account_qishui._default
+        self.old_failed_at = account_qishui._restore_failed_at
+        account_qishui.STATE_DIR = Path(self.tmp.name)
+        account_qishui.STATE = Path(self.tmp.name) / 'state.json'
+        account_qishui.STATE.write_text('{}')
+        account_qishui._default = None
+        account_qishui._restore_failed_at = -3600.0
+
+    def tearDown(self):
+        account_qishui.STATE = self.old_state
+        account_qishui.STATE_DIR = self.old_dir
+        account_qishui._default = self.old_default
+        account_qishui._restore_failed_at = self.old_failed_at
+        self.tmp.cleanup()
+
+    def test_unverified_check_stamps_backoff_and_search_stays_anon(self):
+        fake = FakeFacadeAccount()
+        account_qishui._default = fake
+        result = asyncio.run(account_qishui.check())
+        self.assertEqual(result['status'], 'unverified')
+        self.assertTrue(fake.disposed)
+        self.assertIsNone(account_qishui._default)
+        self.assertLess(
+            self.time.monotonic() - account_qishui._restore_failed_at, 60)
+        # Search/feed restore must not relaunch within the backoff:
+        # _ensure_account returns None and opens no browser (it may
+        # leave a bare account object, context/browser still None).
+        self.assertIsNone(asyncio.run(account_qishui._ensure_account()))
+        bare = account_qishui._default
+        self.assertTrue(bare is None or
+                        (bare.context is None and bare.browser is None))
+
+    def test_connected_check_clears_backoff(self):
+        account_qishui._restore_failed_at = self.time.monotonic()
+        account_qishui._default = FakeFacadeAccount(
+            restore_result={'status': 'connected', 'connected': True,
+                            'nickname': '测试用户'})
+        result = asyncio.run(account_qishui.check())
+        self.assertEqual(result['status'], 'connected')
+        self.assertEqual(account_qishui._restore_failed_at, -3600.0)
+
+    def test_start_and_logout_clear_backoff(self):
+        fake = FakeFacadeAccount()
+        account_qishui._restore_failed_at = self.time.monotonic()
+        real_account = account_qishui.QishuiAccount
+        account_qishui.QishuiAccount = lambda: fake
+        try:
+            result = asyncio.run(account_qishui.start())
+        finally:
+            account_qishui.QishuiAccount = real_account
+        self.assertEqual(result['status'], 'waiting')
+        self.assertEqual(account_qishui._restore_failed_at, -3600.0)
+        account_qishui._restore_failed_at = self.time.monotonic()
+        result = asyncio.run(account_qishui.logout())
+        self.assertEqual(result['status'], 'idle')
+        self.assertEqual(account_qishui._restore_failed_at, -3600.0)
+        self.assertFalse(account_qishui.STATE.exists())
+        self.assertTrue(fake.disposed)
+
+
 class FakeVerifyField:
     def __init__(self, page):
         self.page = page

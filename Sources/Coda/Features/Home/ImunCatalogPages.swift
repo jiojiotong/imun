@@ -292,9 +292,12 @@ struct ImunPlaylistView: View {
                     Button { queue.play() } label: {
                         Label("播放全部", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
                     }.buttonStyle(.borderedProminent).padding(.horizontal, Theme.Layout.contentInset)
-                    if item.kind == "radio" {
-                        Button("刷新电台曲目") { forceRefresh = true; request = UUID() }.padding(.top, 10)
-                    }
+                    // A loaded playlist needs a refresh entry too:
+                    // songs added on the platform were invisible
+                    // until every cache layer expired on its own.
+                    Button(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单") {
+                        forceRefresh = true; request = UUID()
+                    }.padding(.top, 10)
                     TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter).textFieldStyle(.roundedBorder)
                         .padding(Theme.Layout.contentInset)
                     ImunSongRows(queue: visible)
@@ -489,9 +492,14 @@ private final class ImunModeContinuation {
     }
 
     private func ownsQueue(_ queueIDs: [Int]) -> Bool {
-        !expectedQueueIDs.isEmpty
-            && queueIDs.count >= expectedQueueIDs.count
-            && Array(queueIDs.prefix(expectedQueueIDs.count)) == expectedQueueIDs
+        // Membership, not exact prefix: removing or reordering upcoming
+        // rows is still this mode's queue, and used to silently end the
+        // endless refill. A replaced queue contains songs this session
+        // never served; the current track must also be one of ours.
+        guard !expectedQueueIDs.isEmpty, !queueIDs.isEmpty,
+              let currentID = PlayerService.shared.currentTrack?.id else { return false }
+        let expected = Set(expectedQueueIDs)
+        return expected.contains(currentID) && queueIDs.allSatisfy(expected.contains)
     }
 
     private func checkTail(currentIndex: Int, queueIDs: [Int], playNextCount: Int) {
@@ -529,16 +537,19 @@ private final class ImunModeContinuation {
             guard !appended.isEmpty else { throw URLError(.badServerResponse) }
             player.appendToQueue(appended.map { $0.1 })
             recentKeys = Array((recentKeys + appended.map { $0.0.key }).suffix(300))
-            // Resync to whatever the append actually landed (it may
-            // dedupe), as long as the owned prefix is still intact.
-            if ownsQueue(player.queue.map(\.id)) {
-                expectedQueueIDs = player.queue.map(\.id)
-            }
+            // Resync to whatever the append actually landed. Ownership was
+            // checked synchronously above and appendToQueue only appends,
+            // so the live queue is ours including the fresh tail (which
+            // ownsQueue would reject until it is recorded here).
+            expectedQueueIDs = player.queue.map(\.id)
             consecutiveFailures = 0
         } catch {
             guard !Task.isCancelled, self.mode?.id == mode.id else { return }
             consecutiveFailures += 1
-            guard consecutiveFailures < 5 else { return }
+            // Stop for real at the cap: returning here let the wrapper's
+            // tail check immediately start another refill, hammering
+            // modeSongs in a tight loop with no backoff.
+            guard consecutiveFailures < 5 else { stop(); return }
             // Back off inside the refill task so a failing server is not
             // hammered on every track change; the wrapper re-checks the
             // tail afterwards and retries while songs remain.

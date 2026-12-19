@@ -149,6 +149,47 @@ def exercise():
     assert resolve_module._tokens('320k', ['128k', '320k', 'flac']) == ['320k', '128k']
     assert resolve_module._tokens('flac', ['128k', '320k']) == ['320k', '128k']
     assert resolve_module._tokens('auto', []) == ['flac']
+    # Explicit tier never races above itself, rank is absolute
+    # across sources, and launch stagger is relative to the
+    # best tier present (a 128k-only field is not delayed).
+    assert resolve_module._tokens('128k', ['flac']) == []
+    _req = resolve_module.ResolveRequest(
+        title='t', artists=['a'], quality='flac')
+    _caps = {1: {'kw': {'actions': ['musicUrl'],
+                        'qualitys': ['128k', '320k', 'flac']}},
+             2: {'kw': {'actions': ['musicUrl'], 'qualitys': ['128k']}}}
+    _buckets = resolve_module._build_buckets(
+        _req, [{'id': 1, 'name': 'A'}, {'id': 2, 'name': 'B'}],
+        _caps, {'kw': '1'})
+    _ranks = {(c.source['name'], c.token): (rank, c.delay)
+              for rank, bucket in _buckets.items() for c in bucket}
+    assert _ranks[('A', 'flac')][0] < _ranks[('B', '128k')][0], _ranks
+    assert _ranks[('A', 'flac')][1] == 0.0
+    _req128 = resolve_module.ResolveRequest(
+        title='t', artists=['a'], quality='auto')
+    _only128 = resolve_module._build_buckets(
+        _req128, [{'id': 2, 'name': 'B'}], _caps, {'kw': '1'})
+    assert [c.delay for b in _only128.values() for c in b] == [0.0]
+    # Version markers are word-boundary for ASCII; short artist
+    # names do not substring-confirm identity.
+    assert resolve_module._version_tag('Alive') == ''
+    assert resolve_module._version_tag('Discovery') == ''
+    assert resolve_module._version_tag('Alive (Live)') == 'live'
+    assert not resolve_module._artist_matches(['李荣'], '李荣浩')
+    assert resolve_module._artist_key(['Soft']) == 'soft'
+    assert resolve_module._hit_duration_ms({'interval': '1:04:29'}) == 3869000
+    # Search health never resets the musicUrl streak; a script
+    # update (same id, new hash) resets both.
+    resolve_module._health[990001] = {
+        's': 0, 'f': 9, 'streak': 9, 'last_fail': 0.0, 'last_ok': 0.0,
+        'ss': 0, 'sf': 0, 'last_search': 0.0, 'hash': 'old'}
+    resolve_module._record_health(
+        990001, True, kind='search', script_hash='old')
+    assert resolve_module._health[990001]['streak'] == 9
+    assert resolve_module._search_health_score(990001, 'old') == 2
+    resolve_module._health_entry(990001, 'new')
+    assert resolve_module._health[990001]['streak'] == 0
+    del resolve_module._health[990001]
 
     # probe_media: a non-audio 200 (HTML/JSON error page, even
     # mislabelled audio/* or padded past the placeholder floor)
@@ -657,8 +698,10 @@ def exercise():
             assert pick is None, pick
             assert not any('同名歌' in k or 'tx' in k and '9103' in k
                            for k in resolve_module._identity_cache)
-            # Search answered with hits: healthy.
-            assert resolve_module._health[9103]['s'] >= 1
+            # Search answered with hits: SEARCH-healthy; the
+            # musicUrl counters/streak are untouched by search.
+            assert resolve_module._health[9103]['ss'] >= 1
+            assert resolve_module._health[9103]['s'] == 0
             # Wrong artist but duration close: NO pick. Duration
             # alone used to pass a wrong singer (production
             # 天地龙鳞/王力宏 picked the 童声版 by another singer
@@ -703,7 +746,7 @@ def exercise():
                 search_caps, ['tx'], 2.0))
             assert pick is None
             assert resolve_module._health.get(9101, {}).get('f', 0) == 0
-            assert resolve_module._health[9102]['f'] >= 1
+            assert resolve_module._health[9102]['sf'] >= 1
 
             # Busy musicUrl candidate: attempt logged, no health fail.
             async def busy_call(source, platform, action, info,

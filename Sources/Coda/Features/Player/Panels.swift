@@ -210,7 +210,7 @@ struct QueuePanel: View {
         HStack {
             Text("播放队列")
                 .font(Theme.Typography.cardTitle)
-            Text("\(player.upcomingTracks.count + (player.hasCurrentTrack ? 1 : 0)) 首")
+            Text("\(player.upcomingTrackCount + (player.hasCurrentTrack ? 1 : 0)) 首")
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.tertiary)
             Spacer()

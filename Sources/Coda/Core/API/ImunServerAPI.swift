@@ -326,10 +326,12 @@ private struct ImunFavoriteCreate: Encodable {
         provider = item.provider
         kind = item.kind
         remoteID = item.id
-        title = item.title
-        subtitle = item.subtitle
+        // Server bounds (FavoriteCreate): truncate instead of
+        // failing the whole favorite on a long credit string.
+        title = String(item.title.prefix(512))
+        subtitle = String(item.subtitle.prefix(1024))
         coverURL = item.coverURL
-        var values = item.metadata
+        var values = item.metadata.mapValues { String($0.prefix(1024)) }
         if let duration = item.durationMS { values["duration_ms"] = String(duration) }
         if item.trackCount > 0 { values["track_count"] = String(item.trackCount) }
         if item.playCount > 0 { values["play_count"] = String(item.playCount) }
@@ -403,6 +405,8 @@ final class ImunServerAPI: ObservableObject {
     @Published private var loginState: ImunSession?
     @Published private(set) var tokenRevision = UUID()
     private var loginAttempt = UUID()
+    private var refreshInFlight = false
+    private var lastRefreshAttempt: Date?
     /// In-memory catalog cache: home/search/playlist views used to
     /// refetch everything on every appearance (4 requests, 0 hits).
     private var catalogCache: [String: (Date, Any)] = [:]
@@ -434,6 +438,8 @@ final class ImunServerAPI: ObservableObject {
            let saved = try? JSONDecoder().decode(ImunSession.self, from: data),
            saved.expiry > Date(), saved.origin == text, !saved.token.isEmpty {
             loginState = saved
+        } else {
+            ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         }
     }
 
@@ -450,10 +456,7 @@ final class ImunServerAPI: ObservableObject {
         guard token.userID > 0, token.expiresIn > 0, !token.accessToken.isEmpty else { throw ImunAPIError.decoding }
         let value = ImunSession(email: user, userID: token.userID, token: token.accessToken,
                                 expiry: Date().addingTimeInterval(Double(token.expiresIn)), origin: baseURL.absoluteString)
-        guard ProviderCredentialDefaults.shared.set(try JSONEncoder().encode(value), forKey: Self.sessionKey) else {
-            throw ImunAPIError.keychain
-        }
-        loginState = value
+        try commitSession(value)
         tokenRevision = UUID()
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
@@ -465,6 +468,74 @@ final class ImunServerAPI: ObservableObject {
     /// its response can no longer be committed.
     func cancelAuthentication() {
         loginAttempt = UUID()
+    }
+
+    private func commitSession(_ value: ImunSession) throws {
+        guard ProviderCredentialDefaults.shared.set(try JSONEncoder().encode(value), forKey: Self.sessionKey) else {
+            throw ImunAPIError.keychain
+        }
+        loginState = value
+    }
+
+    /// Sliding token renewal: refresh well before expiry so an
+    /// actively used device never lands on the login screen at the
+    /// 14-day mark. Same account, so tokenRevision (which keys
+    /// favorites/lists reloads) deliberately does not change.
+    /// Failures throttle to one attempt an hour; a 401 from the
+    /// refresh itself logs out via send(), like any request.
+    func refreshSessionIfNeeded() {
+        guard let session = loginState, !refreshInFlight else { return }
+        let remaining = session.expiry.timeIntervalSinceNow
+        guard remaining > 0, remaining < 3 * 24 * 3600 else { return }
+        if let last = lastRefreshAttempt, Date().timeIntervalSince(last) < 3600 { return }
+        refreshInFlight = true
+        lastRefreshAttempt = Date()
+        let revision = tokenRevision
+        let replacedToken = session.token
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.refreshInFlight = false }
+            do {
+                let (data, _) = try await self.send("v1/auth/refresh", method: "POST",
+                                                    body: Data("{}".utf8), authenticated: true)
+                let token: ImunTokenResponse = try self.decode(data)
+                // A password change (or re-login) during the
+                // refresh replaces the token; committing this
+                // older-binding token over it would log the
+                // device out on the next request.
+                guard revision == self.tokenRevision,
+                      self.loginState?.token == replacedToken,
+                      self.loginState?.userID == token.userID,
+                      token.expiresIn > 0, !token.accessToken.isEmpty,
+                      let baseURL = self.baseURL, let email = self.loginState?.email
+                else { return }
+                try self.commitSession(ImunSession(
+                    email: email, userID: token.userID, token: token.accessToken,
+                    expiry: Date().addingTimeInterval(Double(token.expiresIn)),
+                    origin: baseURL.absoluteString))
+            } catch {
+                // Keep the current token; the throttle above bounds
+                // retries and expiry still logs out cleanly.
+            }
+        }
+    }
+
+    /// Change the imun password. The server revokes every other
+    /// device's token and returns a fresh one for this device.
+    func changePassword(current: String, new: String) async throws {
+        struct Body: Encodable { let current: String; let password: String }
+        let body = try JSONEncoder().encode(Body(current: current, password: new))
+        let (data, _) = try await send("v1/me/password", method: "POST",
+                                       body: body, authenticated: true)
+        let token: ImunTokenResponse = try decode(data)
+        guard let baseURL, let email = loginState?.email,
+              loginState?.userID == token.userID,
+              token.expiresIn > 0, !token.accessToken.isEmpty
+        else { throw ImunAPIError.decoding }
+        try commitSession(ImunSession(
+            email: email, userID: token.userID, token: token.accessToken,
+            expiry: Date().addingTimeInterval(Double(token.expiresIn)),
+            origin: baseURL.absoluteString))
     }
 
     func logout() {
@@ -498,10 +569,13 @@ final class ImunServerAPI: ObservableObject {
     func playlists(provider: String, force: Bool = false) async throws -> [ImunCatalogItem] {
         if !force, let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
         if provider == "radio" {
-            let (data, _) = try await send("v1/catalog/radios")
+            let (data, _) = try await send("v1/catalog/radios",
+                query: force ? [.init(name: "refresh", value: "true")] : [])
             return store("playlists:\(provider)", try decode(data) as [ImunCatalogItem])
         }
-        let (data, _) = try await send("v1/catalog/playlists", query: [.init(name: "provider", value: provider)])
+        var query: [URLQueryItem] = [.init(name: "provider", value: provider)]
+        if force { query.append(.init(name: "refresh", value: "true")) }
+        let (data, _) = try await send("v1/catalog/playlists", query: query)
         let items: [ImunCatalogItem] = try decode(data)
         return store("playlists:\(provider)",
                      items.filter { $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio") })
@@ -510,10 +584,12 @@ final class ImunServerAPI: ObservableObject {
     func searchSongs(query: String, limit: Int, offset: Int, force: Bool = false) async throws -> ImunSongPage {
         let cacheKey = "search:\(query.lowercased()):\(limit):\(offset)"
         if !force, let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
-        let (data, response) = try await send("v1/catalog/search/songs", query: [
+        var queryItems: [URLQueryItem] = [
             .init(name: "q", value: query), .init(name: "offset", value: String(offset)),
             .init(name: "limit", value: String(limit))
-        ])
+        ]
+        if force { queryItems.append(.init(name: "refresh", value: "true")) }
+        let (data, response) = try await send("v1/catalog/search/songs", query: queryItems)
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
         let page = ImunSongPage(items: items.filter { $0.kind == "song" },
@@ -529,7 +605,12 @@ final class ImunServerAPI: ObservableObject {
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
         if !force, let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
         let route = item.kind == "radio" ? "radios/\(item.id)" : "playlists/\(item.provider)/\(item.id)"
-        let (data, _) = try await send("v1/catalog/" + route)
+        // force must reach the server too: bypassing only the
+        // phone cache still returned the server-cached detail for
+        // its whole TTL. (Radio feeds are never server-cached.)
+        let query: [URLQueryItem] = force && item.kind != "radio"
+            ? [.init(name: "refresh", value: "true")] : []
+        let (data, _) = try await send("v1/catalog/" + route, query: query)
         let value: ImunCatalogDetail = try decode(data)
         guard value.provider == item.provider, value.id == item.id, value.kind == item.kind else { throw ImunAPIError.decoding }
         return store("playlist:\(item.key)", value)
@@ -632,6 +713,7 @@ final class ImunServerAPI: ObservableObject {
             guard let session = loginState else { throw ImunAPIError.unauthorized }
             guard session.expiry > Date() else { logout(); throw ImunAPIError.unauthorized }
             request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
+            refreshSessionIfNeeded()
         }
         let (data, raw) = try await network.data(for: request)
         try Task.checkCancellation()
@@ -672,6 +754,18 @@ extension ImunServerAPI {
         let (data, _) = try await send("v1/me/playlists/with-song", method: "POST",
             body: body, authenticated: true)
         return try decode(data)
+    }
+    func renameList(_ id: Int, title: String) async throws -> ImunPersonalList {
+        let (data, _) = try await send("v1/me/playlists/\(id)", method: "PATCH",
+            body: JSONEncoder().encode(["title": title]), authenticated: true)
+        return try decode(data)
+    }
+    func reorderSongs(_ songs: [ImunCatalogItem], in id: Int) async throws {
+        struct Body: Encodable { let songs: [[String]] }
+        let body = try JSONEncoder().encode(
+            Body(songs: songs.map { [$0.provider, $0.id] }))
+        _ = try await send("v1/me/playlists/\(id)/songs/order", method: "PUT",
+                           body: body, authenticated: true)
     }
     func deleteList(_ id: Int) async throws {
         _ = try await send("v1/me/playlists/\(id)", method: "DELETE", authenticated: true)

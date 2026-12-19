@@ -9,11 +9,29 @@ struct ImunAccountSection: View {
     @State private var error: String?
     @State private var confirmLogout = false
     @State private var submitTask: Task<Void, Never>?
+    @State private var showChangePassword = false
+    @State private var currentPassword = ""
+    @State private var newPassword = ""
+    @State private var changingPassword = false
 
     var body: some View {
         Section {
             if api.isLoggedIn {
                 Label(api.email ?? "imun", systemImage: "person.crop.circle.fill")
+                Button("修改密码") { showChangePassword = true }
+                    .alert("修改 imun 密码", isPresented: $showChangePassword) {
+                        SecureField("原密码", text: $currentPassword)
+                        SecureField("新密码（至少 10 位）", text: $newPassword)
+                        Button("保存") { changePassword() }
+                            .disabled(currentPassword.isEmpty || newPassword.count < 10)
+                        Button("取消", role: .cancel) {
+                            currentPassword = ""
+                            newPassword = ""
+                        }
+                    } message: {
+                        Text("修改后其他设备会退出登录，本机保持登录。")
+                    }
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
                 Button("退出登录", role: .destructive) { confirmLogout = true }
                     .confirmationDialog("退出登录？", isPresented: $confirmLogout,
                                         titleVisibility: .visible) {
@@ -61,6 +79,27 @@ struct ImunAccountSection: View {
         .onDisappear {
             submitTask?.cancel()
             if !api.isLoggedIn { api.cancelAuthentication() }
+        }
+    }
+
+    private func changePassword() {
+        guard !changingPassword else { return }
+        changingPassword = true
+        error = nil
+        let current = currentPassword
+        let new = newPassword
+        currentPassword = ""
+        newPassword = ""
+        Task { @MainActor in
+            defer { changingPassword = false }
+            do {
+                try await api.changePassword(current: current, new: new)
+                ToastCenter.shared.show("imun 密码已修改")
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 

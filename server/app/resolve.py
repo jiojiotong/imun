@@ -246,7 +246,11 @@ def _artist_matches(want, hit):
     parts = [_normalized(p) for p in re.split(r"[/、,&]", hit or "")]
     for artist in want:
         wanted = _normalized(artist)
-        if wanted and (hit_whole == wanted or wanted in parts or wanted in hit_whole):
+        # Substring only for longer names: a 1-2 character wanted
+        # name is a substring of countless other singers (李荣 in
+        # 李荣浩, "a" in "Taylor") and must not confirm identity.
+        if wanted and (hit_whole == wanted or wanted in parts
+                       or (len(wanted) >= 3 and wanted in hit_whole)):
             return True
     return False
 
@@ -282,18 +286,23 @@ def _tokens(quality, declared):
     known = [t for t in TOKEN_ORDER if t in declared]
     if not known:
         return [quality]
+    # Explicit tier falls downward only, never upward: a source
+    # declaring only flac is not asked for flac on a 128k request
+    # (the resolved/file caches refuse above-tier hits the same
+    # way), so it simply does not race for that request.
     top = TOKEN_ORDER.index(quality)
-    at_or_below = [t for t in known if TOKEN_ORDER.index(t) <= top]
-    first = at_or_below[-1] if at_or_below else known[0]
-    below = [t for t in reversed(TOKEN_ORDER[:TOKEN_ORDER.index(first) + 1])
-             if t in declared]
-    return below or [first]
+    return [t for t in reversed(TOKEN_ORDER[:top + 1]) if t in declared]
 
 
 def _rank(quality, token, tokens):
+    # Absolute tier rank, never the position inside one source's
+    # token list: a 128k-only source used to rank its 128k at 0,
+    # the same as another source's flac, so the 128k hit won
+    # instantly with the flac candidate still in flight (the
+    # higher-tier grace compares ranks).
     if quality == "auto":
         return AUTO_ORDER.index(token)
-    return tokens.index(token)
+    return len(TOKEN_ORDER) - 1 - TOKEN_ORDER.index(token)
 
 
 def _health_path():
@@ -343,6 +352,10 @@ def _load_health():
                     "streak": int(entry.get("streak") or 0),
                     "last_fail": float(entry.get("last_fail") or 0),
                     "last_ok": float(entry.get("last_ok") or 0),
+                    "ss": int(entry.get("ss") or 0),
+                    "sf": int(entry.get("sf") or 0),
+                    "last_search": float(entry.get("last_search") or 0),
+                    "hash": str(entry.get("hash") or ""),
                 }
             if isinstance(data.get("last_winner"), int):
                 winner = data["last_winner"]
@@ -375,7 +388,8 @@ def _flush_health():
             "sources": {
                 str(source_id): dict(entry)
                 for source_id, entry in _health.items()
-                if max(entry["last_fail"], entry["last_ok"]) >= cutoff
+                if max(entry["last_fail"], entry["last_ok"],
+                       entry.get("last_search", 0)) >= cutoff
             },
         }
     path = _health_path()
@@ -400,42 +414,83 @@ def _schedule_health_flush():
         _health_timer.start()
 
 
-def _health_entry(source_id):
+def _health_entry(source_id, script_hash=None):
+    global _last_winner
     _load_health()
-    return _health.get(source_id)
+    entry = _health.get(source_id)
+    if entry is not None and script_hash:
+        if not entry.get("hash"):
+            # Pre-hash persisted entry: adopt the current script
+            # (its history may belong to an older script, but
+            # there is nothing to compare against yet).
+            entry["hash"] = script_hash
+        elif entry["hash"] != script_hash:
+            # The script was updated in place (same row id): the
+            # old script's failures/demotion must not bury the
+            # new one, and its winner boost must not carry over.
+            fresh = {"s": 0, "f": 0, "streak": 0, "last_fail": 0.0,
+                     "last_ok": 0.0, "ss": 0, "sf": 0, "last_search": 0.0,
+                     "hash": script_hash}
+            with _health_lock:
+                _health[source_id] = fresh
+                if _last_winner == source_id:
+                    _last_winner = None
+            _schedule_health_flush()
+            return fresh
+    return entry
 
 
-def _is_demoted(source_id, now=None):
+def _is_demoted(source_id, now=None, script_hash=None):
     """Consecutive-failure demotion: after DEMOTE_STREAK straight
     failures the source only launches in the second wave. It still
     races (and a win resets the streak), and after a probation spell
     with no fresh failure it earns a first-wave retry, so a source
     that comes back is not buried forever."""
-    entry = _health_entry(source_id)
+    entry = _health_entry(source_id, script_hash)
     if not entry or entry["streak"] < DEMOTE_STREAK:
         return False
     return (now or time.time()) - entry["last_fail"] < DEMOTE_PROBATION_SECONDS
 
 
-def _health_score(source_id):
-    entry = _health_entry(source_id)
+def _health_score(source_id, script_hash=None):
+    entry = _health_entry(source_id, script_hash)
     if not entry:
         return 0
     score = (min(entry["s"], HEALTH_CAP) * 2
              - min(entry["f"], HEALTH_CAP))
-    if _is_demoted(source_id):
+    if _is_demoted(source_id, script_hash=script_hash):
         score -= DEMOTE_PENALTY
     return score
 
 
-def _record_health(source_id, success):
+def _search_health_score(source_id, script_hash=None):
+    """Identity-search ordering only. Search and musicUrl health
+    are tracked apart: a source whose search answers but whose
+    musicUrl always dies used to have its failure streak reset
+    by every search hit, so it was never demoted; conversely a
+    musicUrl winner with broken search kept winning search
+    slots. Demotion is a musicUrl concept."""
+    entry = _health_entry(source_id, script_hash)
+    if not entry:
+        return 0
+    return (min(entry.get("ss", 0), HEALTH_CAP) * 2
+            - min(entry.get("sf", 0), HEALTH_CAP))
+
+
+def _record_health(source_id, success, kind="music", script_hash=None):
     if source_id is None:
         return
-    _load_health()
+    _health_entry(source_id, script_hash)  # script-change reset
     with _health_lock:
         entry = _health.setdefault(source_id, {
-            "s": 0, "f": 0, "streak": 0, "last_fail": 0.0, "last_ok": 0.0})
-        if success:
+            "s": 0, "f": 0, "streak": 0, "last_fail": 0.0,
+            "last_ok": 0.0, "ss": 0, "sf": 0, "last_search": 0.0,
+            "hash": script_hash or ""})
+        if kind == "search":
+            key = "ss" if success else "sf"
+            entry[key] = min(entry.get(key, 0) + 1, HEALTH_CAP)
+            entry["last_search"] = time.time()
+        elif success:
             entry["s"] = min(entry["s"] + 1, HEALTH_CAP)
             entry["streak"] = 0
             entry["last_ok"] = time.time()
@@ -470,8 +525,10 @@ def _music_info(req, platform, song_id, extra=None):
     extra = extra or {}
     if platform == "tx":
         info["strMediaMid"] = extra.get("strMediaMid") or req.qq_media_mid or song_id
-        info["songId"] = int(req.platform_id) if (
-            req.platform == "tx" and req.platform_id.isdigit()) else 0
+        extra_song_id = str(extra.get("songId") or "")
+        info["songId"] = int(extra_song_id) if extra_song_id.isdigit() \
+            else int(req.platform_id) if (
+                req.platform == "tx" and req.platform_id.isdigit()) else 0
     elif platform == "kg":
         song_hash = (extra.get("hash") or song_id).upper()
         album_audio_id = extra.get("albumAudioId") or req.kugou_album_audio_id
@@ -523,8 +580,19 @@ def _version_tag(title):
     with the studio cut (a Live take served for the album track is a
     wrong-song hit, worse than a miss)."""
     folded = unicodedata.normalize("NFKC", title or "").casefold()
+
+    def present(marker):
+        if marker.isascii():
+            # Word boundaries: "Alive" is not Live and
+            # "Discovery" is not a cover; substring matching
+            # tagged both, merging them with the real Live/cover
+            # takes in every cache keyed by this tag.
+            return re.search(r"\b" + re.escape(marker) + r"\b",
+                             folded) is not None
+        return marker in folded
+
     return "+".join(tag for tag, markers in _VERSION_MARKERS
-                    if any(marker in folded for marker in markers))
+                    if any(present(marker) for marker in markers))
 
 
 def _artist_key(artists):
@@ -532,8 +600,9 @@ def _artist_key(artists):
     and ['A、 B'] are the same billing."""
     parts = set()
     for artist in artists or []:
-        for part in re.split(r"[/、,&]|feat\.?|ft\.?|featuring",
-                             artist or "", flags=re.I):
+        for part in re.split(
+                r"[/、,&]|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b",
+                artist or "", flags=re.I):
             normalized = _normalized(part)
             if normalized:
                 parts.add(normalized)
@@ -617,11 +686,17 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
                 buckets.setdefault(rank, []).append(_Candidate(
                     source, platform, token,
                     _music_info(req, platform, song_id, extra), rank))
+    # Launch stagger is relative to the best tier actually in
+    # this race: when every candidate is 128k (or an explicit
+    # 128k request), the absolute rank used to delay the whole
+    # field by 0.6s for nobody's benefit.
+    best_rank = min(buckets) if buckets else 0
     for rank, bucket in buckets.items():
         bucket.sort(key=lambda c: -(
-            _health_score(c.source["id"])
+            _health_score(c.source["id"], c.source.get("script_hash"))
             + (1000 if c.source["id"] == _last_winner else 0)))
-        launch = TIER_LAUNCH_DELAYS[min(rank, len(TIER_LAUNCH_DELAYS) - 1)]
+        launch = TIER_LAUNCH_DELAYS[min(
+            rank - best_rank, len(TIER_LAUNCH_DELAYS) - 1)]
         for index, candidate in enumerate(bucket):
             # Demoted (consecutive-failure) sources launch only in
             # the second wave: they no longer burn upstream calls in
@@ -633,7 +708,9 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
                 candidate.source["id"] == _last_winner
                 or index < 2
                 or (index < FIRST_WAVE
-                    and not _is_demoted(candidate.source["id"])))
+                    and not _is_demoted(
+                        candidate.source["id"],
+                        script_hash=candidate.source.get("script_hash"))))
             candidate.delay = launch + (0.0 if first_wave else WAVE_DELAY)
     return buckets
 
@@ -762,7 +839,8 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     winning. Cancelling the race (the sibling phase won) cancels all
     candidates without recording health or timeout attempts."""
     fallback = None
-    failed_sources = set()
+    race_started = time.monotonic()
+    failed_sources = set()   # (source_id, script_hash)
     if wait_cap is not None:
         budget_end = min(budget_end, time.monotonic() + wait_cap)
     pending = {}          # task -> candidate
@@ -812,9 +890,18 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     live.append((candidate.rank, time.monotonic(),
                                  (candidate, url, True, ms)))
                 elif kind == "unreachable":
+                    # Best tier wins among unconfirmed addresses
+                    # too: the first to arrive used to win even
+                    # when a higher-tier unconfirmed address was
+                    # already in hand. The grace clock still runs
+                    # from the first fallback, bounding latency.
                     if fallback is None:
                         fallback = (candidate, url, False, ms)
                         fallback_at = time.monotonic()
+                    elif candidate.rank < fallback[0].rank:
+                        attempts.append(fallback[0].attempt(
+                            "fail", "验活未确认", fallback[3]))
+                        fallback = (candidate, url, False, ms)
                     else:
                         # Losing unconfirmed candidates used to
                         # leave no attempt row at all.
@@ -826,7 +913,8 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     attempts.append(candidate.attempt("fail", reason, ms))
                 else:
                     attempts.append(candidate.attempt("fail", reason, ms))
-                    failed_sources.add(candidate.source["id"])
+                    failed_sources.add((candidate.source["id"],
+                                        candidate.source.get("script_hash")))
     except asyncio.CancelledError:
         _cancel_background(pending)
         raise
@@ -840,27 +928,31 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         if candidate.started and not won and not grace_cut:
             attempts.append(candidate.attempt(
                 "fail", "超时未响应",
-                int(max(0.0, budget_end - time.monotonic()) * 1000)))
-            failed_sources.add(candidate.source["id"])
+                int((time.monotonic() - race_started) * 1000)))
+            failed_sources.add((candidate.source["id"],
+                                candidate.source.get("script_hash")))
     _cancel_background(pending)
     if outcome is not None:
         if fallback is not None \
                 and fallback[0].source["id"] != outcome[0].source["id"]:
             attempts.append(fallback[0].attempt(
                 "fail", "验活未确认", fallback[3]))
-        _record_health(outcome[0].source["id"], True)
-        failed_sources.discard(outcome[0].source["id"])
-        for source_id in failed_sources:
-            _record_health(source_id, False)
+        _record_health(outcome[0].source["id"], True,
+                       script_hash=outcome[0].source.get("script_hash"))
+        failed_sources = {item for item in failed_sources
+                          if item[0] != outcome[0].source["id"]}
+        for source_id, script_hash in failed_sources:
+            _record_health(source_id, False, script_hash=script_hash)
         return outcome
     # The unconfirmed fallback winner delivered a playable-looking
     # address; the probe timeout is the server's network, not the
     # source's failure. Recording it as a health failure demoted
     # exactly the sources that were winning slow-CDN songs.
     if fallback is not None:
-        failed_sources.discard(fallback[0].source["id"])
-    for source_id in failed_sources:
-        _record_health(source_id, False)
+        failed_sources = {item for item in failed_sources
+                          if item[0] != fallback[0].source["id"]}
+    for source_id, script_hash in failed_sources:
+        _record_health(source_id, False, script_hash=script_hash)
     return fallback
 
 
@@ -870,7 +962,7 @@ def _identity_keywords(req):
     core = _title_core_raw(req.title)
     artist = ""
     if req.artists:
-        artist = req.artists[0].split(" / ")[0].strip()
+        artist = re.split(r"[/、,&]", req.artists[0])[0].strip()
     keywords = []
     if artist:
         keywords.append(f"{core} {artist}")
@@ -891,10 +983,16 @@ def _hit_id(platform, hit):
 
 
 def _hit_duration_ms(hit):
-    interval = str(hit.get("interval") or "")
+    interval = str(hit.get("interval") or "").strip()
     parts = interval.split(":")
-    if len(parts) == 2 and all(p.isdigit() for p in parts):
-        return (int(parts[0]) * 60 + int(parts[1])) * 1000
+    try:
+        if len(parts) == 2:
+            return int((int(parts[0]) * 60 + float(parts[1])) * 1000)
+        if len(parts) == 3:
+            return int(((int(parts[0]) * 60 + int(parts[1])) * 60
+                        + float(parts[2])) * 1000)
+    except ValueError:
+        return 0
     return 0
 
 
@@ -1016,7 +1114,17 @@ def _identity_cache_peek(req, platforms):
     _load_identity_cache()
     cached = _identity_cache.get(_identity_cache_key(req, platforms))
     if cached and cached[0] > time.monotonic():
-        return cached[1]
+        pick = cached[1]
+        # The key carries no duration: a pick filed for one take
+        # must not serve a same-title/artist request whose
+        # duration is far off (the search gate would have
+        # rejected it). Skip, do not evict -- its own duration
+        # may still ask for it.
+        pick_duration = pick.get("duration_ms") or 0
+        if pick_duration and req.duration_ms and abs(
+                pick_duration - req.duration_ms) > 15000:
+            return None
+        return pick
     return None
 
 
@@ -1059,7 +1167,8 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                  req.title[:64], ",".join(platforms), background,
                  int((time.monotonic() - search_started) * 1000))
         return None
-    searchers.sort(key=lambda item: -_health_score(item[0]["id"]))
+    searchers.sort(key=lambda item: -_search_health_score(
+        item[0]["id"], item[0].get("script_hash")))
     # Cap searchers per platform: flooding every worker with search
     # calls starves the carried race sharing the same upstreams.
     capped = []
@@ -1090,10 +1199,11 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                     {"keyword": keyword, "page": 1, "limit": 20},
                     timeout=remaining, background=background)
             except LXError as exc:
-                # Identity search counts toward source health like
-                # musicUrl does (a source whose search always dies
-                # should not keep winning first-wave search slots),
-                # except busy/yield refusals, which never asked it.
+                # Identity search counts toward SEARCH health (a
+                # source whose search always dies should not keep
+                # winning first-wave search slots), never toward
+                # the musicUrl streak, and busy/yield refusals
+                # never asked it at all.
                 # Some scripts declare search but only answer musicSearch.
                 if action == "search" and re.search(
                         r"不支持|not support|unsupported", str(exc), re.I):
@@ -1105,11 +1215,13 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                             background=background)
                     except LXError as retry_exc:
                         if not _is_busy(retry_exc):
-                            _record_health(source["id"], False)
+                            _record_health(source["id"], False, kind="search",
+                                       script_hash=source.get("script_hash"))
                         return [], False
                 else:
                     if not _is_busy(exc):
-                        _record_health(source["id"], False)
+                        _record_health(source["id"], False, kind="search",
+                                       script_hash=source.get("script_hash"))
                     return [], False
             except asyncio.CancelledError:
                 raise
@@ -1117,7 +1229,8 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                 log.warning("identity search failed source=%s "
                             "platform=%s: %s", source["name"],
                             platform, type(exc).__name__)
-                _record_health(source["id"], False)
+                _record_health(source["id"], False, kind="search",
+                                       script_hash=source.get("script_hash"))
                 return [], False
             hits = []
             for hit in reply.get("results") or []:
@@ -1136,12 +1249,14 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
                         "hash": str(hit.get("hash") or ""),
                         "albumAudioId": str(hit.get("albumAudioId") or ""),
                         "strMediaMid": str(hit.get("strMediaMid") or ""),
+                        "songId": str(hit.get("songId") or ""),
                     },
                 })
             if hits:
                 # Answered with results: healthy. An empty answer
                 # is neutral (the song may simply not be there).
-                _record_health(source["id"], True)
+                _record_health(source["id"], True, kind="search",
+                               script_hash=source.get("script_hash"))
             return hits, True
 
     want_title = _normalized(_title_core_raw(req.title))
@@ -1154,7 +1269,8 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         caps = capabilities.get(source["id"]) or {}
         for platform, declared in caps.items():
             if "musicUrl" in (declared or {}).get("actions", []):
-                score = _health_score(source["id"]) + (
+                score = _health_score(
+                    source["id"], source.get("script_hash")) + (
                     1000 if source["id"] == _last_winner else 0)
                 if score > platform_health.get(platform, -10 ** 9):
                     platform_health[platform] = score
@@ -1163,7 +1279,15 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         artist_ok = _artist_matches(req.artists, hit["singer"])
         duration_gap = (abs(hit["duration_ms"] - req.duration_ms)
                         if hit["duration_ms"] and req.duration_ms else 10 ** 9)
-        return (0 if artist_ok else 1,
+        # Duration agreement outranks platform health: an exact-
+        # duration hit on a weaker platform is this recording,
+        # a far-off hit on the healthiest platform may be a
+        # different take by the same singer. Health decides
+        # among duration-agreeing hits (the original reason for
+        # the health term: tx picks raced dead sources).
+        duration_tier = (0 if duration_gap <= 15000
+                         else 1 if duration_gap >= 10 ** 9 else 2)
+        return (0 if artist_ok else 1, duration_tier,
                 -platform_health.get(hit["platform"], -10 ** 9),
                 platform_pref.get(hit["platform"], 9), duration_gap)
 
@@ -1691,7 +1815,8 @@ async def _resolve_track_inner(req, user_id, background=False,
             # upgrades it to the full TTL, failure evicts it.
             # Playback never waits for either.
             entry = _store_resolved(req, candidate, url, confirmed=False)
-            _spawn(_confirm_unconfirmed(req, candidate, url, entry))
+            if entry is not None:
+                _spawn(_confirm_unconfirmed(req, candidate, url, entry))
         winner_attempt = candidate.attempt(
             "success", "缓存命中" if cached else ("" if confirmed else "验活未确认"), ms)
         resolve_ms = elapsed_ms()
@@ -1974,14 +2099,20 @@ async def _resolve_track_inner(req, user_id, background=False,
                 o is not None and not o[2] for o in outcomes.values()):
             fallback_deadline = time.monotonic() + PHASE_FALLBACK_GRACE
     _cancel_background(pending)
-    outcome = None
-    for name in ("carried", "identity"):
-        candidate_outcome = outcomes.get(name)
-        if candidate_outcome is not None and candidate_outcome[2]:
-            outcome = candidate_outcome
-            break
+    # First confirmed phase wins (latency); when both confirm
+    # in the same wait batch, the better tier wins instead of
+    # whichever phase happens to be listed first.
+    confirmed_outcomes = [o for o in outcomes.values()
+                          if o is not None and o[2]]
+    outcome = min(confirmed_outcomes, key=lambda o: o[0].rank) \
+        if confirmed_outcomes else None
     if outcome is None:
-        outcome = outcomes.get("carried") or outcomes.get("identity")
+        # Unconfirmed fallbacks from both phases: best tier
+        # wins, not whichever phase is listed first (a carried
+        # 128k used to beat an identity flac, both unconfirmed).
+        fallbacks = [o for o in outcomes.values() if o is not None]
+        outcome = min(fallbacks, key=lambda o: o[0].rank) \
+            if fallbacks else None
     if outcome is not None:
         return 200, await finish(outcome)
 
@@ -2027,6 +2158,15 @@ def _store_resolved(req, candidate, url, confirmed):
         _cache_key(req, quality=candidate.token),
         _cache_key(req, quality=candidate.token,
                    include_duration=False))))
+    if not confirmed and any(
+            (_resolved_cache.get(key) or {}).get("confirmed")
+            and _resolved_cache[key]["expires"] > now
+            for key in keys):
+        # A concurrent race (tap vs prefetch own-task, upgrade)
+        # already filed a verified address under this tier; an
+        # unconfirmed winner must not downgrade it to the short
+        # TTL. Caller skips the confirm spawn on None.
+        return None
     for key in keys:
         # Move-to-end on re-store: eviction pops the oldest
         # insertion, and a refreshed entry keeping its old slot
@@ -2043,6 +2183,22 @@ def _evict_resolved(entry):
     for key, cached in list(_resolved_cache.items()):
         if cached is entry:
             _resolved_cache.pop(key, None)
+
+
+def evict_resolved_for_source(source_id):
+    """Drop every resolved address won by this source; returns the
+    number of cache keys dropped. Called by admin when a source is
+    disabled, its script is replaced, or it is deleted: without
+    this its addresses kept serving for the rest of CACHE_TTL
+    (30 min) after the admin action. Other sources' entries (and
+    the file cache) are untouched, and the hit path stays DB-free.
+    A race already in flight when the admin acted can still file a
+    fresh entry afterwards; that window is seconds, not the TTL."""
+    doomed = [key for key, entry in list(_resolved_cache.items())
+              if (entry.get("source") or {}).get("id") == source_id]
+    for key in doomed:
+        _resolved_cache.pop(key, None)
+    return len(doomed)
 
 
 async def _confirm_unconfirmed(req, candidate, url, entry):
@@ -2174,7 +2330,10 @@ async def _resolved_cache_hit(req, background=False):
                     cached_duration - req.duration_ms) > 15000:
                 continue
         if not _resolved_entry_acceptable(req, cached):
-            _resolved_cache.pop(key, None)  # low-tier poison, drop it
+            # Not acceptable FOR THIS request (auto refusing a
+            # cached 128k, a legacy higher tier under an explicit
+            # key): skip it, never evict -- an explicit 128k tap
+            # a second later may still be served by that entry.
             continue
         if not cached.get("confirmed", True):
             candidate = _Candidate(cached["source"], cached["platform"],
@@ -2344,8 +2503,6 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     # behind the 2-wide semaphore, each eventually racing a stale
     # song. Beyond PREFETCH_QUEUE_LIMIT, items are dropped and
     # reported -- playback re-resolves on demand anyway.
-    generation = _prefetch_generation.get(user.id, 0) + 1
-    _prefetch_generation[user.id] = generation
     # Bounded concurrency: gathering all items at once let one
     # prefetch batch occupy every file-lookup slot, so concurrent
     # taps (and the batch's own later items) got slot-exhaustion
@@ -2359,6 +2516,7 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     cached_flags = await asyncio.gather(
         *(check(req) for req in requests))
     queued = cached = inflight = dropped = 0
+    generation = None
     for req, is_cached in zip(requests, cached_flags):
         key = _prefetch_key(req)
         if key in _prefetch_inflight or _dedupe_key(req) in _inflight:
@@ -2369,6 +2527,13 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
                 >= PREFETCH_QUEUE_LIMIT:
             dropped += 1
         else:
+            if generation is None:
+                # Only a batch that actually queues supersedes
+                # the previous one: an all-cached (or all-dropped)
+                # batch used to bump the generation and stale-drop
+                # queued prefetches it was not replacing.
+                generation = _prefetch_generation.get(user.id, 0) + 1
+                _prefetch_generation[user.id] = generation
             _prefetch_inflight.add(key)
             _spawn(_prefetch_one(req, user.id, generation))
             queued += 1

@@ -43,7 +43,7 @@ class FakeUpstream:
 
         catalog._read = fake_read
 
-        async def no_account_page(mode, payload):
+        async def no_account_page(mode, payload, **_kw):
             return None
 
         # Session tests exercise the anonymous fallback path; the
@@ -139,7 +139,7 @@ class ModeSessionTest(unittest.TestCase):
 
         catalog._read = fake_read
 
-        async def no_account_page(mode, payload):
+        async def no_account_page(mode, payload, **_kw):
             return None
 
         catalog.account_feed_page = no_account_page
@@ -204,7 +204,7 @@ class AccountModeFeedTest(unittest.TestCase):
         upstream = FakeUpstream(catalog, [range(1, 31)])
         seen_payloads = []
 
-        async def account_page(mode, payload):
+        async def account_page(mode, payload, **_kw):
             seen_payloads.append((mode['id'], payload))
             return [CatalogItem(id=str(i), provider='qishui', kind='song',
                                 title=f'熟{i}', duration_ms=200000)

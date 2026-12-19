@@ -61,6 +61,12 @@ def _summary(row: dict) -> CatalogItem | None:
 class NeteaseCatalog(CatalogProvider):
     name = "netease"
 
+    def __init__(self):
+        # Read by catalog.py to cache degraded answers (anonymous
+        # shelf, /search/get fallback) only briefly.
+        self.degraded_shelf = False
+        self.degraded_search = False
+
     async def _get(self, path: str, cookies: dict | None = None,
                    **params: str | int) -> dict:
         # Shared keep-alive client; account cookies ride as a header
@@ -92,11 +98,17 @@ class NeteaseCatalog(CatalogProvider):
             log.warning("netease personalized shelf failed", exc_info=True)
             rows = None
         if rows:
+            self.degraded_shelf = False
             log.info("netease shelf via account playlists=%d", len(rows))
             return rows[:limit]
+        self.degraded_shelf = True
         log.warning("netease shelf anonymous hot fallback")
         data = await self._get("/playlist/list", cat="全部", order="hot", limit=limit, offset=0)
-        return [item for row in _rows(data.get("playlists")) if (item := _summary(as_dict(row)))][:limit]
+        found = {}
+        for row in _rows(data.get("playlists")):
+            if (item := _summary(as_dict(row))):
+                found.setdefault(item.id, item)
+        return list(found.values())[:limit]
 
     async def search_songs(self, query: str, limit: int = 50, offset: int = 0) -> list[CatalogItem]:
         # Anonymous /search/get silently degrades: it answers 10
@@ -108,6 +120,7 @@ class NeteaseCatalog(CatalogProvider):
         # with cookies is only the fallback.
         from . import account_netease
         cookies = account_netease.saved_cookies()
+        self.degraded_search = False
         try:
             headers = {"Referer": "https://music.163.com/"}
             if cookies:
@@ -123,14 +136,22 @@ class NeteaseCatalog(CatalogProvider):
                 raise UpstreamProviderError(
                     self.name, "NetEase cloudsearch request rejected")
         except UpstreamProviderError:
+            self.degraded_search = True
             log.warning("netease cloudsearch failed; /search/get fallback "
                         "logged_in=%s", bool(cookies), exc_info=True)
             data = await self._get("/search/get", cookies=cookies,
                                    s=query, type=1, limit=limit, offset=offset)
         result = as_dict(data.get("result"))
-        if result.get("songCount") == 0:
-            return []
-        items = [item for row in _rows(result.get("songs")) if (item := _song(as_dict(row)))][:limit]
+        # songCount==0 with songs present is an upstream inconsistency,
+        # not a zero result: trust the rows actually returned.
+        if "songs" not in result and result.get("songCount") != 0:
+            raise UpstreamProviderError(
+                self.name, "Missing public catalogue results")
+        found = {}
+        for row in _rows(result.get("songs")) if result.get("songs") else []:
+            if (item := _song(as_dict(row))):
+                found.setdefault(item.id, item)
+        items = list(found.values())[:limit]
         await self._fill_covers(items)
         return items
 
@@ -151,9 +172,16 @@ class NeteaseCatalog(CatalogProvider):
                         if (song := _song(as_dict(raw))) and song.cover_url]
             # Batches are independent; serially they stacked an
             # upstream RTT (plus retry) per 50 songs on search.
+            # return_exceptions: one failed batch used to discard the
+            # covers every other batch had already fetched.
             for songs in await asyncio.gather(*(
                     batch_covers(missing[start:start + _BATCH])
-                    for start in range(0, len(missing), _BATCH))):
+                    for start in range(0, len(missing), _BATCH)),
+                    return_exceptions=True):
+                if isinstance(songs, Exception):
+                    log.warning("netease search cover batch failed",
+                                exc_info=songs)
+                    continue
                 for song in songs:
                     covers[song.id] = song.cover_url
         except UpstreamProviderError:
@@ -173,11 +201,17 @@ class NeteaseCatalog(CatalogProvider):
         if not summary or summary.id != remote_id:
             raise UpstreamProviderError(self.name, "Public playlist unavailable or ID mismatch")
 
-        # Public detail embeds a preview. Its public trackIds define membership and order.
+        # Public detail embeds a preview. Its public trackIds define
+        # membership and order. Deleted songs leave invalid/zero ids
+        # and trackCount drift in real playlists; one dead entry used
+        # to blank the whole playlist. Serve the songs that resolve,
+        # in playlist order, and only fail when none do.
         preview = as_list(row.get("tracks"))
-        ids = [_id(as_dict(t).get("id")) for t in _rows(row.get("trackIds", preview))]
-        if not all(ids) or ("trackCount" in row and summary.track_count != len(ids)):
-            raise UpstreamProviderError(self.name, "Incomplete public playlist index")
+        ids = [i for t in _rows(row.get("trackIds", preview))
+               if (i := _id(as_dict(t).get("id")))]
+        if summary.track_count and not ids:
+            raise UpstreamProviderError(
+                self.name, "Incomplete public playlist index")
         songs = {item.id: item for t in preview if (item := _song(as_dict(t)))}
         missing = list(dict.fromkeys(i for i in ids if i not in songs))
         # A large playlist is dozens of 50-song batches; serially
@@ -202,8 +236,12 @@ class NeteaseCatalog(CatalogProvider):
                 for start in range(0, len(missing), _BATCH))):
             for song in batch_result:
                 songs[song.id] = song
-        if any(i not in songs for i in ids):
+        items = [songs[i] for i in ids if i in songs]
+        if ids and not items:
             raise UpstreamProviderError(self.name, "Incomplete public song metadata")
+        if len(items) != len(ids):
+            log.warning("netease playlist songs unavailable playlist=%s "
+                        "served=%d of %d", remote_id, len(items), len(ids))
         return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
-                             track_count=len(ids), items=[songs[i] for i in ids])
+                             track_count=len(items), items=items)

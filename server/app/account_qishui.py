@@ -135,6 +135,11 @@ class QishuiAccount:
         self.token = None; self.expires = 0.0; self.last_poll = 0.0; self.scanned = False
         self._logged_in = False
         self._sign_failed_at = -3600.0
+        # query -> (expires, rows, exhausted): one upstream ranking
+        # snapshot per query, so page 2 slices the same list page 1
+        # came from instead of re-drawing (and possibly reordering)
+        # the whole search per offset.
+        self._search_cache: dict = {}
         self.last_stage = 'initialize'
         self.last_error_code = self.last_http = None
         self.next_poll = self.transients = self.profile_attempts = 0
@@ -860,6 +865,8 @@ class QishuiAccount:
         return await self._verify(restoring=True)
 
     async def logout(self) -> dict[str, Any]:
+        self._search_cache.clear()
+        self._logged_in = False
         if self.context:
             await self.context.clear_cookies()
         self.token = None; self.scanned = False
@@ -1001,17 +1008,33 @@ class QishuiAccount:
         """Logged-in account search: GET /luna/pc/search/track with the
         PC client shape (3.7.0) plus app signature. Returns None when
         not logged in or the signer/upstream fails, so the caller falls
-        back to the public playlist corpus."""
+        back to the public playlist corpus. A successful upstream answer
+        with no songs returns [] — a legitimate zero-result (or a page
+        past the end) must not resurrect corpus substring matches."""
         if not self._logged_in:
             return None
+        cache_key = " ".join(str(query).casefold().split())
+        hit = self._search_cache.get(cache_key)
+        if hit and hit[0] <= time.monotonic():
+            hit = None
+        if hit and (hit[2] or len(hit[1]) >= offset + limit):
+            return hit[1][offset:offset + limit]
         if not self.context:
             await self._open()
         cookie = "; ".join(f"{c['name']}={c['value']}"
                             for c in await self.context.cookies())
         if not cookie:
             return None
-        found: dict[str, CatalogItem] = {}
-        cursor, visited = '0', set()
+        # Resume a shallower snapshot from its cursor instead of
+        # re-drawing page 1: the ranking page 1 came from is the
+        # ranking page 2 must continue.
+        found: dict[str, CatalogItem] = (
+            {row.id: row for row in hit[1]} if hit else {})
+        cursor, visited = (hit[3] if hit and hit[3] else '0'), set()
+        # One search_id for the whole paged search; a fresh id per page
+        # presented each cursor page as a brand-new search upstream.
+        search_id = hit[4] if hit and len(hit) > 4 and hit[4] else str(uuid.uuid4())
+        exhausted = False
         while len(found) < offset + limit and cursor not in visited and len(visited) < 10:
             visited.add(cursor)
             params = [
@@ -1024,7 +1047,7 @@ class QishuiAccount:
                 ('resolution', ''), ('device_platform', 'windows'),
                 ('device_type', 'Windows'), ('os_version', 'Windows 11'),
                 ('fp', self.device_id), ('q', query), ('cursor', cursor),
-                ('count', '20'), ('search_id', str(uuid.uuid4())),
+                ('count', '20'), ('search_id', search_id),
                 ('search_method', 'input'),
                 ('_rticket', str(int(time.time() * 1000))),
             ]
@@ -1059,6 +1082,13 @@ class QishuiAccount:
                 log.warning("qishui search upstream empty body")
                 return None
             body = unwrap(json.loads(text))
+            if body.get('status_code') not in (None, 0, '0'):
+                # Degraded/empty_search answers carry a status_code and
+                # an empty result_groups; that is a failure, not a
+                # legitimate zero-result.
+                log.warning("qishui search upstream status_code=%s",
+                            body.get('status_code'))
+                return None
             groups = body.get('result_groups')
             if not isinstance(groups, list):
                 log.warning("qishui search upstream no result_groups "
@@ -1077,14 +1107,18 @@ class QishuiAccount:
                         groups[0] if groups else {})
             nxt = str(page.get('next_cursor') or body.get('next_cursor') or '')
             if str(page.get('has_more')).lower() not in ('true', '1') or not nxt:
+                exhausted = True
                 break
             cursor = nxt
         rows = list(found.values())
-        if not rows:
-            log.warning("qishui account search returned no songs")
-        return rows[offset:offset + limit] or None
+        if len(self._search_cache) >= 64:
+            self._search_cache.clear()
+        self._search_cache[cache_key] = (
+            time.monotonic() + 300, rows, exhausted,
+            '' if exhausted else cursor, search_id)
+        return rows[offset:offset + limit]
 
-    async def signed_feed_page(self, path, payload) -> list[CatalogItem] | None:
+    async def signed_feed_page_full(self, path, payload):
         """One logged-in feed page: POST /luna/pc/feed/<path> with
         the Swift client's signedPCPost shape (full PC query, account
         cookie, x-helios/x-medusa, X-SS-STUB). This is the official
@@ -1096,7 +1130,11 @@ class QishuiAccount:
         familiar request returned 9/29 (3 exact recent tracks), fresh
         0 exact recent tracks. Returns None when not logged in or the
         signer/upstream fails, so the caller falls back to the public
-        anonymous feed."""
+        anonymous feed. Returns (songs, next_cursor, has_more); a
+        successful page with no songs is ([], cursor, has_more), not
+        None, so callers can tell an empty draw from a broken signer
+        (the radio cursor lives only in this response — discarding it
+        made every radio refill redraw page 1)."""
         if not self._logged_in:
             return None
         if not self.context:
@@ -1166,22 +1204,37 @@ class QishuiAccount:
                     songs.setdefault(item.id, item)
         if not songs:
             log.warning("qishui feed %s returned no songs", path)
-        return list(songs.values()) or None
+        cursor = str(data.get('next_cursor') or data.get('cursor') or '')
+        has_more = str(data.get('has_more')).lower() in ('true', '1')
+        return list(songs.values()), cursor, has_more
+
+    async def signed_feed_page(self, path, payload) -> list[CatalogItem] | None:
+        page = await self.signed_feed_page_full(path, payload)
+        return page[0] if page is not None else None
 
     async def mode_feed_page(self, payload) -> list[CatalogItem] | None:
         return await self.signed_feed_page('song-tab', payload)
 
+    async def radio_feed_page_full(self, payload):
+        """Logged-in radio page with its cursor. The anonymous
+        radio/tracks page draws generic songs (0/16 by
+        recently-played artists over 6 pages, 2026-12-19); the cookie
+        page drew 3/18, and the Swift client always sends this
+        signed+cookie and threads next_cursor through refills."""
+        return await self.signed_feed_page_full('radio/tracks', payload)
+
     async def radio_feed_page(self, payload) -> list[CatalogItem] | None:
-        """Logged-in radio page. The anonymous radio/tracks page draws
-        generic songs (0/16 by recently-played artists over 6 pages,
-        2026-12-19); the cookie page drew 3/18, and the Swift client
-        always sends this signed+cookie."""
-        return await self.signed_feed_page('radio/tracks', payload)
+        page = await self.radio_feed_page_full(payload)
+        return page[0] if page is not None else None
 
 # Module-level async facade preserves the legacy account(port, action) call style.
 _default: QishuiAccount | None = None
 last_stage = 'initialize'
 last_http = last_error_code = None
+# Restore backoff shared by check() and _ensure_account(): after a
+# failed restore, search/feed fall back to anonymous for 60s instead
+# of relaunching Chromium on every call. -3600 = no backoff.
+_restore_failed_at = -3600.0
 
 
 def _snapshot(obj):
@@ -1198,7 +1251,9 @@ async def close_account():
 
 
 async def start():
-    global _default
+    global _default, _restore_failed_at
+    # A fresh login attempt supersedes any restore backoff.
+    _restore_failed_at = -3600.0
     await close_account()
     obj = _default = QishuiAccount()
     try:
@@ -1215,6 +1270,7 @@ async def start():
 
 async def check():
     global _default, last_stage, last_error_code, last_http
+    global _restore_failed_at
     last_stage, last_error_code, last_http = 'status_route', None, None
     pending = _default and _default.token
     if not pending and not STATE.exists():
@@ -1224,9 +1280,16 @@ async def check():
     obj = _default
     try:
         result = await (obj.check() if pending else obj.restore())
-        if result['status'] in ('expired','failed','unverified') or (
+        if result.get('connected'):
+            _restore_failed_at = -3600.0
+        elif result['status'] in ('expired','failed','unverified') or (
                 result['status'] == 'verification_required'
                 and not result.get('verify')):
+            # Closing the browser here without stamping the backoff
+            # let the next search/feed restore relaunch Chromium,
+            # alternating with every admin status check. Stamp it
+            # so _ensure_account falls back to anonymous for 60s.
+            _restore_failed_at = time.monotonic()
             await close_account()
         return result
     finally:
@@ -1252,6 +1315,8 @@ async def verify_cancel():
 
 
 async def logout():
+    global _restore_failed_at
+    _restore_failed_at = -3600.0
     STATE.unlink(missing_ok=True)
     await close_account()
     return dict(configured=True,connected=False,status='idle')
@@ -1259,7 +1324,6 @@ async def logout():
 
 
 _restore_lock = asyncio.Lock()
-_restore_failed_at = -3600.0
 
 
 async def _ensure_account():
@@ -1332,3 +1396,12 @@ async def radio_feed_page(payload):
     if not account:
         return None
     return await account.radio_feed_page(payload)
+
+
+async def radio_feed_page_full(payload):
+    """One logged-in radio page as (songs, next_cursor, has_more);
+    None when not logged in or the signer/upstream fails."""
+    account = await _ensure_account()
+    if not account:
+        return None
+    return await account.radio_feed_page_full(payload)

@@ -87,16 +87,25 @@ class ServiceTests(unittest.TestCase):
     def test_music_index(self):
         from app.catalog import PROVIDERS, _cache, library
         from app.schemas import CatalogDetail, CatalogItem
+        from app.transport import UpstreamProviderError
         song=CatalogItem(id='12323',provider='netease',kind='song',title='本地曲库验证')
         detail=CatalogDetail(id='345678',provider='netease',title='测试歌单',items=[song,song])
         url='/v1/catalog/playlists/netease/345678'
         with TestClient(self.app) as c, patch.object(PROVIDERS['netease'],'playlist',AsyncMock(return_value=detail)) as fetch:
             self.assertEqual(c.get(url).status_code,200)
             _cache.clear()
+            # Detail refresh: once the response cache expires the
+            # upstream is asked again. The 7-day index snapshot is
+            # only the stale-if-error fallback; serving it fresh
+            # hid platform playlist changes for a week.
             self.assertEqual([i['id'] for i in c.get(url).json()['items']],['12323','12323'])
-            self.assertEqual(fetch.await_count,1)
+            self.assertEqual(fetch.await_count,2)
             self.assertEqual(len(library.matches('netease','song',song.title,10,0)),1)
             self.assertEqual(c.get('/admin/api/library').status_code,401)
+            # Upstream down: the stored snapshot still answers.
+            _cache.clear()
+            fetch.side_effect=UpstreamProviderError('netease','down',502)
+            self.assertEqual([i['id'] for i in c.get(url).json()['items']],['12323','12323'])
 
     def test_qishui_stale(self):
         from app.catalog import _cache, runtime, PROVIDERS

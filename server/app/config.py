@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     request_timeout_seconds: float = Field(default=6.0, gt=0, le=30)
     register_enabled: bool = True
     max_favorites_per_user: int = Field(default=10000, ge=1)
+    max_playlists_per_user: int = Field(default=1000, ge=1)
+    max_songs_per_playlist: int = Field(default=10000, ge=1)
     catalog_max_limit: int = Field(default=100, ge=1, le=100)
     # Song file cache: local disk first, NAS archive behind it. The
     # container mounts host /opt/imun/cache and /mnt/nas-music at

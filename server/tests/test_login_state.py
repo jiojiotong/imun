@@ -115,8 +115,8 @@ class QishuiAccountFirstTest(unittest.IsolatedAsyncioTestCase):
     async def test_radio_tracks_prefer_account_page(self):
         catalog = QishuiCatalog()
         song = item(9, kind="song")
-        with patch.object(account_qishui, "radio_feed_page",
-                          new=AsyncMock(return_value=[song])) as page:
+        with patch.object(account_qishui, "radio_feed_page_full",
+                          new=AsyncMock(return_value=([song], "", False))) as page:
             rows = await catalog.feed(radio="123")
         self.assertEqual(rows, [song])
         self.assertEqual(page.await_args.args[0]["radio_id"], "123")

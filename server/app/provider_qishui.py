@@ -39,14 +39,36 @@ class QishuiCatalog(CatalogProvider):
     _FEED_SEEN_LIMIT = 300   # seen-ring capacity per mode
     _FEED_PLAYED_LIMIT = 20  # played_media entries sent per page
 
+    # A feed assembly must finish inside catalog.py's 25s request
+    # budget with room to spare: songs are marked seen as they are
+    # collected, so an outer timeout cancelling mid-assembly burns
+    # them unheard and 502s away the fresh batch already gathered.
+    _FEED_DEADLINE = 20.0
+    # Sessions idle longer than this restart: played_media/seen from
+    # a previous listening day (or a previous account) must not keep
+    # filtering today's familiar stream.
+    _SESSION_IDLE = 7200.0
+
     def __init__(self):
         self._songs: OrderedDict[str, tuple[float, CatalogItem, str]] = OrderedDict()
         self._seeded = 0.0
         self._lock = asyncio.Lock()
         self._feed_sessions: dict[str, dict] = {}
         self._feed_locks: dict[str, asyncio.Lock] = {}
+        self._radio_sessions: dict[str, dict] = {}
+        self._radio_locks: dict[str, asyncio.Lock] = {}
+        self._radio_meta: dict[str, dict] = {}
         self._seed_task: asyncio.Task | None = None
         self._account_page_failed_at = -3600.0
+        self._radio_failed_at = -3600.0
+        self._feed_account_flag = None
+        # Set by the shelf/radios/modes draws so catalog.py can cache
+        # a degraded (anonymous/generic) answer only briefly instead
+        # of pinning it for the full TTL after one account hiccup.
+        self.degraded_shelf = False
+        self._last_shelf_ids: set[str] = set()
+        self.degraded_radios = False
+        self.degraded_modes = False
 
     async def _read(self, url: str, **options) -> dict:
         root = await request_json(
@@ -69,14 +91,25 @@ class QishuiCatalog(CatalogProvider):
         try:
             from . import account_qishui
             async with asyncio.timeout(10):
-                rows = await account_qishui.recommendations(limit)
+                # Draw a wider pool on repeat shelves so the refresh
+                # can prefer playlists the last shelf did not show:
+                # the upstream draw is random with heavy overlap
+                # (5 rounds -> 41 unique), so a plain redraw mostly
+                # reshuffles the same shelf.
+                want = min(100, limit * 2) if self._last_shelf_ids else limit
+                rows = await account_qishui.recommendations(want)
         except Exception:
             log.warning('qishui recommended playlists account page failed',
                         exc_info=True)
             rows = None
         if rows:
+            self.degraded_shelf = False
+            rows = sorted(rows, key=lambda r: r.id in self._last_shelf_ids)
+            rows = rows[:limit]
+            self._last_shelf_ids = {r.id for r in rows}
             log.info('qishui shelf via account playlists=%d', len(rows))
-            return rows[:limit]
+            return rows
+        self.degraded_shelf = True
         log.warning('qishui shelf anonymous fallback')
         # One discover/mix call returns only ~8-10 playlists no matter the
         # count; reroll (each call is a fresh random page) and dedupe until
@@ -103,7 +136,10 @@ class QishuiCatalog(CatalogProvider):
                 break
         if not found:
             raise UpstreamProviderError(self.name, 'Public playlists unavailable')
-        return list(found.values())[:limit]
+        rows = sorted(found.values(),
+                      key=lambda r: r.id in self._last_shelf_ids)[:limit]
+        self._last_shelf_ids = {r.id for r in rows}
+        return rows
 
     async def playlist(self, remote_id: str) -> CatalogDetail:
         if not re.fullmatch('[1-9][0-9]{0,19}', remote_id):
@@ -144,10 +180,24 @@ class QishuiCatalog(CatalogProvider):
                 break
             cursor = first_text(data.get('next_cursor'))
             if not cursor or cursor in visited:
+                # A repeating/missing cursor with songs already in
+                # hand is a truncated playlist, not a failed one:
+                # raising here blanked the whole detail (same class
+                # as the media_resources=null page above).
+                if songs:
+                    log.warning('qishui playlist cursor stalled '
+                                'playlist=%s songs=%d', remote_id,
+                                len(songs))
+                    break
                 raise UpstreamProviderError(self.name, 'Invalid playlist cursor')
             visited.add(cursor)
         else:
-            raise UpstreamProviderError(self.name, 'Playlist exceeds page limit')
+            # Page budget spent with songs collected: serve the
+            # partial playlist instead of discarding 40 pages.
+            if not songs:
+                raise UpstreamProviderError(self.name, 'Playlist exceeds page limit')
+            log.warning('qishui playlist page limit playlist=%s songs=%d',
+                        remote_id, len(songs))
         if summary.track_count and not songs:
             raise UpstreamProviderError(self.name, 'No available public tracks')
         now = time.monotonic()
@@ -159,7 +209,12 @@ class QishuiCatalog(CatalogProvider):
             self._songs.popitem(last=False)
         return CatalogDetail(id=remote_id, provider=self.name, title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
-                             track_count=summary.track_count or len(songs), items=list(songs.values()))
+                             # Items are deduped and may be truncated by
+                             # a null/stalled page; the header count
+                             # must describe the list actually served,
+                             # not the upstream total incl. unavailable.
+                             track_count=len(songs) or summary.track_count,
+                             items=list(songs.values()))
 
     async def _seed_corpus(self) -> None:
         async with self._lock:
@@ -232,30 +287,21 @@ class QishuiCatalog(CatalogProvider):
             raise UpstreamProviderError(self.name, 'Playlist index not ready')
         needle = _term(query)
         hits = [s for _, s, index in self._songs.values() if needle in index]
-        hits.sort(key=lambda song: (_term(song.title) != needle, song.id))
+        # Exact title, then exact artist, then title prefix; the old
+        # exact-title-or-id order buried the artist's own songs under
+        # every substring hit with a smaller id.
+        hits.sort(key=lambda song: (
+            _term(song.title) != needle,
+            _term(song.subtitle) != needle,
+            not _term(song.title).startswith(needle),
+            song.id))
         return hits[offset:offset + limit]
 
     _params = {'aid': 386088, 'app_name': 'luna_pc', 'region': 'cn'}
 
-    async def radios(self) -> list[CatalogItem]:
+    def _parse_radios(self, result) -> dict:
         from .provider_qishui_data import _cover
-        # Logged-in discover/mix first: the anonymous radio shelf is a
-        # generic draw (anon-vs-anon overlap 19/30 vs anon-vs-cookie
-        # 9/30, 2026-12-19).
-        result = None
-        try:
-            from . import account_qishui
-            async with asyncio.timeout(8):
-                result = await account_qishui.discover_mix(-2)
-        except Exception:
-            log.warning('qishui radios account page failed', exc_info=True)
-        if result:
-            log.info('qishui radios via account')
-        else:
-            log.warning('qishui radios anonymous fallback')
-            result = await self._read('https://api.qishui.com/luna/pc/discover/mix', params=self._params,
-                                      json={'block_type': 'discover_playlist_mix', 'sub_channel_id': -2,
-                                            'exposure_radio_list': []})
+        from urllib.parse import parse_qs, urlsplit
         stations = {}
         for block in as_list(result.get('inner_block')):
             for res in as_list(as_dict(block).get('resources')):
@@ -269,6 +315,44 @@ class QishuiCatalog(CatalogProvider):
                 covers = as_list(style.get('cover_url_list'))
                 stations[rid] = CatalogItem(id=rid, provider=self.name, kind='radio', title=title,
                                              cover_url=_cover(covers[0]) if covers else '')
+                # flow_type/trigger_info ride in style.link (the Swift
+                # client reads them there); discarding them and
+                # hardcoding flow_type=2/'' drew the wrong stream for
+                # radios that carry their own.
+                query = parse_qs(urlsplit(string(style.get('link'))).query)
+                flow = string((query.get('flow_type') or [''])[0])
+                self._radio_meta[rid] = {
+                    'flow_type': int(flow) if flow.isdigit() else 2,
+                    'trigger_info': string((query.get('trigger_info') or [''])[0]),
+                }
+        return stations
+
+    async def radios(self) -> list[CatalogItem]:
+        # Logged-in discover/mix first: the anonymous radio shelf is a
+        # generic draw (anon-vs-anon overlap 19/30 vs anon-vs-cookie
+        # 9/30, 2026-12-19).
+        result = None
+        try:
+            from . import account_qishui
+            async with asyncio.timeout(8):
+                result = await account_qishui.discover_mix(-2)
+        except Exception:
+            log.warning('qishui radios account page failed', exc_info=True)
+        stations = self._parse_radios(result) if result else {}
+        if stations:
+            self.degraded_radios = False
+            log.info('qishui radios via account')
+            return list(stations.values())
+        # An account page with no radio resources (stale session
+        # answering a shell body) used to raise here instead of
+        # falling back: `if result` was truthy for the shell, so the
+        # anonymous draw below never ran.
+        self.degraded_radios = True
+        log.warning('qishui radios anonymous fallback')
+        result = await self._read('https://api.qishui.com/luna/pc/discover/mix', params=self._params,
+                                  json={'block_type': 'discover_playlist_mix', 'sub_channel_id': -2,
+                                        'exposure_radio_list': []})
+        stations = self._parse_radios(result)
         if not stations:
             raise UpstreamProviderError(self.name, 'Radio metadata unavailable')
         return list(stations.values())
@@ -278,6 +362,7 @@ class QishuiCatalog(CatalogProvider):
         result = {'default':{'id':'default','title':'默认推荐','scene':''},
                   'familiar':{'id':'familiar','title':'熟悉模式','scene':''},
                   'fresh':{'id':'fresh','title':'新鲜模式','scene':''}}
+        scenes = 0
         for block in as_list(data.get('feed_mode_block')):
             for raw in as_list(as_dict(block).get('feed_mode')):
                 entry = as_dict(raw)
@@ -285,11 +370,22 @@ class QishuiCatalog(CatalogProvider):
                 key = string(obj.get('sub_queue_type'))
                 title = string(entry.get('text'))
                 sid = string(obj.get('scene_mode_id'))
+                # A scene entry keyed like a built-in mode must not
+                # overwrite it (熟悉模式 silently becoming a scene).
+                if key in result:
+                    continue
                 if re.fullmatch('[a-zA-Z0-9_]{1,64}',key) and title and sid.isdecimal():
                     result[key] = {'id':key,'title':title,'scene':sid}
+                    scenes += 1
+        # No scene modes parsed (degraded upstream answer) is not the
+        # same as "no scene modes exist": flag it so catalog.py
+        # caches the short list only briefly.
+        self.degraded_modes = scenes == 0
+        if self.degraded_modes:
+            log.warning('qishui modes returned no scene modes')
         return list(result.values())
 
-    async def _feed_page(self, path: str, payload: dict) -> list[CatalogItem]:
+    async def _feed_page_full(self, path: str, payload: dict):
         data = await self._read('https://api.qishui.com/luna/pc/feed/' + path,
                                 params=self._params, json=payload)
         songs = {}
@@ -297,7 +393,13 @@ class QishuiCatalog(CatalogProvider):
             song = qishui_song(track_entity(as_dict(row)))
             if song:
                 songs.setdefault(song.id, song)
-        return list(songs.values())
+        cursor = first_text(data.get('next_cursor'), data.get('cursor'))
+        has_more = string(data.get('has_more')).lower() in ('true', '1')
+        return list(songs.values()), cursor, has_more
+
+    async def _feed_page(self, path: str, payload: dict) -> list[CatalogItem]:
+        page = await self._feed_page_full(path, payload)
+        return page[0]
 
     @staticmethod
     def _mode_preference(mode) -> dict:
@@ -307,30 +409,34 @@ class QishuiCatalog(CatalogProvider):
             return {'feed_preference': {'preference_mode': mode['id']}}
         return {}
 
+    def _check_account_flag(self):
+        """Feed sessions belong to whoever is logged in: a logout or
+        account switch must not keep filtering (or reporting
+        played_media from) the previous account's seen ring."""
+        try:
+            from . import account_qishui
+            account = account_qishui._default
+            flag = bool(account and account._logged_in)
+        except Exception:
+            flag = False
+        if self._feed_account_flag is None:
+            self._feed_account_flag = flag
+        elif flag != self._feed_account_flag:
+            self._feed_account_flag = flag
+            self._feed_sessions.clear()
+            self._radio_sessions.clear()
+            log.info('qishui feed sessions reset (account state changed)')
+
+    @staticmethod
+    def _played(seen) -> list[dict]:
+        return [{'media_id': sid, 'type': 'track',
+                 'duration': max(1, mills // 1000),
+                 'played_mills': mills}
+                for sid, mills in list(seen.items())[-QishuiCatalog._FEED_PLAYED_LIMIT:][::-1]]
+
     async def feed(self, *, radio=None, mode=None, session: bool = True) -> list[CatalogItem]:
         if radio:
-            payload = {'radio_id': radio, 'cursor': '', 'flow_type': 2,
-                       'trigger_info': '', 'played_media': []}
-            # Signed+cookie like the Swift client; the anonymous page
-            # draws generic songs (0/16 recently-played-artist songs
-            # vs 3/18 with the account cookie, 2026-12-19).
-            songs = None
-            try:
-                from . import account_qishui
-                async with asyncio.timeout(8):
-                    songs = await account_qishui.radio_feed_page(payload)
-            except Exception:
-                log.warning('qishui radio account page failed radio=%s',
-                            radio, exc_info=True)
-            if songs:
-                log.info('qishui radio via account radio=%s songs=%d',
-                         radio, len(songs))
-                return songs
-            log.warning('qishui radio anonymous fallback radio=%s', radio)
-            songs = await self._feed_page('radio/tracks', payload)
-            if not songs:
-                raise UpstreamProviderError(self.name, 'Public feed unavailable')
-            return songs
+            return await self._radio_feed(radio)
         if not session:
             # Anonymous one-shot page (search-corpus seeding only): never
             # touches the listener session below.
@@ -342,7 +448,108 @@ class QishuiCatalog(CatalogProvider):
             return songs
         return await self._mode_feed(mode)
 
-    async def account_feed_page(self, mode, payload) -> list[CatalogItem] | None:
+    async def _radio_feed(self, radio: str) -> list[CatalogItem]:
+        """Radio refills are a session, like mode feeds: the Swift
+        client threads next_cursor + played_media through every page
+        and sends the radio's own flow_type/trigger_info. The server
+        used to send cursor='' / played_media=[] / flow_type=2 every
+        time, so the refresh button and every refill redrew the same
+        opening batch."""
+        lock = self._radio_locks.setdefault(radio, asyncio.Lock())
+        async with lock:
+            self._check_account_flag()
+            now = time.monotonic()
+            state = self._radio_sessions.get(radio)
+            if state is None or now - state['last_used'] > self._SESSION_IDLE:
+                state = {'cursor': '', 'seen': OrderedDict(),
+                         'last_used': now}
+                self._radio_sessions[radio] = state
+            state['last_used'] = now
+            seen: OrderedDict[str, int] = state['seen']
+            had_seen = bool(seen)
+            meta = self._radio_meta.get(radio) or {}
+            collected: list[CatalogItem] = []
+            collected_ids: set[str] = set()
+            deadline = now + self._FEED_DEADLINE
+            wrapped = False
+            for _ in range(self._FEED_MAX_PAGES):
+                remaining = deadline - time.monotonic()
+                if len(collected) >= self._FEED_TARGET or remaining <= 0.5:
+                    break
+                payload = {'radio_id': radio, 'cursor': state['cursor'],
+                           'flow_type': meta.get('flow_type', 2),
+                           'trigger_info': meta.get('trigger_info', ''),
+                           'played_media': self._played(seen)}
+                page = None
+                if time.monotonic() - self._radio_failed_at >= 60:
+                    try:
+                        from . import account_qishui
+                        async with asyncio.timeout(min(8, remaining)):
+                            page = await account_qishui.radio_feed_page_full(payload)
+                    except Exception:
+                        self._radio_failed_at = time.monotonic()
+                        log.warning('qishui radio account page failed '
+                                    'radio=%s', radio, exc_info=True)
+                        page = None
+                    if page is None:
+                        # Not logged in / signer down: cool down so
+                        # every refill does not re-pay the failure
+                        # before the anonymous draw.
+                        self._radio_failed_at = time.monotonic()
+                if page is not None:
+                    if page[0]:
+                        log.info('qishui radio via account radio=%s '
+                                 'songs=%d', radio, len(page[0]))
+                else:
+                    log.warning('qishui radio anonymous fallback radio=%s',
+                                radio)
+                    try:
+                        async with asyncio.timeout(
+                                max(0.5, deadline - time.monotonic())):
+                            page = await self._feed_page_full(
+                                'radio/tracks', payload)
+                    except (TimeoutError, UpstreamProviderError):
+                        if collected:
+                            break
+                        raise
+                songs, cursor, has_more = page
+                consumed = True
+                for song in songs:
+                    if len(collected) >= self._FEED_TARGET:
+                        # Surplus stays unseen and the cursor stays
+                        # put, so the next request redraws this page
+                        # and serves the surplus instead of losing it
+                        # past the cursor.
+                        consumed = False
+                        break
+                    if song.id in seen or song.id in collected_ids:
+                        continue
+                    collected.append(song)
+                    collected_ids.add(song.id)
+                    seen[song.id] = song.duration_ms or 30000
+                    while len(seen) > self._FEED_SEEN_LIMIT:
+                        seen.popitem(last=False)
+                if not consumed:
+                    break
+                if has_more and cursor and cursor != state['cursor']:
+                    state['cursor'] = cursor
+                elif not wrapped and len(collected) < self._FEED_TARGET:
+                    # Cursor exhausted (or stalled): wrap to the top
+                    # once; the seen ring filters what was served.
+                    wrapped = True
+                    state['cursor'] = ''
+                    if not songs and had_seen:
+                        break
+                else:
+                    state['cursor'] = ''
+                    break
+            if not collected and not had_seen:
+                raise UpstreamProviderError(self.name, 'Public feed unavailable')
+            # An all-seen refill returns [] honestly rather than
+            # replaying the opening batch; the session has advanced.
+            return collected
+
+    async def account_feed_page(self, mode, payload, timeout=8) -> list[CatalogItem] | None:
         """Logged-in page for a mode feed, or None to fall back to the
         anonymous public page. 熟悉模式 used to go out anonymous with
         only aid/app_name/region: upstream cannot attribute
@@ -359,15 +566,18 @@ class QishuiCatalog(CatalogProvider):
             return None
         try:
             from . import account_qishui
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(timeout):
                 page = await account_qishui.mode_feed_page(payload)
         except Exception:
             self._account_page_failed_at = time.monotonic()
             log.warning('qishui mode feed account page failed mode=%s',
                         mode['id'], exc_info=True)
             return None
-        if not page:
+        if page is None:
             self._account_page_failed_at = time.monotonic()
+        # An empty-but-successful page ([]) is not a signer failure:
+        # it used to start the 60s anonymous cooldown too, so one
+        # empty draw made the next minute of familiar mode generic.
         if page:
             log.info('qishui mode feed via account mode=%s songs=%d',
                      mode['id'], len(page))
@@ -378,41 +588,48 @@ class QishuiCatalog(CatalogProvider):
         # the same seen ring would both serve the same fresh batch.
         lock = self._feed_locks.setdefault(mode['id'], asyncio.Lock())
         async with lock:
+            self._check_account_flag()
+            now = time.monotonic()
             state = self._feed_sessions.get(mode['id'])
-            if state is None:
+            if state is None or now - state['last_used'] > self._SESSION_IDLE:
                 state = {'request_count': 0, 'started_at': int(time.time()),
-                         'seen': OrderedDict()}
+                         'seen': OrderedDict(), 'last_used': now}
                 self._feed_sessions[mode['id']] = state
+            state['last_used'] = now
             seen: OrderedDict[str, int] = state['seen']
             collected: list[CatalogItem] = []
             collected_ids: set[str] = set()
+            deadline = now + self._FEED_DEADLINE
             for _ in range(self._FEED_MAX_PAGES):
-                if len(collected) >= self._FEED_TARGET:
+                remaining = deadline - time.monotonic()
+                if len(collected) >= self._FEED_TARGET or remaining <= 0.5:
                     break
                 first = state['request_count'] == 0
                 state['request_count'] += 1
                 # Most recently served first, like the client's own feed
                 # history; served songs are reported fully played so the
                 # upstream moves past them.
-                played = [{'media_id': sid, 'type': 'track',
-                           'duration': max(1, mills // 1000),
-                           'played_mills': mills}
-                          for sid, mills in list(seen.items())[-self._FEED_PLAYED_LIMIT:][::-1]]
                 payload = {'is_first_request': first,
                            'is_did_first_request': first,
                            'did_first_use_time': state['started_at'],
                            'feed_counts': {'mix_session_count': state['request_count']},
-                           'played_media': played,
+                           'played_media': self._played(seen),
                            **self._mode_preference(mode)}
                 try:
-                    page = await self.account_feed_page(mode, payload)
+                    page = await self.account_feed_page(
+                        mode, payload, timeout=min(8, remaining))
                     if not page:
-                        # Not logged in / signer down: anonymous public
-                        # page keeps the mode playable, just generic.
+                        # Not logged in / signer down / empty draw:
+                        # anonymous public page keeps the mode
+                        # playable, just generic. Bounded by the same
+                        # deadline so account+anonymous cannot stack
+                        # past the catalog budget and burn seen songs.
                         log.warning('qishui mode feed anonymous fallback '
                                     'mode=%s', mode['id'])
-                        page = await self._feed_page('song-tab', payload)
-                except UpstreamProviderError:
+                        async with asyncio.timeout(
+                                max(0.5, deadline - time.monotonic())):
+                            page = await self._feed_page('song-tab', payload)
+                except (TimeoutError, UpstreamProviderError):
                     # A later page failing must not 502 away fresh songs
                     # already assembled (and already marked seen).
                     if collected:

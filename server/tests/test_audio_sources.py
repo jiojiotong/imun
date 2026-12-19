@@ -88,6 +88,7 @@ def exercise():
     from fastapi.testclient import TestClient
     from app.main import app
     from app import audio_sources
+    from app import resolve as resolve_module
     from app.audio_sources import MAX_SCRIPT_BYTES, ScriptError
     from app.db import SessionLocal, engine
     from app.admin_auth import digest
@@ -99,7 +100,7 @@ def exercise():
     headers = {'X-Imun-Console': '1', 'Origin': 'https://testserver'}
     base = '/admin/api/'
     code = secrets.token_urlsafe(24)
-    admin_password = secrets.token_hex(3)
+    admin_password = secrets.token_hex(8)
 
     def register(c, name):
         account = {'email': f'{name}@example.com', 'password': secrets.token_urlsafe(20)}
@@ -139,6 +140,13 @@ def exercise():
             assert MARKER not in r.text or expect == 200 and 'script' in r.text, path
             return r
 
+        def seed_resolved(source_id, key):
+            # A resolved address won by this source, as _store_resolved
+            # files it (primary + alias share one entry object).
+            resolve_module._resolved_cache[key] = {
+                'source': {'id': source_id, 'name': 'seed'},
+                'url': 'https://cdn.example/seed.mp3'}
+
         # Create: name/version parsed from the header comment.
         first = post('audio-sources', {'script': fake_script()}).json()
         assert first['name'] == '测试音源' and first['version'] == '1.2.3'
@@ -152,7 +160,7 @@ def exercise():
 
         dup = post('audio-sources', {'script': fake_script('测试音源', '1.2.3', '// changed')},
                    expect=409)
-        assert '同名同版本' in dup.json()['detail'] or '脚本相同' in dup.json()['detail']
+        assert '同名' in dup.json()['detail'] or '脚本相同' in dup.json()['detail']
         second = post('audio-sources', {'name': '禁用源', 'script': fake_script('乙源', '2.0'),
                                         'enabled': False}).json()
         assert second['name'] == '禁用源' and second['enabled'] is False
@@ -182,7 +190,7 @@ def exercise():
                         {'script': fake_script('测试音源', '1.2.3',
                                                '// different bytes')},
                         expect=409)
-        assert '同名同版本' in dup_edit.json()['detail']
+        assert '同名' in dup_edit.json()['detail']
         unchanged = {x['id']: x for x in c.get(base + 'audio-sources').json()}
         assert unchanged[second['id']]['script'] == fake_script('乙源', '2.0')
         assert unchanged[second['id']]['name'] == '禁用源'
@@ -194,7 +202,7 @@ def exercise():
                       'enabled': False}).json()
         dup_rename = post(f"audio-sources/{third['id']}",
                           {'name': '测试音源'}, expect=409)
-        assert '同名同版本' in dup_rename.json()['detail']
+        assert '同名' in dup_rename.json()['detail']
         post(f"audio-sources/{third['id']}/delete", {})
 
         # Static test endpoint.
@@ -565,19 +573,35 @@ def exercise():
 
         # Rename / enable flips keep capabilities; editing the script
         # clears them back to unknown; re-saving identical bytes keeps them.
+        # Resolved addresses follow the same line: disabling or replacing
+        # the script drops this source's cached addresses at once (they
+        # used to serve for the rest of the 30-min TTL), while a rename,
+        # an enable, or an identical re-save keeps the warm cache, and
+        # another source's entries are never touched.
+        seed_resolved(capped['id'], 'seed-capped')
+        seed_resolved(999001, 'seed-other')
         renamed_caps = post(f"audio-sources/{capped['id']}",
                             {'name': '能力源改名'}).json()
         assert renamed_caps['capabilities'] == expected_caps
+        assert 'seed-capped' in resolve_module._resolved_cache
         post(f"audio-sources/{capped['id']}/state", {'enabled': False})
+        assert 'seed-capped' not in resolve_module._resolved_cache
+        assert 'seed-other' in resolve_module._resolved_cache
+        seed_resolved(capped['id'], 'seed-capped')
         flipped = post(f"audio-sources/{capped['id']}/state",
                        {'enabled': True}).json()
         assert flipped['capabilities'] == expected_caps
+        assert 'seed-capped' in resolve_module._resolved_cache
         same = post(f"audio-sources/{capped['id']}",
                     {'script': fake_script('能力源', '7.0')}).json()
         assert same['capabilities'] == expected_caps
+        assert 'seed-capped' in resolve_module._resolved_cache
         edited = post(f"audio-sources/{capped['id']}",
                       {'script': fake_script('能力源', '7.0', '// changed')}).json()
         assert edited['capabilities'] is None
+        assert 'seed-capped' not in resolve_module._resolved_cache
+        assert 'seed-other' in resolve_module._resolved_cache
+        resolve_module._resolved_cache.pop('seed-other', None)
 
         # Re-probe: prepare binds token to source id + script hash, confirm
         # updates only capabilities — no new row, script/enabled untouched.
@@ -736,6 +760,7 @@ def exercise():
             prepared = post('audio-sources/probe', {'url': direct_url}).json()
             assert prepared['name'] == '直链源' and prepared['version'] == '2.0'
             assert prepared['source_url'] == direct_url
+            seed_resolved(existing['id'], 'seed-upgrade')
             upgraded = post('audio-sources/probe-confirm', {
                 'token': prepared['token'], 'status': 'ok', 'enabled': False,
                 'capabilities': {'wy': {'actions': ['musicUrl'],
@@ -748,6 +773,7 @@ def exercise():
             assert upgraded['script'] == fake_script('直链源', '2.0')
             assert upgraded['capabilities'] == {
                 'wy': {'actions': ['musicUrl'], 'qualitys': ['320k']}}
+            assert 'seed-upgrade' not in resolve_module._resolved_cache
             same_name = [x for x in c.get(base + 'audio-sources').json()
                          if x['name'] == '直链源']
             assert len(same_name) == 1
@@ -763,16 +789,19 @@ def exercise():
             post('audio-sources/import', {'url': direct_url}, expect=409)
 
             # /import with a newer script upgrades in place too. It
-            # observes no capabilities, so the known label survives, and
-            # a disabled source stays disabled despite enabled=True.
+            # observes no capabilities, so the old script's label clears
+            # to unknown (same as editing the script), a disabled source
+            # stays disabled despite enabled=True, and addresses the old
+            # script resolved are dropped instead of serving out the TTL.
             post(f"audio-sources/{existing['id']}/state", {'enabled': False})
+            seed_resolved(existing['id'], 'seed-direct')
             direct_scripts[direct_url] = fake_script('直链源', '2.1')
             imported = post('audio-sources/import',
                             {'url': direct_url, 'enabled': True}).json()
             assert imported['id'] == existing['id'] and imported['updated'] is True
             assert imported['version'] == '2.1' and imported['enabled'] is False
-            assert imported['capabilities'] == {
-                'wy': {'actions': ['musicUrl'], 'qualitys': ['320k']}}
+            assert imported['capabilities'] is None
+            assert 'seed-direct' not in resolve_module._resolved_cache
 
             # A brand-new direct source imports as a new row.
             direct_scripts['https://scripts.example/new.js'] = \
@@ -786,7 +815,10 @@ def exercise():
             created = post('audio-sources/probe-confirm',
                            {'token': prepared['token'], 'status': 'ok'}).json()
             assert created['updated'] is False and created['id'] != existing['id']
+            # Deleting drops its resolved addresses too.
+            seed_resolved(created['id'], 'seed-created')
             post(f"audio-sources/{created['id']}/delete", {})
+            assert 'seed-created' not in resolve_module._resolved_cache
 
             # A Raw address in the repo box lists as a direct item as well.
             audio_sources.fetch_import_script = \
