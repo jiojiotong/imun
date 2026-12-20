@@ -42,9 +42,54 @@ struct OfflineAudioIdentity: Codable, Hashable {
     let source: String
     let quality: String
     let format: OfflineAudioFormat
+    /// Always lowercase. Providers disagree on MD5 casing, and
+    /// the raw string fed the identity hash: the same file
+    /// arriving with an uppercase MD5 became a second asset —
+    /// a second record, a second file on disk, and a download
+    /// that could not see its own completed copy.
     let contentMD5: String
 
-    var id: String {
+    init(accountScope: String, trackID: Int, source: String, quality: String,
+         format: OfflineAudioFormat, contentMD5: String) {
+        self.accountScope = accountScope
+        self.trackID = trackID
+        self.source = source
+        self.quality = quality
+        self.format = format
+        self.contentMD5 = contentMD5.lowercased()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountScope, trackID, source, quality, format, contentMD5
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(accountScope: try container.decode(String.self, forKey: .accountScope),
+                  trackID: try container.decode(Int.self, forKey: .trackID),
+                  source: try container.decode(String.self, forKey: .source),
+                  quality: try container.decode(String.self, forKey: .quality),
+                  format: try container.decode(OfflineAudioFormat.self, forKey: .format),
+                  contentMD5: try container.decode(String.self, forKey: .contentMD5))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accountScope, forKey: .accountScope)
+        try container.encode(trackID, forKey: .trackID)
+        try container.encode(source, forKey: .source)
+        try container.encode(quality, forKey: .quality)
+        try container.encode(format, forKey: .format)
+        try container.encode(contentMD5, forKey: .contentMD5)
+    }
+
+    var id: String { id(contentMD5: contentMD5) }
+
+    /// The id this identity had when its MD5 was stored
+    /// uppercase, for migrating records/files written then.
+    var legacyUppercaseID: String { id(contentMD5: contentMD5.uppercased()) }
+
+    private func id(contentMD5: String) -> String {
         let fields = [accountScope, String(trackID), source, quality, format.rawValue, contentMD5]
         let data = Data(fields.map { "\($0.utf8.count):\($0)" }.joined().utf8)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

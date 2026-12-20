@@ -82,8 +82,9 @@ final class PlaybackEngine: @unchecked Sendable {
     var outputVolume: Float {
         get { queue.sync { userOutputVolume } }
         set {
+            let sanitized = newValue.isFinite ? min(max(newValue, 0), 1) : 0.8
             queue.async {
-                self.userOutputVolume = newValue
+                self.userOutputVolume = sanitized
                 self.applyMasterVolumeLocked()
             }
         }

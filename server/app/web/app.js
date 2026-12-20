@@ -32,11 +32,42 @@ function restoreUI(){
   else if(names[saved.tab])state.tab=saved.tab;
   if(typeof saved.repoAddress==='string'&&saved.repoAddress)state.repoAddress=saved.repoAddress;
   if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems.filter(item=>
-   item&&typeof item==='object'&&typeof item.name==='string'&&typeof item.url==='string');
-  if(saved.repoProbeLogs&&typeof saved.repoProbeLogs==='object')state.repoProbeLogs=saved.repoProbeLogs;
-  if(saved.repoProbeRun&&typeof saved.repoProbeRun==='object')state.repoProbeRun=saved.repoProbeRun;
-  if(saved.ownedProbeRun&&typeof saved.ownedProbeRun==='object')state.ownedProbeRun=saved.ownedProbeRun;
-  if(saved.sourceProbeLogs&&typeof saved.sourceProbeLogs==='object')state.sourceProbeLogs=saved.sourceProbeLogs;
+   item&&typeof item==='object'&&typeof item.name==='string'&&typeof item.url==='string')
+   .map(item=>({...item,
+     version:typeof item.version==='string'?item.version:'',
+     path:typeof item.path==='string'?item.path:item.url,
+     sha:typeof item.sha==='string'?item.sha:'',
+     existing_version:typeof item.existing_version==='string'?item.existing_version:'',
+     warning:typeof item.warning==='string'?item.warning:''}));
+  // Persisted logs/runs are untrusted shapes (older build,
+  // hand-edited storage): a non-string status/message or a
+  // NaN count used to render "undefined"/"NaN%" into the
+  // probe bars instead of starting fresh for that entry.
+  const cleanLogs=logs=>{
+   if(!logs||typeof logs!=='object')return {};
+   const out={};
+   for(const [key,log] of Object.entries(logs)){
+    if(!log||typeof log!=='object')continue;
+    if(!['ok','failed','skipped'].includes(log.status))continue;
+    out[key]={status:log.status,
+     message:typeof log.message==='string'?log.message:'',
+     at:Number.isFinite(log.at)?log.at:Date.now(),
+     durationMs:Number.isFinite(log.durationMs)?log.durationMs:0,
+     capabilities:log.capabilities&&typeof log.capabilities==='object'?log.capabilities:null};
+   }
+   return out;
+  };
+  const cleanRun=run=>{
+   if(!run||typeof run!=='object')return null;
+   const num=v=>Number.isFinite(v)&&v>=0?Math.floor(v):0;
+   return {total:num(run.total),done:num(run.done),ok:num(run.ok),
+    failed:num(run.failed),skipped:num(run.skipped),
+    stopped:!!run.stopped,running:false};
+  };
+  state.repoProbeLogs=cleanLogs(saved.repoProbeLogs);
+  state.repoProbeRun=cleanRun(saved.repoProbeRun);
+  state.ownedProbeRun=cleanRun(saved.ownedProbeRun);
+  state.sourceProbeLogs=cleanLogs(saved.sourceProbeLogs);
   for(const key of ['repoEnabled','createEnabled','importEnabled','repoOlderOpen','repoRawOpen'])
    if(typeof saved[key]==='boolean')state[key]=saved[key];
   if(['repo','paste','raw'].includes(saved.importMode))state.importMode=saved.importMode;
@@ -107,6 +138,7 @@ async function api(path,body,signal){
  const abortMs=path==='backup'?120000
   :path==='audio-sources/probe-request'?45000
   :path==='audio-sources/repo-list'?50000
+  :path.startsWith('song-cache')?120000
   :path.startsWith('providers/')?30000
   :30000;
  const timer=setTimeout(()=>controller.abort(),abortMs);
@@ -146,21 +178,29 @@ function showLogin(initialized,clearUI=false){
  $('authHelp').textContent=initialized?'此入口仅供服务管理员使用。':'首次使用需要一次性激活码。激活后，使用你设置的密码登录。';
  $('enter').textContent=initialized?'登录管理中心':'激活并进入管理中心';$('authError').textContent='';
 }
+let loginBusy=false;
 $('login').onsubmit=async e=>{
- e.preventDefault();const password=$('password').value;
- if(!state.initialized && password!==$('confirm').value){$('authError').textContent='两次输入的密码不一致';return}
+ e.preventDefault();if(loginBusy)return;loginBusy=true;
+ const password=$('password').value;
+ if(!state.initialized && password!==$('confirm').value){$('authError').textContent='两次输入的密码不一致';loginBusy=false;return}
  $('enter').disabled=true;$('authError').textContent='';
  try{await api(state.initialized?'login':'activate',state.initialized?{password}:{code:$('code').value.trim(),password});$('login').reset();await enter()}
- catch(err){$('authError').textContent=err.message}finally{$('enter').disabled=false}
+ catch(err){$('authError').textContent=err.message}
+ finally{loginBusy=false;$('enter').disabled=false}
 };
 $('logout').onclick=async()=>{try{await api('logout',{});showLogin(true,true)}catch(err){notify(err.message)}};
 async function enter(){$('auth').hidden=$('starting').hidden=true;$('shell').hidden=false;await refresh()}
-let confirmAction,modalBusy=false;
+let confirmAction,modalBusy=false,pendingModal=null;
 function modal(title,description,action,fields='',label='确认'){
+ // An async completion (force-import prompt) landing while
+ // another dialog is open used to throw InvalidStateError
+ // from showModal and lose the prompt entirely; queue it.
+ if($('modal').open){pendingModal=[title,description,action,fields,label];return}
  $('opTitle').textContent=title;$('opDescription').textContent=description;$('fields').innerHTML=fields;
  $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;$('modal').showModal();
 }
-$('modal').onclose=()=>{$('fields').replaceChildren();$('modal').classList.remove('wide');confirmAction=null};
+$('modal').onclose=()=>{$('fields').replaceChildren();$('modal').classList.remove('wide');confirmAction=null;
+ if(pendingModal){const next=pendingModal;pendingModal=null;modal(...next)}};
 // Esc during an in-flight operation used to close the dialog
 // and clear the form while the action still applied -- the
 // admin believed it was cancelled. Refuse to close until it
@@ -938,13 +978,17 @@ function probeDeps(signal){
   }
  };
  return {
-  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,body_base64:req.bodyBase64||null,form:req.form,form_data:req.formData,binary:req.binary,timeout_ms:req.timeout}),
+  proxy:req=>call('audio-sources/probe-request',{url:String(req.url||'').slice(0,4096),method:String(req.method||'GET').slice(0,16),headers:req.headers&&typeof req.headers==='object'&&!Array.isArray(req.headers)?req.headers:{},body:req.body,body_base64:req.bodyBase64||null,form:req.form,form_data:req.formData,binary:!!req.binary,
+   // A script timeout past the schema cap 422'd the whole
+   // forward instead of being capped like the server worker.
+   timeout_ms:Math.max(0,Math.min(120000,Math.floor(Number(req.timeout)||0)))}),
   media:(url,durationMs)=>call('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
   catalog:async(keyword)=>{
    const r=await fetch('../v1/catalog/search/songs?q='+encodeURIComponent(keyword||'晴天')+'&provider=netease&limit=5',{credentials:'same-origin',cache:'no-store',signal});
    if(!r.ok)return null;
-   const items=await r.json().catch(()=>[]);
-   const hit=(Array.isArray(items)?items:[]).find(i=>String(i.title||'').includes(keyword||'晴天'))||items[0];
+   const raw=await r.json().catch(()=>[]);
+   const items=Array.isArray(raw)?raw:[];
+   const hit=items.find(i=>i&&String(i.title||'').includes(keyword||'晴天'))||items[0];
    return hit?{id:hit.id,name:hit.title,singer:hit.subtitle||'',duration_ms:hit.duration_ms||0}:null;
   },
  };
@@ -1102,6 +1146,10 @@ async function importRepoItem(item,index,el){
  }
 }
 async function submitSourceForm(form){
+ // Enter in a text field resubmits even with the button
+ // disabled: a second submit probed/imported twice.
+ if(form.dataset.submitting)return;
+ form.dataset.submitting='1';
  const submit=form.querySelector('button.primary');submit.disabled=true;
  const out=form.querySelector('.src-result');
  try{
@@ -1143,7 +1191,8 @@ async function submitSourceForm(form){
   // sure no busy text survives any other failure path either.
   if(out&&out.isConnected&&out.textContent.includes('正在'))out.textContent='未入库 · '+err.message;
   notify(err.message);
- }finally{if(submit.isConnected)submit.disabled=false}
+ }finally{delete form.dataset.submitting;
+  if(submit.isConnected)submit.disabled=false}
 }
 async function probeOwnedSource(source,signal){
  if(state.sourceProbeLogs[source.id]?.status==='probing')

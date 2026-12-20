@@ -235,6 +235,11 @@ final class NowPlayingManager {
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            // Unknown duration (0) is missing metadata, not a live
+            // stream: without this the lock screen dropped the
+            // scrubber and showed a LIVE-style item.
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
         if let retainedArtwork {
             info[MPMediaItemPropertyArtwork] = retainedArtwork
@@ -256,7 +261,8 @@ final class NowPlayingManager {
                 // replaces the metadata, and must not paint the old
                 // cover onto it.
                 guard let self, !Task.isCancelled,
-                      self.metadataIdentity == artworkIdentity else { return }
+                      self.metadataIdentity == artworkIdentity,
+                      image.size.width > 0, image.size.height > 0 else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info

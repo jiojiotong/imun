@@ -76,13 +76,39 @@ actor OfflineStore {
     /// other transfer still in flight.
     func reserveDownload(token: String, bytes: Int64) throws {
         guard bytes >= 0 else { throw OfflineAudioError.insufficientSpace }
-        let others = downloadReservations.filter { $0.key != token }.values.reduce(0, +)
-        guard try freeSpace(directory) - others - bytes >= minimumFreeBytes else { throw OfflineAudioError.insufficientSpace }
+        try checkReservation(token: token, bytes: bytes)
         downloadReservations[token] = bytes
     }
 
-    func updateDownloadReservation(token: String, remainingBytes: Int64) {
-        if let existing = downloadReservations[token] { downloadReservations[token] = min(existing, max(0, remainingBytes)) }
+    /// Track a transfer's remaining bytes as progress arrives.
+    /// This used to only ever shrink the reservation: when the
+    /// real total turned out larger than the descriptor promised
+    /// (revised Content-Length, a bigger representation after a
+    /// redirect), the extra bytes were never reserved and
+    /// parallel transfers could overcommit the disk past the
+    /// free-space floor. Growing re-checks the floor and throws
+    /// so the caller can stop the transfer instead.
+    func updateDownloadReservation(token: String, remainingBytes: Int64) throws {
+        guard let existing = downloadReservations[token] else { return }
+        let bytes = max(0, remainingBytes)
+        if bytes > existing { try checkReservation(token: token, bytes: bytes) }
+        downloadReservations[token] = bytes
+    }
+
+    private func checkReservation(token: String, bytes: Int64) throws {
+        // Overflow-safe: a hostile expected size near Int64.max
+        // must read as "does not fit", not trap the subtraction.
+        var others: Int64 = 0
+        for (key, value) in downloadReservations where key != token {
+            let (sum, overflow) = others.addingReportingOverflow(value)
+            guard !overflow else { throw OfflineAudioError.insufficientSpace }
+            others = sum
+        }
+        let free = try freeSpace(directory)
+        guard free >= minimumFreeBytes,
+              bytes <= free - minimumFreeBytes,
+              others <= free - minimumFreeBytes - bytes
+        else { throw OfflineAudioError.insufficientSpace }
     }
 
     func releaseDownloadReservation(token: String) { downloadReservations[token] = nil }
@@ -344,6 +370,7 @@ actor OfflineStore {
         if let database { return database }
         try makeDirectory(directory)
         let db = try OfflineAudioDatabase(url: directory.appendingPathComponent("index.sqlite"))
+        try migrateLegacyIdentities(database: db)
         // Recover interrupted verifications and discard deletion tombstones.
         for var record in try db.allRecords() {
             switch record.state {
@@ -385,6 +412,45 @@ actor OfflineStore {
         return db
     }
 
+    /// Records written before MD5 normalization may sit under the
+    /// uppercase-MD5 identity (row id and file name), possibly
+    /// alongside a lowercase twin of the same asset. Fold them
+    /// into the normalized identity: move the file, merge owners,
+    /// drop the legacy row. Without this the normalized record
+    /// pointed at a missing file and the orphan sweep deleted
+    /// the real one.
+    private func migrateLegacyIdentities(database db: OfflineAudioDatabase) throws {
+        var mergedByID: [String: OfflineAudioRecord] = [:]
+        for record in try db.allRecords() {
+            let legacyID = record.descriptor.identity.legacyUppercaseID
+            if legacyID != record.id {
+                for (legacyURL, currentURL) in [
+                    (audioURL(record, id: legacyID), audioURL(record)),
+                    (stagingURL(record, id: legacyID), stagingURL(record)),
+                ] where FileManager.default.fileExists(atPath: legacyURL.path)
+                    && !FileManager.default.fileExists(atPath: currentURL.path) {
+                    try makeDirectory(currentURL.deletingLastPathComponent())
+                    try FileManager.default.moveItem(at: legacyURL, to: currentURL)
+                }
+                try db.remove(id: legacyID)
+            }
+            if var existing = mergedByID[record.id] {
+                existing.retainedBy.formUnion(record.retainedBy)
+                if existing.state != .complete, record.state == .complete {
+                    existing.state = .complete
+                    existing.verifiedModificationDate = record.verifiedModificationDate
+                }
+                existing.lastPlayed = [existing.lastPlayed, record.lastPlayed]
+                    .compactMap { $0 }.max()
+                mergedByID[record.id] = existing
+                try db.save(existing)
+            } else {
+                mergedByID[record.id] = record
+                if legacyID != record.id { try db.save(record) }
+            }
+        }
+    }
+
     private func removeOrphans(database: OfflineAudioDatabase) throws {
         guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey],
                                                          options: [.skipsHiddenFiles]) else { return }
@@ -400,14 +466,14 @@ actor OfflineStore {
         }
     }
 
-    private func audioURL(_ record: OfflineAudioRecord) -> URL {
+    private func audioURL(_ record: OfflineAudioRecord, id: String? = nil) -> URL {
         directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
-            .appendingPathComponent("audio/\(record.id).\(record.descriptor.identity.format.rawValue)")
+            .appendingPathComponent("audio/\(id ?? record.id).\(record.descriptor.identity.format.rawValue)")
     }
 
-    private func stagingURL(_ record: OfflineAudioRecord) -> URL {
+    private func stagingURL(_ record: OfflineAudioRecord, id: String? = nil) -> URL {
         directory.appendingPathComponent(record.descriptor.identity.scopeDirectory)
-            .appendingPathComponent("staging/\(record.id).\(record.descriptor.identity.format.rawValue)")
+            .appendingPathComponent("staging/\(id ?? record.id).\(record.descriptor.identity.format.rawValue)")
     }
 
     private func removeFiles(_ record: OfflineAudioRecord) throws {

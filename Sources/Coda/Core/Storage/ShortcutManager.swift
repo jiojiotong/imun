@@ -36,9 +36,26 @@ public struct UserShortcut: Codable, Equatable {
         }
     }
 
+    /// Only the four known modifier bits; a stored rawValue with
+    /// unknown bits never equalled a live event's modifiers, so the
+    /// shortcut displayed fine but could never fire.
+    var normalized: UserShortcut {
+        UserShortcut(key: key, modifiers: modifiers.intersection(
+            [.command, .shift, .option, .control]))
+    }
+
+    /// Comparison form: ⇧S records as "S" (charactersIgnoringModifiers
+    /// keeps Shift) while the default spells it "s", so letter keys
+    /// compare case-insensitively.
+    var matchKey: String {
+        key.count == 1 && key.first?.isLetter == true ? key.lowercased() : key
+    }
+
     public var keyboardShortcut: KeyboardShortcut? {
-        guard !key.isEmpty else { return nil }
-        return KeyboardShortcut(KeyEquivalent(Character(key)), modifiers: modifiers.eventModifiers)
+        // Character(String) traps on multi-grapheme strings; a
+        // corrupt or hand-edited stored key must not crash the menu.
+        guard key.count == 1, let character = key.first else { return nil }
+        return KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers.eventModifiers)
     }
 
     public var displayString: String {
@@ -142,15 +159,70 @@ private struct ShortcutBindings: Codable, Equatable {
         // Global hotkeys are opt-in; resetting must not claim system-wide key combinations.
         Self(app: Dictionary(uniqueKeysWithValues: ShortcutAction.allCases.map { ($0, $0.defaultShortcut) }), global: [:])
     }
+
+    private enum CodingKeys: String, CodingKey { case app, global }
+
+    init(app: [ShortcutAction: UserShortcut], global: [ShortcutAction: UserShortcut]) {
+        self.app = app
+        self.global = global
+    }
+
+    /// Tolerant decode: an action this build does not know (written
+    /// by a newer build) used to fail the whole decode and reset
+    /// every shortcut; a missing action (added in a newer build)
+    /// showed its default in Settings/menu but the local monitor
+    /// iterated only stored entries, so it never fired.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func decodeScope(_ key: CodingKeys) throws -> [ShortcutAction: UserShortcut] {
+            var result: [ShortcutAction: UserShortcut] = [:]
+            func keep(_ name: String, _ shortcut: UserShortcut) {
+                if let action = ShortcutAction(rawValue: name) {
+                    result[action] = shortcut.normalized
+                }
+            }
+            // The shipped format is Dictionary's alternating
+            // key/value array (enum keys are not JSON object keys);
+            // also accept a keyed object so either spelling loads.
+            if let raw = try? container.decode([String: UserShortcut].self, forKey: key) {
+                for (name, shortcut) in raw { keep(name, shortcut) }
+                return result
+            }
+            guard container.contains(key) else { return result }
+            var unkeyed = try container.nestedUnkeyedContainer(forKey: key)
+            while !unkeyed.isAtEnd {
+                let name = try unkeyed.decode(String.self)
+                let shortcut = try unkeyed.decode(UserShortcut.self)
+                keep(name, shortcut)
+            }
+            return result
+        }
+        app = try decodeScope(.app)
+        global = try decodeScope(.global)
+        for action in ShortcutAction.allCases where app[action] == nil {
+            app[action] = action.defaultShortcut
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        // Keep the shipped alternating-array spelling so a downgrade
+        // still reads these bindings.
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(app, forKey: .app)
+        try container.encode(global, forKey: .global)
+    }
 }
 
 enum ShortcutSettingsError: LocalizedError, Equatable {
     case invalidShortcut, registrationFailed
+    case duplicateShortcut(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidShortcut: String(localized: "此组合无法用作全局快捷键")
         case .registrationFailed: String(localized: "快捷键不可用，原设置已保留")
+        case .duplicateShortcut(let action):
+            String(localized: "此组合已用于「\(action)」，请先清除那边的设置")
         }
     }
 }
@@ -215,8 +287,21 @@ final class ShortcutManager: ObservableObject {
     
     /// 设置快捷键，采用"先注册新快捷键，成功后再替换旧快捷键"策略。
     /// 若系统注册失败，UserDefaults 不会被修改，原有快捷键保持不变。
-    func setShortcut(_ shortcut: UserShortcut, for action: ShortcutAction, isGlobal: Bool) throws {
+    func setShortcut(_ rawShortcut: UserShortcut, for action: ShortcutAction, isGlobal: Bool) throws {
+        let shortcut = rawShortcut.normalized
         guard shortcut != self.shortcut(for: action, isGlobal: isGlobal) else { return }
+        // The same combination on two actions in one scope fired
+        // whichever the dictionary happened to iterate first --
+        // effectively a random action per launch.
+        if !shortcut.key.isEmpty {
+            let scope = isGlobal ? bindings.global : bindings.app
+            for (other, existing) in scope where other != action {
+                if existing.matchKey == shortcut.matchKey,
+                   existing.normalized.modifiers == shortcut.modifiers {
+                    throw ShortcutSettingsError.duplicateShortcut(other.displayName)
+                }
+            }
+        }
         var updated = bindings
         if isGlobal { updated.global[action] = shortcut }
         else { updated.app[action] = shortcut }
@@ -269,15 +354,21 @@ final class ShortcutManager: ObservableObject {
         let editingText = NSApp.keyWindow?.firstResponder is NSText
             || NSApp.keyWindow?.firstResponder is NSTextView
         
-        // Match against registered app shortcuts only
-        for (action, shortcut) in appShortcuts where !shortcut.key.isEmpty {
+        // Match against registered app shortcuts only, in a stable
+        // order (dictionary iteration order varies per launch).
+        let eventKey = event.charactersIgnoringModifiers ?? ""
+        let eventMatchKey = eventKey.count == 1 && eventKey.first?.isLetter == true
+            ? eventKey.lowercased() : eventKey
+        for action in ShortcutAction.allCases {
+            guard let shortcut = appShortcuts[action], !shortcut.key.isEmpty else { continue }
             if editingText {
                 if shortcut.modifiers.isEmpty || (!shortcut.modifiers.contains(.command) && !shortcut.modifiers.contains(.control)) {
                     continue
                 }
             }
-            
-            if event.charactersIgnoringModifiers == shortcut.key && currentModifiers == shortcut.modifiers {
+
+            if eventMatchKey == shortcut.matchKey
+                && currentModifiers == shortcut.normalized.modifiers {
                 executeAction(action)
                 return true
             }

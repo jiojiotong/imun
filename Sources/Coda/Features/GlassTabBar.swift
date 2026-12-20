@@ -67,6 +67,10 @@ struct GlassTabBar: View {
     /// Finger x (in content space) while actively dragging the pill; nil at rest.
     @State private var dragX: CGFloat?
     @State private var isDragging = false
+    /// When a pill drag last ended: the button under the finger
+    /// can still fire on release, and a drag that stayed inside
+    /// the selected tab read as a reselect (pop-to-root).
+    @State private var lastDragEnd: Date?
 
     private let innerInset: CGFloat = 4
     private let contentHeight: CGFloat = 56
@@ -91,7 +95,11 @@ struct GlassTabBar: View {
 
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     Button {
-                        if selection == item.tab { onReselect(item.tab) }
+                        if selection == item.tab {
+                            if let lastDragEnd,
+                               Date().timeIntervalSince(lastDragEnd) < 0.35 { return }
+                            onReselect(item.tab)
+                        }
                         else { withAnimation(settle) { selection = item.tab } }
                     } label: {
                         itemLabel(item)
@@ -104,6 +112,12 @@ struct GlassTabBar: View {
             }
             .contentShape(Rectangle())
             .simultaneousGesture(dragGesture(cellW: cellW, count: count))
+            .onDisappear {
+                // A drag interrupted by navigation left the pill
+                // parked at the finger position on return.
+                isDragging = false
+                dragX = nil
+            }
         }
         .frame(height: contentHeight)
         .padding(innerInset)
@@ -154,6 +168,7 @@ struct GlassTabBar: View {
             }
             .onEnded { value in
                 guard isDragging, !items.isEmpty else { return }
+                lastDragEnd = Date()
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
                 withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
             }

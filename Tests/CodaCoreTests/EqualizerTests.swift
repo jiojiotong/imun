@@ -168,4 +168,54 @@ struct EqualizerTests {
         #expect(!settings.configuration.enabled)
         #expect(settings.activePresetName == "关闭")
     }
+
+    @Test func failedSaveBasedOnLeavesSoundAndSelectionUntouched() {
+        let suite = "equalizer.failedsave.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = EqualizerSettings(defaults: defaults)
+        settings.select(.jazz)
+        let before = settings.configuration
+        // Blank name: rejected, and the base curve must not load.
+        #expect(!settings.saveCustomPreset(named: "   ", basedOn: .rock))
+        #expect(settings.configuration == before)
+        #expect(settings.selectedPresetID == EqualizerPreset.jazz.id)
+        #expect(settings.customPresets.isEmpty)
+        // A good name still loads and saves the base curve.
+        #expect(settings.saveCustomPreset(named: "摇滚副本", basedOn: .rock))
+        #expect(settings.configuration.gains == EqualizerPreset.rock.gains)
+        #expect(settings.configuration.enabled)
+    }
+
+    @Test func airPods4RouteNeedsALoneBluetoothAirPods4() {
+        func out(_ name: String, _ bt: Bool = true) -> AirPods4Route.Output {
+            .init(name: name, isBluetooth: bt)
+        }
+        #expect(AirPods4Route.isAirPods4(outputs: [out("AirPods 4")]))
+        #expect(AirPods4Route.isAirPods4(outputs: [out("小明的AirPods 4")]))
+        #expect(AirPods4Route.isAirPods4(outputs: [out("AirPods4降噪")]))
+        // Renamed non-Bluetooth sink, multi-output route, and
+        // lookalike names must not trigger the recommendation.
+        #expect(!AirPods4Route.isAirPods4(outputs: [out("AirPods 4 客厅", false)]))
+        #expect(!AirPods4Route.isAirPods4(outputs: [out("AirPods 4"), out("HomePod", false)]))
+        #expect(!AirPods4Route.isAirPods4(outputs: [out("AirPods 40")]))
+        #expect(!AirPods4Route.isAirPods4(outputs: [out("AirPods Pro")]))
+        #expect(!AirPods4Route.isAirPods4(outputs: [out("MyAirPods 4")]))
+        #expect(!AirPods4Route.isAirPods4(outputs: []))
+    }
+
+    @Test func selectingFlatTurnsTheEqualizerOff() {
+        let suite = "equalizer.flat.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = EqualizerSettings(defaults: defaults)
+        settings.select(.rock)
+        #expect(settings.configuration.enabled)
+        settings.select(.flat)
+        #expect(!settings.configuration.enabled)
+        #expect(settings.activePresetName == "关闭")
+        #expect(settings.selectedPresetID == EqualizerPreset.flat.id)
+    }
 }

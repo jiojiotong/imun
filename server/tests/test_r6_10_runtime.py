@@ -478,12 +478,14 @@ class StartupShutdownMigrationTests(unittest.IsolatedAsyncioTestCase):
         from app.config import Settings
         base = dict(jwt_secret=secrets.token_urlsafe(44))
         Settings(**base).validate_runtime()  # defaults are sane
+        # Empty NAS dir is the documented no-archive config.
+        Settings(**{**base, "song_cache_nas_dir": ""}).validate_runtime()
         for bad in (dict(public_base_url="not a url"),
                     dict(public_base_url="ftp://x/"),
                     dict(public_base_url="https://x/p?y=1"),
                     dict(song_cache_dir=""),
                     dict(song_cache_dir="relative/path"),
-                    dict(song_cache_nas_dir=""),
+                    dict(song_cache_nas_dir="relative/path"),
                     dict(jwt_issuer=""),
                     dict(database_url="oracle://x")):
             with self.assertRaises(RuntimeError, msg=str(bad)):

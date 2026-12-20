@@ -115,13 +115,20 @@ def _song(row: dict) -> CatalogItem | None:
     # wrapper has no id/name of its own, so the old parse dropped
     # a song the page carried. Only unwrap when the outer row is
     # not itself a song, so a real row never swaps identity.
-    if not (_id(row.get("id")) and string(row.get("name"))):
+    def identity(r):
+        # songId/trackId + title are the same identity spellings
+        # other NetEase surfaces use; requiring id+name dropped
+        # rows a page actually carried.
+        return (_id(r.get("id")) or _id(r.get("songId"))
+                or _id(r.get("trackId")),
+                string(r.get("name")) or string(r.get("title")))
+    if not all(identity(row)):
         for key in ("song", "track"):
             nested = as_dict(row.get(key))
-            if _id(nested.get("id")) and string(nested.get("name")):
+            if all(identity(nested)):
                 row = nested
                 break
-    sid, title = _id(row.get("id")), string(row.get("name"))
+    sid, title = identity(row)
     if not sid or not title:
         return None
 
@@ -132,11 +139,20 @@ def _song(row: dict) -> CatalogItem | None:
         if isinstance(value, (dict, str)):
             value = [value]
         artists = []
+        seen = set()
         for entry in as_list(value)[:32]:
             if isinstance(entry, str) and string(entry):
-                artists.append({"name": string(entry)})
-            elif isinstance(entry, dict) and string(entry.get("name")):
-                artists.append(entry)
+                entry = {"name": string(entry)}
+            if isinstance(entry, dict) and string(entry.get("name")):
+                # The same singer listed twice (ar + a featured
+                # repeat) rendered "A / A" and skewed identity
+                # matching; dedupe on (id, name), keeping a
+                # same-name different-id singer.
+                key = (_id(entry.get("id")),
+                       string(entry.get("name")).casefold())
+                if key not in seen:
+                    seen.add(key)
+                    artists.append(entry)
         return artists
 
     # ar=[null, {name: null}] is truthy, so `ar or artists` never
@@ -145,20 +161,34 @@ def _song(row: dict) -> CatalogItem | None:
     # null} shadowing a full album: merge field-wise.
     artists = named_artists(row.get("ar")) \
         or named_artists(row.get("artists"))
+    # Duplicate credits ("A / A", same id or no id) identity-match
+    # as two singers; named_artists already dedupes on
+    # (id, casefolded name), so a same-name different-id singer
+    # stays -- that is a different singer, not a duplicate credit.
     first = artists[0] if artists else {}
     names = " / ".join(string(a["name"]) for a in artists)
     album = as_dict(row.get("al"))
     album_alt = as_dict(row.get("album"))
     metadata = {"artist": string(first.get("name")), "artist_id": _id(first.get("id")),
                 "artists": names,
+                # Bare-string album spelling, like bare-string
+                # artists above, is not a missing album.
                 "album": string(album.get("name"))
-                or string(album_alt.get("name")),
+                or string(album.get("title"))
+                or string(album_alt.get("name"))
+                or string(album_alt.get("title"))
+                or string(row.get("al")
+                          if isinstance(row.get("al"), str) else "")
+                or string(row.get("album")
+                          if isinstance(row.get("album"), str)
+                          else ""),
                 "album_id": _id(album.get("id"))
                 or _id(album_alt.get("id"))}
     return CatalogItem(
         id=sid, provider="netease", kind="song", title=title, subtitle=names or metadata["album"],
         cover_url=_covers(album.get("picUrl"), album_alt.get("picUrl"),
-                          row.get("picUrl")),
+                          row.get("picUrl"), row.get("coverImgUrl"),
+                          row.get("cover_url")),
         play_count=_first_positive(row.get("playCount"),
                                    row.get("play_count")),
         duration_ms=_first_positive(row.get("dt"),
@@ -168,7 +198,21 @@ def _song(row: dict) -> CatalogItem | None:
 
 
 def _summary(row: dict) -> CatalogItem | None:
-    pid, title = _id(row.get("id")), string(row.get("name"))
+    # Nested {playlist: {...}} wrapper (personalized variant):
+    # the wrapper has no id/name of its own.
+    if not (_id(row.get("id")) and string(row.get("name"))):
+        nested = as_dict(row.get("playlist"))
+        if _id(nested.get("id")) and string(nested.get("name")):
+            # Nested identity whole; only privacy flags ride
+            # from the wrapper (a private wrapper around a
+            # public-looking nested row must stay private).
+            row = {**nested, **{k: row[k] for k in
+                                 ("privacy", "is_private",
+                                  "isPrivate", "private",
+                                  "public", "visibility")
+                                 if k in row}}
+    pid = _id(row.get("id")) or _id(row.get("playlistId"))
+    title = string(row.get("name")) or string(row.get("title"))
     if not pid or not title or is_private_row(row):
         return None
     return CatalogItem(
@@ -177,9 +221,16 @@ def _summary(row: dict) -> CatalogItem | None:
         # variant as the dict form, not a missing subtitle.
         subtitle=(string(row.get("creator"))
                   if isinstance(row.get("creator"), str)
-                  else string(as_dict(row.get("creator"))
-                              .get("nickname"))),
-        cover_url=_covers(row.get("coverImgUrl"), row.get("picUrl")),
+                  else (string(as_dict(row.get("creator"))
+                               .get("nickname"))
+                        or string(as_dict(row.get("creator"))
+                                  .get("name"))
+                        or string(as_dict(row.get("creator"))
+                                  .get("userName")))
+                  or string(row.get("description"))[:256]
+                  or string(row.get("desc"))[:256]),
+        cover_url=_covers(row.get("coverImgUrl"), row.get("picUrl"),
+                          row.get("cover_url"), row.get("cover")),
         play_count=_first_positive(row.get("playCount"),
                                    row.get("play_count")),
         track_count=_first_positive(row.get("trackCount"),
@@ -272,19 +323,27 @@ class NeteaseCatalog(CatalogProvider):
             # Duplicate ids in the personalized draw counted toward
             # a "full" shelf: [1,1,2,2,3] at limit=5 read healthy
             # (long TTL) while showing three playlists twice.
+            # Wrong-kind/provider/blank-title rows likewise.
             deduped = {}
             for row in rows:
-                deduped.setdefault(row.id, row)
+                if row.kind == "playlist" \
+                        and row.provider == self.name and row.title:
+                    deduped.setdefault(row.id, row)
             rows = list(deduped.values())[:limit]
-            # Short personalized page != healthy full shelf: it
-            # used to pin the short list for shelf_seconds.
-            short = len(rows) < limit
-            self.degraded_shelf = short
-            if short:
-                log.warning("netease shelf short personalized page "
-                            "playlists=%d limit=%d", len(rows), limit)
-            log.info("netease shelf via account playlists=%d", len(rows))
-            return rows, short
+            if rows:
+                # Short personalized page != healthy full shelf:
+                # it used to pin the short list for shelf_seconds.
+                short = len(rows) < limit
+                self.degraded_shelf = short
+                if short:
+                    log.warning("netease shelf short personalized "
+                                "page playlists=%d limit=%d",
+                                len(rows), limit)
+                log.info("netease shelf via account playlists=%d",
+                         len(rows))
+                return rows, short
+            log.warning("netease shelf account rows unusable; "
+                        "anonymous hot fallback")
         self.degraded_shelf = True
         from . import account_netease
         account_netease.note_degraded()
@@ -309,6 +368,11 @@ class NeteaseCatalog(CatalogProvider):
         # verbatim and [:limit] then trimmed from the wrong end.
         limit = max(1, min(int(limit), 100))
         offset = max(0, min(int(offset), 100000))
+        if not string(query):
+            # Blank query drew a generic page upstream and
+            # cached it as a healthy answer for "" (qishui
+            # already guards this).
+            return [], True
         self._check_account_key()
         # Anonymous /search/get silently degrades: it answers 10
         # generic, unrelated songs for most queries (晴天/周杰伦/稻香
@@ -419,8 +483,30 @@ class NeteaseCatalog(CatalogProvider):
                 query = json.dumps([{"id": int(item.id)} for item in batch],
                                    separators=(",", ":"))
                 details = await self._get("/v3/song/detail", c=query)
-                return [song for raw in _rows(details.get("songs"))
-                        if (song := _song(as_dict(raw))) and song.cover_url]
+                found = []
+                for raw in _rows(details.get("songs")):
+                    raw = as_dict(raw)
+                    # Cover fill needs only id+artwork: a detail
+                    # row whose title spelling _song rejects
+                    # still carries the cover search lacked.
+                    song = _song(raw)
+                    if song and song.cover_url:
+                        found.append(song)
+                        continue
+                    sid = (_id(raw.get("id"))
+                           or _id(raw.get("songId"))
+                           or _id(raw.get("trackId")))
+                    album = as_dict(raw.get("al")) \
+                        or as_dict(raw.get("album"))
+                    cover = _covers(album.get("picUrl"),
+                                    raw.get("picUrl"),
+                                    raw.get("coverImgUrl"),
+                                    raw.get("cover_url"))
+                    if sid and cover:
+                        found.append(CatalogItem(
+                            id=sid, provider="netease", kind="song",
+                            title="x", cover_url=cover))
+                return found
             # Batches are independent; serially they stacked an
             # upstream RTT (plus retry) per 50 songs on search.
             # return_exceptions: one failed batch used to discard the
@@ -528,12 +614,27 @@ class NeteaseCatalog(CatalogProvider):
         semaphore = asyncio.Semaphore(6)
 
         async def batch_songs(batch):
+            nonlocal degraded
             async with semaphore:
                 query = json.dumps([{"id": int(i)} for i in batch],
                                    separators=(",", ":"))
-                details = await self._get("/v3/song/detail",
-                                          cookies=cookies or None,
-                                          c=query)
+                try:
+                    details = await self._get(
+                        "/v3/song/detail",
+                        cookies=cookies or None, c=query)
+                except UpstreamProviderError:
+                    if not cookies:
+                        raise
+                    # Detail page accepted the cookie but a
+                    # batch rejected it (rotation mid-flight):
+                    # anonymous batches still resolve most
+                    # tracks instead of serving a partial list.
+                    degraded = True
+                    log.warning("netease playlist batch cookie "
+                                "rejected; anonymous retry "
+                                "playlist=%s", remote_id)
+                    details = await self._get(
+                        "/v3/song/detail", c=query)
                 wanted = set(batch)
                 return [song for raw in _rows(details.get("songs"))
                         if (song := _song(as_dict(raw)))

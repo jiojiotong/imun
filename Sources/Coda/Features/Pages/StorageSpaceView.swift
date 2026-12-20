@@ -152,7 +152,9 @@ struct StorageSpaceSections: View {
         guard let snapshot = model.snapshot, !snapshot.unavailableCategories.contains(category) else { return "—" }
         return format(snapshot[category])
     }
-    private func format(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    private func format(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
     private func capacityText(_ capacity: DeviceStorageCapacity) -> some View {
         Text("已用 \(format(capacity.used))，共 \(format(capacity.total))")
             .font(Theme.Typography.secondary).foregroundStyle(.secondary).monospacedDigit()
@@ -232,7 +234,15 @@ private struct StorageSpaceHost: ViewModifier {
             }
             #if os(macOS)
             .onChange(of: settings.audioCacheLimit) { _, _ in
-                Task { await model.reload() }
+                // SettingsManager applies the new limit in its own
+                // task; reloading straight away could measure the
+                // cache before the trim ran and show it over-limit.
+                // Applying it here too (idempotent, actor-serialized)
+                // makes the reload wait for the eviction.
+                Task {
+                    await EngineAudioCache.shared.setLimitBytes(settings.audioCacheLimit)
+                    await model.reload()
+                }
             }
             #else
             .task(id: [settings.enableAudioCache ? (settings.audioCacheAutomatic ? -1 : settings.audioCacheSizeMB) : 0]) {

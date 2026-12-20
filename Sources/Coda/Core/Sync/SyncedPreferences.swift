@@ -79,7 +79,12 @@ extension SettingsManager {
             case (Keys.appearance, .string):
                 break // Older devices may still sync a manual theme; follow the system here.
             case (Keys.annotation, .string(let value)):
-                if let annotation = LyricsAnnotation(rawValue: value) { lyricsAnnotation = annotation }
+                // Furigana has no settings entry any more (init folds it
+                // to off); a peer still syncing it must not resurrect a
+                // hidden annotation state the toggle cannot show.
+                if let annotation = LyricsAnnotation(rawValue: value) {
+                    lyricsAnnotation = annotation == .furigana ? .off : annotation
+                }
             case (Keys.highestQuality, .boolean(let value)): alwaysHighestAudioQuality = value
             case (Keys.showTranslation, .boolean(let value)): showLyricsTranslation = value
             case (Keys.verbatimLyrics, .boolean): break // Word-by-word lyrics are always enabled.

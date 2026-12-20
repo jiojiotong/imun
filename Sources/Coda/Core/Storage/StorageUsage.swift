@@ -39,7 +39,11 @@ enum StorageItem: Hashable {
 
     var isDeletable: Bool {
         switch self {
-        case .cache: true
+        // Only the two caches clear() actually empties. Downloads and
+        // the app-data total used to claim deletable too, so a delete
+        // on them silently did nothing.
+        case .cache(.musicCache), .cache(.imageCache): true
+        case .cache: false
         case .appData(let kind): kind.isDeletable
         }
     }

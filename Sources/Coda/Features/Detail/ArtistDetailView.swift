@@ -11,6 +11,7 @@ struct ArtistDetailView: View {
     @State private var similar: [ArtistSummary] = []
     @State private var isFollowed = false
     @State private var isUpdatingFollow = false
+    @State private var followGeneration = 0
     @State private var isLoadingFollow = true
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -119,7 +120,10 @@ struct ArtistDetailView: View {
     }
 
     private func load(force: Bool = true) async {
-        guard !isUpdatingFollow else { return }
+        // Same dropped-refresh issue as the album page: a load
+        // during a follow toggle vanished; the generation keeps
+        // the toggle authoritative for isFollowed.
+        let generation = followGeneration
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isFollowed = false; similar = []
@@ -141,19 +145,23 @@ struct ArtistDetailView: View {
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             artist = response.artist
             hotSongs = response.hotSongs
-            isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
+            if generation == followGeneration {
+                isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
+            }
             isLoading = false
 
             if account.provider == .qq, account.isLoggedIn {
                 let followed = try? await PlatformMusicAPI.shared.qqArtistFollowed(id: artistID)
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
-                if let followed { isFollowed = followed }
+                if let followed, generation == followGeneration { isFollowed = followed }
             } else if account.isLoggedIn {
                 await account.refreshSublists(force: force)
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
-                isFollowed = account.likedArtists.contains {
-                    $0.id == artistID || (account.provider == .kugou && $0.name == response.artist.name)
-                } || response.artist.followed
+                if generation == followGeneration {
+                    isFollowed = account.likedArtists.contains {
+                        $0.id == artistID || (account.provider == .kugou && $0.name == response.artist.name)
+                    } || response.artist.followed
+                }
             }
             isLoadingFollow = false
 
@@ -188,11 +196,21 @@ struct ArtistDetailView: View {
             title: artist.name,
             subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
             avatarURL: nil,
-            metadataText: account.provider == .netease ? "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑" : "\(hotSongs.count) 首热门歌曲",
+            metadataText: artistMetadata(artist),
             circularArtwork: true, showsAvatar: false
         ) {
             detailActions(artist)
         }
+    }
+
+    private func artistMetadata(_ artist: ArtistSummary) -> String {
+        if account.provider != .netease {
+            return hotSongs.isEmpty ? "" : "\(hotSongs.count) 首热门歌曲"
+        }
+        var parts: [String] = []
+        if artist.musicSize > 0 { parts.append("\(artist.musicSize) 首歌曲") }
+        if artist.albumSize > 0 { parts.append("\(artist.albumSize) 张专辑") }
+        return parts.joined(separator: " · ")
     }
 
     private func detailActions(_ artist: ArtistSummary, horizontalPadding: CGFloat? = nil) -> some View {
@@ -232,6 +250,7 @@ struct ArtistDetailView: View {
     private func toggleFollow() {
         guard !isUpdatingFollow, !isLoadingFollow, account.isLoggedIn else { return }
         refreshGate.invalidate()
+        followGeneration += 1
         isUpdatingFollow = true
         let target = !isFollowed
         let binding = MusicProviderContext.shared.authenticationKey
@@ -347,7 +366,10 @@ struct ArtistSectionView: View {
                     let page = try await PlatformMusicAPI.shared.qishuiArtistTracks(id: artistID, limit: 50, offset: offset)
                     try Task.checkCancellation()
                     artistName = page.name
-                    songs += page.tracks
+                    // Overlapping pages (list shifted under the
+                    // offset) duplicated rows and their ids.
+                    let existing = Set(songs.map(\.id))
+                    songs += page.tracks.filter { !existing.contains($0.id) }
                     offset += page.tracks.count
                     hasMore = page.hasMore && !page.tracks.isEmpty
                 } else {
@@ -360,17 +382,29 @@ struct ArtistSectionView: View {
             case .similar:
                 let result = try await NeteaseAPI.similarArtists(id: artistID)
                 try Task.checkCancellation()
-                artists = result
+                var seen = Set<Int>()
+                artists = result.filter { seen.insert($0.id).inserted }
                 hasMore = false
             case .albums, .singles:
-                let result = try await NeteaseAPI.artistAlbums(id: artistID, limit: 60, offset: offset)
-                try Task.checkCancellation()
-                let existing = Set(albums.map(\.id))
-                albums += result.hotAlbums.filter {
-                    !existing.contains($0.id) && (section == .albums ? !$0.isEPOrSingle : $0.isEPOrSingle)
-                }
-                offset += result.hotAlbums.count
-                hasMore = !result.hotAlbums.isEmpty && (result.more ?? (result.hotAlbums.count == 60))
+                // One raw page can filter to nothing (an artist
+                // whose first 60 releases are all EPs, viewed
+                // under 专辑): keep paging within this tap instead
+                // of making the user tap 加载更多 on a blank page.
+                var pages = 0
+                var added = 0
+                repeat {
+                    let result = try await NeteaseAPI.artistAlbums(id: artistID, limit: 60, offset: offset)
+                    try Task.checkCancellation()
+                    let existing = Set(albums.map(\.id))
+                    let fresh = result.hotAlbums.filter {
+                        !existing.contains($0.id) && (section == .albums ? !$0.isEPOrSingle : $0.isEPOrSingle)
+                    }
+                    albums += fresh
+                    added += fresh.count
+                    offset += result.hotAlbums.count
+                    hasMore = !result.hotAlbums.isEmpty && (result.more ?? (result.hotAlbums.count == 60))
+                    pages += 1
+                } while added == 0 && hasMore && pages < 10
             }
             didLoad = true
         } catch {

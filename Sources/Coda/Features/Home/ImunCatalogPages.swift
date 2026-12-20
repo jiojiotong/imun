@@ -138,7 +138,13 @@ struct ImunCardRow: View {
                 ForEach(items, id: \.key) { item in
                     NavigationLink {
                         if item.kind == "album" || item.kind == "artist" {
-                            ImunSearchPage(query: item.title)
+                            // Album titles repeat across artists;
+                            // searching the bare title landed on
+                            // whichever same-named album ranked
+                            // first. The subtitle is the artist.
+                            ImunSearchPage(query: item.kind == "album"
+                                && !item.subtitle.isEmpty && item.subtitle != item.title
+                                ? "\(item.title) \(item.subtitle)" : item.title)
                         } else { ImunPlaylistView(item: item) }
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
@@ -226,7 +232,7 @@ struct ImunSaveButton: View {
                 else {
                     let symbol = item.kind == "song" ? "heart" : "star"
                     Image(systemName: saved ? symbol + ".fill" : symbol)
-                        .font(.title3).foregroundStyle(saved ? Theme.accent : Color.secondary)
+                        .font(.title3).foregroundStyle(saved ? Color.primary : Color.secondary)
                 }
             }.frame(width: 44, height: 44).contentShape(Rectangle())
         }
@@ -343,12 +349,21 @@ struct ImunPlaylistView: View {
     }
     private var visible: ImunSongQueue {
         guard !filterTerm.isEmpty else { return queue }
+        // Match playlist search: title, artist and album, with
+        // diacritic folding. Album-only matches were invisible
+        // here while the platform playlist page found them.
         return ImunSongQueue(queue.songs.filter {
-            $0.title.localizedCaseInsensitiveContains(filterTerm) || $0.subtitle.localizedCaseInsensitiveContains(filterTerm)
+            $0.title.localizedStandardContains(filterTerm)
+                || $0.subtitle.localizedStandardContains(filterTerm)
+                || ($0.metadata["album"] ?? "").localizedStandardContains(filterTerm)
+                || ($0.metadata["artists"] ?? "").localizedStandardContains(filterTerm)
         })
     }
     var body: some View {
-        ScrollView {
+        // visible re-filtered the whole queue on every access
+        // (play, shuffle, empty check, rows).
+        let visibleQueue = visible
+        return ScrollView {
             LazyVStack(spacing: 0) {
                 HStack(spacing: 14) {
                     CachedAsyncImage(url: item.coverURL.resizedImageURL(320))
@@ -388,7 +403,7 @@ struct ImunPlaylistView: View {
                         // With a filter active the buttons act on the
                         // rows on screen, not the whole playlist
                         // behind them; the label says which.
-                        Button { visible.play() } label: {
+                        Button { visibleQueue.play() } label: {
                             Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(Theme.Mono.background(colorScheme))
@@ -397,9 +412,9 @@ struct ImunPlaylistView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(visible.songs.isEmpty)
-                        .opacity(visible.songs.isEmpty ? 0.35 : 1)
-                        Button { ImunSongQueue(visible.songs.shuffled()).play() } label: {
+                        .disabled(visibleQueue.songs.isEmpty)
+                        .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
+                        Button { ImunSongQueue(visibleQueue.songs.shuffled()).play() } label: {
                             Label("随机播放", systemImage: "shuffle")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
@@ -409,8 +424,8 @@ struct ImunPlaylistView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(visible.songs.isEmpty)
-                        .opacity(visible.songs.isEmpty ? 0.35 : 1)
+                        .disabled(visibleQueue.songs.isEmpty)
+                        .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
                     }.padding(.horizontal, Theme.Layout.contentInset)
                     // A loaded playlist needs a refresh entry too:
                     // songs added on the platform were invisible
@@ -444,12 +459,12 @@ struct ImunPlaylistView: View {
                     .background(Theme.Mono.fill(colorScheme),
                                 in: RoundedRectangle(cornerRadius: 12))
                     .padding(Theme.Layout.contentInset)
-                    if visible.songs.isEmpty {
+                    if visibleQueue.songs.isEmpty {
                         Text("没有匹配「\(filter)」的歌曲")
                             .font(.subheadline).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity).padding()
                     } else {
-                        ImunSongRows(queue: visible)
+                        ImunSongRows(queue: visibleQueue)
                     }
                 }
                 PlayerClearanceSpacer()
@@ -729,7 +744,10 @@ private final class ImunModeContinuation {
         let player = PlayerService.shared
         guard !player.isFMMode, ownsQueue(queueIDs) else { stop(); return }
         let remaining = queueIDs.count - currentIndex - 1 + playNextCount
-        guard currentIndex >= 0, remaining <= 3 else { return }
+        // A stale index past the queue end made remaining negative
+        // and refilled against a queue position that does not exist.
+        guard currentIndex >= 0, currentIndex < queueIDs.count,
+              remaining <= 3 else { return }
         refillTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.performRefill(mode)
@@ -807,5 +825,7 @@ final class ImunPlayingState: ObservableObject {
 
 /// Shared m:ss duration text for catalog song rows.
 func imunDurationText(_ durationMS: Int) -> String {
-    String(format: "%d:%02d", durationMS / 60000, durationMS / 1000 % 60)
+    // Same shape as Formatters.duration, hours included: a
+    // 90-minute mix read "90:00" here and "1:30:00" elsewhere.
+    Formatters.duration(TimeInterval(max(0, durationMS)) / 1000)
 }

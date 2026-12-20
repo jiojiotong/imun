@@ -23,8 +23,13 @@ function sign(request) {
         bdms.init({ deviceId })
         initialisedDeviceId = deviceId
     }
+    // Header names/values are joined with CRLF for bdms: a
+    // value carrying its own CRLF forged extra signed header
+    // lines. Refuse anything that is not a plain header.
     const headerLines = Object.entries(request.headers || {})
-        .filter(([n, v]) => n && (typeof v === 'string' || typeof v === 'number'))
+        .filter(([n, v]) => /^[A-Za-z0-9-]{1,64}$/.test(n)
+            && (typeof v === 'string' || typeof v === 'number')
+            && !/[\r\n\0]/.test(String(v)))
         .flatMap(([n, v]) => [`${n}\r\n${v}`]).join('\r\n')
     const raw = bdms.generateHttpSignatureHeaders(String(request.url || ''), headerLines) || ''
     const fields = raw.split('\r\n').filter(s => s.trim())
@@ -39,10 +44,19 @@ const port = Number(process.env.QISHUI_SIGNER_PORT || 18125)
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error('QISHUI_SIGNER_PORT invalid'); process.exit(1)
 }
-http.createServer((req, res) => {
+if (!token) {
+    console.error('warning: QISHUI_SIGNER_TOKEN unset; any local '
+        + 'process can use this signing oracle')
+}
+const server = http.createServer((req, res) => {
+    let sent = false
     const send = (code, obj) => {
-        res.writeHead(code, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(obj))
+        if (sent) return
+        sent = true
+        try {
+            res.writeHead(code, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify(obj))
+        } catch { /* client already gone */ }
     }
     if (req.method === 'GET' && req.url === '/healthz') return send(200, { ok: true })
     if (req.method !== 'POST' || req.url !== '/sign') return send(404, { ok: false })
@@ -56,15 +70,25 @@ http.createServer((req, res) => {
     }
     const chunks = []
     let size = 0
+    // A client aborting mid-body emitted an unhandled 'error'
+    // and took the whole signer down with it.
+    req.on('error', () => send(400, { ok: false }))
     req.on('data', c => {
         size += c.length
-        if (size > 262144) { send(413, { ok: false }); req.destroy() }
-        else chunks.push(c)
+        if (size > 262144) {
+            // send() is once-only now: repeated oversize chunks
+            // used to writeHead again and crash the service.
+            send(413, { ok: false })
+            req.destroy()
+        } else chunks.push(c)
     })
     req.on('end', () => {
         try {
             const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-            if (!payload.url) return send(400, { ok: false, error: 'url required' })
+            if (!payload || typeof payload !== 'object'
+                    || Array.isArray(payload) || !payload.url) {
+                return send(400, { ok: false, error: 'url required' })
+            }
             send(200, sign(payload))
         } catch (e) {
             // Do not echo bdms internals to callers; the detail
@@ -73,4 +97,8 @@ http.createServer((req, res) => {
             send(500, { ok: false, error: 'sign failed' })
         }
     })
-}).listen(port, '127.0.0.1', () => console.log(`qishui signer on 127.0.0.1:${port}`))
+})
+server.headersTimeout = 10000
+server.requestTimeout = 30000
+server.listen(port, '127.0.0.1',
+    () => console.log(`qishui signer on 127.0.0.1:${port}`))

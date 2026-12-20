@@ -38,17 +38,28 @@ def digest(value):
 def write_request(request: Request):
     if request.method == 'GET':
         return
-    if request.headers.get('x-imun-console') != '1' or request.headers.get('content-type','').split(';')[0] != 'application/json':
+    if request.headers.get('x-imun-console') != '1' or request.headers.get('content-type','').split(';')[0].strip().lower() != 'application/json':
         raise HTTPException(403, '请在管理页面提交')
     if request.headers.get('sec-fetch-site') == 'cross-site':
         raise HTTPException(403, '请在管理页面提交')
     origin = request.headers.get('origin')
-    if origin and origin != 'https://' + request.headers.get('host',''):
+    # Scheme from the request itself (proxy headers make it
+    # https in production): hardcoding https refused every
+    # write from a plain-http local deployment, whose Origin
+    # is honestly http://localhost.
+    if origin and origin != request.url.scheme + '://' + request.headers.get('host',''):
         raise HTTPException(403, '请求来源不匹配')
 
 
 def admin_only(request: Request, response: Response, db: Session = Depends(db_session)):
     write_request(request)
+    # A session row alone is not authority: if the operator was
+    # cleared for re-activation (or never initialized), a leftover
+    # session from the previous operator must not keep full admin
+    # access while the console shows the activation screen.
+    operator = db.get(Operator, 1)
+    if not operator or not operator.password_hash:
+        raise HTTPException(401, '请登录管理员账号')
     token = request.cookies.get(COOKIE,'')
     record = db.get(AdminSession, digest(token)) if token else None
     if not record or record.expires <= time.time():
@@ -163,8 +174,10 @@ def status(request: Request,db: Session = Depends(db_session)):
     operator = db.get(Operator,1)
     token = request.cookies.get(COOKIE,'')
     record = db.get(AdminSession,digest(token)) if token else None
-    return {'initialized': bool(operator and operator.password_hash),
-            'authenticated': bool(record and record.expires>time.time())}
+    initialized = bool(operator and operator.password_hash)
+    return {'initialized': initialized,
+            'authenticated': bool(initialized and record
+                                  and record.expires>time.time())}
 
 
 @router.post('/api/activate', dependencies=[Depends(write_request)])
@@ -184,6 +197,11 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
                        .values(password_hash=saved,activation_digest='',valid_until=0)).rowcount
     if not count:
         raise HTTPException(409,'初始化状态已变化，请刷新')
+    # Activation starts a new operator era: sessions minted for a
+    # previous operator (left behind when the password hash was
+    # cleared for re-activation) die here, like a password change
+    # kills them, instead of riding along under the new password.
+    db.execute(delete(AdminSession))
     return sign_in(request,response,db,'管理员已激活')
 
 

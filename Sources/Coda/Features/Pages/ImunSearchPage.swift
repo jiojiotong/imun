@@ -158,7 +158,10 @@ struct ImunSearchPage: View {
                 let old = reset && extraPages == 0 ? [] : queue.songs
                 let next = ImunSongQueue(old + page.items)
                 queue = next
-                let names = page.unavailable.map { $0 == "qishui" ? "汽水音乐" : "网易云" }
+                // Unknown names label as themselves, not as 网易云.
+                let names = page.unavailable.map {
+                    $0 == "qishui" ? "汽水音乐" : $0 == "netease" ? "网易云" : $0
+                }
                     .joined(separator: "、")
                 partial = names.isEmpty ? "" : "\(names)暂时无法搜索，已显示其他来源。"
                 if page.unavailable.isEmpty {

@@ -10,7 +10,7 @@ triggered the phone-side device-environment block. Profile, logout and
 recommendations stay on weapi. Credential format
 {cookies, user_id, nickname} is unchanged.
 """
-import asyncio, base64, json, logging, os, threading, time, uuid
+import asyncio, base64, json, logging, os, re, threading, time, uuid
 from pathlib import Path
 from urllib.parse import quote
 
@@ -60,6 +60,38 @@ _ROTATING_COOKIES = {'MUSIC_U', 'MUSIC_R_T', 'MUSIC_A_T', '__csrf',
 last_stage = 'initialize'
 last_error_code = None
 last_message = ''
+_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+
+
+def _cookie_pair_ok(name, value) -> bool:
+    return (isinstance(name, str) and bool(_COOKIE_NAME.match(name))
+            and isinstance(value, str) and bool(value)
+            and not any(c == ';' or c.isspace()
+                        or ord(c) < 32 or ord(c) == 127
+                        for c in value))
+
+
+def _uid_text(value) -> str:
+    """Canonical account id or ''.
+
+    A float userId (123.0, re-serialized) and a leading-zero
+    spelling ("00123") are the same account; strict str
+    comparison read both as a different/stale account and
+    degraded every personalized answer."""
+    if isinstance(value, bool) or value is None:
+        return ''
+    if isinstance(value, float):
+        if not value.is_integer() or not 0 < value < 10 ** 20:
+            return ''
+        return str(int(value))
+    text = str(value).strip()
+    if re.fullmatch(r'[0-9]+[.]0+', text):
+        text = text.split('.')[0]
+    if not text.isascii() or not text.isdigit() or len(text) > 20:
+        return ''
+    return text.lstrip('0') or ''
+
+
 def _store_path():
     return Path(os.environ.get("NETEASE_CREDENTIALS_PATH", "/data/platforms/netease.json"))
 
@@ -97,14 +129,15 @@ def _read():
     cred = dict(cred)
     # A cookie value carrying ';' or whitespace/control would
     # inject extra cookies (or split the header) when catalog
-    # calls join the saved jar into one Cookie header.
-    cred['cookies'] = {str(k): v for k, v in cookies.items()
-                       if isinstance(k, str) and isinstance(v, str)
-                       and v and not any(c == ';' or c.isspace()
-                                         or ord(c) < 32 or ord(c) == 127
-                                         for c in v)}
-    if not isinstance(cred.get('user_id'), (str, int)) \
-            or isinstance(cred.get('user_id'), bool):
+    # calls join the saved jar into one Cookie header. The
+    # name joins the same header: "MUSIC_U; evil=x" as a name
+    # injected just as surely, so names must be cookie tokens.
+    cred['cookies'] = {k: v for k, v in cookies.items()
+                       if _cookie_pair_ok(k, v)}
+    uid = _uid_text(cred.get('user_id'))
+    if uid:
+        cred['user_id'] = uid
+    else:
         cred.pop('user_id', None)
     return cred
 
@@ -113,8 +146,7 @@ def account_identity():
     """Stable id of the saved account (None when logged out), so an
     A->B switch is distinguishable from staying connected."""
     cred = _read()
-    uid = str(cred.get('user_id') or '') if cred else ''
-    return uid or None
+    return (cred.get('user_id') or None) if cred else None
 
 
 def session_fresh() -> bool:
@@ -252,7 +284,10 @@ def _extract_cookies(client):
             '.music.163.com': 1, '163.com': 0, '.163.com': 0}
     best = {}
     for cookie in client.cookies.jar:
-        if not cookie.name or cookie.value is None:
+        if not _cookie_pair_ok(cookie.name, cookie.value):
+            # Empty/injected pairs must not overwrite a good
+            # same-name cookie from another domain, nor ride
+            # into the saved credential at login.
             continue
         score = rank.get(cookie.domain or '', -1)
         if cookie.name not in best or score >= best[cookie.name][0]:
@@ -313,10 +348,10 @@ async def _profile(client):
     person = data.get('profile')
     if not isinstance(person, dict):
         return None
-    uid = person.get('userId')
-    if (not str(uid).isascii() or not str(uid).isdigit()
-            or len(str(uid)) > 20 or int(uid) <= 0):
+    uid = _uid_text(person.get('userId'))
+    if not uid:
         return None
+    person = {**person, 'userId': uid}
     return person
 
 
@@ -362,7 +397,7 @@ async def check() -> dict:
             async with httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False, cookies=saved['cookies']) as client:
                 user = await _profile(client)
                 rotated = _extract_cookies(client)
-            if not user or str(user['userId']) != str(saved.get('user_id')):
+            if not user or user['userId'] != saved.get('user_id'):
                 _mark_stale()
                 return _result('unverified', message='未能验证已保存的网易云账号。')
             absorb_cookies(rotated)
@@ -489,7 +524,7 @@ async def _verified_client():
         log.warning("netease account profile check failed", exc_info=True)
         await client.aclose()
         return None
-    if not user or str(user.get("userId")) != str(cred.get("user_id")):
+    if not user or user.get("userId") != cred.get("user_id"):
         log.warning("netease saved session no longer verifies; "
                     "personalized endpoints would serve generic content")
         _mark_stale()
@@ -522,7 +557,11 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     # A malformed body (data as a list) used to raise AttributeError
     # out of the fallback contract: callers expect None, not a crash.
     body = data.get("data")
-    songs = body.get("dailySongs") if isinstance(body, dict) else None
+    songs = None
+    if isinstance(body, dict):
+        songs = (body.get("dailySongs")
+                 or body.get("recommendSongs")
+                 or body.get("songs"))
     if isinstance(songs, dict):
         songs = list(songs.values())
     if not isinstance(songs, list):
@@ -574,6 +613,9 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
         return None
     found = {}
     rows = data.get("result")
+    if rows is None and isinstance(data.get("data"), dict):
+        rows = (data["data"].get("playlists")
+                or data["data"].get("result"))
     if isinstance(rows, dict):
         rows = list(rows.values())
     for row in (rows[:1000] if isinstance(rows, list) else []):

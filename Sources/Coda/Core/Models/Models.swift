@@ -521,12 +521,25 @@ enum Formatters {
     }
 
     static func playCount(_ count: Int) -> String {
+        // Unknown counts arrive as 0 or negative from some
+        // providers; never print a negative play count, and
+        // promote on rounding so 99,999,999 reads 1.0亿 instead
+        // of 10000.0万 (likewise 999.95M, not 1000.0M).
+        let count = max(0, count)
+        func scaled(_ divisor: Double, _ unit: String,
+                    promoteAt: Double, promoted: () -> String) -> String {
+            let value = Double(count) / divisor
+            if value >= promoteAt - 0.05 { return promoted() }
+            return String(format: "%.1f%@", value, unit)
+        }
         if usesChineseUnits {
             switch count {
             case 100_000_000...:
                 return String(format: "%.1f亿", Double(count) / 100_000_000)
             case 10_000...:
-                return String(format: "%.1f万", Double(count) / 10_000)
+                return scaled(10_000, "万", promoteAt: 10_000) {
+                    String(format: "%.1f亿", Double(count) / 100_000_000)
+                }
             default:
                 return String(count)
             }
@@ -535,25 +548,46 @@ enum Formatters {
         case 1_000_000_000...:
             return String(format: "%.1fB", Double(count) / 1_000_000_000)
         case 1_000_000...:
-            return String(format: "%.1fM", Double(count) / 1_000_000)
+            return scaled(1_000_000, "M", promoteAt: 1_000) {
+                String(format: "%.1fB", Double(count) / 1_000_000_000)
+            }
         case 10_000...:
-            return String(format: "%.1fK", Double(count) / 1_000)
+            return scaled(1_000, "K", promoteAt: 1_000) {
+                String(format: "%.1fM", Double(count) / 1_000_000)
+            }
         default:
             return String(count)
         }
     }
 
+    /// A track duration is server metadata: 0/negative means unknown,
+    /// and a NaN/infinite/huge value trapped in `Int(...)` here --
+    /// the queue and track rows format it unclamped. Unknown and
+    /// bogus both read as 0:00, never a crash or "-1:-30".
+    private static func sanitizedSeconds(_ seconds: TimeInterval, rounded: Bool = true) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let capped = min(seconds, 359_999_999)
+        return Int(rounded ? capped.rounded() : capped)
+    }
+
     static func duration(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
+        let total = sanitizedSeconds(seconds)
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d",
+                          total / 3600, (total % 3600) / 60, total % 60)
+        }
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     static func longDuration(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
+        guard seconds.isFinite, seconds > 0 else {
+            return String(localized: "0 分钟")
+        }
+        let total = sanitizedSeconds(seconds, rounded: false)
         if total >= 3600 {
             return String(localized: "\(total / 3600) 小时 \((total % 3600) / 60) 分钟")
         }
-        return String(localized: "\(total / 60) 分钟")
+        return String(localized: "\(max(1, total / 60)) 分钟")
     }
 
     static func date(fromMS ms: Int) -> String {

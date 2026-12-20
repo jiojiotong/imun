@@ -184,6 +184,7 @@ struct ShortcutRecorderView: NSViewRepresentable {
             
             let modifiers = UserShortcut.ShortcutModifiers(nsFlags: event.modifierFlags)
             if modifiers.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
+                // (Delete / forward-delete clears; ⌘Delete records.)
                 onClear?()
                 return
             }

@@ -187,6 +187,15 @@ struct QueuePanel: View {
                                     id: \.offset) { index, track in
                                 QueueRow(track: track, isCurrent: false, upcomingIndex: index)
                             }
+                            if player.upcomingTrackCount > 100 {
+                                // The panel caps rows; say so instead of
+                                // looking like the queue ends at 100.
+                                Text("显示前 100 首，共 \(player.upcomingTrackCount) 首待播")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, Theme.Spacing.small)
+                                    .padding(.top, Theme.Spacing.tight)
+                            }
                         }
                     }
                     .padding(Theme.Spacing.control)
@@ -216,7 +225,7 @@ struct QueuePanel: View {
         HStack {
             Text("播放队列")
                 .font(Theme.Typography.cardTitle)
-            Text("\(player.upcomingTrackCount + (player.hasCurrentTrack ? 1 : 0)) 首")
+            Text("\(player.queueDisplayTotal) 首")
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.tertiary)
             Spacer()

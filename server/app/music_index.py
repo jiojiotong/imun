@@ -29,17 +29,32 @@ class Snapshot(Base):
     updated: Mapped[int] = mapped_column(Integer)
 
 
+def _norm_text(value):
+    return ''.join(unicodedata.normalize(
+        'NFKC', value or '').casefold().split())
+
+
 def _words(data):
-    return unicodedata.normalize('NFKC', ' '.join([
+    spaced = unicodedata.normalize('NFKC', ' '.join([
         data['title'], data['subtitle'],
         data['metadata'].get('artist', ''),
         data['metadata'].get('artists', ''),
         data['metadata'].get('album', '')])).casefold()
+    # Also the despaced form: a title stored as "晴 天" never
+    # matched the token "晴天" (the qishui corpus, which strips
+    # spaces, found it; the local index did not -- measured).
+    return spaced + ' ' + ''.join(spaced.split())
 
 
 def clean(item):
     data=item.model_dump(exclude={'items'}) if isinstance(item,CatalogDetail) else item.model_dump()
     data['metadata']={k:v for k,v in item.metadata.items() if k in {'album','artists','artist','album_id','artist_id'}}
+    # Normalized title/subtitle for SQL relevance: lower() in
+    # SQLite/Postgres does not fold fullwidth (ＡＢＣ != abc), so
+    # an exact fullwidth title never ranked as exact (measured).
+    # Extra payload keys are ignored by CatalogItem on read.
+    data['_norm_title']=_norm_text(data['title'])
+    data['_norm_subtitle']=_norm_text(data['subtitle'])
     return data
 
 
@@ -79,7 +94,10 @@ def store(provider,kind,value,limit=0):
     data={}
     for item in rows:
         if item.provider==provider and item.kind in ('song','playlist') and item.title.strip() and 0<len(item.id)<=256:
-            data[item.kind,item.id]=clean(item)
+            # First sighting wins within one batch: a poorer
+            # duplicate later in the same page overwrote the
+            # richer first copy before the DB merge ever ran.
+            data.setdefault((item.kind,item.id),clean(item))
     if not data:
         return
     now=int(time.time())
@@ -123,6 +141,11 @@ def store(provider,kind,value,limit=0):
                     new[field]=old[field]
             for field,value in (old.get('metadata') or {}).items():
                 new['metadata'].setdefault(field,value)
+            # Subtitle may have been restored from the old
+            # payload above; the normalized relevance keys must
+            # describe the payload actually stored.
+            new['_norm_title']=_norm_text(new.get('title'))
+            new['_norm_subtitle']=_norm_text(new.get('subtitle'))
         from sqlalchemy.dialects import postgresql,sqlite
         insert=sqlite.insert if db.bind.dialect.name=='sqlite' else postgresql.insert
         stmt=insert(Entry)
@@ -185,10 +208,17 @@ def delete_snapshot(provider,remote):
 
 
 def matches(provider,kind,text,limit,offset,admin=False):
+    # Clamp like every provider search: SQLite LIMIT -1 is
+    # "unlimited", so a negative limit returned the whole
+    # matching index instead of a page (measured).
+    limit=max(1,min(int(limit),100))
+    offset=max(0,min(int(offset),100000))
     query=select(Entry).where(Entry.kind==kind)
     if provider:
         query=query.where(Entry.provider==provider)
-    tokens=unicodedata.normalize('NFKC',text or '').casefold().split()
+    # Dedupe/cap tokens: "a a a ..." built one LIKE per repeat.
+    tokens=list(dict.fromkeys(
+        unicodedata.normalize('NFKC',text or '').casefold().split()))[:16]
     for token in tokens:
         # Token AND, not whole-string contains: "周杰伦 晴天" never
         # matched words stored as "晴天 周杰伦 ..." in title order.
@@ -213,15 +243,30 @@ def matches(provider,kind,text,limit,offset,admin=False):
             needle=''.join(tokens)
             dialect=db.bind.dialect.name if db.bind else ''
             if dialect=='sqlite':
-                title=func.lower(func.replace(
-                    func.json_extract(Entry.payload,'$.title'),' ',''))
-                subtitle=func.lower(func.replace(
-                    func.json_extract(Entry.payload,'$.subtitle'),' ',''))
+                # _norm_* (NFKC/casefold/despaced at store time)
+                # first; lower() alone never folds fullwidth, so
+                # an exact ＡＢＣ title ranked as a partial hit.
+                # Coalesce keeps pre-norm rows ranking as before.
+                title=func.coalesce(
+                    func.json_extract(Entry.payload,'$._norm_title'),
+                    func.lower(func.replace(
+                        func.json_extract(Entry.payload,'$.title'),
+                        ' ','')))
+                subtitle=func.coalesce(
+                    func.json_extract(
+                        Entry.payload,'$._norm_subtitle'),
+                    func.lower(func.replace(
+                        func.json_extract(
+                            Entry.payload,'$.subtitle'),' ','')))
             elif dialect=='postgresql':
-                title=func.lower(func.replace(
-                    Entry.payload['title'].astext,' ',''))
-                subtitle=func.lower(func.replace(
-                    Entry.payload['subtitle'].astext,' ',''))
+                title=func.coalesce(
+                    Entry.payload['_norm_title'].astext,
+                    func.lower(func.replace(
+                        Entry.payload['title'].astext,' ','')))
+                subtitle=func.coalesce(
+                    Entry.payload['_norm_subtitle'].astext,
+                    func.lower(func.replace(
+                        Entry.payload['subtitle'].astext,' ','')))
             else:
                 title=subtitle=None
             if title is not None:

@@ -18,6 +18,15 @@ struct LyricsCandidate {
 struct LyricsSelection {
     let source: LyricsSource
     let response: LyricResponse
+    /// Which candidate won, and by how much. Automatic mode
+    /// publishes interim winners as providers land; deduping those
+    /// updates by source alone swallowed a better candidate from
+    /// the same source, leaving the weaker interim lyrics on
+    /// screen until (unless) the final result replaced them.
+    var candidateID: String = ""
+    var score: Double = 0
+
+    var updateIdentity: String { "\(source.rawValue)|\(candidateID)|\(score)" }
 }
 
 enum LyricsMatching {
@@ -163,9 +172,6 @@ enum LyricsMatching {
             guard let score = score(candidate, for: track) else { return nil }
             return (candidate, score, isInstrumental(candidate))
         }
-        if let native = scored.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
-            return LyricsSelection(source: native.candidate.source, response: native.candidate.response)
-        }
         let ranked = scored.sorted { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
             let order = LyricsSource.providers
@@ -174,8 +180,18 @@ enum LyricsMatching {
             if left != right { return left < right }
             return lhs.candidate.id < rhs.candidate.id
         }
+        // A catalog that knows the track by id has the final word
+        // on instrumentals — but pick that word by rank, not by
+        // which provider happened to answer first.
+        if let native = ranked.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
+            return LyricsSelection(source: native.candidate.source, response: native.candidate.response,
+                                   candidateID: native.candidate.id, score: native.score)
+        }
         let chosen = ranked.first { !$0.instrumental } ?? ranked.first
-        return chosen.map { LyricsSelection(source: $0.candidate.source, response: $0.candidate.response) }
+        return chosen.map {
+            LyricsSelection(source: $0.candidate.source, response: $0.candidate.response,
+                            candidateID: $0.candidate.id, score: $0.score)
+        }
     }
 }
 

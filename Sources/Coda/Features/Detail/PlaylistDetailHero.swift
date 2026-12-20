@@ -300,8 +300,11 @@ struct PlaylistPrimaryActions<More: View>: View {
                     .font(Theme.Typography.cardTitle)
                     .frame(minWidth: 116, maxWidth: .infinity)
                     .frame(height: PlaylistActionMetrics.height)
-                    .foregroundStyle(colorScheme == .dark ? .black : .white)
-                    .background(colorScheme == .dark ? Color.white : Color.black, in: Capsule())
+                    // Warm mono ink on warm paper, like the
+                    // personal-playlist play button; pure
+                    // black/white read as a different design.
+                    .foregroundStyle(Theme.Mono.background(colorScheme))
+                    .background(Color.primary, in: Capsule())
             }
             .disabled(!canPlay)
             .opacity(canPlay ? 1 : 0.35)

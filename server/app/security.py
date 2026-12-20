@@ -41,7 +41,7 @@ def verify_password(password: str, encoded: str) -> bool:
         if not 8 <= len(salt) <= 64 or not 32 <= len(digest_hex) <= 128:
             return False
         digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
-        return hmac.compare_digest(digest.hex(), digest_hex)
+        return hmac.compare_digest(digest.hex(), digest_hex.lower())
     except (TypeError, ValueError):
         return False
 
@@ -85,6 +85,11 @@ def current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录 imun 账号后继续")
     try:
         claims = jwt.decode(credentials.credentials, secret, algorithms=["HS256"], issuer=settings.jwt_issuer, options={"require": ["exp", "iat", "sub", "iss"]})
+        # Strict decimal subject: int() alone accepted True,
+        # 1.9 and " 1 " spellings no issuer here produces.
+        if not isinstance(claims["sub"], str) \
+                or not claims["sub"].isdigit():
+            raise ValueError("bad subject")
         user_id = int(claims["sub"])
     except (jwt.PyJWTError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="imun 登录已失效") from exc
@@ -116,6 +121,9 @@ def verified_subject(token: str) -> int | None:
             issuer=settings.jwt_issuer,
             options={"require": ["exp", "iat", "sub", "iss"],
                      "verify_exp": False})
+        if not isinstance(claims["sub"], str) \
+                or not claims["sub"].isdigit():
+            return None
         return int(claims["sub"])
     except (jwt.PyJWTError, KeyError, TypeError, ValueError):
         return None

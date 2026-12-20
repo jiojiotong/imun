@@ -9,6 +9,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERSION="${1:?usage: release-notes.sh <version> [--html]}"
 FORMAT="${2:-md}"
+# An unknown format used to fall through to markdown, so a
+# typo'd --htm published markdown into the Sparkle appcast.
+case "$FORMAT" in
+  md|--html) ;;
+  *) echo "usage: release-notes.sh <version> [--html]" >&2; exit 2 ;;
+esac
+if [ $# -gt 2 ]; then
+  echo "usage: release-notes.sh <version> [--html]" >&2; exit 2
+fi
 
 SECTION="$(awk -v ver="$VERSION" '
   /^## / { on = ($2 == ver); next }

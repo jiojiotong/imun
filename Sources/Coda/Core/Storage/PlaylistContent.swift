@@ -6,17 +6,47 @@ final class PlaylistContent: ObservableObject {
     let playlistID: Int
     @Published var detail: PlaylistDetail?
     @Published var tracks: [Track] = [] {
-        didSet { orderedTracks = sortOrder.sorted(tracks) }
+        didSet { recomputeOrdered() }
     }
     @Published var sortOrder: PlaylistTrackSort = .addedNewestFirst {
-        didSet { orderedTracks = sortOrder.sorted(tracks) }
+        didSet {
+            // The sort choice is a reading preference, not a
+            // per-visit state: reopening any playlist used to
+            // silently revert to newest-first.
+            defaults.set(sortOrder.rawValue,
+                         forKey: Self.sortOrderDefaultsKey)
+            recomputeOrdered()
+        }
     }
     private(set) var orderedTracks: [Track] = []
+    /// Cached filter result. `filteredTracks` was a computed
+    /// property re-running localizedStandardContains over the
+    /// whole playlist on every body pass (header, rows, status
+    /// and play-all each asked separately).
+    private(set) var filteredTracks: [Track] = []
+    static let sortOrderDefaultsKey = "playlist.trackSortOrder"
+
+    private func recomputeOrdered() {
+        orderedTracks = sortOrder.sorted(tracks)
+        recomputeFiltered()
+    }
+
+    private func recomputeFiltered() {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { filteredTracks = orderedTracks; return }
+        filteredTracks = orderedTracks.filter {
+            $0.name.localizedStandardContains(query)
+                || $0.artistNames.localizedStandardContains(query)
+                || $0.album.name.localizedStandardContains(query)
+        }
+    }
     @Published var privileges: [Int: TrackPrivilege] = [:]
     @Published var isLoading = true
     @Published var isLoadingMore = false
     @Published var errorMessage: String?
-    @Published var filter = ""
+    @Published var filter = "" {
+        didSet { if filter != oldValue { recomputeFiltered() } }
+    }
     private(set) var loadedScope: String?
     private var reducedRecommendationIDs: Set<Int> = []
     private var recommendationReplacements: [Int: Track] = [:]
@@ -26,32 +56,29 @@ final class PlaylistContent: ObservableObject {
     private let tracksLoader: ([Int]) async throws -> NeteaseAPI.SongDetailResponse
     private let snapshots: PlaylistSnapshotStore?
     private let accountScope: @MainActor () -> String?
+    private let defaults: UserDefaults
 
     init(playlistID: Int,
          snapshots: PlaylistSnapshotStore? = .shared,
          accountScope: @escaping @MainActor () -> String? = { AccountStore.shared.offlineScope },
          detailLoader: @escaping (Int) async throws -> NeteaseAPI.PlaylistDetailResponse = { try await NeteaseAPI.playlistDetail(id: $0) },
-         tracksLoader: @escaping ([Int]) async throws -> NeteaseAPI.SongDetailResponse = { try await NeteaseAPI.songDetails(ids: $0) }) {
+         tracksLoader: @escaping ([Int]) async throws -> NeteaseAPI.SongDetailResponse = { try await NeteaseAPI.songDetails(ids: $0) },
+         defaults: UserDefaults = .standard) {
         self.playlistID = playlistID
         self.detailLoader = detailLoader
         self.tracksLoader = tracksLoader
         self.snapshots = snapshots
         self.accountScope = accountScope
+        self.defaults = defaults
+        if let raw = defaults.string(forKey: Self.sortOrderDefaultsKey),
+           let restored = PlaylistTrackSort(rawValue: raw) {
+            sortOrder = restored
+        }
     }
 
     var canDownloadAll: Bool {
         guard MusicProviderContext.shared.current.supportsDownloads, let detail, !isLoading, !isLoadingMore, !tracks.isEmpty else { return false }
         return detail.trackIds.count == detail.trackCount && Set(tracks.map(\.id)) == Set(detail.trackIds.map(\.id))
-    }
-
-    var filteredTracks: [Track] {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return orderedTracks }
-        return orderedTracks.filter {
-            $0.name.localizedStandardContains(query)
-                || $0.artistNames.localizedStandardContains(query)
-                || $0.album.name.localizedStandardContains(query)
-        }
     }
 
     func load(allowNetwork: Bool = true, summary: PlaylistSummary? = nil, background: Bool = false) async {

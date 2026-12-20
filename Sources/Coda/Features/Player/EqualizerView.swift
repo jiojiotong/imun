@@ -25,12 +25,16 @@ struct EqualizerPanel: View {
         }
         .sheet(isPresented: $showsSavePreset) {
             EqualizerPresetNameSheet(title: "保存均衡器预设", initialName: "") { name in
-                if let saveBasePreset {
+                let saved = if let saveBasePreset {
                     equalizer.saveCustomPreset(named: name, basedOn: saveBasePreset)
                 } else {
                     equalizer.saveCustomPreset(named: name)
                 }
-                saveBasePreset = nil
+                // Keep the base preset (and the sheet) on failure so
+                // the name can be fixed and retried against the same
+                // curve instead of silently saving the loaded one.
+                if saved { saveBasePreset = nil }
+                return saved
             }
         }
         .sheet(item: $renameTarget) { preset in
@@ -311,11 +315,14 @@ private struct EqualizerBandSlider: View {
 private struct EqualizerPresetNameSheet: View {
     let title: String
     let initialName: String
-    let onSave: (String) -> Void
+    /// Returns whether the name was accepted; the sheet stays up
+    /// with the typed name intact when it was not.
+    let onSave: (String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
+    @State private var saveFailed = false
 
-    init(title: String, initialName: String, onSave: @escaping (String) -> Void) {
+    init(title: String, initialName: String, onSave: @escaping (String) -> Bool) {
         self.title = title
         self.initialName = initialName
         self.onSave = onSave
@@ -328,6 +335,11 @@ private struct EqualizerPresetNameSheet: View {
                 Section("预设名称") {
                     TextField("例如：AirPods 夜间人声", text: $name)
                         .textInputAutocapitalization(.never)
+                        .onChange(of: name) { _ in saveFailed = false }
+                    if saveFailed {
+                        Text("保存失败：名称不可用或自定义预设已达上限。")
+                            .font(.caption.weight(.semibold))
+                    }
                 }
             }
             .navigationTitle(title)
@@ -338,8 +350,7 @@ private struct EqualizerPresetNameSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        onSave(name)
-                        dismiss()
+                        if onSave(name) { dismiss() } else { saveFailed = true }
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }

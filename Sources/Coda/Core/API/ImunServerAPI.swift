@@ -922,13 +922,25 @@ final class ImunServerAPI: ObservableObject {
         if !force, let hit: [Mode] = cached("modes", ttl: 900) { return hit }
         let (data, response) = try await send("v1/catalog/modes",
             query: force ? [.init(name: "refresh", value: "true")] : [])
-        let modes: [Mode] = try decode(data)
+        let decoded: [Mode] = try decode(data)
+        // Duplicate ids glitch the tile row's ForEach identity and
+        // a blank title renders an empty tile; first sighting wins.
+        var seen = Set<String>()
+        let modes = decoded.filter {
+            !$0.id.isEmpty && $0.id.count <= 64
+                && !$0.title.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+                && seen.insert($0.id).inserted
+        }
         return isDegraded(response, provider: "qishui")
             ? modes : store("modes", modes)
     }
 
     func modeSongs(_ mode: Mode) async throws -> [ImunCatalogItem] {
-        guard !mode.id.isEmpty, mode.id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+        guard !mode.id.isEmpty, mode.id.count <= 64,
+              mode.id.utf8.allSatisfy({ (48...57).contains($0)
+                  || (65...90).contains($0) || (97...122).contains($0)
+                  || $0 == 95 }) else {
             throw ImunAPIError.decoding
         }
         // Server budget for list+feed is 25s; the default 28s cap
@@ -944,15 +956,24 @@ final class ImunServerAPI: ObservableObject {
             let (data, response) = try await send("v1/catalog/radios",
                 query: force ? [.init(name: "refresh", value: "true")] : [])
             let items: [ImunCatalogItem] = try decode(data)
+            // The playlist shelf filters kind/provider; the radio
+            // shelf did not, so a malformed row rendered as a
+            // radio card that opened the wrong detail route.
+            let radios = items.filter {
+                $0.provider == "qishui" && $0.kind == "radio"
+                    && !$0.title.isEmpty
+            }
             return isDegraded(response, provider: "qishui")
-                ? items : store("playlists:\(provider)", items)
+                ? radios : store("playlists:\(provider)", radios)
         }
         var query: [URLQueryItem] = [.init(name: "provider", value: provider)]
         if force { query.append(.init(name: "refresh", value: "true")) }
         let (data, response) = try await send("v1/catalog/playlists", query: query)
         let items: [ImunCatalogItem] = try decode(data)
         let shelf = items.filter {
-            $0.provider == provider && ($0.kind == "playlist" || $0.kind == "radio")
+            $0.provider == provider
+                && ($0.kind == "playlist" || $0.kind == "radio")
+                && !$0.title.isEmpty
         }
         return isDegraded(response, provider: provider)
             ? shelf : store("playlists:\(provider)", shelf)
@@ -964,7 +985,7 @@ final class ImunServerAPI: ObservableObject {
         // used to 422 and the retry button replayed the same 422).
         let query = String(String.UnicodeScalarView(
             Array(query.unicodeScalars.prefix(200))))
-        let cacheKey = "search:\(query.lowercased()):\(limit):\(offset)"
+        let cacheKey = "search:\(query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(limit):\(offset)"
         if !force, let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
         var queryItems: [URLQueryItem] = [
             .init(name: "q", value: query), .init(name: "offset", value: String(offset)),
@@ -978,7 +999,10 @@ final class ImunServerAPI: ObservableObject {
                                               query: queryItems, timeout: 32)
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
-        let page = ImunSongPage(items: items.filter { $0.kind == "song" },
+        let page = ImunSongPage(items: items.filter {
+                            $0.kind == "song" && !$0.title.isEmpty
+                                && ["netease", "qishui"].contains($0.provider)
+                        },
                             hasMore: response.value(forHTTPHeaderField: "X-Imun-More") == "1",
                             unavailable: partial.split(separator: ",").map { String($0) })
         // A partial page (one provider down) must not be cached: the
@@ -990,7 +1014,12 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func playlist(_ item: ImunCatalogItem, force: Bool = false) async throws -> ImunCatalogDetail {
-        guard ["netease", "qishui"].contains(item.provider), (1...20).contains(item.id.utf8.count),
+        // Kind and leading zero too: a song/album item or "0123"
+        // fetched a playlist route only to fail the kind/id check
+        // after the round trip (the server 422s leading zeros).
+        guard ["netease", "qishui"].contains(item.provider),
+              item.kind == "playlist" || item.kind == "radio",
+              (1...20).contains(item.id.utf8.count), !item.id.hasPrefix("0"),
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
         if !force, item.kind != "radio",
            let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }

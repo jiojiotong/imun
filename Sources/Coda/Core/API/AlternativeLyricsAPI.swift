@@ -18,14 +18,74 @@ enum LyricsSource: String, CaseIterable, Identifiable, Codable {
         case .lrclib: return "LRCLIB"
         }
     }
-    static func saved(for trackID: Int, defaults: UserDefaults = .standard) -> Self {
-        let sources = defaults.dictionary(forKey: "lyrics.trackSources") as? [String: String] ?? [:]
-        return sources[String(trackID)].flatMap(Self.init(rawValue:)) ?? .automatic
+    /// Manual per-track source choices, keyed by the track's full
+    /// identity (platform + platform id, or metadata) — never the
+    /// bare numeric `Track.id`, which collides across platforms
+    /// (a QQ song and a NetEase song routinely share an id, and
+    /// each inherited the other's manual source). Stored as an
+    /// ordered list so the oldest choices can be evicted: the old
+    /// dictionary grew without bound and was rewritten whole on
+    /// every pick.
+    static let maximumRememberedTrackSources = 500
+    private static let storageKey = "lyrics.trackSources.v2"
+    private static let legacyStorageKey = "lyrics.trackSources"
+
+    private static func rememberedEntries(_ defaults: UserDefaults) -> [(key: String, source: Self)] {
+        let rows = defaults.stringArray(forKey: storageKey) ?? []
+        // Cap on read too: a hand-edited or pre-cap blob must not
+        // make every track change scan an unbounded list.
+        return rows.suffix(maximumRememberedTrackSources).compactMap { row in
+            let parts = row.split(separator: "\t", maxSplits: 1)
+            guard parts.count == 2, let source = Self(rawValue: String(parts[1])),
+                  source != .automatic else { return nil }
+            return (String(parts[0]), source)
+        }
     }
-    func save(for trackID: Int, defaults: UserDefaults = .standard) {
-        var sources = defaults.dictionary(forKey: "lyrics.trackSources") as? [String: String] ?? [:]
-        sources[String(trackID)] = self == .automatic ? nil : rawValue
-        defaults.set(sources, forKey: "lyrics.trackSources")
+
+    static func saved(for track: Track, defaults: UserDefaults = .standard) -> Self {
+        let key = AlternativeLyricsAPI.trackIdentity(for: track)
+        if let remembered = rememberedEntries(defaults).last(where: { $0.key == key }) {
+            return remembered.source
+        }
+        // Legacy bare-id entries are only unambiguous for a plain
+        // NetEase track (no platform handle); a platform track
+        // must not inherit whatever song shared its numeric id.
+        if track.platformSong == nil, track.id > 0,
+           let legacy = defaults.dictionary(forKey: legacyStorageKey) as? [String: String],
+           let source = legacy[String(track.id)].flatMap(Self.init(rawValue:)),
+           source != .automatic {
+            return source
+        }
+        return .automatic
+    }
+
+    func save(for track: Track, defaults: UserDefaults = .standard) {
+        let key = AlternativeLyricsAPI.trackIdentity(for: track)
+        var entries = Self.rememberedEntries(defaults).filter { $0.key != key }
+        if self != .automatic { entries.append((key, self)) }
+        if entries.count > Self.maximumRememberedTrackSources {
+            entries.removeFirst(entries.count - Self.maximumRememberedTrackSources)
+        }
+        defaults.set(entries.map { "\($0.key)\t\($0.source.rawValue)" },
+                     forKey: Self.storageKey)
+        // Retire this track's legacy bare-id entry (now migrated
+        // to the identity key) and prune invalid legacy values so
+        // the old dictionary cannot grow or resurrect a choice
+        // the user just replaced with automatic.
+        if var legacy = defaults.dictionary(forKey: Self.legacyStorageKey) as? [String: String] {
+            var changed = false
+            if track.platformSong == nil, legacy.removeValue(forKey: String(track.id)) != nil {
+                changed = true
+            }
+            let valid = legacy.filter {
+                Self(rawValue: $0.value) != nil && $0.value != Self.automatic.rawValue
+            }
+            if valid.count != legacy.count { legacy = valid; changed = true }
+            if changed {
+                if legacy.isEmpty { defaults.removeObject(forKey: Self.legacyStorageKey) }
+                else { defaults.set(legacy, forKey: Self.legacyStorageKey) }
+            }
+        }
     }
 }
 
@@ -98,21 +158,32 @@ enum AlternativeLyricsAPI {
     /// different cover URL or credit spelling missed every time.
     /// Platform handles win; metadata is the fallback.
     static func cacheKey(for track: Track, source: LyricsSource) -> String {
-        let identity: String
+        "\(source.rawValue)|\(trackIdentity(for: track))"
+    }
+
+    /// Stable identity for a track, shared by the resolve cache
+    /// and the remembered manual source. Platform handles win;
+    /// metadata is the fallback.
+    static func trackIdentity(for track: Track) -> String {
         if let song = track.platformSong,
            let platform = song.lxPlatform, let id = song.lxPlatformID, !id.isEmpty {
-            identity = "lx:\(platform):\(id)"
+            return "lx:\(platform):\(id)"
         } else if let song = track.platformSong {
-            identity = song.identityKey
+            return song.identityKey
         } else if track.id > 0 {
-            identity = "netease-\(track.id)"
+            return "netease-\(track.id)"
         } else {
             let title = LyricsMatching.normalized(track.name)
             let artists = track.artists.map { LyricsMatching.normalized($0.name) }
                 .filter { !$0.isEmpty }.sorted().joined(separator: ",")
-            identity = "meta:\(title)|\(artists)|\(Int(track.duration / 2))"
+            // Album belongs in the identity: the same title,
+            // artist and near-identical duration on a different
+            // album is a different recording (studio vs live vs
+            // re-record), and sharing a cache/manual-source entry
+            // served the other recording's lyrics.
+            let album = LyricsMatching.normalized(track.album.name)
+            return "meta:\(title)|\(artists)|\(album)|\(Int(track.duration / 2))"
         }
-        return "\(source.rawValue)|\(identity)"
     }
 
     /// Each provider runs independently with a deadline. Arrival order does not
@@ -152,7 +223,7 @@ enum AlternativeLyricsAPI {
             }
             var all: [LyricsCandidate] = []
             var transient = false
-            var previousSource: LyricsSource?
+            var previousIdentity: String?
             for await outcome in group {
                 switch outcome {
                 case .candidates(let candidates):
@@ -160,8 +231,9 @@ enum AlternativeLyricsAPI {
                 case .transientFailure:
                     transient = true
                 }
-                if !Task.isCancelled, let best = LyricsMatching.best(all, for: track), best.source != previousSource {
-                    previousSource = best.source
+                if !Task.isCancelled, let best = LyricsMatching.best(all, for: track),
+                   best.updateIdentity != previousIdentity {
+                    previousIdentity = best.updateIdentity
                     await onUpdate?(best)
                 }
             }
@@ -583,33 +655,63 @@ enum AlternativeLyricsAPI {
     }
 
     static func decodeKRC(_ content: String) throws -> LyricResponse {
-        guard let data = Data(base64Encoded: content), data.starts(with: [0x6b, 0x72, 0x63, 0x31]) else { throw Failure.invalidResponse }
+        // A KRC payload is a few tens of KB. Cap both sides so a
+        // hostile or broken response cannot make us allocate
+        // unboundedly, and grow the output buffer instead of
+        // zeroing a fixed 4 MiB for every song (which also
+        // rejected any lyric that legitimately decompressed
+        // past 4 MiB).
+        let maximumCompressedBytes = 2 * 1024 * 1024
+        let maximumDecompressedBytes = 16 * 1024 * 1024
+        guard content.count <= maximumCompressedBytes * 2,
+              let data = Data(base64Encoded: content),
+              data.count <= maximumCompressedBytes + 4,
+              data.starts(with: [0x6b, 0x72, 0x63, 0x31]) else { throw Failure.invalidResponse }
         let key: [UInt8] = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69]
         let compressed = data.dropFirst(4).enumerated().map { $0.element ^ key[$0.offset % key.count] }
-        var output = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
-        var size = uLongf(output.count)
-        let status = compressed.withUnsafeBufferPointer { input in
-            output.withUnsafeMutableBufferPointer { out in uncompress(out.baseAddress!, &size, input.baseAddress!, uLong(compressed.count)) }
+        guard !compressed.isEmpty else { throw Failure.invalidResponse }
+        var capacity = min(max(compressed.count * 4, 64 * 1024), maximumDecompressedBytes)
+        while true {
+            var output = [UInt8](repeating: 0, count: capacity)
+            var size = uLongf(output.count)
+            let status = compressed.withUnsafeBufferPointer { input in
+                output.withUnsafeMutableBufferPointer { out in
+                    uncompress(out.baseAddress!, &size, input.baseAddress!, uLong(compressed.count))
+                }
+            }
+            if status == Z_OK {
+                guard let text = String(bytes: output.prefix(Int(size)), encoding: .utf8) else {
+                    throw Failure.invalidResponse
+                }
+                return try parseKRC(text)
+            }
+            guard status == Z_BUF_ERROR, capacity < maximumDecompressedBytes else {
+                throw Failure.invalidResponse
+            }
+            capacity = min(capacity * 2, maximumDecompressedBytes)
         }
-        guard status == Z_OK, let text = String(bytes: output.prefix(Int(size)), encoding: .utf8) else { throw Failure.invalidResponse }
-        return try parseKRC(text)
     }
 
     static func parseKRC(_ text: String) throws -> LyricResponse {
         let translations = krcTranslations(text)
         var lrc: [String] = [], yrc: [String] = [], translatedLRC: [String] = []
+        // KRC translations align by timed-line index, including
+        // empty timed lines (instrumental breaks carry a
+        // "[start,duration]" line with no word tags and still
+        // consume a translation row). Counting only emitted
+        // lines shifted every later translation one line early.
+        var lineIndex = 0
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\u{feff}", with: "")
             guard let head = line.firstMatch(of: #/^\[(\d+),(\d+)\]/#), let start = Int(head.output.1) else { continue }
+            let translationIndex = lineIndex
+            lineIndex += 1
             let words = line.matches(of: #/<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)/#)
             guard !words.isEmpty else { continue }
             let plain = words.map { String($0.output.3) }.joined()
             let timestamp = String(format: "[%02d:%02d.%03d]", start / 60000, start / 1000 % 60, start % 1000)
-            // KRC translations align by lyric-line index, including empty or
-            // “//” placeholders. Never compact them before matching timestamps.
-            let lineIndex = lrc.count
-            if lineIndex < translations.count,
-               let translation = translations[lineIndex], !translation.isEmpty, translation != "//" {
+            if translationIndex < translations.count,
+               let translation = translations[translationIndex], !translation.isEmpty, translation != "//" {
                 translatedLRC.append(timestamp + translation)
             }
             lrc.append(timestamp + plain)

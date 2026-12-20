@@ -78,9 +78,11 @@ extension ImunCatalogItem {
             provider = song.source.rawValue
             switch song.source {
             case .netease:
-                remoteID = song.id >= 0 ? String(song.id) : nil
+                // id 0 is the unknown placeholder, not a song:
+                // saving it minted a favorite for remote id "0".
+                remoteID = song.id > 0 ? String(song.id) : nil
             case .qishui:
-                remoteID = cleaned(song.qishui?.trackID) ?? (song.id >= 0 ? String(song.id) : nil)
+                remoteID = cleaned(song.qishui?.trackID) ?? (song.id > 0 ? String(song.id) : nil)
             case .qq:
                 remoteID = cleaned(song.qqMid) ?? (song.id > 0 ? String(song.id) : nil)
             case .kugou:
@@ -132,9 +134,13 @@ extension ImunCatalogItem {
             values["bodian_music_id"] = cleaned(song.bodian?.musicID).flatMap { bodianMusicID(from: $0) }
                 ?? bodianMusicID(from: remoteID)
         }
+        // A NaN/infinite/huge duration traps Int(...) conversion;
+        // clamp to the same day bound track() applies.
+        let durationMS = song.duration.isFinite
+            ? Int((min(max(song.duration, 0), 86_400) * 1000).rounded()) : 0
         return .init(id: remoteID, provider: provider, kind: "song", title: song.name,
                      subtitle: song.artists, coverURL: song.coverURL?.absoluteString ?? "",
-                     durationMS: Int((song.duration * 1000).rounded()), trackCount: 0, playCount: 0, metadata: values)
+                     durationMS: durationMS, trackCount: 0, playCount: 0, metadata: values)
     }
 
     func related(_ type: String) -> ImunCatalogItem? {

@@ -6,6 +6,6 @@ struct CacheUsage: Equatable, Sendable {
     static let zero = CacheUsage(bytes: 0)
 
     var formatted: String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 }

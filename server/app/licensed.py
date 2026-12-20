@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import json
 import logging
+import unicodedata
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .schemas import CatalogDetail, CatalogItem
@@ -37,6 +38,11 @@ class LicensedCatalog:
                 or len(row.id)>20 or row.id.startswith('0') or not row.title or row.id in self.playlist_map):
                 raise ValueError('invalid playlist')
             row.metadata={}
+            # Same ceiling as the public providers: an export
+            # playlist with unbounded items became an unbounded
+            # detail response / search scan.
+            if len(row.items)>10000:
+                raise ValueError('playlist too large')
             row.track_count=len(row.items)
             if row.cover_url and not row.cover_url.startswith('https://'):
                 row.cover_url=''
@@ -69,9 +75,34 @@ class LicensedCatalog:
 
     async def search_songs(self,query,limit,offset):
         limit=max(0,min(int(limit),100)); offset=max(0,int(offset))
-        term=query.casefold()
-        return [song.model_copy(deep=True) for song in self.songs.values() if term in
-                ' '.join([song.title,song.subtitle,song.metadata.get('album','')]).casefold()][offset:offset+limit]
+        # Token AND, order-free, punctuation/width-insensitive
+        # like the other providers' corpus search: "周杰伦 晴天"
+        # and "周杰伦-晴天" missed a song titled 晴天 by 周杰伦
+        # under a single substring test, fullwidth queries
+        # missed, and an empty term matched the whole export
+        # (measured).
+        import re as _re
+        def norm(text):
+            return ''.join(
+                ch for ch in unicodedata.normalize(
+                    'NFKC', text or '').casefold()
+                if not unicodedata.category(ch).startswith(
+                    ('P', 'Z', 'C')))
+        tokens=list(dict.fromkeys(
+            norm(t) for t in _re.split(
+                r'[\s\-·・/\\|]+', query or '')
+            if norm(t)))[:16]
+        if not tokens:
+            return []
+        def haystack(song):
+            return norm(' '.join([
+                song.title,song.subtitle,
+                song.metadata.get('album',''),
+                song.metadata.get('artist',''),
+                song.metadata.get('artists','')]))
+        return [song.model_copy(deep=True) for song in self.songs.values()
+                if all(token in haystack(song) for token in tokens)
+                ][offset:offset+limit]
 
 
 def reload_exports():

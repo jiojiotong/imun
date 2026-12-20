@@ -35,7 +35,9 @@ struct StorageCapacityBar: View {
         }
     }
 
-    private func format(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    private func format(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
 }
 
 private struct SegmentedStorageProgressStyle: ProgressViewStyle {
@@ -47,7 +49,7 @@ private struct SegmentedStorageProgressStyle: ProgressViewStyle {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 ForEach(fractions.indices, id: \.self) { index in
-                    colors[index]
+                    colors[min(index, colors.count - 1)]
                         .frame(width: geometry.size.width * fractions[index])
                         .overlay(alignment: .trailing) {
                             if index < fractions.count - 1, fractions[index] > 0 {

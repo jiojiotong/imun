@@ -73,14 +73,24 @@ actor DetailArtworkProvider {
                 components.queryItems = items
                 requestURL = components.url ?? url
             }
-            let (data, _) = try await URLSession.shared.data(from: requestURL)
+            // Cap the download itself: data(from:) landed the
+            // whole body in memory before the bounded decode
+            // below ever ran, so a multi-megabyte "cover" was
+            // fully buffered for a 160px wash.
+            let outcome = await CappedImageDownload.fetch(
+                URLRequest(url: requestURL),
+                configuration: .ephemeral, limit: 8 * 1024 * 1024)
             try Task.checkCancellation()
+            guard case .success(let data, _) = outcome else {
+                recordFailure(url)
+                return nil
+            }
             // Decode bounded to the size actually used (160px):
             // non-CDN covers can be multi-megapixel originals, and
             // CIImage(data:) would decode them at full size on iOS
             // before the scale below ever runs.
             guard var image = Self.boundedImage(data: data, maxPixelSize: 160) else {
-                failures[url] = Date()
+                recordFailure(url)
                 return nil
             }
             let dimension = max(image.extent.width, image.extent.height)
@@ -122,9 +132,19 @@ actor DetailArtworkProvider {
                             cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
             return assets
         } catch {
-            if !Task.isCancelled { failures[url] = Date() }
+            if !Task.isCancelled { recordFailure(url) }
             return nil
         }
+    }
+
+    private func recordFailure(_ url: URL) {
+        // The failure table grew without bound over a long
+        // session of distinct bad covers.
+        if failures.count >= 256 {
+            failures = failures.filter { Date().timeIntervalSince($0.value) < 900 }
+            if failures.count >= 256 { failures.removeAll() }
+        }
+        failures[url] = Date()
     }
 
     /// Thumbnail-decode image bytes with a hard pixel bound, or nil

@@ -422,7 +422,7 @@ final class QueuePrefetcher {
         // six providers and must not delay the next window download,
         // but a prefetched song that lands offline should show its
         // words, not only its cover.
-        let source = await MainActor.run { LyricsSource.saved(for: track.id) }
+        let source = await MainActor.run { LyricsSource.saved(for: track) }
         let existingRequested = await OfflineMetadataStore.shared
             .lyrics(trackID: track.id, scope: scope)?.requestedSource
         if existingRequested == source {
@@ -438,7 +438,7 @@ final class QueuePrefetcher {
             // this answer is stale and must not be stored.
             let stillCurrent = await MainActor.run {
                 AccountStore.shared.offlineScope == scope
-                    && LyricsSource.saved(for: track.id) == source
+                    && LyricsSource.saved(for: track) == source
             }
             guard stillCurrent else { return }
             // And a manual switch that already saved its words

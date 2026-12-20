@@ -88,19 +88,23 @@ struct LibraryView: View {
         .alert("新建歌单", isPresented: $showNewPlaylist) {
             TextField("歌单名称", text: $newPlaylistName)
             Button("创建") {
-                let name = newPlaylistName.trimmingCharacters(in: .whitespaces)
+                let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
                 newPlaylistName = ""
                 guard !name.isEmpty else { return }
+                let binding = MusicProviderContext.shared.authenticationKey
                 Task {
                     do {
                         try await NeteaseAPI.createPlaylist(name: name, isPrivate: false)
+                        guard binding == MusicProviderContext.shared.authenticationKey else { return }
                         await account.refreshLibrary()
                         ToastCenter.shared.show(String(localized: "歌单已创建"))
                     } catch {
+                        guard binding == MusicProviderContext.shared.authenticationKey else { return }
                         ToastCenter.shared.show(error.localizedDescription)
                     }
                 }
             }
+            .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { newPlaylistName = "" }
         }
     }

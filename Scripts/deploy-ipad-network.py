@@ -17,14 +17,28 @@ async def deploy(app: Path, udid: str) -> None:
     with (app / 'Info.plist').open('rb') as stream:
         info = plistlib.load(stream)
     configuration = Path(__file__).resolve().parent.parent / 'Config/AppIdentity.xcconfig'
-    identity = next(line.split('=', 1)[1].strip() for line in configuration.read_text().splitlines()
-                    if line.startswith('CODA_BUNDLE_IDENTIFIER ='))
+    identity = None
+    for line in configuration.read_text().splitlines():
+        key, sep, value = line.partition('=')
+        if sep and key.strip() == 'CODA_BUNDLE_IDENTIFIER':
+            identity = value.strip().strip('"').strip("'")
+            break
+    if not identity:
+        raise RuntimeError(
+            'CODA_BUNDLE_IDENTIFIER not found in AppIdentity.xcconfig')
     expected = identity + '.dev'
     if info.get('CFBundleIdentifier') != expected:
         raise RuntimeError('Expected a signed imun Dev app bundle')
     device = await usbmux.select_device(udid, connection_type='Network')
     if device is None:
         raise RuntimeError('iPad Network connection unavailable; USB fallback is disabled')
+    # The whole point is proving the Network transport: if the
+    # selected device is not on it, refuse instead of printing
+    # a Network-verified claim over a USB install.
+    if str(device.connection_type).lower() != 'network':
+        raise RuntimeError(
+            f'iPad connection is {device.connection_type}, not Network; '
+            'USB fallback is disabled')
     print(f'Selected connection: {device.connection_type}; device: {udid}', flush=True)
     async with await create_using_usbmux(serial=udid, connection_type='Network', autopair=False) as lockdown:
         async with InstallationProxyService(lockdown) as installer:

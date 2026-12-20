@@ -14,6 +14,15 @@ enum CodaIdentity {
     static var syncDirectoryName: String { namespace == developmentBundleIdentifier ? "imun Dev" : "imun" }
     static func keychainService(_ purpose: String) -> String { namespace + "." + purpose }
     static var releaseRepository: String {
-        Bundle.main.object(forInfoDictionaryKey: "CodaReleaseRepository") as? String ?? "jiojiotong/imun"
+        // An unexpanded "$(CODA_REPOSITORY)" placeholder (or any
+        // non owner/repo value) must not become the About page's
+        // developer name and a dead set of links.
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CodaReleaseRepository") as? String)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n")) ?? ""
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && !$0.contains("$") }) else {
+            return "jiojiotong/imun"
+        }
+        return raw
     }
 }

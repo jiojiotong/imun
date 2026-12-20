@@ -97,7 +97,9 @@ class Dig100CTests(unittest.TestCase):
             len(c.get('/v1/me/favorites', headers=auth).json()), 1)
 
         # Avatar round-trip still works; cache stays no-store.
-        jpg = b'\xff\xd8\xff\xe0' + b'0' * 50 + b'\xff\xd9'
+        import base64 as _b64
+        jpg = _b64.b64decode(
+            '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==')
         r = c.put('/v1/me/avatar', content=jpg, headers=auth)
         self.assertEqual(r.status_code, 200, r.text)
         r = c.get('/v1/me/avatar', headers=auth)

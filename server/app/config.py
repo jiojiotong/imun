@@ -55,7 +55,13 @@ class Settings(BaseSettings):
         return self.database_url.startswith('sqlite')
 
     def validate_runtime(self) -> None:
-        if len(self.jwt_secret.get_secret_value()) < 32:
+        secret = self.jwt_secret.get_secret_value()
+        # 32 spaces passed the length check; surrounding
+        # whitespace usually means a quoting accident in the
+        # env file, and the trimmed value is what another
+        # tool would compute signatures with.
+        if len(secret) < 32 or secret != secret.strip() \
+                or len(set(secret)) < 8:
             raise RuntimeError('Set JWT_SECRET to a random value of at least 32 characters')
         if not self.jwt_issuer.strip():
             raise RuntimeError('Set JWT_ISSUER to a non-empty value')
@@ -65,9 +71,17 @@ class Settings(BaseSettings):
         # instead; query/fragment/whitespace can never be part of
         # a base the cache path is appended to.
         base = urlsplit(self.public_base_url)
+        try:
+            port = base.port
+        except ValueError:
+            port = -1
         if (base.scheme not in ('http', 'https') or not base.hostname
-                or base.query or base.fragment
-                or any(ch.isspace() for ch in self.public_base_url)):
+                or base.query or base.fragment or port == -1
+                or base.username or base.password
+                or '\\' in self.public_base_url
+                or any(ch.isspace() or ord(ch) < 0x20
+                       or ord(ch) == 0x7f
+                       for ch in self.public_base_url)):
             raise RuntimeError(
                 'Set PUBLIC_BASE_URL to an http(s) base URL '
                 'without query or fragment')

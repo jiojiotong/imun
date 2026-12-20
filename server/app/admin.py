@@ -342,15 +342,20 @@ def song_cache_usage(refresh=False):
     key = (settings.song_cache_dir, settings.song_cache_nas_dir,
            settings.song_cache_max_bytes)
     waited_explicit = False
+    wait_started = 0.0
     while True:
         spawn = wait_for = None
         with _song_cache_usage_lock:
             cached = _song_cache_usage_cache
             same_key = cached['key'] == key and cached['value'] is not None
-            if waited_explicit and same_key:
+            if waited_explicit and same_key \
+                    and cached['at'] > wait_started:
                 # The explicit scan we waited on just landed;
                 # returning it is the coalescing, rescanning
-                # here would defeat it.
+                # here would defeat it. The timestamp check
+                # matters when that scan FAILED: the stale value
+                # is still there, and returning it presented
+                # old numbers as the fresh explicit refresh.
                 return cached['value']
             if (not refresh and same_key
                     and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
@@ -382,6 +387,7 @@ def song_cache_usage(refresh=False):
                 wait_for = cached['inflight']
                 waited_explicit = bool(
                     refresh and cached['inflight_explicit'])
+                wait_started = time.monotonic()
             else:
                 wait_for = None
                 # Generation of this scan: a slow older scan
@@ -797,8 +803,21 @@ def _backup(db):
             source.backup(dest)
             if dest.execute('pragma integrity_check').fetchone()!=('ok',):
                 raise HTTPException(500,'备份完整性检查失败')
-            dest.execute('DELETE FROM imun_admin_sessions')
-            dest.execute("UPDATE imun_operator SET activation_digest='',valid_until=0")
+            tables={row[0] for row in dest.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'imun_admin_sessions' in tables:
+                dest.execute('DELETE FROM imun_admin_sessions')
+            if 'imun_operator' in tables:
+                dest.execute("UPDATE imun_operator SET activation_digest='',valid_until=0")
+            dest.commit()
+            # DELETE alone leaves the scrubbed session digests
+            # readable in freelist pages of the backup file;
+            # VACUUM rewrites it without them. (An older
+            # database missing those tables also used to fail
+            # the whole backup on the DELETE.)
+            dest.execute('VACUUM')
+            if dest.execute('pragma integrity_check').fetchone()!=('ok',):
+                raise HTTPException(500,'备份完整性检查失败')
         dest.close()
         source.close()
         tmp.replace(folder/label)
@@ -824,13 +843,17 @@ def browse_library(kind:str='song',provider:str='',q:str=Query('',max_length=100
 
 class AudioSourceCreate(BaseModel, extra='forbid'):
     name: str | None = Field(default=None, max_length=200)
-    script: str
+    # 5MB of UTF-8 is at most 5M characters; the byte cap is
+    # still enforced in validate_script. Without a schema cap
+    # a 16MB envelope of script text was fully parsed first.
+    script: str = Field(max_length=5 * 1024 * 1024)
     enabled: bool = Field(default=True, strict=True)
 
 
 class AudioSourceUpdate(BaseModel, extra='forbid'):
     name: str | None = Field(default=None, max_length=200)
-    script: str | None = None
+    script: str | None = Field(default=None,
+                               max_length=5 * 1024 * 1024)
     enabled: bool | None = Field(default=None, strict=True)
     # updated_at the edit dialog was opened from: saving a stale
     # dialog must not silently overwrite a newer edit/toggle.
@@ -848,7 +871,7 @@ class AudioSourceImport(BaseModel, extra='forbid'):
 
 
 class AudioSourceTest(BaseModel, extra='forbid'):
-    script: str
+    script: str = Field(max_length=5 * 1024 * 1024)
 
 
 class AudioSourceRepoList(BaseModel, extra='forbid'):
@@ -858,7 +881,8 @@ class AudioSourceRepoList(BaseModel, extra='forbid'):
 
 class AudioSourceProbePrepare(BaseModel, extra='forbid'):
     url: str | None = Field(default=None, max_length=2048)
-    script: str | None = None
+    script: str | None = Field(default=None,
+                               max_length=5 * 1024 * 1024)
     name: str | None = Field(default=None, max_length=200)
 
 
@@ -979,7 +1003,7 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
         # (up to 5MB each) on every create/edit/import.
         if row.script == script:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
-        if row.name == name:
+        if row.name.casefold() == name.casefold():
             # Import upgrades a same-name source in place, so the
             # library holds one row per name. Create/edit used to
             # allow a second same-name row (different version),
@@ -991,8 +1015,13 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
 
 
 def _version_tuple(version):
-    parts = re.findall(r'\d+', version or '')
-    return tuple(int(p) for p in parts) if parts else None
+    # Leading dotted-numeric prefix only: "1.2.3+build99" used
+    # to read as (1,2,3,99) and outrank 1.2.4, and a date or
+    # hash elsewhere in the string invented version parts.
+    match = re.match(r'\s*v?(\d+(?:\.\d+)*)', version or '')
+    if not match:
+        return None
+    return tuple(int(p) for p in match.group(1).split('.'))
 
 
 def _downgrade_warning(previous_version, version):
@@ -1037,7 +1066,11 @@ def _store_imported(db, script, name, version, source_url, enabled,
     for row in db.scalars(select(AudioSource).order_by(AudioSource.id)):
         if row.script == script:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
-        if same_name is None and row.name == name:
+        # Case-insensitive like the repo preview matching:
+        # "Fish" in the library and an imported "fish" used to
+        # become two rows the preview called an update.
+        if same_name is None \
+                and row.name.casefold() == name.casefold():
             same_name = row
     if same_name is not None:
         previous_version = same_name.version or ''
@@ -1146,7 +1179,9 @@ def _direct_link_item(value, repo_error, db):
     rows = list(db.scalars(select(AudioSource).order_by(AudioSource.id)))
     sha = audio_sources.git_blob_sha(script)
     imported = any(audio_sources.git_blob_sha(row.script) == sha for row in rows)
-    existing = next((row for row in rows if row.name == checked['name']), None)
+    existing = next((row for row in rows
+                     if row.name.casefold()
+                     == checked['name'].casefold()), None)
     item = {
         'name': checked['name'],
         'version': checked['version'],

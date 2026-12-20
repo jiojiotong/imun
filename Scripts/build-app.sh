@@ -7,6 +7,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
+if [ $# -gt 1 ]; then
+  echo "usage: $(basename "$0") [debug|release]" >&2; exit 2
+fi
 CONF="${1:-debug}"
 case "$CONF" in
   debug|release) ;;
@@ -31,9 +34,11 @@ BUILD_NUMBER="1"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
 [ -n "$ENV_BUILD_NUMBER" ] && BUILD_NUMBER="$ENV_BUILD_NUMBER"
 
-case "$MARKETING_VERSION" in
-  *[!0-9.]*|'') echo "ERROR: MARKETING_VERSION '$MARKETING_VERSION' is not a dotted version" >&2; exit 1 ;;
-esac
+# Dotted-numeric shape, not just the character set: "1..2",
+# "." and "1." passed the old check and landed in the plist.
+if ! printf '%s' "$MARKETING_VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+  echo "ERROR: MARKETING_VERSION '$MARKETING_VERSION' is not a dotted version" >&2; exit 1
+fi
 case "$BUILD_NUMBER" in
   *[!0-9]*|'') echo "ERROR: BUILD_NUMBER '$BUILD_NUMBER' is not a number" >&2; exit 1 ;;
 esac
@@ -46,6 +51,11 @@ REPO_XML="$(xml_escape "$REPO")"
 DEVELOPER_NAME_XML="$(xml_escape "$DEVELOPER_NAME")"
 SPARKLE_FEED_URL="https://github.com/$REPO/releases/latest/download/appcast.xml"
 SPARKLE_PUBLIC_ED_KEY="${CODA_SPARKLE_PUBLIC_ED_KEY:-}"
+# These two ride into the plist below too; REPO_XML escaping
+# only covered the separate repository key, so an & in the
+# repo path corrupted the feed URL entry.
+SPARKLE_FEED_URL_XML="$(xml_escape "$SPARKLE_FEED_URL")"
+SPARKLE_PUBLIC_ED_KEY_XML="$(xml_escape "$SPARKLE_PUBLIC_ED_KEY")"
 
 BUILD_DIR="$ROOT/.build/app"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
@@ -59,9 +69,13 @@ APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 # SDKROOT=…/MacOSX26.5.sdk (the Swift Build backend wants a `metal` compiler
 # CLT does not ship, and the 27 SDK's SwiftUI macros need a plugin it lacks).
 EXTRA_FLAGS=()
+# Word-splitting is intended; glob expansion is not: a flag
+# like --define=* expanded to filenames in the repo root.
+set -f
 for flag in ${SWIFT_BUILD_FLAGS:-}; do
   EXTRA_FLAGS+=("$flag")
 done
+set +f
 
 # Record the real SDK version in the linked binary. Left to itself, SwiftPM
 # passes the deployment target as both the minimum *and* the SDK version on
@@ -87,6 +101,14 @@ build_slice() { # [triple] — prints nothing; sets SLICE_BIN_PATH
 SLICE_BINARIES=()
 if [ -n "${ARCHES:-}" ]; then
   for arch in $ARCHES; do
+    case "$arch" in
+      arm64|x86_64) ;;
+      *) echo "ERROR: ARCHES entry '$arch' is not arm64/x86_64" >&2; exit 1 ;;
+    esac
+    case " ${SEEN_ARCHES:-} " in
+      *" $arch "*) echo "ERROR: ARCHES lists $arch twice (lipo refuses duplicate slices)" >&2; exit 1 ;;
+    esac
+    SEEN_ARCHES="${SEEN_ARCHES:-} $arch"
     build_slice "$arch-apple-macosx"
     SLICE_BINARIES+=("$SLICE_BIN_PATH/$SWIFT_PRODUCT")
     # Resources below use the first slice's tree;
@@ -200,8 +222,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
         <key>NSAllowsArbitraryLoads</key><true/>
     </dict>
     <key>CodaGitCommit</key><string>$GIT_COMMIT</string>
-    <key>SUFeedURL</key><string>$SPARKLE_FEED_URL</string>
-    <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_ED_KEY</string>
+    <key>SUFeedURL</key><string>$SPARKLE_FEED_URL_XML</string>
+    <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_ED_KEY_XML</string>
     <key>SUEnableAutomaticChecks</key><false/>
     <key>CodaReleaseRepository</key><string>$REPO_XML</string>
     <key>CodaDeveloperName</key><string>$DEVELOPER_NAME_XML</string>

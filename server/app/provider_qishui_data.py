@@ -20,16 +20,55 @@ def unwrap(body: Any) -> dict[str, Any]:
     # Carry the outer status/error into the unwrapped body when
     # the inner body does not carry its own.
     carried = {key: body[key] for key in ('status_code', 'error_code')
-               if body.get(key) not in (None, 0, '0')
-               and data.get(key) in (None, 0, '0')}
+               if _status_failed_value(body.get(key))
+               and not _status_failed_value(data.get(key))}
     return {**data, **carried} if carried else data
 
 
+def _status_failed_value(value) -> bool:
+    # "00" / "0.0" / "+0" / "" are the same healthy zero a
+    # re-serializing proxy sends; the tuple check read them as
+    # failures and degraded healthy pages. True is not a
+    # status; False == 0 is healthy.
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip()
+    if not text:
+        return False
+    if re.fullmatch(r'[+-]?[0-9]+([.]0+)?', text):
+        return int(text.split('.')[0]) != 0
+    return True
+
+
 def status_failed(body: dict[str, Any]) -> bool:
-    # True is not a status; False == 0 would slip the tuple check.
-    return any(body.get(key) is True
-               or body.get(key) not in (None, 0, '0', False)
+    return any(_status_failed_value(body.get(key))
                for key in ('status_code', 'error_code'))
+
+
+def cursor_text(value) -> str:
+    """Upstream cursor as a bounded string, or '' if unusable.
+
+    Shared by the provider and the account search/feed pages:
+    the account copies stringified only str/int, so a float
+    cursor (123.0, re-serialized body) read as exhausted and
+    paging stopped at page 1. An integral float is the same
+    cursor; an overlong one is discarded rather than truncated
+    into a different cursor."""
+    if isinstance(value, bool) or value is None \
+            or isinstance(value, (dict, list)):
+        return ''
+    if isinstance(value, float):
+        return (str(int(value))
+                if value.is_integer() and 0 <= value < 10 ** 20
+                else '')
+    text = first_text(value)
+    if re.fullmatch('[0-9]+[.]0+', text):
+        text = text.split('.')[0]
+    return text if len(text) <= 512 else ''
 
 
 def id_text(value) -> str:
@@ -57,6 +96,30 @@ def id_text(value) -> str:
     if text.isdigit() and len(text) > 20:
         return ''
     return text
+
+
+def cursor_text(value) -> str:
+    """Upstream cursor as a bounded string, or '' if unusable.
+
+    A float cursor stringified to "123.0" and an unbounded
+    5000-char cursor were stored and sent back verbatim on the
+    next page (measured), drawing an error/empty page that could
+    pin the feed degraded. An integral float is the same cursor;
+    an overlong one is discarded (wrap/stall handling) rather
+    than truncated into a different cursor. Shared by the
+    provider feed/playlist paging and the account search/feed
+    pages, which each had their own truncating copy."""
+    if isinstance(value, bool) or value is None \
+            or isinstance(value, (dict, list)):
+        return ''
+    if isinstance(value, float):
+        return (str(int(value))
+                if value.is_integer() and 0 <= value < 10 ** 20
+                else '')
+    text = first_text(value)
+    if re.fullmatch('[0-9]+[.]0+', text):
+        text = text.split('.')[0]
+    return text if len(text) <= 512 else ''
 
 
 def first_positive(*values) -> int:
@@ -110,8 +173,16 @@ def _cover(raw):
     template = first_text(cover.get('template_prefix'))
     if re.fullmatch(r'[\w/.-]+', uri) and '..' not in uri and re.fullmatch(r'[\w-]+', template):
         return f'https://p3-luna.douyinpic.com/img/{uri}~{template}-resize:480:480.png'
-    urls = [u for u in as_list(cover.get('urls'))
-            if isinstance(u, str) and not u.rstrip('/').endswith('/img')]
+    raw_urls = cover.get('urls')
+    if isinstance(raw_urls, (str, dict)):
+        # urls as one bare string / one {url} dict, not a list.
+        raw_urls = [raw_urls]
+    urls = []
+    for u in as_list(raw_urls):
+        if isinstance(u, dict):
+            u = u.get('url') or u.get('uri') or u.get('picUrl')
+        if isinstance(u, str) and not u.rstrip('/').endswith('/img'):
+            urls.append(u)
     # Try every candidate: the first url being plain-http/garbage
     # used to end the chain even when a later https url was fine.
     # The dict's own uri/url fields are candidates too: a cover
@@ -133,7 +204,9 @@ def _first_cover(*candidates) -> str:
 
 
 def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
-    remote_id = id_text(raw.get('id')) or id_text(raw.get('playlist_id'))
+    remote_id = (id_text(raw.get('id'))
+                 or id_text(raw.get('playlist_id'))
+                 or id_text(raw.get('playlistId')))
     title = first_text(raw.get('public_title'), raw.get('title'), raw.get('name'))
     if not re.fullmatch('[1-9][0-9]{0,19}', remote_id) or not title:
         return None
@@ -142,13 +215,23 @@ def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
     return CatalogItem(id=remote_id, provider='qishui', kind='playlist', title=title,
         subtitle=first_text(
             raw.get('owner') if isinstance(raw.get('owner'), str)
-            else as_dict(raw.get('owner')).get('nickname'),
-            raw.get('desc'))[:256],
-        cover_url=_first_cover(raw.get('url_cover'), raw.get('cover_url')),
+            else (as_dict(raw.get('owner')).get('nickname')
+                  or as_dict(raw.get('owner')).get('name')
+                  or as_dict(raw.get('owner')).get('user_name')),
+            raw.get('desc'), raw.get('description'))[:256],
+        cover_url=_first_cover(raw.get('url_cover'),
+                               raw.get('cover_url'),
+                               raw.get('cover'),
+                               raw.get('pic_url'),
+                               raw.get('coverImgUrl')),
+        # camelCase spellings are the same counts; reading only
+        # snake_case zeroed play/track counts on those pages.
         play_count=first_positive(raw.get('count_play'),
-                                  raw.get('play_count')),
+                                  raw.get('play_count'),
+                                  raw.get('playCount')),
         track_count=first_positive(raw.get('count_tracks'),
-                                   raw.get('track_count')))
+                                   raw.get('track_count'),
+                                   raw.get('trackCount')))
 
 
 def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
@@ -166,15 +249,25 @@ def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
         return []
     # A shelf page carries ~10 playlists; caps keep a malformed or
     # hostile body from turning into 200k parsed items (measured).
-    for block in as_list(unwrapped.get('inner_block'))[:64]:
-        for resource in as_list(as_dict(block).get('resources'))[:256]:
+    blocks = unwrapped.get('inner_block')
+    if isinstance(blocks, dict):
+        blocks = list(blocks.values())
+    for block in as_list(blocks)[:64]:
+        resources = as_dict(block).get('resources')
+        if isinstance(resources, dict):
+            resources = list(resources.values())
+        for resource in as_list(resources)[:256]:
             resource = as_dict(resource)
             entity = as_dict(resource.get('entity'))
             # Shell entity.playlist must not shadow a full
             # resource.playlist beside it (same nesting variant
             # class as track_entity).
             item = (qishui_playlist(as_dict(entity.get('playlist')))
-                    or qishui_playlist(as_dict(resource.get('playlist'))))
+                    or qishui_playlist(as_dict(resource.get('playlist')))
+                    # Entity itself is the playlist row (no
+                    # wrapper key) on some discover pages.
+                    or (qishui_playlist(entity)
+                        if 'track' not in entity else None))
             if item:
                 found.setdefault(item.id, item)
     return list(found.values())
@@ -231,38 +324,68 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
     # A single-artist dict (not a list) is a spelling variant, not
     # "no artists": as_list dropped it and the song lost its singer
     # for identity matching.
-    raw_artists = raw.get('artists')
-    if isinstance(raw_artists, (dict, str)):
-        raw_artists = [raw_artists]
-    for a in as_list(raw_artists)[:32]:
-        # Bare-string artist entries carry the same singer
-        # identity as the dict form (see provider_netease).
-        if isinstance(a, str):
-            a = {'name': a}
-        if not isinstance(a, dict):
-            continue
-        name = first_text(a.get('name'), a.get('simple_display_name'),
-                          as_dict(a.get('user_info')).get('nickname'))
-        if name:
-            artists.append(a)
-            names.append(name)
+    # Try each spelling until one yields a named singer: a
+    # shell artists=[{id}] must not shadow a full artist beside
+    # it via `or` (truthy shell wins). Bare-string entries carry
+    # the same singer identity as the dict form. Duplicate
+    # credits ("A / A", same id or no id) keep the first
+    # sighting only; a same-name different-id singer is a
+    # different singer and stays.
+    for spelling in ('artists', 'artist', 'singers', 'singer'):
+        raw_artists = raw.get(spelling)
+        if isinstance(raw_artists, (dict, str)):
+            raw_artists = [raw_artists]
+        for a in as_list(raw_artists)[:32]:
+            if isinstance(a, str):
+                a = {'name': a}
+            if not isinstance(a, dict):
+                continue
+            name = first_text(
+                a.get('name'), a.get('simple_display_name'),
+                a.get('nickname'),
+                as_dict(a.get('user_info')).get('nickname'))
+            if name and (id_text(a.get('id')),
+                         name.casefold()) not in {
+                    (id_text(x.get('id')), n.casefold())
+                    for x, n in zip(artists, names)}:
+                artists.append(a)
+                names.append(name)
+        if names:
+            break
     album = as_dict(raw.get('album'))
     if isinstance(raw.get('album'), list):
         # First *usable* album, not first dict: a shell {} at
         # the head shadowed the named/covered album beside it.
         album = next((a for a in raw['album']
                       if isinstance(a, dict)
-                      and (first_text(a.get('name'))
+                      and (first_text(a.get('name'),
+                                      a.get('title'))
                            or a.get('url_cover')
-                           or a.get('cover_url'))), album)
+                           or a.get('cover_url')
+                           or a.get('cover'))), album)
     meta = {'artist': names[0] if names else '', 'artist_id': id_text(artists[0].get('id')) if artists else '',
-            'album': first_text(album.get('name'), raw.get('album_name')), 'album_id': id_text(album.get('id'))}
+            # Joined credits like NetEase: without metadata.artists
+            # the client fell back to metadata.artist (first singer
+            # only) for identity search on multi-artist songs.
+            'artists': ' / '.join(names),
+            # A bare-string album is the same spelling variant as
+            # the dict form, not a missing album.
+            'album': first_text(album.get('name'),
+                                album.get('title'),
+                                raw.get('album_name'),
+                                raw.get('album')
+                                if isinstance(raw.get('album'), str)
+                                else ''),
+            'album_id': id_text(album.get('id'))
+            or id_text(album.get('album_id'))}
     return CatalogItem(id=sid, provider='qishui', kind='song', title=title,
         subtitle=' / '.join(n for n in names if n),
         cover_url=_first_cover(album.get('url_cover'),
                                album.get('cover_url'),
+                               album.get('cover'),
                                raw.get('url_cover'),
-                               raw.get('cover_url')),
+                               raw.get('cover_url'),
+                               raw.get('cover')),
         duration_ms=first_positive(raw.get('duration'),
                                    raw.get('duration_ms')) or None,
         metadata={k: v for k, v in meta.items() if v})

@@ -104,6 +104,14 @@ import Testing
         #expect(lyrics.lines.map(\.translation) == [nil, nil, nil, nil, "第五行"])
     }
 
+    @Test func emptyTimedKugouLineStillConsumesTranslationRow() throws {
+        let tag = try languageTag([["第一行"], ["间奏"], ["第三行"]])
+        let body = "[10000,1000]<0,1000,0>First\n[11000,2000]\n[13000,1000]<0,1000,0>Third"
+        let lyrics = LyricsParser.parse(try AlternativeLyricsAPI.parseKRC(tag + "\n" + body))
+        #expect(lyrics.lines.map(\.text) == ["First", "Third"])
+        #expect(lyrics.lines.map(\.translation) == ["第一行", "第三行"])
+    }
+
     @Test func missingOrBrokenKugouTranslationKeepsOriginalLyrics() throws {
         let shortTag = try languageTag([["第一行"]])
         let body = "[10000,1000]<0,1000,0>First\n[11000,1000]<0,1000,0>Second"
@@ -254,14 +262,88 @@ import Testing
         let name = "coda-lyrics-test-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        #expect(LyricsSource.saved(for: 1, defaults: defaults) == .automatic)
-        LyricsSource.netease.save(for: 1, defaults: defaults)
-        LyricsSource.kugou.save(for: 2, defaults: defaults)
-        #expect(LyricsSource.saved(for: 1, defaults: defaults) == .netease)
-        #expect(LyricsSource.saved(for: 2, defaults: defaults) == .kugou)
-        LyricsSource.automatic.save(for: 1, defaults: defaults)
-        #expect(LyricsSource.saved(for: 1, defaults: defaults) == .automatic)
-        #expect(LyricsSource.saved(for: 2, defaults: defaults) == .kugou)
+        let first = try track()
+        let second = try JSONDecoder().decode(Track.self, from: Data(
+            #"{"id":2,"name":"第二首","ar":[{"id":2,"name":"周杰伦"}],"al":{"id":3,"name":"叶惠美"},"dt":200000}"#.utf8))
+        #expect(LyricsSource.saved(for: first, defaults: defaults) == .automatic)
+        LyricsSource.netease.save(for: first, defaults: defaults)
+        LyricsSource.kugou.save(for: second, defaults: defaults)
+        #expect(LyricsSource.saved(for: first, defaults: defaults) == .netease)
+        #expect(LyricsSource.saved(for: second, defaults: defaults) == .kugou)
+        LyricsSource.automatic.save(for: first, defaults: defaults)
+        #expect(LyricsSource.saved(for: first, defaults: defaults) == .automatic)
+        #expect(LyricsSource.saved(for: second, defaults: defaults) == .kugou)
+    }
+
+    @Test func manualSourceDoesNotCollideAcrossPlatformsOrGrowUnbounded() throws {
+        let name = "coda-lyrics-collision-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let netease = try track()  // id 1, no platform handle
+        let qqSong = ProviderSong(id: 1, name: "晴天", artists: "周杰伦", album: "叶惠美",
+                                  coverURL: nil, duration: 269, source: .qq, qqMid: "qqmid1")
+        let qq = Track(id: 1, song: qqSong, artists: [ArtistRef(id: 2, name: "周杰伦")],
+                       album: AlbumRef(id: 3, name: "叶惠美", picUrl: nil))
+        LyricsSource.kugou.save(for: netease, defaults: defaults)
+        // Same numeric id, different platform: no inheritance.
+        #expect(LyricsSource.saved(for: qq, defaults: defaults) == .automatic)
+        LyricsSource.qqMusic.save(for: qq, defaults: defaults)
+        #expect(LyricsSource.saved(for: netease, defaults: defaults) == .kugou)
+        #expect(LyricsSource.saved(for: qq, defaults: defaults) == .qqMusic)
+        // Legacy bare-id entries apply only to plain NetEase tracks.
+        defaults.set(["1": LyricsSource.lrclib.rawValue], forKey: "lyrics.trackSources")
+        let fresh = try #require(UserDefaults(suiteName: name + "-legacy"))
+        defer { fresh.removePersistentDomain(forName: name + "-legacy") }
+        fresh.set(["1": LyricsSource.lrclib.rawValue], forKey: "lyrics.trackSources")
+        #expect(LyricsSource.saved(for: netease, defaults: fresh) == .lrclib)
+        #expect(LyricsSource.saved(for: qq, defaults: fresh) == .automatic)
+        // The remembered list is capped, oldest evicted first.
+        for index in 0..<(LyricsSource.maximumRememberedTrackSources + 5) {
+            let filler = try JSONDecoder().decode(Track.self, from: Data(
+                "{\"id\":\(1000 + index),\"name\":\"歌\(index)\",\"dt\":1000}".utf8))
+            LyricsSource.netease.save(for: filler, defaults: defaults)
+        }
+        let stored = defaults.stringArray(forKey: "lyrics.trackSources.v2") ?? []
+        #expect(stored.count == LyricsSource.maximumRememberedTrackSources)
+    }
+
+    @Test func automaticPublishesBetterCandidateFromSameSource() async throws {
+        let weak = try candidate(.qqMusic, album: "其他专辑")
+        let strongBase = try candidate(.qqMusic, wordTimed: true)
+        let strong = LyricsCandidate(source: .qqMusic, id: "qq-strong", title: strongBase.title,
+                                     artists: strongBase.artists, album: strongBase.album,
+                                     duration: strongBase.duration, response: strongBase.response)
+        let updates = LyricsUpdateRecorder()
+        let result = try await AlternativeLyricsAPI.automatic(
+            track: try track(),
+            onUpdate: { selection in await updates.record(selection) }) { source in
+            switch source {
+            case .qqMusic: return [weak]
+            case .netease:
+                // A later batch improving the same source's best
+                // candidate must still publish an interim update.
+                try await Task.sleep(nanoseconds: 50_000_000)
+                return [strong]
+            default: return []
+            }
+        }
+        #expect(result.candidateID == "qq-strong")
+        let identities = await updates.identities
+        #expect(identities.count == 2)
+        #expect(identities.last == result.updateIdentity)
+    }
+
+    @Test func metadataCacheKeyIncludesAlbum() throws {
+        func metaTrack(album: String) throws -> Track {
+            try JSONDecoder().decode(Track.self, from: Data(
+                "{\"id\":0,\"name\":\"晴天\",\"ar\":[{\"name\":\"周杰伦\"}],\"al\":{\"name\":\"\(album)\"},\"dt\":269000}".utf8))
+        }
+        let studio = try metaTrack(album: "叶惠美")
+        let live = try metaTrack(album: "演唱会")
+        #expect(AlternativeLyricsAPI.cacheKey(for: studio, source: .automatic)
+            != AlternativeLyricsAPI.cacheKey(for: live, source: .automatic))
+        #expect(AlternativeLyricsAPI.cacheKey(for: studio, source: .automatic)
+            == AlternativeLyricsAPI.cacheKey(for: try metaTrack(album: "叶惠美"), source: .automatic))
     }
 
     @Test func cacheUsesFullTrackMetadata() async throws {
@@ -272,4 +354,10 @@ import Testing
         #expect(await cache.value(for: try track(album: "其他专辑")) == nil)
         #expect(await cache.value(for: try track(duration: 280000)) == nil)
     }
+}
+
+
+private actor LyricsUpdateRecorder {
+    private(set) var identities: [String] = []
+    func record(_ selection: LyricsSelection) { identities.append(selection.updateIdentity) }
 }

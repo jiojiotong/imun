@@ -36,7 +36,13 @@ enum TemporaryFileCleaner {
                         .contentModificationDateKey, .fileSizeKey
                     ])) ?? []
                 for child in children { purge(child, isRootChild: false) }
-                if !isRootChild, (try? manager.contentsOfDirectory(atPath: url.path))?.isEmpty == true {
+                // Only reap empty folders that are themselves stale:
+                // a folder created seconds ago by a live upload or
+                // download staging area is empty precisely because
+                // its owner has not written into it yet.
+                if !isRootChild,
+                   (values.contentModificationDate ?? .distantPast) < cutoff,
+                   (try? manager.contentsOfDirectory(atPath: url.path))?.isEmpty == true {
                     try? manager.removeItem(at: url)
                 }
             } else if values.isRegularFile == true,

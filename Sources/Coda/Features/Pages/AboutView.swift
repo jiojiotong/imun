@@ -8,6 +8,12 @@ struct AboutSections: View {
             AboutHeader(info: info)
             LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
                 .textSelection(.enabled)
+            // The build number was parsed but never shown, so a bug
+            // report could not say which build it came from.
+            LabeledContent { Text(info.build) } label: { Label("构建", systemImage: "hammer") }
+                .textSelection(.enabled)
+            LabeledContent { Text(info.developer) } label: { Label("开发者", systemImage: "person") }
+                .textSelection(.enabled)
             if let commit = info.commit {
                 LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
                     .textSelection(.enabled)
@@ -53,6 +59,11 @@ private struct AboutUpdateRows: View {
         .buttonStyle(.plain)
         #if os(macOS)
         .disabled(!updater.canCheckForUpdates)
+        if !updater.isConfigured {
+            Text("此构建未配置自动更新，请从 GitHub Releases 手动下载新版。")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
         #endif
     }
 }
@@ -255,7 +266,10 @@ private struct LegalDocumentSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(verbatim: document.text ?? "")
+                // A bundled file that exists but cannot be read as
+                // UTF-8 used to open as a blank sheet.
+                Text(verbatim: document.text
+                     ?? String(localized: "无法读取这份文档，请在 GitHub 仓库中查看。"))
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

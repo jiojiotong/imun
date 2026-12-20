@@ -98,7 +98,14 @@ def validate_script(script, name=None, fallback_name=None):
 _REPO_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
-def _valid_repo_segment(segment):
+def _valid_repo_segment(segment, allow_dot_start=False):
+    # Repository names may start with a dot (the canonical
+    # owner/.github repo); owner names may not. The old single
+    # rule refused importing from .github at all.
+    if allow_dot_start and segment.startswith("."):
+        segment = segment[1:]
+        if not segment:
+            return False
     return (bool(segment) and len(segment) <= 100 and ".." not in segment
             and not segment.endswith(".") and bool(_REPO_SEGMENT.match(segment)))
 
@@ -133,7 +140,8 @@ def validate_import_url(url):
     if (len(segments) < 4 or not path.endswith(".js")
             or segments[-1] == ".js"
             or not _valid_repo_segment(segments[0])
-            or not _valid_repo_segment(segments[1])
+            or not _valid_repo_segment(segments[1],
+                                       allow_dot_start=True)
             or ".." in segments or "." in segments or "" in segments
             or "\\" in path or "?" in path or "#" in path
             or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path)):
@@ -320,7 +328,8 @@ def parse_repo_address(value):
         segments[1] = segments[1][:-4]
     if (len(segments) != 2
             or not _valid_repo_segment(segments[0])
-            or not _valid_repo_segment(segments[1])):
+            or not _valid_repo_segment(segments[1],
+                                       allow_dot_start=True)):
         raise ScriptError(hint)
     return segments[0] + "/" + segments[1]
 
@@ -428,6 +437,11 @@ def repo_items_from_tree(tree, repo, branch):
             continue
         filename = segments[-1]
         if filename == ".js":
+            continue
+        size = entry.get("size")
+        if isinstance(size, int) and size > MAX_SCRIPT_BYTES:
+            # Listed as importable, then refused at fetch time
+            # for exceeding the 5MB cap the tree already knew.
             continue
         latest = filename == "latest.js"
         root = len(segments) == 1
@@ -893,23 +907,54 @@ _PROBE_DROP_HEADERS = {"host", "content-length", "connection", "transfer-encodin
 
 def _probe_headers(headers, extra=None):
     cleaned = {}
+    seen = {}  # lower-case name -> key currently in cleaned
     if isinstance(headers, dict):
         for name, value in list(headers.items())[:32]:
             if (isinstance(name, str) and _PROBE_HEADER.match(name)
                     and name.lower() not in _PROBE_DROP_HEADERS
                     and isinstance(value, (str, int, float))):
-                # bool is an int subclass: str(True) is "True",
-                # which no upstream expects as a header value.
-                text = ("true" if value else "false") \
-                    if isinstance(value, bool) else str(value)[:2048]
-                if not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
-                    cleaned[name] = text
+                if isinstance(value, bool):
+                    # bool is an int subclass: str(True) is
+                    # "True", which no upstream expects.
+                    text = "true" if value else "false"
+                elif isinstance(value, int):
+                    if abs(value) >= 10 ** 15:
+                        continue
+                    text = str(value)
+                elif isinstance(value, float):
+                    if value != value or value in (
+                            float("inf"), float("-inf")):
+                        continue
+                    text = str(int(value)) if value.is_integer() \
+                        else repr(value)
+                else:
+                    text = value[:2048]
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7f
+                       for ch in text):
+                    continue
+                # Case variants of one header ("user-agent" from
+                # the script plus the default "User-Agent"
+                # below) used to both ride upstream; which one
+                # the backend honoured was its choice, not the
+                # script's. Last spelling wins, once.
+                lower = name.lower()
+                if lower in seen:
+                    del cleaned[seen[lower]]
+                seen[lower] = name
+                cleaned[name] = text
     # Same default UA the iOS LX host sends; some backends gate on it.
-    cleaned.setdefault("User-Agent",
-                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+    if "user-agent" not in seen:
+        cleaned["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36")
     if extra:
-        cleaned.update(extra)
+        for name, value in extra.items():
+            lower = name.lower()
+            if lower in seen:
+                del cleaned[seen[lower]]
+            seen[lower] = name
+            cleaned[name] = value
     return cleaned
 
 
@@ -1209,6 +1254,37 @@ def fetch_public(url, method="GET", headers=None, body=None,
     raise ScriptError("上游重定向过多", status=502, kind="dead")
 
 
+def _json_body_size(value, cap=PROBE_BODY_MAX_BYTES):
+    """Upper-bound JSON byte size without serializing (UTF-8
+    bytes plus escape headroom), stopping past the cap."""
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += len(item.encode("utf-8", "surrogatepass")) + 2
+            total += sum(1 for ch in item
+                         if ch in ('"', chr(92)) or ord(ch) < 0x20) * 5
+        elif isinstance(item, dict):
+            total += 2
+            for key, sub in item.items():
+                total += len(str(key).encode(
+                    "utf-8", "surrogatepass")) + 3
+                stack.append(sub)
+        elif isinstance(item, (list, tuple)):
+            total += 2
+            stack.extend(item)
+        elif isinstance(item, bool) or item is None:
+            total += 5
+        elif isinstance(item, (int, float)):
+            total += len(repr(item))
+        else:
+            total += 8
+        if total > cap:
+            return total
+    return total
+
+
 def probe_request(url, method, headers, body, form, form_data=None,
                   binary=False, timeout_ms=0):
     """Forward one lx.request from the probe sandbox, client-host shaped.
@@ -1219,6 +1295,17 @@ def probe_request(url, method, headers, body, form, form_data=None,
     method = str(method or "GET").upper()
     if method not in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"):
         raise ScriptError("请求方法无效")
+    # Shapes the workers already refuse must not silently
+    # degrade to a bodyless request here (the admin probe API
+    # takes these fields from JSON directly): a list formData
+    # or a numeric body used to POST nothing upstream.
+    if form is not None and not isinstance(form, dict):
+        raise ScriptError("请求体无效")
+    if form_data is not None and not isinstance(form_data, (dict, str)):
+        raise ScriptError("请求体无效")
+    if body is not None and not isinstance(
+            body, (str, bytes, bytearray, dict, list)):
+        raise ScriptError("请求体无效")
     payload = None
     cleaned = _probe_headers(headers)
     form_values = form if isinstance(form, dict) and form else None
@@ -1232,24 +1319,45 @@ def probe_request(url, method, headers, body, form, form_data=None,
         # Scalar values only, JS-shaped: str(True)="True" and
         # str({...})="{'a': 1}" used to be POSTed upstream as
         # form fields no backend could parse.
-        items = [(str(k), "true" if v else "false")
-                 if isinstance(v, bool) else (str(k), str(v))
+        def _form_scalar(v):
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            if isinstance(v, float):
+                # JS String(1.0) is "1", not Python's "1.0";
+                # backends comparing the field verbatim missed.
+                return str(int(v)) if v.is_integer() \
+                    and abs(v) < 1e15 else repr(v)
+            return str(v)
+        items = [(str(k), _form_scalar(v))
                  for k, v in list(form_values.items())[:64]
-                 if isinstance(v, (str, int, float, bool))]
+                 if isinstance(v, (str, int, float, bool))
+                 and not (isinstance(v, int)
+                          and not isinstance(v, bool)
+                          and abs(v) >= 10 ** 15)]
         if sum(len(k) + len(v) for k, v in items) > PROBE_BODY_MAX_BYTES:
             raise ScriptError("请求体过大")
         payload = urlencode(dict(items)).encode()
-        cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        if not any(k.lower() == "content-type" for k in cleaned):
+            cleaned["Content-Type"] = \
+                "application/x-www-form-urlencoded"
     elif isinstance(form_data, str) and form_data:
         payload = form_data.encode("utf-8")
-        cleaned.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        if not any(k.lower() == "content-type" for k in cleaned):
+            cleaned["Content-Type"] = \
+                "application/x-www-form-urlencoded"
     elif isinstance(body, (bytes, bytearray)) and body:
         payload = bytes(body)
     elif isinstance(body, str) and body:
         payload = body.encode("utf-8")
     elif isinstance(body, (dict, list)):
+        # Measure before serializing: json.dumps of an
+        # over-cap body built the whole string (and its UTF-8
+        # copy) only for the length check below to refuse it.
+        if _json_body_size(body) > PROBE_BODY_MAX_BYTES:
+            raise ScriptError("请求体过大")
         payload = json.dumps(body).encode("utf-8")
-        cleaned.setdefault("Content-Type", "application/json")
+        if not any(k.lower() == "content-type" for k in cleaned):
+            cleaned["Content-Type"] = "application/json"
     if payload is not None and len(payload) > PROBE_BODY_MAX_BYTES:
         raise ScriptError("请求体过大")
     timeout = None
@@ -1296,6 +1404,11 @@ _PROBE_AUDIO_MIMES = {
     "audio/x-aiff", "audio/caf", "audio/x-caf", "audio/ape",
     "audio/x-ape", "audio/x-ms-wma", "audio/basic", "audio/amr",
     "audio/midi", "audio/x-midi",
+    # Spellings real CDNs use for the same containers above:
+    # missing from the whitelist, a playable MP3/AAC was refused
+    # on its label alone before the magic check ever ran.
+    "audio/x-mpeg", "audio/mpeg3", "audio/x-mpeg-3", "audio/aacp",
+    "audio/3gpp", "audio/3gpp2", "audio/mp4a", "audio/x-aacp",
 }
 _PROBE_GENERIC_MIMES = {
     "", "application/octet-stream", "binary/octet-stream",
@@ -1326,7 +1439,7 @@ def _audio_magic(body):
     # MP4 family (m4a): a box header first, usually ftyp, sometimes
     # a free/skip/wide box ahead of it.
     if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
-                     b"moov"):
+                     b"moov", b"styp"):
         return True
     # MP3 frame sync (no ID3 tag) or ADTS AAC: 11 sync bits, then
     # layer/bitrate/sample-rate fields that must be sane -- a bare
@@ -1431,7 +1544,7 @@ def probe_actual_quality(body, total, duration_ms):
     if head.startswith(b"MAC "):
         return "flac"  # APE is lossless, like the download landing
     if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
-                     b"moov"):
+                     b"moov", b"styp"):
         if bitrate is None:
             return None  # AAC or ALAC: the head cannot say
         if bitrate >= 500_000:
@@ -1485,17 +1598,34 @@ def probe_media(url, duration_ms=0):
     mime = (headers.get("content-type") or "").split(";")[0].strip().lower()
     suffix = urlsplit(result["url"]).path.rsplit(".", 1)[-1].lower() \
         if "." in urlsplit(result["url"]).path.rsplit("/", 1)[-1] else ""
-    if suffix in ("ogg", "opus", "ogv", "webm"):
+    if suffix in ("ogg", "opus", "ogv", "webm", "m4v", "mov", "mkv"):
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": f"地址是 .{suffix}，iOS 无法播放"}
-    if mime in ("audio/ogg", "audio/opus") or mime.startswith("video/"):
+    if mime in ("audio/ogg", "audio/opus"):
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": f"地址是 {mime}，iOS 无法播放"}
+    if mime.startswith("video/"):
+        # CDNs routinely label an m4a audio file video/mp4 (the
+        # container's registered type); refusing on the label
+        # killed playable AAC before magic ran. Only the mp4
+        # container with an audio suffix/brand is exempt -- a
+        # real video file keeps the refusal, and the magic +
+        # size checks below still judge the bytes.
+        head = bytes((result.get("body") or b"")[:16])
+        audio_mp4 = mime == "video/mp4" and (
+            suffix in ("m4a", "m4b", "aac", "3gp")
+            or head[8:12] in (b"M4A ", b"M4B ", b"mp4a"))
+        if not audio_mp4:
+            return {"ok": False, "kind": "not_audio",
+                    "status": status,
+                    "message": f"地址是 {mime}，iOS 无法播放"}
     # Non-audio 200s (HTML/JSON error pages, captchas, images) are
     # refused by mime whitelist AND by magic: a whitelisted mime
     # with an HTML head is a mislabelled error page, and a generic
     # mime needs recognised audio bytes to be believed.
-    if mime not in _PROBE_AUDIO_MIMES and mime not in _PROBE_GENERIC_MIMES:
+    if mime not in _PROBE_AUDIO_MIMES \
+            and mime not in _PROBE_GENERIC_MIMES \
+            and mime != "video/mp4":
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": "地址不是音频"}
     if not _audio_magic(result.get("body") or b""):
@@ -1522,7 +1652,17 @@ def probe_media(url, duration_ms=0):
         if match:
             start, end = int(match.group(1)), int(match.group(2))
             claimed = _byte_count(match.group(3))
-            if start == 0 and end >= start and (
+            # The slice must match the bytes actually served:
+            # "bytes 0-41/99000000" over a whole 350KB
+            # placeholder body lent the placeholder a 99MB
+            # total and it passed the size floor. A truncated
+            # head likewise cannot exceed the declared slice.
+            slice_len = end - start + 1
+            body_len = len(result.get("body") or b"")
+            consistent = (body_len <= slice_len
+                          if result.get("truncated")
+                          else body_len == slice_len)
+            if start == 0 and end >= start and consistent and (
                     claimed is None or end < claimed):
                 total = claimed
     elif not result.get("truncated"):

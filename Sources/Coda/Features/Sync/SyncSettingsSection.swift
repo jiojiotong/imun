@@ -5,6 +5,10 @@ struct SyncSettingsSection: View {
     @ObservedObject private var sync = SyncService.shared
     @State private var showDirectoryPicker = false
     @State private var connectionError: String?
+    /// One enable/disable at a time: rapid toggling used to race an
+    /// enable against a disable and could still pop the directory
+    /// picker after the user had turned sync back off.
+    @State private var isWorking = false
 
     private var errorMessage: String? { connectionError ?? sync.errorMessage }
 
@@ -14,16 +18,23 @@ struct SyncSettingsSection: View {
                 Toggle("同步", isOn: Binding(
                     get: { sync.enabled },
                     set: { enabled in
+                        guard !isWorking else { return }
+                        isWorking = true
+                        connectionError = nil
                         Task {
-                            connectionError = nil
+                            defer { isWorking = false }
                             if enabled {
-                                do { showDirectoryPicker = try await !sync.enable() }
+                                do {
+                                    let connected = try await sync.enable()
+                                    if sync.enabled { showDirectoryPicker = !connected }
+                                }
                                 catch is CancellationError { return }
                                 catch { connectionError = error.localizedDescription }
                             } else { await sync.disable() }
                         }
                     }
                 ))
+                .disabled(isWorking)
                 Text("在设备间接续播放，同步设置与登录账号。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
@@ -32,6 +43,7 @@ struct SyncSettingsSection: View {
                 Button("重新连接") {
                     showDirectoryPicker = true
                 }
+                .disabled(isWorking)
                 #if os(macOS)
                 .controlSize(.small)
                 #endif

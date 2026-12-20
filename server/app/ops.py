@@ -146,8 +146,9 @@ def sanitize_controls(value, registration_default=True):
                 cleaned[key] = item.strip().lower() in ('true', '1', 'yes')
                 log.warning('controls.%s coerced from %r', key, item)
             else:
-                log.warning('controls.%s=%r unusable; default %r',
-                            key, item, getattr(defaults, key))
+                log.warning('controls.%s=%s unusable; default %r',
+                            key, repr(item)[:80],
+                            getattr(defaults, key))
         elif key in _INT_RANGES:
             number = None
             if isinstance(item, bool):
@@ -164,8 +165,9 @@ def sanitize_controls(value, registration_default=True):
                 number = int(item.strip()) if len(digits) <= 18 else None
             low, high = _INT_RANGES[key]
             if number is None or not low <= number <= high:
-                log.warning('controls.%s=%r unusable; default %r',
-                            key, item, getattr(defaults, key))
+                log.warning('controls.%s=%s unusable; default %r',
+                            key, repr(item)[:80],
+                            getattr(defaults, key))
             else:
                 if number is not item:
                     log.warning('controls.%s coerced from %r', key, item)
@@ -182,7 +184,10 @@ def sanitize_controls(value, registration_default=True):
 
 
 def event(db, action, target=''):
-    db.add(Audit(at=int(time.time()), action=action, target=target))
+    # Column widths: SQLite ignores them, Postgres errors --
+    # a long target must not fail the write it audits.
+    db.add(Audit(at=int(time.time()), action=str(action)[:100],
+                 target=str(target)[:120]))
     db.execute(delete(Audit).where(Audit.at < int(time.time())-90*86400))
 
 

@@ -60,6 +60,8 @@ struct PlaylistArtwork: View {
     }
 
     private var lookupKey: String {
-        "\(playlistID ?? 0)|\(coverURL?.absoluteString ?? "")|\(MusicProviderContext.shared.authenticationKey ?? "")"
+        // pixelSize belongs in the key: a card reused at a larger
+        // size kept the thumbnail resolved for the smaller one.
+        "\(playlistID ?? 0)|\(coverURL?.absoluteString ?? "")|\(pixelSize)|\(MusicProviderContext.shared.authenticationKey ?? "")"
     }
 }

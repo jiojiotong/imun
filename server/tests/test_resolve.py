@@ -1034,9 +1034,13 @@ def exercise():
             if dedupe_logs:
                 break
             time.sleep(0.1)
-        # The tap logged its play; the prefetch leader logged none.
-        assert len(dedupe_logs) == 1, dedupe_logs
-        assert dedupe_logs[0].result == 'success'
+        # The tap logged its play; the prefetch leader logged none:
+        # exactly one winner row (live losers row as success with
+        # the 未胜出 reason, dig100b-a pass 5).
+        winners = [r for r in dedupe_logs
+                   if r.result == 'success'
+                   and '未胜出' not in (r.reason or '')]
+        assert len(winners) == 1, dedupe_logs
 
         # purpose=prefetch resolve: same pipeline, no playback log.
         response, _ = resolve({'title': '填充歌', 'artists': ['甲'],

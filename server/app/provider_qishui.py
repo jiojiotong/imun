@@ -13,7 +13,7 @@ import unicodedata
 
 from .config import settings
 from .provider_base import CatalogProvider, as_dict, as_list, first_text, is_true, string
-from .provider_qishui_data import discover_playlists, qishui_playlist, qishui_song, track_entity, unwrap
+from .provider_qishui_data import cursor_text as _cursor_text, discover_playlists, qishui_playlist, qishui_song, status_failed, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
@@ -21,29 +21,13 @@ log = logging.getLogger('imun.qishui_feed')
 
 
 def _term(s: str) -> str:
-    return ''.join(unicodedata.normalize('NFKC', s).casefold().split())
-
-
-def _cursor_text(value) -> str:
-    """Upstream cursor as a bounded string, or '' if unusable.
-
-    A float cursor stringified to "123.0" and an unbounded
-    5000-char cursor were stored and sent back verbatim on the
-    next page (measured), drawing an error/empty page that could
-    pin the feed degraded. An integral float is the same cursor;
-    an overlong one is discarded (wrap/stall handling) rather
-    than truncated into a different cursor."""
-    if isinstance(value, bool) or value is None \
-            or isinstance(value, (dict, list)):
-        return ''
-    if isinstance(value, float):
-        return (str(int(value))
-                if value.is_integer() and 0 <= value < 10 ** 20
-                else '')
-    text = first_text(value)
-    if re.fullmatch('[0-9]+[.]0+', text):
-        text = text.split('.')[0]
-    return text if len(text) <= 512 else ''
+    # Punctuation-insensitive: "周杰伦-晴天" / "周杰伦·晴天"
+    # missed every corpus song whose index is title+artist
+    # concatenated without the separator the user typed.
+    text = unicodedata.normalize('NFKC', s).casefold()
+    return ''.join(
+        ch for ch in text
+        if not unicodedata.category(ch).startswith(('P', 'Z', 'C')))
 
 
 class QishuiCatalog(CatalogProvider):
@@ -111,6 +95,7 @@ class QishuiCatalog(CatalogProvider):
         self._radio_meta_at: OrderedDict[str, float] = OrderedDict()
         self._radio_meta_refill_at: OrderedDict[str, float] = OrderedDict()
         self._seed_task: asyncio.Task | None = None
+        self._seed_failed_at = -3600.0
         self._account_page_failed_at = -3600.0
         self._radio_failed_at = -3600.0
         self._feed_account_flag = None
@@ -129,10 +114,8 @@ class QishuiCatalog(CatalogProvider):
             self.name, 'POST' if 'json' in options else 'GET', url,
             retry=retry, **options)
         data = unwrap(root)
-        for part in (root, data):
-            for key in ('status_code', 'error_code'):
-                if part.get(key) not in (None, 0, '0'):
-                    raise UpstreamProviderError(self.name, 'Catalogue unavailable')
+        if status_failed(root) or status_failed(data):
+            raise UpstreamProviderError(self.name, 'Catalogue unavailable')
         return data
 
     async def playlists(self, limit: int = 30) -> list[CatalogItem]:
@@ -166,26 +149,39 @@ class QishuiCatalog(CatalogProvider):
         if rows:
             # Duplicate ids counted toward a "full" shelf:
             # [1,1,2,2,3] at limit=5 read healthy (long TTL)
-            # while showing three playlists twice.
+            # while showing three playlists twice. Wrong-kind /
+            # wrong-provider / blank-title rows likewise: the
+            # client filters them out, so they must not count
+            # toward a full healthy shelf either.
             deduped = {}
             for row in rows:
-                deduped.setdefault(row.id, row)
+                if row.kind == 'playlist' \
+                        and row.provider == self.name and row.title:
+                    deduped.setdefault(row.id, row)
             rows = sorted(deduped.values(),
                           key=lambda r: r.id in self._last_shelf_ids)
             rows = rows[:limit]
-            self._last_shelf_ids = {r.id for r in rows}
-            # A short account page (shell draw that still yielded a
-            # few playlists) is not a healthy full shelf: marking
-            # it healthy pinned the short list for the whole
-            # shelf_seconds TTL. Degraded gets the short TTL and
-            # the next draw can top it up.
-            short = len(rows) < limit
-            self.degraded_shelf = short
-            if short:
-                log.warning('qishui shelf short account page '
-                            'playlists=%d limit=%d', len(rows), limit)
-            log.info('qishui shelf via account playlists=%d', len(rows))
-            return rows, short
+            if rows:
+                self._last_shelf_ids = {r.id for r in rows}
+                # A short account page (shell draw that still
+                # yielded a few playlists) is not a healthy full
+                # shelf: marking it healthy pinned the short list
+                # for the whole shelf_seconds TTL. Degraded gets
+                # the short TTL and the next draw can top it up.
+                short = len(rows) < limit
+                self.degraded_shelf = short
+                if short:
+                    log.warning('qishui shelf short account page '
+                                'playlists=%d limit=%d',
+                                len(rows), limit)
+                log.info('qishui shelf via account playlists=%d',
+                         len(rows))
+                return rows, short
+            # Every account row was unusable: that is a shell
+            # draw, not an empty shelf -- fall through to the
+            # anonymous shelf instead of blanking the row.
+            log.warning('qishui shelf account rows unusable; '
+                        'anonymous fallback')
         self.degraded_shelf = True
         from . import account_qishui
         account_qishui.note_degraded()
@@ -335,7 +331,23 @@ class QishuiCatalog(CatalogProvider):
             if data is None:
                 break
             if item:
-                summary = item
+                if summary is None:
+                    summary = item
+                else:
+                    # Later pages repeat the summary, sometimes
+                    # poorer (no cover/subtitle/counts): merge
+                    # field-wise instead of overwriting the
+                    # richer first page wholesale.
+                    summary = summary.model_copy(update={
+                        'title': item.title or summary.title,
+                        'subtitle': (item.subtitle
+                                     or summary.subtitle),
+                        'cover_url': (item.cover_url
+                                      or summary.cover_url),
+                        'play_count': max(item.play_count,
+                                          summary.play_count),
+                        'track_count': max(item.track_count,
+                                           summary.track_count)})
             if not summary:
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
             if not isinstance(data.get('media_resources'),
@@ -461,6 +473,7 @@ class QishuiCatalog(CatalogProvider):
                                 self._songs.move_to_end(song.id)
                 self._seeded = time.monotonic()
             except UpstreamProviderError:
+                self._seed_failed_at = time.monotonic()
                 if not self._songs:
                     raise
                 log.warning('qishui corpus reseed failed; serving '
@@ -485,14 +498,23 @@ class QishuiCatalog(CatalogProvider):
         self._check_account_flag()
         # Only the public playlist corpus. Never return user favorites as search results.
         if not self._songs:
+            if time.monotonic() - self._seed_failed_at < 60:
+                # Seed just failed (or produced nothing): every
+                # search re-ran playlists+30 details back to
+                # back with no cooldown.
+                raise UpstreamProviderError(
+                    self.name, 'Playlist index not ready')
             await self._seed_corpus()
+            if not self._songs:
+                self._seed_failed_at = time.monotonic()
         elif time.monotonic() - self._seeded > 1800:
             # Stale corpus still answers: seeding is playlists() plus
             # up to 30 playlist details, and holding every search
             # behind the seed lock for that (the old behaviour) made
             # the first search after each half hour eat seconds --
             # or the catalog timeout -- for a fallback index.
-            if self._seed_task is None or self._seed_task.done():
+            if (self._seed_task is None or self._seed_task.done()) \
+                    and time.monotonic() - self._seed_failed_at >= 60:
                 self._seed_task = asyncio.create_task(self._seed_corpus())
                 self._seed_task.add_done_callback(
                     lambda task: task.exception()
@@ -506,14 +528,33 @@ class QishuiCatalog(CatalogProvider):
         if not self._songs:
             raise UpstreamProviderError(self.name, 'Playlist index not ready')
         needle = _term(query)
-        hits = [s for _, s, index in self._songs.values() if needle in index]
+        # Order-free token AND: "周杰伦-晴天" concatenates to a
+        # string the title+artist index never contains, and the
+        # despaced whole query only matched in title order, so
+        # "周杰伦 晴天" missed a corpus song indexed
+        # "晴天周杰伦..." (measured).
+        terms = list(dict.fromkeys(
+            _term(part) for part in
+            re.split(r'[\s\-·・/\\|]+', query)
+            if _term(part)))[:16]
+        hits = [s for _, s, index in self._songs.values()
+                if needle in index
+                or (terms and all(t in index for t in terms))]
         # Exact title, then exact artist, then title prefix; the old
         # exact-title-or-id order buried the artist's own songs under
         # every substring hit with a smaller id.
+        def artist_exact(song):
+            # Subtitle is "A / B": exact-artist must match a
+            # segment, not the whole joined string, or a
+            # featured singer's own songs buried under
+            # substring hits.
+            return needle in {_term(part) for part in
+                              song.subtitle.split('/')}
         hits.sort(key=lambda song: (
             _term(song.title) != needle,
-            _term(song.subtitle) != needle,
+            not artist_exact(song),
             not _term(song.title).startswith(needle),
+            _term(song.metadata.get('album', '')) != needle,
             song.id))
         # Corpus search is the degraded fallback by construction
         # (account search is tried first in catalog.py). Copies,
@@ -529,22 +570,49 @@ class QishuiCatalog(CatalogProvider):
         from .provider_qishui_data import _cover
         from urllib.parse import parse_qs, urlsplit
         stations = {}
-        for block in as_list(result.get('inner_block'))[:64]:
-            for res in as_list(as_dict(block).get('resources'))[:256]:
-                if as_dict(res).get('type') != 'radio':
+        blocks = result.get('inner_block')
+        if isinstance(blocks, dict):
+            blocks = list(blocks.values())
+        for block in as_list(blocks)[:64]:
+            resources = as_dict(block).get('resources')
+            if isinstance(resources, dict):
+                resources = list(resources.values())
+            for res in as_list(resources)[:256]:
+                res = as_dict(res)
+                if string(res.get('type')).lower() != 'radio':
                     continue
-                rid = string(res.get('resource_id'))
+                # id/title spelling variants; float id via
+                # cursor_text's integral-float rule.
+                rid = (_cursor_text(res.get('resource_id'))
+                       or _cursor_text(res.get('id'))
+                       or _cursor_text(res.get('radio_id')))
                 style = as_dict(res.get('style'))
-                title = string(style.get('title'))
+                title = (string(style.get('title'))
+                         or string(style.get('name'))
+                         or string(res.get('title'))
+                         or string(res.get('name')))
                 if not re.fullmatch('[1-9][0-9]{0,19}', rid) or not title:
                     continue
-                covers = as_list(style.get('cover_url_list'))
-                # First sighting wins: the same radio repeats across
-                # blocks, and a later bare entry must not overwrite
-                # the titled/covered one (or duplicate in the list).
-                stations.setdefault(rid, CatalogItem(
-                    id=rid, provider=self.name, kind='radio', title=title,
-                    cover_url=_cover(covers[0]) if covers else ''))
+                covers = style.get('cover_url_list')
+                if isinstance(covers, (str, dict)):
+                    covers = [covers]
+                # Try every cover candidate: a plain-http first
+                # entry blanked the station while a usable https
+                # second entry sat beside it. First sighting
+                # wins for identity/title (later bare repeats
+                # must not overwrite or duplicate), but the cover
+                # merges field-wise: a coverless first sighting
+                # is filled by a later covered repeat.
+                cover = next((c for c in (_cover(x)
+                                          for x in as_list(covers))
+                              if c), '')
+                existing_station = stations.get(rid)
+                if existing_station is None:
+                    stations[rid] = CatalogItem(
+                        id=rid, provider=self.name, kind='radio',
+                        title=title, cover_url=cover)
+                elif cover and not existing_station.cover_url:
+                    existing_station.cover_url = cover
                 # flow_type/trigger_info ride in style.link (the Swift
                 # client reads them there); discarding them and
                 # hardcoding flow_type=2/'' drew the wrong stream for
@@ -559,8 +627,10 @@ class QishuiCatalog(CatalogProvider):
                 # (the Swift client parses a signed Int).
                 existing = self._radio_meta.get(rid) or {}
                 self._radio_meta[rid] = {
-                    'flow_type': (int(flow)
-                                  if re.fullmatch('-?[0-9]{1,9}', flow)
+                    'flow_type': (int(flow.split('.')[0])
+                                  if re.fullmatch(
+                                      '[+-]?[0-9]{1,9}([.]0+)?',
+                                      flow)
                                   else existing.get('flow_type', 2)),
                     'trigger_info': trigger or existing.get(
                         'trigger_info', ''),
@@ -624,13 +694,25 @@ class QishuiCatalog(CatalogProvider):
                   'familiar':{'id':'familiar','title':'熟悉模式','scene':''},
                   'fresh':{'id':'fresh','title':'新鲜模式','scene':''}}
         scenes = 0
-        for block in as_list(data.get('feed_mode_block'))[:64]:
-            for raw in as_list(as_dict(block).get('feed_mode'))[:128]:
+        seen_scenes = set()
+        blocks = data.get('feed_mode_block')
+        if isinstance(blocks, dict):
+            blocks = list(blocks.values())
+        for block in as_list(blocks)[:64]:
+            entries = as_dict(block).get('feed_mode')
+            if isinstance(entries, dict):
+                entries = list(entries.values())
+            for raw in as_list(entries)[:128]:
                 entry = as_dict(raw)
-                obj = as_dict(as_dict(entry.get('entity')).get('feed_scene_mode'))
+                obj = (as_dict(as_dict(entry.get('entity'))
+                               .get('feed_scene_mode'))
+                       or as_dict(entry.get('feed_scene_mode'))
+                       or entry)
                 key = string(obj.get('sub_queue_type'))
-                title = string(entry.get('text'))[:64]
-                sid = string(obj.get('scene_mode_id'))
+                title = (string(entry.get('text'))
+                         or string(entry.get('title'))
+                         or string(obj.get('text')))[:64]
+                sid = _cursor_text(obj.get('scene_mode_id'))
                 # A scene entry keyed like a built-in mode must not
                 # overwrite it (熟悉模式 silently becoming a scene).
                 if key in result:
@@ -639,7 +721,11 @@ class QishuiCatalog(CatalogProvider):
                 # unbounded decimal string rode into the feed payload
                 # as a giant int (measured: 500-digit sid accepted).
                 if re.fullmatch('[a-zA-Z0-9_]{1,64}',key) and title \
-                        and re.fullmatch('[1-9][0-9]{0,19}', sid):
+                        and re.fullmatch('[1-9][0-9]{0,19}', sid) \
+                        and sid not in seen_scenes:
+                    # Same scene under two keys drew the same
+                    # stream twice with separate seen rings.
+                    seen_scenes.add(sid)
                     result[key] = {'id':key,'title':title,'scene':sid}
                     scenes += 1
         # No scene modes parsed (degraded upstream answer) is not the
@@ -677,11 +763,13 @@ class QishuiCatalog(CatalogProvider):
 
     @staticmethod
     def _mode_preference(mode) -> dict:
-        if mode['scene'] and re.fullmatch(
-                '[1-9][0-9]{0,19}', str(mode['scene'])):
-            return {'feed_preference': {'scene_mode_id': int(mode['scene'])}}
-        if mode['id'] in ('familiar', 'fresh'):
-            return {'feed_preference': {'preference_mode': mode['id']}}
+        mode = mode if isinstance(mode, dict) else {}
+        scene = str(mode.get('scene') or '')
+        if re.fullmatch('[1-9][0-9]{0,19}', scene):
+            return {'feed_preference': {'scene_mode_id': int(scene)}}
+        if mode.get('id') in ('familiar', 'fresh'):
+            return {'feed_preference': {
+                'preference_mode': mode['id']}}
         return {}
 
     def _check_account_flag(self):
@@ -789,9 +877,12 @@ class QishuiCatalog(CatalogProvider):
 
     @staticmethod
     def _played(seen) -> list[dict]:
+        # Cap at 24h: a malformed duration_ms (bounded only at
+        # 1e15 by the schema) rode into played_media verbatim
+        # and could draw an error page for the whole session.
         return [{'media_id': sid, 'type': 'track',
-                 'duration': max(1, mills // 1000),
-                 'played_mills': mills}
+                 'duration': max(1, min(mills, 86_400_000) // 1000),
+                 'played_mills': min(mills, 86_400_000)}
                 for sid, mills in list(seen.items())[-QishuiCatalog._FEED_PLAYED_LIMIT:][::-1]]
 
     async def feed(self, *, radio=None, mode=None, session: bool = True) -> list[CatalogItem]:
@@ -813,7 +904,9 @@ class QishuiCatalog(CatalogProvider):
             if not songs:
                 raise UpstreamProviderError(self.name, 'Public feed unavailable')
             return songs, True
-        return await self._mode_feed(mode)
+        return await self._mode_feed(
+            mode if isinstance(mode, dict) and mode.get('id')
+            else {'id': 'default', 'scene': ''})
 
     async def _refill_radio_meta(self, radio, deadline):
         """radio_meta lives only in memory: after a restart a feed
@@ -1022,7 +1115,15 @@ class QishuiCatalog(CatalogProvider):
                             # fill songs were deliberately kept out of
                             # the account seen ring. They still are —
                             # they just cannot be heard twice in a row.
-                            if song.id in seen or song.id in collected_ids \
+                            # Only playable songs count toward the
+                            # batch: a wrong-kind row satisfied the
+                            # soft target, then the client queue
+                            # dropped it and the batch came up short.
+                            if song.kind != 'song' \
+                                    or song.provider != self.name \
+                                    or not song.title \
+                                    or song.id in seen \
+                                    or song.id in collected_ids \
                                     or song.id in fill_seen:
                                 continue
                             collected.append(song)
@@ -1274,7 +1375,15 @@ class QishuiCatalog(CatalogProvider):
                             # when only later fill pages were
                             # filtered. Fill songs still stay out of
                             # the account seen ring.
-                            if song.id in seen or song.id in collected_ids \
+                            # Only playable songs count toward the
+                            # batch: a wrong-kind row satisfied the
+                            # soft target, then the client queue
+                            # dropped it and the batch came up short.
+                            if song.kind != 'song' \
+                                    or song.provider != self.name \
+                                    or not song.title \
+                                    or song.id in seen \
+                                    or song.id in collected_ids \
                                     or song.id in fill_seen:
                                 continue
                             collected.append(song)

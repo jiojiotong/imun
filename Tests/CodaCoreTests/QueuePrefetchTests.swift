@@ -419,3 +419,33 @@ struct QueuePrefetchTests {
         #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") != nil)
     }
 }
+
+
+@Suite("Queue header count and duration formatting")
+struct QueueDisplayTotalTests {
+    @Test func repeatAllWrapCopyIsNotDoubleCounted() {
+        // 4-song loop, current included at the end of upcoming.
+        #expect(PlaybackQueuePlan.displayTotal(
+            upcomingCount: 4, hasCurrent: true, upcomingIncludesCurrentCopy: true) == 4)
+        // Plain queue: current plus the three after it.
+        #expect(PlaybackQueuePlan.displayTotal(
+            upcomingCount: 3, hasCurrent: true, upcomingIncludesCurrentCopy: false) == 4)
+        // Inserted current song under repeat-all is not in upcoming.
+        #expect(PlaybackQueuePlan.displayTotal(
+            upcomingCount: 4, hasCurrent: true, upcomingIncludesCurrentCopy: false) == 5)
+        #expect(PlaybackQueuePlan.displayTotal(
+            upcomingCount: 0, hasCurrent: false, upcomingIncludesCurrentCopy: false) == 0)
+    }
+
+    @Test func bogusDurationsFormatAsZeroInsteadOfTrapping() {
+        #expect(Formatters.duration(0) == "0:00")
+        #expect(Formatters.duration(-90) == "0:00")
+        #expect(Formatters.duration(.nan) == "0:00")
+        #expect(Formatters.duration(.infinity) == "0:00")
+        #expect(Formatters.duration(1e30) != "0:00")
+        #expect(Formatters.duration(65) == "1:05")
+        #expect(Formatters.duration(3599.6) == "60:00")
+        #expect(Formatters.longDuration(.nan).contains("0"))
+        #expect(Formatters.longDuration(-5).contains("0"))
+    }
+}

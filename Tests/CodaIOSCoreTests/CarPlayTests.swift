@@ -178,6 +178,16 @@ struct CarPlayQueueTemplateTests {
         #expect(template.sections[0].header == "即将播放 · \(total) 首")
     }
 
+    @Test("Queue header reports the true upcoming total past the row cap")
+    @MainActor
+    func queueHeaderUsesTrueTotal() throws {
+        let track = try makeTrack(id: 2, name: "晴天", artist: "周杰伦", album: "叶惠美")
+        let template = CarPlayTemplateFactory.queueTemplate(
+            current: nil, upcoming: [track], upcomingTotal: 500,
+            onCurrentTap: {}, onTrackTap: { _, _ in })
+        #expect(template.sections[0].header == "即将播放 · 500 首")
+    }
+
     @Test("Shows an empty-state message when nothing is queued")
     @MainActor
     func emptyQueue() {

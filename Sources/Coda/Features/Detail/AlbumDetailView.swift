@@ -17,6 +17,10 @@ struct AlbumDetailView: View {
     @State private var filter = ""
     @State private var searchFocused = false
     @State private var isSubscribing = false
+    /// Bumped by every subscribe toggle; a load that started
+    /// before the toggle must not write its stale isSubscribed
+    /// over the toggle's result.
+    @State private var subscribeGeneration = 0
     @ObservedObject private var downloads = DownloadManager.shared
 
     private let player = PlayerService.shared
@@ -29,12 +33,18 @@ struct AlbumDetailView: View {
     var phoneLayout = PhonePageLayout()
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
 
+    private var filterTerm: String {
+        filter.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var displayedTracks: [Track] {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Same matching as playlist search (diacritic-folding):
+        // "cafe" found the track in a playlist but not here.
+        let query = filterTerm
         return tracks.filter {
-            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
-                || $0.artistNames.localizedCaseInsensitiveContains(query)
-                || $0.album.name.localizedCaseInsensitiveContains(query)
+            query.isEmpty || $0.name.localizedStandardContains(query)
+                || $0.artistNames.localizedStandardContains(query)
+                || $0.album.name.localizedStandardContains(query)
         }
     }
 
@@ -79,10 +89,11 @@ struct AlbumDetailView: View {
     }
 
     private var onlineContent: some View {
-        ScenePreservingScrollView {
+        let displayed = displayedTracks
+        return ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if let album {
-                    albumHeader(album)
+                    albumHeader(album, displayed: displayed)
                 } else if isLoading {
                     loadingHeader
                     MusicLibraryLoadingView(rowsPerColumn: usesPlaylistStyle ? 6 : 7,
@@ -92,8 +103,19 @@ struct AlbumDetailView: View {
                     ErrorStateView(message: errorMessage) { Task { await load() } }
                         .frame(minHeight: 400)
                 }
-                if !tracks.isEmpty {
-                    MusicTrackPanel(tracks: displayedTracks,
+                if !filterTerm.isEmpty && displayed.isEmpty && !tracks.isEmpty {
+                    // A search with no match rendered a blank
+                    // panel area with no explanation or way back.
+                    VStack(spacing: Theme.Spacing.small) {
+                        Text("没有匹配的歌曲").font(Theme.Typography.cardTitle)
+                        Text("试试其他歌名、歌手或专辑")
+                            .font(Theme.Typography.secondary).foregroundStyle(.secondary)
+                        Button("清空搜索") { filter = "" }
+                            .frame(minHeight: 44)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 180)
+                } else if !tracks.isEmpty {
+                    MusicTrackPanel(tracks: displayed,
                                     scrollsHorizontally: !usesPlaylistStyle,
                                     showsHorizontalPanel: !usesPlaylistStyle,
                                     source: .album(albumID),
@@ -129,7 +151,11 @@ struct AlbumDetailView: View {
     }
 
     private func load(force: Bool = true) async {
-        guard !isSubscribing else { return }
+        // A refresh during a subscribe toggle used to be dropped
+        // entirely (no retry until the next panel cycle); the
+        // generation guard below keeps the toggle authoritative
+        // for isSubscribed while the rest still refreshes.
+        let generation = subscribeGeneration
         let binding = MusicProviderContext.shared.authenticationKey
         if authentication != binding {
             authentication = binding; isSubscribed = false
@@ -152,14 +178,20 @@ struct AlbumDetailView: View {
             album = response.album
             tracks = response.songs
             if account.provider != .qq { isLoading = false }
-            if account.provider == .qq { isSubscribed = account.likedAlbums.contains { $0.id == albumID } }
+            if account.provider == .qq, generation == subscribeGeneration {
+                isSubscribed = account.likedAlbums.contains { $0.id == albumID }
+            }
             if account.provider == .qishui, account.isLoggedIn {
                 await account.refreshSublists(force: force)
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
-                isSubscribed = account.likedAlbums.contains { $0.id == albumID }
+                if generation == subscribeGeneration {
+                    isSubscribed = account.likedAlbums.contains { $0.id == albumID }
+                }
             } else if account.provider.supports(.collectionAlbums), account.isLoggedIn, let dynamic = try? await NeteaseAPI.albumDynamic(id: albumID) {
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
-                isSubscribed = dynamic.isSub ?? false
+                if generation == subscribeGeneration {
+                    isSubscribed = dynamic.isSub ?? false
+                }
             }
             isLoading = false
             if let artistID = response.album.artist?.id,
@@ -176,23 +208,24 @@ struct AlbumDetailView: View {
     }
 
     @ViewBuilder
-    private func albumHeader(_ album: AlbumDetail) -> some View {
+    private func albumHeader(_ album: AlbumDetail, displayed: [Track]) -> some View {
         PlaylistHeader(
             artworkURL: album.picUrl, title: album.name,
             subtitle: album.artist?.name ?? String(localized: "专辑"),
             avatarURL: album.artist?.picUrl,
-            metadataText: album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)",
+            metadataText: albumMetadata(album),
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在专辑中搜索")
         ) {
             PlaylistPrimaryActions(
                 isSaved: isSubscribed, canSave: account.provider.supports(.collectionAlbums) && account.isLoggedIn && !isLoading,
-                canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
+                canPlay: !displayed.isEmpty, isSaving: isSubscribing,
                 onToggleSaved: toggleSubscribe,
                 onPlayAll: {
-                    player.play(tracks: displayedTracks, source: .album(albumID),
+                    player.play(tracks: displayed, source: .album(albumID),
                                 context: .album(id: albumID, name: album.name))
                 },
+                primaryTitle: filterTerm.isEmpty ? "播放" : "播放筛选结果",
                 saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
                 saveAccessibilityIdentifier: "albumSubscribe"
             ) {
@@ -232,14 +265,25 @@ struct AlbumDetailView: View {
         }
     }
 
-    private var totalDuration: String {
-        let totalMS = tracks.reduce(into: 0) { $0 += $1.durationMS }
-        return Formatters.longDuration(TimeInterval(totalMS) / 1000)
+    /// Omit unknown segments instead of "0 首歌曲 · 0 分钟"
+    /// while tracks load or when durations are missing.
+    private func albumMetadata(_ album: AlbumDetail) -> String {
+        var parts: [String] = []
+        if !tracks.isEmpty { parts.append("\(tracks.count) 首歌曲") }
+        let totalMS = tracks.reduce(into: 0) { $0 += max(0, $1.durationMS) }
+        if totalMS > 0 {
+            parts.append(Formatters.longDuration(TimeInterval(totalMS) / 1000))
+        }
+        if album.publishTime > 0 {
+            parts.append(Formatters.date(fromMS: album.publishTime))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func toggleSubscribe() {
         guard !isSubscribing else { return }
         refreshGate.invalidate()
+        subscribeGeneration += 1
         isSubscribing = true
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !isSubscribed

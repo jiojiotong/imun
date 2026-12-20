@@ -7,6 +7,11 @@ final class StorageSpaceModel: ObservableObject {
     @Published private(set) var isClearing = false
     @Published private(set) var clearingCategory: StorageCategory?
     @Published private(set) var message: String?
+    /// A reload asked for while one was already running: the running
+    /// scan may predate the change (a trim, a deletion) that prompted
+    /// the request, so it must run once more instead of being dropped.
+    private var reloadPending = false
+    private var reloadPendingClearsMessage = false
     private let reader: StorageUsageReader
     private let audio: OfflineStore
     private let images: ImageCache
@@ -74,7 +79,11 @@ final class StorageSpaceModel: ObservableObject {
     /// Deletes one rebuildable kind of app data. Folders are emptied rather
     /// than removed, so stores that created them at launch keep writing.
     func clear(_ kind: AppDataKind) async {
-        guard kind.isDeletable, !isClearing, !isLoading else { return }
+        guard kind.isDeletable else { return }
+        guard !isClearing, !isLoading else {
+            message = String(localized: "正在计算存储空间，请稍后再删")
+            return
+        }
         isClearing = true
         clearingAppData = kind
         message = nil
@@ -117,7 +126,12 @@ final class StorageSpaceModel: ObservableObject {
         for url in urls {
             var isDirectory: ObjCBool = false
             guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
-            if isDirectory.boolValue { empty(url) } else { delete(url) }
+            // A symlink at a known location must not empty its target:
+            // fileExists follows the link and reports a directory.
+            // Removing the link itself is the whole job.
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                delete(url)
+            } else if isDirectory.boolValue { empty(url) } else { delete(url) }
         }
         return failed
     }
@@ -132,10 +146,22 @@ final class StorageSpaceModel: ObservableObject {
     #endif
 
     func reload(clearMessage: Bool = true) async {
-        guard !isLoading else { return }
+        guard !isLoading else {
+            reloadPending = true
+            reloadPendingClearsMessage = reloadPendingClearsMessage || clearMessage
+            return
+        }
         if clearMessage { message = nil }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            if reloadPending {
+                reloadPending = false
+                let clears = reloadPendingClearsMessage
+                reloadPendingClearsMessage = false
+                Task { await reload(clearMessage: clears) }
+            }
+        }
         var trimFailed = false
         #if os(iOS)
         _ = TemporaryFileCleaner.purgeStale()
@@ -162,7 +188,10 @@ final class StorageSpaceModel: ObservableObject {
     }
 
     func clear(_ category: StorageCategory) async {
-        guard !isClearing, !isLoading else { return }
+        guard !isClearing, !isLoading else {
+            message = String(localized: "正在计算存储空间，请稍后再删")
+            return
+        }
         isClearing = true
         clearingCategory = category
         message = nil
@@ -188,7 +217,11 @@ final class StorageSpaceModel: ObservableObject {
                 message = removeFailed
                     ? String(localized: "部分歌曲缓存未能删除")
                     : String(localized: "歌曲缓存已清除")
-            default: return
+            default:
+                // Downloads / app-data totals are managed elsewhere;
+                // say so instead of silently swallowing the delete.
+                message = String(localized: "这一项不能在这里删除")
+                return
             }
         } catch { message = String(localized: "缓存清除失败") }
         await reload(clearMessage: false)

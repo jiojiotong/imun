@@ -22,7 +22,9 @@ struct DownloadedMusicView: View {
         self.collectionID = collectionID
     }
 
-    private var collection: DownloadCollection? { downloads.collections.first { $0.id == collectionID } }
+    private var collection: DownloadCollection? {
+        downloads.collections.first { $0.id == collectionID && $0.accountScope == downloads.accountScope }
+    }
     private var tracks: [Track] { downloads.downloadedSongs(in: collectionID) }
     private var pendingCount: Int { downloads.pendingJobs.count }
 
@@ -458,12 +460,18 @@ struct DownloadCollectionButton: View {
     @State private var removalScope: String?
     @State private var isRemoving = false
 
-    private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
+    private var collectionJobs: [DownloadJob] {
+        downloads.jobs.filter { $0.accountScope == downloads.accountScope && $0.owners.contains(owner) }
+    }
+    /// Only downloadable tracks count toward completion: one
+    /// unsupported track used to hide the whole button (and
+    /// could never be "complete" anyway).
+    private var supportedTracks: [Track] { tracks.filter(DownloadManager.supportsDownload) }
     private var downloadedIDs: Set<Int> {
-        downloads.downloadedTrackIDs.intersection(tracks.map(\.id))
+        downloads.downloadedTrackIDs.intersection(supportedTracks.map(\.id))
     }
     private var isComplete: Bool {
-        !tracks.isEmpty && Set(tracks.map(\.id)).count == downloadedIDs.count
+        !supportedTracks.isEmpty && Set(supportedTracks.map(\.id)).count == downloadedIDs.count
     }
     private var removalTitle: String {
         owner.hasPrefix("album:") ? String(localized: "要移除此专辑的所有下载吗？") : String(localized: "要移除此歌单的所有下载吗？")
@@ -474,7 +482,7 @@ struct DownloadCollectionButton: View {
     private var isActive: Bool { collectionJobs.contains { $0.status.isInProgress } }
     private var canResume: Bool { collectionJobs.contains { $0.status.canResume && $0.status != .waitingNetwork } }
     private var fraction: Double? {
-        let ids = Set(tracks.map(\.id))
+        let ids = Set(supportedTracks.map(\.id))
         guard !ids.isEmpty else { return nil }
         let jobs = Dictionary(collectionJobs.map { ($0.track.id, $0) }, uniquingKeysWith: { first, _ in first })
         let saved = downloadedIDs
@@ -491,8 +499,7 @@ struct DownloadCollectionButton: View {
     }
 
     var body: some View {
-        if account.provider.supportsDownloads,
-           !tracks.contains(where: { $0.platformSong?.kugouCloud != nil || $0.platformSong?.lxPlatform != nil }) { downloadBody }
+        if account.provider.supportsDownloads, !supportedTracks.isEmpty { downloadBody }
     }
 
     @ViewBuilder private var downloadBody: some View {
@@ -583,7 +590,7 @@ struct DownloadCollectionButton: View {
             }
             return
         }
-        MeteredDownloadCenter.shared.request(bulk: true, count: tracks.count, network: downloads.network) { metered in
+        MeteredDownloadCenter.shared.request(bulk: true, count: supportedTracks.count, network: downloads.network) { metered in
             isSubmitting = true
             Task { [scope = downloads.accountScope] in
                 defer { isSubmitting = false }

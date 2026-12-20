@@ -21,9 +21,17 @@ enum AutomaticCacheLimit {
     }
 
     static func freeBytes() -> Int64 {
-        let volume = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        guard let volume = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return 0 }
         let values = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        return values?.volumeAvailableCapacityForImportantUsage ?? Int64(values?.volumeAvailableCapacity ?? 0)
+        // A reported 0 for important usage is "unknown" on some
+        // volumes, not a full disk: falling through to the plain
+        // available capacity avoids pinning the cache limit to 0
+        // (which trims the whole song cache) on a healthy device.
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        return Int64(values?.volumeAvailableCapacity ?? 0)
     }
 }
 
@@ -35,8 +43,11 @@ extension SettingsManager {
     /// The limit the song cache is held to right now.
     func effectiveAudioCacheSizeMB(refresh: Bool = false) async -> Int {
         guard audioCacheAutomatic else { return audioCacheSizeMB }
-        if !refresh, let known = Self.automaticLimit,
-           Date().timeIntervalSince(known.at) < AutomaticCacheLimit.refreshInterval {
+        // A clock set backwards makes the interval negative, which
+        // used to count as "fresh" until real time caught up.
+        let knownAge = Self.automaticLimit.map { Date().timeIntervalSince($0.at) }
+        if !refresh, let known = Self.automaticLimit, let knownAge,
+           knownAge >= 0, knownAge < AutomaticCacheLimit.refreshInterval {
             return known.megabytes
         }
         let used = (try? await AudioCache.shared.usage().bytes) ?? 0

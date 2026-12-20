@@ -23,7 +23,9 @@ struct OnboardingView: View {
 
     @State private var index = 0
 
-    private var current: Step { steps.indices.contains(index) ? steps[index] : .signIn }
+    /// Nil when there is nothing to show: falling back to `.signIn`
+    /// presented a sign-in page the caller never asked for.
+    private var current: Step? { steps.indices.contains(index) ? steps[index] : nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,10 +40,12 @@ struct OnboardingView: View {
                 .padding(.top, 14)
                 .animation(.spring(duration: 0.3), value: index)
                 .accessibilityElement()
-                .accessibilityLabel("第 \(index + 1) 步，共 \(steps.count) 步")
+                .accessibilityLabel("第 \(min(index + 1, steps.count)) 步，共 \(steps.count) 步")
             }
             ZStack {
                 switch current {
+                case nil:
+                    Color.clear
                 case .disclaimer:
                     DisclaimerView(onAgree: {
                         onAcceptDisclaimer()

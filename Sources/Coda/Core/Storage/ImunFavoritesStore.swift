@@ -19,7 +19,12 @@ final class ImunFavoritesStore: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     private var snapshot: [String: ImunFavorite] = [:]
-    private var writes = Set<String>()
+    /// In-flight toggle keys, owned by the account revision that
+    /// started them: a password change rotates tokenRevision
+    /// without clearing this store, and the old defer (remove only
+    /// when the revision still matched) leaked the key forever --
+    /// that song's heart could never toggle again until restart.
+    private var writes: [String: UUID] = [:]
     private var revision = UUID()
     private var loaded = false
     private var refreshTask: Task<Void, Never>?
@@ -235,6 +240,16 @@ final class ImunFavoritesStore: ObservableObject {
         snapshot[Self.normalizedKey(item)] != nil || !identityMatches(item).isEmpty
     }
 
+    /// Remove rows the server has confirmed gone from the local
+    /// snapshot/list and persist, without touching anything else.
+    private func dropLocalFavorites(_ rows: [ImunFavorite]) {
+        let keys = Set(rows.map { Self.normalizedKey($0) })
+        for key in keys { snapshot[key] = nil }
+        favorites.removeAll { keys.contains(Self.normalizedKey($0)) }
+        persistSnapshot()
+        AccountStore.shared.imunFavoritesChanged()
+    }
+
     func toggle(_ item: ImunCatalogItem) async throws {
         guard api.isLoggedIn else { throw ImunAPIError.unauthorized }
         if !isReady {
@@ -245,14 +260,20 @@ final class ImunFavoritesStore: ObservableObject {
         }
         let account = api.tokenRevision
         let itemKey = Self.normalizedKey(item)
-        guard writes.insert(itemKey).inserted else { return }
+        // A concurrent toggle of the same song is not a success:
+        // silently returning let the caller toast/act as if the
+        // heart had flipped when nothing was written.
+        guard writes[itemKey] == nil else {
+            throw ImunAPIError.server("收藏正在更新，请稍后再试")
+        }
+        writes[itemKey] = account
         // Rows this toggle ends up removing (the exact row, or
         // same-song rows under other providers) join the write set
         // so a concurrent toggle of another copy cannot race them.
         var writeKeys = [itemKey]
         defer {
-            if api.tokenRevision == account {
-                for key in writeKeys { writes.remove(key) }
+            for key in writeKeys where writes[key] == account {
+                writes[key] = nil
             }
         }
         if !loaded { await refresh() }
@@ -265,25 +286,59 @@ final class ImunFavoritesStore: ObservableObject {
         // and the song impossible to unlike from this copy.
         let removals = snapshot[itemKey].map { [$0] } ?? identityMatches(item)
         for row in removals where Self.normalizedKey(row) != itemKey {
-            guard writes.insert(Self.normalizedKey(row)).inserted else { return }
-            writeKeys.append(Self.normalizedKey(row))
+            let key = Self.normalizedKey(row)
+            guard writes[key] == nil else {
+                throw ImunAPIError.server("收藏正在更新，请稍后再试")
+            }
+            writes[key] = account
+            writeKeys.append(key)
         }
         let added: ImunFavorite?
         if !removals.isEmpty {
+            // Identity unliking deletes several rows one by one.
+            // A failure part-way used to leave the earlier rows
+            // deleted on the server but still shown locally (heart
+            // lit, retry then hit 404 on the first row and stopped
+            // before the rest). Track what actually landed,
+            // reconcile locally, refresh, and only then report.
+            var removed: [ImunFavorite] = []
+            var sawMissing = false
             for previous in removals {
                 do {
                     try await api.removeFavorite(id: previous.id)
+                    removed.append(previous)
                 } catch ImunAPIError.serverStatus(404, _) {
-                    // Never remove a replacement favorite added by another device.
-                    guard account == api.tokenRevision else { throw CancellationError() }
-                    revision = UUID()
-                    refreshTask?.cancel(); refreshTask = nil
-                    snapshot[Self.normalizedKey(previous)] = nil
-                    favorites.removeAll { Self.normalizedKey($0) == Self.normalizedKey(previous) }
-                    AccountStore.shared.imunFavoritesChanged()
-                    await refresh()
-                    return
+                    // Already gone (another device): count it as
+                    // removed and keep going with the remaining
+                    // rows, but refresh afterwards -- a replacement
+                    // favorite added by that device has a new id
+                    // and must not be deleted or hidden by us.
+                    sawMissing = true
+                    removed.append(previous)
+                } catch {
+                    guard account == api.tokenRevision else {
+                        throw CancellationError()
+                    }
+                    if !removed.isEmpty {
+                        dropLocalFavorites(removed)
+                        revision = UUID()
+                        refreshTask?.cancel(); refreshTask = nil
+                        isLoading = false
+                        await refresh()
+                    }
+                    throw error
                 }
+            }
+            if sawMissing {
+                guard account == api.tokenRevision else {
+                    throw CancellationError()
+                }
+                dropLocalFavorites(removed)
+                revision = UUID()
+                refreshTask?.cancel(); refreshTask = nil
+                isLoading = false
+                await refresh()
+                return
             }
             added = nil
         } else {

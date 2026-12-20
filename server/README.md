@@ -15,7 +15,8 @@ install -d -m 750 -o 0 -g 10001 /opt/imun/partners
 docker build -t imun-catalog:admin server
 gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 docker run -d --name imun-catalog --restart unless-stopped --init \
-  --read-only --group-add 10001 --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+  --group-add 10001 --cap-drop ALL --security-opt no-new-privileges \
   --memory 2g --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 \
   --env-file /opt/imun/server.env -v /opt/imun/data:/data -v /opt/imun/partners:/partners:ro \
   -p 127.0.0.1:18123:18123 imun-catalog:admin uvicorn app.main:app --host 0.0.0.0 \
@@ -23,7 +24,7 @@ docker run -d --name imun-catalog --restart unless-stopped --init \
 curl -fsS http://127.0.0.1:18123/healthz
 ```
 
-容器内端口须与 Dockerfile 的 HEALTHCHECK 一致（18123），改成其他端口会让健康检查永远失败。`--init` 回收 Chromium 的孤儿进程；LX 音源 worker（最多 32 个 Node 进程）与 Chromium 都吃内存和进程数，512m/128 pids 的旧示例会在音源较多时 OOM 或起不来 worker。
+容器内端口须与 Dockerfile 的 HEALTHCHECK 一致（18123），改成其他端口会让健康检查永远失败。`--read-only` 必须配 `--tmpfs /tmp`：HOME 与 Chromium 配置目录都在 /tmp 下，只读根文件系统又不给 tmpfs 时平台扫码登录的浏览器起不来。`--init` 回收 Chromium 的孤儿进程；LX 音源 worker（最多 32 个 Node 进程）与 Chromium 都吃内存和进程数，512m/128 pids 的旧示例会在音源较多时 OOM 或起不来 worker。
 
 使用 HTTPS 反向代理。路径 `/imun/` 对应 `proxy_pass http://127.0.0.1:18123/`，保留结尾斜杠。关闭此路径的访问日志，禁用共享 HTTP 缓存，请求体上限与服务端一致：通用接口 64 KiB、头像 1 MiB、歌单排序约 4 MiB（随歌单歌曲上限缩放），不要在反代层用更小的统一上限截断头像/排序；给登录注册和通用请求分别限流。禁止转发平台 Cookie。先检查 Nginx 配置再平滑加载。iOS 的 `IMUN_SERVER_URL` 在 `Sources/iOS&iPadOS/Config/Info.plist` 配置，包含 `/imun` 前缀。
 

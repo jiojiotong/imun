@@ -151,17 +151,24 @@ final class HorizontalPageSource<Item: Identifiable>: ObservableObject {
     private(set) var offset = 0
     let pageSize: Int
     private var generation = UUID()
+    /// Consecutive pages that added nothing new. One overlapping
+    /// page (the list shifted under the offset) must not end
+    /// pagination, but a server ignoring the offset must not
+    /// page forever either.
+    private var duplicatePageStreak = 0
 
     init(pageSize: Int) { self.pageSize = max(1, pageSize) }
 
     func invalidate() {
         generation = UUID()
+        duplicatePageStreak = 0
         isLoading = false
         error = nil
     }
 
     func replace(_ items: [Item], hasMore: Bool) {
         generation = UUID()
+        duplicatePageStreak = 0
         var seen = Set<Item.ID>()
         self.items = items.filter { seen.insert($0.id).inserted }
         offset = items.count
@@ -190,7 +197,8 @@ final class HorizontalPageSource<Item: Identifiable>: ObservableObject {
             let additions = page.items.filter { seen.insert($0.id).inserted }
             items += additions
             offset += page.items.count
-            hasMore = page.hasMore && !additions.isEmpty
+            duplicatePageStreak = additions.isEmpty ? duplicatePageStreak + 1 : 0
+            hasMore = page.hasMore && duplicatePageStreak < 3
         } catch {
             guard !Task.isCancelled, request == generation,
                   authentication == MusicProviderContext.shared.authenticationKey else { return }

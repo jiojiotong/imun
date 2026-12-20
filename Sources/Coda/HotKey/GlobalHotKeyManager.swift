@@ -68,8 +68,11 @@ private let macosKeyCodeMap: [String: UInt32] = [
     "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
     "o": 31, "u": 32, "i": 34, "p": 35,
     "l": 37, "j": 38, "'": 39,
-    "k": 40, ";": 41, "\\": 43, ",": 44,
+    // kVK_ANSI_*: Backslash 42, Comma 43, Slash 44 (the map used
+    // to register the neighbouring physical key for backslash/comma).
+    "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
     "n": 45, "m": 46, ".": 47,
+    "[": 33, "]": 30, "`": 50,
     // Special keys
     " ": 49,          // Space
     "\t": 48,        // Tab
@@ -102,7 +105,18 @@ func resolveKeyCode(_ key: String) -> UInt32? {
     if let code = macosKeyCodeMap[key] { return code }
     guard let first = key.first else { return nil }
     let lower = String(first).lowercased()
-    return macosKeyCodeMap[lower]
+    if let code = macosKeyCodeMap[lower] { return code }
+    // ⇧1 records as "!" (charactersIgnoringModifiers keeps Shift);
+    // without the unshifted twin such a global hotkey was rejected
+    // as invalid even though the recorder accepted it.
+    let unshifted: [String: String] = [
+        "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6",
+        "&": "7", "*": "8", "(": "9", ")": "0", "_": "-", "+": "=",
+        "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'",
+        "<": ",", ">": ".", "?": "/", "~": "`",
+    ]
+    if let twin = unshifted[lower] { return macosKeyCodeMap[twin] }
+    return nil
 }
 
 /// 将 UserShortcut 的 modifiers 转换为 Carbon modifier 常量

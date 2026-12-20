@@ -431,8 +431,8 @@ def exercise():
         # FLAC bits-per-sample decide the landed tier.
         flac24_head = bytearray(64)
         flac24_head[:4] = b'fLaC'
-        flac24_head[18] = 0x01
-        flac24_head[19] = 0x70  # bps-1 = 23 -> 24-bit
+        flac24_head[20] = 0x01
+        flac24_head[21] = 0x70  # bps-1 = 23 -> 24-bit (bytes 20/21)
         assert song_cache._actual_quality(
             'flac', 'mp3', b'ID3' + b'\x00' * 61,
             128000 * 20 // 8, 20000) == '128k'

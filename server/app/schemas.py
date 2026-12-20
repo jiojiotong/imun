@@ -92,6 +92,33 @@ _HANDLE_KEYS = {'qq_mid', 'qq_media_mid', 'kugou_hash',
                 'kugou_album_audio_id', 'bodian_music_id'}
 
 
+def _clean_handle(key: str, value: str) -> str:
+    # Playback handles never contain whitespace, controls or
+    # format/bidi characters: the generic clean turned a
+    # pasted tab into a space inside the handle, and a
+    # zero-width/bidi char stored a second handle variant
+    # resolve then sent upstream verbatim and missed (the
+    # remote-id clean already strips both). Case is preserved
+    # (QQ mids / KuGou hashes are case-sensitive identities).
+    v = "".join(_CONTROL_CHARS.sub(
+        "", _FORMAT_CHARS.sub("", value)).split())
+    if key in ('bodian_music_id', 'kugou_album_audio_id'):
+        # Numeric handles follow the remote-id variant rule:
+        # unicode digits (０１２３) and leading zeros are the
+        # same id, or handle and row identity disagree.
+        import unicodedata
+        digits = []
+        for ch in v:
+            try:
+                digits.append(str(unicodedata.digit(ch)))
+            except ValueError:
+                digits = None
+                break
+        if digits:
+            v = "".join(digits).lstrip('0') or '0'
+    return v
+
+
 def clean_metadata(data: dict) -> dict:
     # Unknown keys drop. A known key sent empty is kept as an
     # explicit clear signal: the favorite merge deletes that key
@@ -103,20 +130,7 @@ def clean_metadata(data: dict) -> dict:
         if k not in METADATA_KEYS or not isinstance(v, str):
             continue
         if k in _HANDLE_KEYS:
-            # Playback handles never contain whitespace: the
-            # generic clean turned a pasted tab into a space
-            # inside the handle, which resolve then sent
-            # upstream verbatim and missed. Strip it all.
-            # Case is preserved (QQ mids / KuGou hashes are
-            # case-sensitive identities).
-            v = "".join(v.split())
-            if k == 'bodian_music_id' and v.isascii() \
-                    and v.isdigit():
-                # Same leading-zero variant rule as the remote
-                # id itself, or the handle and the row identity
-                # disagree about which song this is.
-                v = v.lstrip('0') or '0'
-            cleaned[k] = v[:1024]
+            cleaned[k] = _clean_handle(k, v)[:1024]
         else:
             cleaned[k] = clean_text(v, 1024)
     return cleaned
@@ -138,7 +152,12 @@ def clean_payload(data: dict) -> dict:
         if isinstance(value, (int, float)):
             value = str(value)
         if isinstance(value, str) and value.strip():
-            cleaned[key] = clean_text(value, 1024)
+            # Handle keys keep handle cleaning on read too:
+            # clean_text turned a stored tab into a space
+            # inside qq_mid, which resolve sent upstream.
+            cleaned[key] = (_clean_handle(key, value)[:1024]
+                            if key in _HANDLE_KEYS
+                            else clean_text(value, 1024))
     return cleaned
 
 
@@ -220,7 +239,17 @@ class CatalogItem(BaseModel):
     @classmethod
     def _truncate_display(cls, value, info):
         if isinstance(value, str):
-            limit = {"id": 256, "title": 512}.get(info.field_name, 1024)
+            if info.field_name == "id":
+                # Never truncate an identity: two distinct ids
+                # sharing a 256-char prefix merged into one
+                # catalog song (licensed exports carry arbitrary
+                # ids; every provider parser caps its own well
+                # under this). Reject like clean_remote_id does.
+                cleaned = clean_text(value, 4096)
+                if len(cleaned) > 256:
+                    raise ValueError("歌曲编号太长（最多 256 位）")
+                return cleaned
+            limit = {"title": 512}.get(info.field_name, 1024)
             return clean_text(value, limit)
         return value
 
@@ -228,8 +257,28 @@ class CatalogItem(BaseModel):
     @classmethod
     def _truncate_metadata(cls, value):
         if isinstance(value, dict):
-            return {k: clean_text(v, 1024) for k, v in value.items()
-                    if isinstance(k, str) and isinstance(v, str) and v.strip()}
+            # Cap the entry count and key width too: 500 entries
+            # of 1KB values rode into responses/index verbatim
+            # (measured 512KB on one item). Real catalog metadata
+            # is a handful of short keys.
+            cleaned = {}
+            for k, v in value.items():
+                if len(cleaned) >= 32:
+                    break
+                if not (isinstance(k, str) and len(k) <= 64
+                        and isinstance(v, str) and v.strip()):
+                    continue
+                # Id/handle metadata never contains whitespace:
+                # clean_text turned an internal tab into a
+                # space inside artist_id, a different identity.
+                if k.endswith('_id') or k in _HANDLE_KEYS:
+                    v = _clean_handle(k, v)
+                    if not v:
+                        continue
+                    cleaned[k] = v[:1024]
+                else:
+                    cleaned[k] = clean_text(v, 1024)
+            return cleaned
         return value
 
     @field_validator("duration_ms", "play_count", "track_count",

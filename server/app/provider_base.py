@@ -1,5 +1,7 @@
 import asyncio
+import re
 from abc import ABC, abstractmethod
+import re
 from typing import Any
 
 import httpx
@@ -85,7 +87,15 @@ def string(value: Any) -> str:
     # (and an id "True" that passed the qishui id regex).
     if value is None or isinstance(value, (dict, list, bool)):
         return ""
-    return str(value).strip()[:4096]
+    # Invisible format/bidi characters are not a title/id/artist
+    # either: a zero-width-only name passed first_text, then the
+    # schema cleaned it to "" and the shelf/search row rendered
+    # blank instead of dropping or falling back (measured).
+    text = re.sub(
+        r"[\u00ad\u061c\u180e\u200b\u200e\u200f"
+        r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+",
+        "", str(value))
+    return text.strip()[:4096]
 
 
 def is_true(value: Any) -> bool:
@@ -113,8 +123,12 @@ def _flag_false(value: Any) -> bool:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value == 0
     if isinstance(value, str):
-        return value.strip().lower() in (
-            "0", "false", "no", "n", "public", "")
+        text = value.strip().lower()
+        # "00" / "0.0" / "+0" are the same false a
+        # re-serializing proxy sends: public="00" leaked a
+        # private playlist, privacy="0.0" dropped a public one.
+        return text in ("false", "no", "n", "public", "") or bool(
+            re.fullmatch(r"[+-]?0+([.]0+)?", text))
     return False
 
 
@@ -140,6 +154,7 @@ def is_private_row(row: dict) -> bool:
                     return True
             elif not _flag_false(text):
                 return True
+            # privacy="0.0" falls through _flag_false: public.
         elif isinstance(value, bool):
             if value:
                 return True
@@ -167,12 +182,39 @@ def first_text(*values: Any) -> str:
 
 def image_url(value: Any) -> str:
     if isinstance(value, dict):
-        value = value.get("url") or value.get("picUrl") or value.get("uri")
-    if isinstance(value, list):
-        value = value[0] if value else ""
-    url = string(value)
-    if not url.startswith(("https://", "http://")):
+        # Field-wise, not `or`: a present-but-unusable url must
+        # not shadow a usable picUrl/uri beside it.
+        for key in ("url", "picUrl", "uri"):
+            if url := image_url(value.get(key)):
+                return url
         return ""
+    if isinstance(value, list):
+        # Try every entry: a plain-http/garbage head used to end
+        # the chain even when a later https cover was fine.
+        for entry in value:
+            if url := image_url(entry):
+                return url
+        return ""
+    url = string(value)
+    # Whitespace/control/backslash anywhere is not a usable
+    # address (the schema's clean_url bar): returning it as
+    # usable suppressed every later candidate, then the schema
+    # blanked it and the row lost its cover entirely (measured).
+    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7f
+                          for ch in url):
+        return ""
+    if url.startswith("//"):
+        # Protocol-relative is the same https cover, not a
+        # missing one; a bare // or ///path has no host.
+        if not re.match(r"//[A-Za-z0-9.-]+(?::[0-9]+)?/", url):
+            return ""
+        url = "https:" + url
+    # Upper-case scheme is the same address; rejecting it
+    # blanked covers every caller that did not pre-normalize.
+    match = re.match(r"(https?)://", url, re.IGNORECASE)
+    if not match:
+        return ""
+    url = match.group(1).lower() + url[match.end(1):]
     # NetEase's cover CDN serves the same object over https; the plain-http
     # form it still returns for most playlists is blocked by ATS on iOS
     # and blanked by the licensed export, so upgrade it here once.
@@ -207,6 +249,23 @@ def bounded_int(value: Any, default: int = 0) -> int:
     # 1), and inf/nan payloads fall to the default.
     if isinstance(value, bool):
         return default
+    if isinstance(value, str):
+        # Display-count spellings upstream sends for play
+        # counts: "1,234", "12.3万", "1.2亿", "3千" all read
+        # as 0 through float().
+        text = value.strip().replace(",", "").replace("，", "")
+        multiplier = 1
+        for suffix, mult in (("亿", 10 ** 8), ("万", 10 ** 4),
+                             ("千", 10 ** 3)):
+            if text.endswith(suffix):
+                multiplier = mult
+                text = text[:-len(suffix)].strip()
+                break
+        try:
+            return min(10 ** 15,
+                       max(0, int(float(text) * multiplier)))
+        except (TypeError, ValueError, OverflowError):
+            return default
     try:
         return min(10 ** 15, max(0, int(float(value))))
     except (TypeError, ValueError, OverflowError):

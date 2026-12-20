@@ -225,6 +225,11 @@ final class PlayerService: ObservableObject {
     var shuffleEnabled: Bool { queueOrder == .shuffled }
     @Published var volume: Float = 1 {
         didSet {
+            // A bogus value (restored NaN, a shortcut overshoot)
+            // must not reach the mixer or be persisted back: the
+            // icon/slider then disagreed with the audible level.
+            let sanitized = volume.isFinite ? min(max(volume, 0), 1) : 0.8
+            if sanitized != volume { volume = sanitized; return }
             engine.outputVolume = volume
             UserDefaults.standard.set(volume, forKey: "player.volume")
         }
@@ -305,6 +310,19 @@ final class PlayerService: ObservableObject {
 
     /// True upcoming count; `upcomingTracks` is capped at 200 rows.
     var upcomingTrackCount: Int { nextCandidates().count }
+
+    /// Current + upcoming for the queue header, without counting
+    /// the repeat-all wrap copy of the current song twice.
+    var queueDisplayTotal: Int {
+        let includesCurrentCopy = !isFMMode && repeatMode == .all
+            && source.qishuiFeed == nil
+            && activeQueue.indices.contains(currentIndex)
+            && activeQueue[currentIndex].id == currentTrack?.id
+        return PlaybackQueuePlan.displayTotal(
+            upcomingCount: upcomingTrackCount,
+            hasCurrent: hasCurrentTrack,
+            upcomingIncludesCurrentCopy: includesCurrentCopy)
+    }
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
@@ -444,7 +462,8 @@ final class PlayerService: ObservableObject {
                 self.armTransitionIfReady()
             }
         }
-        volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
+        let restoredVolume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
+        volume = restoredVolume.isFinite ? min(max(restoredVolume, 0), 1) : 0.8
         engine.outputVolume = volume
         // The persisted overrides are restored before anything plays, so the
         // recorder is armed for the first seam of the session rather than the
@@ -1261,17 +1280,29 @@ final class PlayerService: ObservableObject {
                     currentIndex = copies.indices.contains(occurrence)
                         ? copies[occurrence] : (copies.first ?? 0)
                 }
+            } else {
+                currentIndex = -1
             }
         case .shuffled:
             autoMixQueue = []
-            guard let current else { break }
+            guard let current else {
+                // No playhead: still build the order from the queue
+                // instead of leaving `activeQueue` empty/stale.
+                shuffledQueue = queue.shuffled()
+                currentIndex = -1
+                break
+            }
             reshuffle(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
             spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
                                            orderedQueue: shuffledQueue)
         case .autoMix:
             shuffledQueue = []
-            guard let current else { break }
+            guard let current else {
+                autoMixQueue = queue
+                currentIndex = -1
+                break
+            }
             reorderForAutoMix(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
             spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
@@ -1858,7 +1889,7 @@ final class PlayerService: ObservableObject {
         attemptedUnblockSources = []
         isTrial = false
         lyrics = nil
-        lyricsSource = LyricsSource.saved(for: track.id)
+        lyricsSource = LyricsSource.saved(for: track)
         lyricsLoadFailed = false
         resolvedLyricsSource = nil
         currentLyricLRC = nil
@@ -3482,7 +3513,7 @@ final class PlayerService: ObservableObject {
         let loaded = await loadLyrics(for: track, generation: resolveGeneration,
                                       userInitiated: true, explicitSource: source)
         if loaded {
-            source.save(for: track.id)
+            source.save(for: track)
         } else if currentTrack?.id == track.id {
             lyricsSource = previousSource
         }
@@ -3501,7 +3532,7 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return false }
         let requestID = UUID()
         lyricsRequestID = requestID
-        let source = explicitSource ?? LyricsSource.saved(for: track.id)
+        let source = explicitSource ?? LyricsSource.saved(for: track)
         if lyrics == nil { lyricsSource = source }
         lyricsLoadFailed = false
         lyricsSourceLoading = true
@@ -4709,7 +4740,7 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         pause()
         applyPlaybackSession(session)
-        startPlaying(session.currentTrack, resumeAt: session.progress)
+        startPlaying(session.currentTrack, resumeAt: progress)
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
@@ -4757,8 +4788,14 @@ final class PlayerService: ObservableObject {
         // Clamped like iOS: a checkpoint at/past the end (or a
         // shorter re-tagged duration) must not resume beyond the
         // song.
-        progress = min(max(0, session.progress), max(0, session.currentTrack.duration))
-        duration = session.currentTrack.duration
+        // Unknown duration (0/NaN metadata) must not clamp the
+        // saved position to 0: the resume point is the only
+        // record of where the listener was.
+        let knownDuration = session.currentTrack.duration
+        progress = knownDuration.isFinite && knownDuration > 0
+            ? min(max(0, session.progress), knownDuration)
+            : max(0, session.progress)
+        duration = knownDuration.isFinite && knownDuration > 0 ? knownDuration : 0
         // A received checkpoint is not listening earned on this device.
         scrobbled = true
     }

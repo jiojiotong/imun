@@ -9,15 +9,32 @@ final class UpdaterManager: ObservableObject {
     static let shared = UpdaterManager()
 
     @Published private(set) var canCheckForUpdates = false
+    /// False when the bundle carries no usable Sparkle feed/key:
+    /// the About page says so instead of leaving a dead button.
+    let isConfigured: Bool
 
     private let controller: SPUStandardUpdaterController?
 
     private init() {
-        guard let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String, !key.isEmpty,
-              Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String != nil else {
+        // An empty or unexpanded-placeholder feed URL used to pass
+        // the nil check and hand Sparkle a broken configuration.
+        func usable(_ key: String) -> String? {
+            guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String else {
+                return nil
+            }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !(trimmed.hasPrefix("$(") && trimmed.hasSuffix(")")) else { return nil }
+            return trimmed
+        }
+        guard usable("SUPublicEDKey") != nil,
+              let feed = usable("SUFeedURL"),
+              let feedURL = URL(string: feed), feedURL.scheme == "https" else {
             controller = nil
+            isConfigured = false
             return
         }
+        isConfigured = true
         let controller = SPUStandardUpdaterController(
             startingUpdater: true,
             updaterDelegate: nil,

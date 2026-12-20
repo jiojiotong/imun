@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import CodaCore
 
@@ -113,6 +114,46 @@ struct OfflineStoreTests {
         #expect(try lease.url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
         #expect(try await reopened.acquire(accountScope: "another-account", trackID: 1, preferredQuality: "exhigh") == nil)
         try await reopened.release(lease)
+    }
+
+    @Test func md5CaseDoesNotSplitIdentityAndLegacyRecordMigrates() async throws {
+        let fixture = try OfflineAudioFixture(), store = fixture.store()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let identity = fixture.descriptor.identity
+        let upper = OfflineAudioIdentity(accountScope: identity.accountScope, trackID: identity.trackID,
+                                         source: identity.source, quality: identity.quality,
+                                         format: identity.format,
+                                         contentMD5: identity.contentMD5.uppercased())
+        #expect(upper == identity)
+        #expect(upper.id == identity.id)
+        #expect(upper.contentMD5 == identity.contentMD5)
+
+        try await store.importFixture(fixture.data, descriptor: fixture.descriptor)
+        // Rewrite the stored record as a pre-normalization build
+        // left it: uppercase MD5 in the payload, legacy row id,
+        // file under the legacy name.
+        var record = try #require(try await store.record(id: identity.id))
+        record.retainedBy = ["download:legacy"]
+        let payload = try JSONEncoder().encode(record)
+        let legacyPayload = try #require(String(data: payload, encoding: .utf8))
+            .replacingOccurrences(of: identity.contentMD5, with: identity.contentMD5.uppercased())
+        let scopeDir = store.directory.appendingPathComponent(identity.scopeDirectory)
+        let currentFile = scopeDir.appendingPathComponent("audio/\(identity.id).mp3")
+        let legacyFile = scopeDir.appendingPathComponent("audio/\(identity.legacyUppercaseID).mp3")
+        try FileManager.default.moveItem(at: currentFile, to: legacyFile)
+        var handle: OpaquePointer?
+        #expect(sqlite3_open(store.directory.appendingPathComponent("index.sqlite").path, &handle) == SQLITE_OK)
+        let sql = "UPDATE assets SET id='\(identity.legacyUppercaseID)', payload=X'\(Data(legacyPayload.utf8).map { String(format: "%02x", $0) }.joined())'"
+        #expect(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+
+        let reopened = OfflineStore(directory: store.directory, minimumFreeBytes: 0)
+        let lease = try #require(try await reopened.acquire(
+            accountScope: "test-account", trackID: 1, preferredQuality: "exhigh"))
+        #expect(try Data(contentsOf: lease.url) == fixture.data)
+        #expect(lease.descriptor.identity.id == identity.id)
+        try await reopened.release(lease)
+        #expect(try await reopened.record(id: identity.legacyUppercaseID) == nil)
     }
 
     @Test func checksumFailureNeverBecomesComplete() async throws {

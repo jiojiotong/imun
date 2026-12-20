@@ -187,6 +187,9 @@ struct MainWindow: View {
             openDestination(.downloaded)
         }
         .onReceive(NotificationCenter.default.publisher(for: .showSettings)) { _ in
+            #if os(macOS)
+            AppDelegate.shared?.pendingSettingsRequest = false
+            #endif
             player.showNowPlaying = false
             selectSidebarItem(.settings)
         }
@@ -199,6 +202,11 @@ struct MainWindow: View {
             // last WindowGroup window, there is no view left to receive a
             // Dock reopen event directly.
             AppDelegate.shared?.openMainWindow = { openWindow(id: "main") }
+            if AppDelegate.shared?.pendingSettingsRequest == true {
+                AppDelegate.shared?.pendingSettingsRequest = false
+                player.showNowPlaying = false
+                selectSidebarItem(.settings)
+            }
             artworkStore.setArtworkNeeded(needsCurrentArtwork)
 #endif
             DesktopLyricsController.shared.sync(with: settings.showDesktopLyrics)

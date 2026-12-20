@@ -34,7 +34,9 @@ root, identity, bundle_id, app_name = sys.argv[1:]
 # pre-rename bundle name and could never find the build.
 source = root + '/.build/app/' + app_name + '.app'
 destination = '/Applications/imun Dev.app'
-process_pattern = '^/Applications/imun Dev.app/Contents/MacOS/' + app_name + '$'
+import re
+process_pattern = ('^/Applications/imun Dev\\.app/Contents/MacOS/'
+                   + re.escape(app_name) + '$')
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)

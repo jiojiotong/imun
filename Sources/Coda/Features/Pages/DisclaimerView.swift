@@ -3,7 +3,7 @@ import SwiftUI
 /// Full disclaimer text. Bump `version` whenever the terms change in substance:
 /// every user is asked to accept again on next launch.
 enum Disclaimer {
-    static let version = 3
+    static let version = 4
     static let acceptedVersionKey = "disclaimer.acceptedVersion"
 
     struct Clause: Identifiable {
@@ -18,13 +18,13 @@ enum Disclaimer {
         Clause(id: 1, title: "软件性质",
                body: "imun 是开源的非官方第三方音乐客户端，与网易云音乐、QQ 音乐、酷狗音乐、汽水音乐及其关联公司均无隶属、合作、授权或背书关系。上述名称与商标归各自权利人所有，仅用于说明兼容的服务。"),
         Clause(id: 2, title: "内容与版权",
-               body: "imun 不存储、上传或分发任何音频内容。歌曲、歌词、封面、评论等均由你登录的音乐平台实时提供，版权归原权利人所有。请支持正版音乐，通过平台会员获取相应权益。"),
+               body: "imun 不分发任何音频内容；你主动下载或播放时缓存的内容只保存在本机（见第 6 条）。歌曲、歌词、封面、评论等均由你登录的音乐平台实时提供，版权归原权利人所有。请支持正版音乐，通过平台会员获取相应权益。"),
         Clause(id: 3, title: "第三方音源",
                body: "当前平台无法播放某首歌时，imun 会从其他音乐平台匹配同一首歌播放，并使用你在这些平台保存的账号；第三方音源脚本只在服务器上运行，登录 imun 账号后由服务器解析播放，本机不保存也不运行任何音源脚本。imun 不内置、不提供也不推荐任何第三方音源，脚本及其访问的服务不由 imun 控制，其可用性、准确性与合法性均无法保证，由你自行选择并承担责任，请遵守所在地法律法规。"),
         Clause(id: 4, title: "账号风险",
                body: "imun 通过非官方接口访问平台服务，可能不符合相关平台的用户协议。由此可能导致登录失效、功能受限，甚至账号被限制或封禁，相关风险由你自行承担。请勿用于批量、自动化或其他异常访问。"),
         Clause(id: 5, title: "数据与隐私",
-               body: "imun 不设服务器，不收集个人信息或使用数据。登录凭证仅保存在本机钥匙串中，只用于向对应平台发送请求。“导出登录数据”生成的内容包含凭证，请勿分享给他人。检查更新时会访问 GitHub。"),
+               body: "imun 设有服务器：注册 imun 账号后，收藏、歌单与播放记录会在你的设备间同步，音乐平台账号的登录状态保存在服务器上用于解析播放（见第 3 条），请勿在服务器上保存你不愿承担风险的账号。未登录 imun 时，平台凭证只保存在本机。“导出登录数据”生成的内容包含凭证，请勿分享给他人。检查更新时会访问 GitHub。"),
         Clause(id: 6, title: "下载与缓存",
                body: "下载和缓存的内容仅供你在本机离线收听，不得传播、分享或用于商业用途。会员到期或版权变更后，请删除相应内容。"),
         Clause(id: 7, title: "用途与许可",

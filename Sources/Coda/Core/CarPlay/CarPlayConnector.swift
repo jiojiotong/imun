@@ -122,6 +122,9 @@ public final class CarPlayConnector: NSObject {
                 guard let self else { return }
                 let liked = track.map { AccountStore.shared.isLiked($0.id) } ?? false
                 self.likeButton?.isSelected = liked
+                // Tapping like with nothing loaded used to do
+                // nothing at all; disable it instead.
+                self.likeButton?.isEnabled = track != nil
             }
             .store(in: &cancellables)
 
@@ -147,6 +150,9 @@ public final class CarPlayConnector: NSObject {
             player.$shuffleEnabled.map { _ in () }.eraseToAnyPublisher(),
             player.$fmUpcoming.map { _ in () }.eraseToAnyPublisher(),
             player.$isFMMode.map { _ in () }.eraseToAnyPublisher(),
+            // Repeat-all adds the wrap rows to upcoming; without
+            // this the open queue kept the pre-toggle list.
+            player.$repeatMode.map { _ in () }.eraseToAnyPublisher(),
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in self?.updateQueue() }
@@ -241,7 +247,7 @@ public final class CarPlayConnector: NSObject {
             guard let trackID = PlayerService.shared.currentTrack?.id else { return }
             Task { await AccountStore.shared.toggleLike(trackID: trackID) }
         })
-        like.isEnabled = true
+        like.isEnabled = PlayerService.shared.currentTrack != nil
         like.isSelected = PlayerService.shared.currentTrack
             .map { AccountStore.shared.isLiked($0.id) } ?? false
         self.likeButton = like
@@ -311,6 +317,7 @@ public final class CarPlayConnector: NSObject {
         let scope = AccountStore.shared.offlineScope
         return CarPlayTemplateFactory.queueTemplate(
             current: player.currentTrack, upcoming: player.upcomingTracks,
+            upcomingTotal: player.upcomingTrackCount,
             onCurrentTap: { [weak self] in
                 guard scope == AccountStore.shared.offlineScope else { return }
                 self?.interfaceController?.popTemplate(animated: true, completion: nil)
@@ -442,13 +449,16 @@ public final class CarPlayConnector: NSObject {
             ))
         }
 
-        // 2. Recommended playlists
-        sections.append(contentsOf: CarPlayTemplateFactory.playlistSections(
-            content.recommendPlaylists,
-            onPlaylistTap: { [weak self] playlist in
-                self?.pushPlaylistDetail(playlist)
-            }
-        ))
+        // 2. Recommended playlists (skip the always-present empty
+        // section so the empty view can actually appear)
+        if !content.recommendPlaylists.isEmpty {
+            sections.append(contentsOf: CarPlayTemplateFactory.playlistSections(
+                content.recommendPlaylists,
+                onPlaylistTap: { [weak self] playlist in
+                    self?.pushPlaylistDetail(playlist)
+                }
+            ))
+        }
 
         // 3. Radar playlists — login-only
         if loggedIn, !content.radarPlaylists.isEmpty {
@@ -493,9 +503,8 @@ public final class CarPlayConnector: NSObject {
         }
 
         recommendTab.updateSections(sections)
-        if sections.isEmpty {
-            recommendTab.emptyViewTitleVariants = ["暂无推荐歌单"]
-        }
+        recommendTab.emptyViewTitleVariants = sections.isEmpty
+            ? ["暂无推荐歌单"] : ["正在加载推荐…"]
     }
 
     /// Tap handler for the Recommend tab's top feature rows:
@@ -516,19 +525,28 @@ public final class CarPlayConnector: NSObject {
     /// Heartbeat mode: pick one random liked track as a seed, then ask
     /// `intelligenceList` for a similar queue. Copied from `HomeView.startHeartbeatMode`
     /// so we don't have to expose HomeView to CarPlay.
+    private var heartbeatInFlight = false
+
     private func startHeartbeatMode() {
         let account = AccountStore.shared
+        guard !heartbeatInFlight else { return }
         guard let likedList = account.likedSongsPlaylist else {
             ToastCenter.shared.show(String(localized: "未找到我喜欢的音乐"))
             return
         }
+        heartbeatInFlight = true
+        let scope = account.offlineScope
         Task {
+            defer { heartbeatInFlight = false }
             guard let seed = account.likedTrackIDs.randomElement() else {
                 ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
                 return
             }
             do {
                 let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
+                // The account may have switched while fetching; do
+                // not start the previous account's heartbeat queue.
+                guard scope == account.offlineScope else { return }
                 guard !tracks.isEmpty else {
                     ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
                     return
@@ -549,12 +567,13 @@ public final class CarPlayConnector: NSObject {
     /// Mirrors the category explore categories in the App (All / Featured / Toplists / Official / Chinese).
     private func updateCuratedTab() {
         guard let curatedTab else { return }
-        var sections = CarPlayTemplateFactory.playlistSections(
-            content.highQualityPlaylists,
-            onPlaylistTap: { [weak self] playlist in
-                self?.pushPlaylistDetail(playlist)
-            }
-        )
+        var sections: [CPListSection] = content.highQualityPlaylists.isEmpty ? []
+            : CarPlayTemplateFactory.playlistSections(
+                content.highQualityPlaylists,
+                onPlaylistTap: { [weak self] playlist in
+                    self?.pushPlaylistDetail(playlist)
+                }
+            )
         if !content.hotPlaylists.isEmpty {
             let hotItems = content.hotPlaylists.map { playlist -> CPListItem in
                 let item = CPListItem(text: playlist.name, detailText: nil)
@@ -599,10 +618,8 @@ public final class CarPlayConnector: NSObject {
             ))
         }
         curatedTab.updateSections(sections)
-        if content.highQualityPlaylists.isEmpty, content.hotPlaylists.isEmpty, content.toplists.isEmpty,
-           content.officialPlaylists.isEmpty, content.chinesePlaylists.isEmpty {
-            curatedTab.emptyViewTitleVariants = ["暂无精选歌单"]
-        }
+        curatedTab.emptyViewTitleVariants = sections.isEmpty
+            ? ["暂无精选歌单"] : ["正在加载精选…"]
     }
 
     /// Refreshes the Roaming tab on CarPlay. Logged-in users get the FM template
@@ -751,13 +768,23 @@ public final class CarPlayConnector: NSObject {
 
         guard let controller = interfaceController else { return }
         let scope = AccountStore.shared.offlineScope
-        controller.pushTemplate(loading, animated: true) { [weak self, weak controller] _, _ in
+        controller.pushTemplate(loading, animated: true) { [weak self, weak controller] success, _ in
+            // A failed push (stack full, superseded) must not still
+            // load into a template nobody can see.
+            guard success else { return }
             Task { @MainActor in
                 guard let self, let controller, self.interfaceController === controller else { return }
                 let tracks: [Track]?
                 if let load { tracks = await load() }
                 else { tracks = (try? await PlayerService.shared.resolve(context))?.tracks }
-                guard self.interfaceController === controller, scope == AccountStore.shared.offlineScope else { return }
+                guard self.interfaceController === controller else { return }
+                guard scope == AccountStore.shared.offlineScope else {
+                    // Account switched mid-load: settle the template
+                    // instead of leaving "正在加载…" up forever.
+                    loading.emptyViewTitleVariants = ["暂无曲目"]
+                    loading.updateSections([])
+                    return
+                }
                 guard let tracks, !tracks.isEmpty else {
                     loading.emptyViewTitleVariants = ["暂无曲目"]
                     loading.updateSections([])

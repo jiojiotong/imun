@@ -212,6 +212,19 @@ UNCONFIRMED_CACHE_TTL = 180   # unconfirmed winner: short-lived until the
 CONFIRM_RETRY_DELAY = 30.0    # one delayed re-probe after a confirm
                               # timeout/network verdict (still inside
                               # the short TTL), then it is left to expire
+HEALTH_HALF_LIFE_SECONDS = 30 * 86400  # musicUrl s/f score decay:
+                              # search health decayed (below) but the
+                              # music score did not, so a source that
+                              # won 20 straight a year ago (s=cap,
+                              # score 40) outranked every healthy
+                              # source forever in a long-lived
+                              # process -- the 30-day flush prune
+                              # only ever applied on restart
+WINNER_BONUS_TTL_SECONDS = 86400  # last-winner boost expiry: the
+                              # persisted winner had no timestamp,
+                              # so a win from before a long idle /
+                              # disable spell resurrected whole on
+                              # re-enable and jumped the first wave
 SEARCH_HEALTH_HALF_LIFE_SECONDS = 7 * 86400  # search ss/sf decay: a
                               # source that searched badly a month ago
                               # must not stay buried behind unknowns
@@ -475,6 +488,7 @@ _health_timer = None
 _health_dirty = False        # records landed since the last snapshot
 _identity_dirty = False
 _last_winner = None
+_last_winner_at = 0.0          # wall time of that win (bonus TTL)
 _last_winner_platform = None  # winner boost is same-platform only: a
                               # wy win says nothing about that source's
                               # tx upstream
@@ -1461,7 +1475,7 @@ def _load_health():
     from the event loop via scoring): a slow volume must not stall
     every resolve behind the state lock. A concurrent caller while
     a load is in flight just scores without history."""
-    global _health_loaded, _health_loading, _last_winner, _last_winner_platform
+    global _health_loaded, _health_loading, _last_winner, _last_winner_platform, _last_winner_at
     if _health_loaded:
         return
     if time.monotonic() < _load_retry_at.get("health", 0.0):
@@ -1487,6 +1501,7 @@ def _load_health():
         loaded = {}
         winner = None
         winner_platform = None
+        winner_at = 0.0
         try:
             data = json.loads(raw)
             now_wall = time.time()
@@ -1525,6 +1540,13 @@ def _load_health():
                     continue
             if isinstance(data.get("last_winner"), int):
                 winner = data["last_winner"]
+                # Legacy files carry no winner timestamp: stamp
+                # the load, so the boost gets one TTL from this
+                # deploy instead of expiring (or living) forever.
+                raw_at = data.get("last_winner_at")
+                winner_at = float(raw_at) if isinstance(
+                    raw_at, (int, float)) and math.isfinite(raw_at) \
+                    and 0 < raw_at <= now_wall else now_wall
                 # Legacy files carry no platform: the boost then
                 # applies nowhere until the next confirmed win
                 # records one (same-platform rule).
@@ -1542,6 +1564,7 @@ def _load_health():
             if _last_winner is None:
                 _last_winner = winner
                 _last_winner_platform = winner_platform
+                _last_winner_at = winner_at
             _health_loaded = True
     finally:
         with _health_lock:
@@ -1579,6 +1602,7 @@ def _flush_health():
                 "version": 1,
                 "last_winner": _last_winner,
                 "last_winner_platform": _last_winner_platform,
+                "last_winner_at": _last_winner_at,
                 "sources": {
                     str(source_id): dict(entry)
                     for source_id, entry in _health.items()
@@ -1626,7 +1650,7 @@ def _schedule_health_flush():
 
 
 def _health_entry(source_id, script_hash=None):
-    global _last_winner, _last_winner_platform
+    global _last_winner, _last_winner_platform, _last_winner_at
     _load_health()
     entry = _health.get(source_id)
     if entry is not None and script_hash:
@@ -1648,6 +1672,7 @@ def _health_entry(source_id, script_hash=None):
                 if _last_winner == source_id:
                     _last_winner = None
                     _last_winner_platform = None
+                    _last_winner_at = 0.0
             _schedule_health_flush()
             return fresh
     return entry
@@ -1674,6 +1699,10 @@ def _health_score(source_id, script_hash=None):
         return 0
     score = (min(entry["s"], HEALTH_CAP) * 2
              - min(entry["f"], HEALTH_CAP))
+    last = max(entry.get("last_ok") or 0, entry.get("last_fail") or 0)
+    if last:
+        age = max(0.0, time.time() - last)
+        score *= 0.5 ** (age / HEALTH_HALF_LIFE_SECONDS)
     if _is_demoted(source_id, script_hash=script_hash):
         score -= DEMOTE_PENALTY
     elif entry["streak"] >= DEMOTE_STREAK:
@@ -1722,11 +1751,12 @@ def _search_health_score(source_id, script_hash=None):
 def _set_last_winner(source_id, platform):
     """Record a CONFIRMED winner (unconfirmed fallback winners
     never land here). The boost is same-platform only."""
-    global _last_winner, _last_winner_platform
+    global _last_winner, _last_winner_platform, _last_winner_at
     if source_id is None:
         return
     _last_winner = source_id
     _last_winner_platform = platform
+    _last_winner_at = time.time()
     _schedule_health_flush()
 
 
@@ -1738,6 +1768,9 @@ def _winner_bonus(source_id, platform, script_hash=None):
     if source_id is None or source_id != _last_winner:
         return 0
     if not platform or platform != _last_winner_platform:
+        return 0
+    if _last_winner_at and time.time() - _last_winner_at \
+            > WINNER_BONUS_TTL_SECONDS:
         return 0
     entry = _health_entry(source_id, script_hash)
     # The streak, not just the probation window: after probation
@@ -1783,7 +1816,7 @@ def _interval(duration_ms):
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
-def _music_info(req, platform, song_id, extra=None):
+def _music_info(req, platform, song_id, extra=None, token=None):
     """LX musicInfo, built like CustomUnblockSource.musicInfo."""
     info = {
         "name": req.title,
@@ -1793,8 +1826,14 @@ def _music_info(req, platform, song_id, extra=None):
         "source": platform,
         "img": "",
         "albumId": "",
-        "types": [],
-        "_types": {},
+        # The requested tier, declared present: scripts that gate
+        # on musicInfo._types[type] (the LX search-result shape)
+        # refused every candidate when these were always empty.
+        # Only the requested tier is listed, never the source's
+        # whole declaration, so a script picking types[0] cannot
+        # break an explicit quality ceiling.
+        "types": [{"type": token, "size": ""}] if token else [],
+        "_types": {token: {"size": ""}} if token else {},
         "typeUrl": {},
         "songmid": song_id,
         "id": song_id,
@@ -2249,7 +2288,7 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                 rank = _rank(req.quality, token, tokens)
                 candidate = _Candidate(
                     source, platform, token,
-                    _music_info(req, platform, song_id, extra), rank)
+                    _music_info(req, platform, song_id, extra, token), rank)
                 candidate.undeclared = undeclared
                 buckets.setdefault(rank, []).append(candidate)
     # Launch stagger is relative to the best tier actually in
@@ -2302,24 +2341,46 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                    or _dead_endpoint_benched(c.source, c.platform)
                    for c in bucket]
         any_healthy = not all(demoted)
+        # Demoted (consecutive-failure) sources launch only in
+        # the second wave: they no longer burn upstream calls in
+        # the first wave of every resolve, but still race if the
+        # healthy wave has not won by WAVE_DELAY. The two best
+        # candidates launch at once only when the whole bucket
+        # is demoted, so it is not delayed wholesale; with even
+        # one healthy candidate present, index<2 used to wave a
+        # demoted source straight back into the first wave
+        # (a 1-healthy + 1-demoted bucket never demoted at all).
+        # First-wave slots are source-diverse: one healthy source
+        # declaring wy/tx/kg/kw used to fill all four slots with
+        # itself (one worker, one upstream account) while every
+        # other source waited out the wave delay -- the wave
+        # existed to race independent sources, not one source
+        # four times. Unique sources fill first, duplicates of
+        # an already-launched source only take leftover slots.
+        first_wave_ids = set()
         for index, candidate in enumerate(bucket):
-            # Demoted (consecutive-failure) sources launch only in
-            # the second wave: they no longer burn upstream calls in
-            # the first wave of every resolve, but still race if the
-            # healthy wave has not won by WAVE_DELAY. The two best
-            # candidates launch at once only when the whole bucket
-            # is demoted, so it is not delayed wholesale; with even
-            # one healthy candidate present, index<2 used to wave a
-            # demoted source straight back into the first wave
-            # (a 1-healthy + 1-demoted bucket never demoted at all).
-            first_wave = (
-                (_winner_bonus(candidate.source["id"], candidate.platform,
-                               candidate.source.get("script_hash")) > 0
-                 and not demoted[index])
-                or (index < 2 and (not demoted[index] or not any_healthy))
-                or (index < FIRST_WAVE and not demoted[index]))
+            if not demoted[index] and _winner_bonus(
+                    candidate.source["id"], candidate.platform,
+                    candidate.source.get("script_hash")) > 0:
+                first_wave_ids.add(id(candidate))
+        slots = FIRST_WAVE if any_healthy else 2
+        for unique_only in (True, False):
+            seen_sources = {c.source["id"] for c in bucket
+                            if id(c) in first_wave_ids}
+            for index, candidate in enumerate(bucket):
+                if len(first_wave_ids) >= slots:
+                    break
+                if id(candidate) in first_wave_ids:
+                    continue
+                if any_healthy and demoted[index]:
+                    continue
+                if unique_only and candidate.source["id"] in seen_sources:
+                    continue
+                first_wave_ids.add(id(candidate))
+                seen_sources.add(candidate.source["id"])
+        for candidate in bucket:
             candidate.delay = launch + (
-                0.0 if first_wave
+                0.0 if id(candidate) in first_wave_ids
                 else WAVE_DELAY if wave_delay is None else wave_delay)
     return buckets
 
@@ -2454,32 +2515,42 @@ async def _unwrap_endpoint(url, timeout, source_name="",
         content_type = (result["headers"].get("content-type") or "").lower()
         if "audio/" in content_type or "application/octet-stream" in content_type:
             return result["url"]
-        if "json" in content_type:
+        # Envelope JSON is not always labelled JSON: text/plain
+        # (and unlabelled) bodies carrying a JSON object were
+        # returned as the address itself and the probe killed a
+        # playable candidate on the envelope page. Sniff the
+        # body shape when the label does not say audio.
+        body = result["body"] or b""
+        if "json" in content_type or body.lstrip()[:1] in (b"{", b"["):
             try:
-                data = json.loads(result["body"].decode("utf-8"))
+                data = json.loads(body.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 return url
-            if isinstance(data, dict):
-                nested = data.get("data")
-                if isinstance(nested, list) and nested \
-                        and isinstance(nested[0], dict):
-                    nested = nested[0]
-                result_obj = data.get("result")
-                if isinstance(result_obj, list) and result_obj \
-                        and isinstance(result_obj[0], dict):
-                    result_obj = result_obj[0]
-                for value in (data.get("url"),
-                              nested.get("url")
-                              if isinstance(nested, dict) else None,
-                              result_obj.get("url")
-                              if isinstance(result_obj, dict) else None,
-                              data.get("audio_url"),
-                              data.get("play_url"),
-                              data.get("music_url"),
-                              data.get("download_url"),
-                              nested.get("play_url")
-                              if isinstance(nested, dict) else None,
-                              data.get("link"), data.get("src")):
+            # Walk the envelope shapes backends actually use:
+            # top-level list, data/result as string/list/dict,
+            # and one more nesting level (data.data.url).
+            containers = []
+            queue = [data]
+            while queue and len(containers) < 8:
+                node = queue.pop(0)
+                if isinstance(node, list):
+                    queue.extend(node[:3])
+                elif isinstance(node, dict):
+                    containers.append(node)
+                    for key in ("data", "result"):
+                        child = node.get(key)
+                        if isinstance(child, (dict, list)):
+                            queue.append(child)
+                        elif isinstance(child, str) and child.strip():
+                            containers.append({"url": child})
+            values = []
+            for node in containers:
+                for key in ("url", "audio_url", "play_url",
+                            "music_url", "download_url", "link",
+                            "src"):
+                    values.append(node.get(key))
+            if containers:
+                for value in values:
                     if not isinstance(value, str) or not value.strip():
                         continue
                     value = value.strip()
@@ -2530,12 +2601,39 @@ def _demote_to_actual(candidate, verdict, req):
     return True
 
 
+def _normalize_music_url(url):
+    """Canonicalise a source-returned address before probe/cache/
+    phone: padded and protocol-relative spellings are playable
+    addresses the worker/probe/phone each rejected differently
+    (worker regex, validate strip-but-return-original, AVPlayer),
+    and an uppercase scheme passed the probe yet was refused by
+    schedule_download's startswith check, so the song never
+    landed in the file cache. Scheme only is lowercased; the
+    path/query are case-sensitive signed material."""
+    if not isinstance(url, str):
+        return ""
+    value = url.strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    match = re.match(r"(?i)(https?)://", value)
+    if match:
+        value = match.group(1).lower() + value[match.end(1):]
+    return value
+
+
 async def _run_candidate(candidate, req, deadline_at, background=False):
     """(kind, url, reason, duration_ms); kind live|unreachable|dead."""
     try:
         if candidate.delay:
             await asyncio.sleep(candidate.delay)
         candidate.started = True
+        if deadline_at - time.monotonic() < 0.25:
+            # Launch floor (the search side has one; the race did
+            # not): a second-wave candidate whose delay overshot
+            # the budget was still called with a 0.1s timeout,
+            # burning a worker slot and an attempt row for a call
+            # that could not answer. Never asked, no health hit.
+            return ("truncated", "", "音源请求超时", 0)
         remaining = max(0.1, deadline_at - time.monotonic())
         candidate.called = True
         # Attempt duration is measured from the actual call: the
@@ -2551,9 +2649,11 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             {"type": candidate.token, "musicInfo": candidate.info},
             timeout=call_timeout,
             background=background)
-        url = reply.get("url") if isinstance(reply, dict) else ""
-        if not isinstance(url, str):
-            url = ""
+        url = _normalize_music_url(
+            reply.get("url") if isinstance(reply, dict) else "")
+        if not url:
+            return ("dead", "", "音源没有返回有效地址",
+                    int((time.monotonic() - started) * 1000))
         # A host already proven NXDOMAIN (by any source) cannot
         # answer unwrap or probe; both used to re-pay the DNS dead
         # verdict serially on every song.
@@ -2575,6 +2675,7 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             platform=candidate.platform,
             quality=candidate.token,
             source=candidate.source)
+        url = _normalize_music_url(url)
         remaining = max(0.1, deadline_at - time.monotonic())
         verdict = await _probe(url, req.duration_ms, min(
             BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT,
@@ -2879,7 +2980,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             prefer_tier_over_confirmed and fallback is not None
             and fallback[0].rank < outcome[0].rank)
         if fallback is not None and not prefer_fallback \
-                and fallback[0].source["id"] != outcome[0].source["id"]:
+                and fallback[0] is not outcome[0]:
             # Not when the fallback IS the winner (prefer-tier):
             # it used to carry both a fail row here and the
             # success row finish() appends, so the log showed
@@ -2900,6 +3001,19 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         if not item[3][0].undeclared}
         for source_id, script_hash in live_sources:
             _record_health(source_id, True, script_hash=script_hash)
+        # Live losers earned health credit above but left no
+        # attempt row, so the playback log under-counted exactly
+        # the sources that delivered (and a same-batch tie looked
+        # like a solo win). Row them; finish() still appends the
+        # winner last. Prefer-fallback: the confirmed outcome is
+        # itself a loser here and gets its row the same way.
+        winner_candidate = fallback[0] if prefer_fallback \
+            else outcome[0]
+        for item in live:
+            loser = item[3][0]
+            if loser is not winner_candidate:
+                attempts.append(loser.attempt(
+                    "success", "验活通过（未胜出）", item[3][3]))
         failed_sources = {item for item in failed_sources
                           if item[0] not in
                           {sid for sid, _hash in live_sources}}
@@ -5218,6 +5332,32 @@ async def _resolve_track(req, user_id, log=True, background=False,
     return status, body
 
 
+def _cache_task_result(task, label, req):
+    """Result of a file/resolved cache task, or None on failure:
+    a cache-side bug used to propagate out of .result() and 500
+    the whole resolve instead of falling through to the race
+    that exists exactly for a cache miss."""
+    if task.cancelled():
+        return None
+    exc = task.exception()
+    if exc is not None:
+        log.warning("%s cache check failed title=%s: %s",
+                    label, req.title[:64], type(exc).__name__)
+        return None
+    return task.result()
+
+
+async def _await_cache_task(task, label, req):
+    try:
+        return await task
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("%s cache check failed title=%s: %s",
+                    label, req.title[:64], type(exc).__name__)
+        return None
+
+
 async def _resolve_track_inner(req, user_id, background=False,
                                upgrade=False, budget_seconds=None):
     """(status, body) resolve pipeline shared by playback and
@@ -5459,24 +5599,26 @@ async def _resolve_track_inner(req, user_id, background=False,
     hit = None
     cached_outcome = None
     if resolved_task is None:
-        hit = await file_task
+        hit = await _await_cache_task(file_task, "file", req)
     else:
         done, _pending = await asyncio.wait(
             {file_task, resolved_task},
             return_when=asyncio.FIRST_COMPLETED)
         if file_task in done:
-            hit = file_task.result()
+            hit = _cache_task_result(file_task, "file", req)
             if hit is None:
-                cached_outcome = await resolved_task
+                cached_outcome = await _await_cache_task(
+                    resolved_task, "resolved", req)
         else:
-            cached_outcome = resolved_task.result()
+            cached_outcome = _cache_task_result(
+                    resolved_task, "resolved", req)
             if cached_outcome is None:
-                hit = await file_task
+                hit = await _await_cache_task(file_task, "file", req)
             else:
                 done, _pending = await asyncio.wait(
                     {file_task}, timeout=FILE_HIT_GRACE)
                 if file_task in done:
-                    hit = file_task.result()
+                    hit = _cache_task_result(file_task, "file", req)
                 else:
                     file_task.add_done_callback(
                         lambda task: None if task.cancelled()
@@ -5528,7 +5670,8 @@ async def _resolve_track_inner(req, user_id, background=False,
     # RTT to every warmed switch; older entries are re-probed.
     if cached_outcome is None and resolved_task is not None:
         if low_hit is None:
-            cached_outcome = await resolved_task
+            cached_outcome = await _await_cache_task(
+                resolved_task, "resolved", req)
         elif low_hit[0]["quality"] == "320k" \
                 and req.quality == "auto" \
                 and not _resolved_peek_better(req, "320k"):
@@ -5549,7 +5692,8 @@ async def _resolve_track_inner(req, user_id, background=False,
             done, _pending = await asyncio.wait(
                 {resolved_task}, timeout=FILE_HIT_GRACE)
             if resolved_task in done:
-                cached_outcome = resolved_task.result()
+                cached_outcome = _cache_task_result(
+                    resolved_task, "resolved", req)
             else:
                 resolved_task.cancel()
     if cached_outcome is not None and low_hit is not None:
@@ -5803,8 +5947,17 @@ async def _resolve_track_inner(req, user_id, background=False,
     outcomes = {}
     pending = set(phase_tasks)
     fallback_deadline = None
+    # Explicit tier, foreground: the listener asked for this
+    # tier, so a below-tier confirmed win gets the same short
+    # higher-tier grace across phases that _race_buckets gives
+    # inside one phase -- a carried 320k confirming at 0.2s used
+    # to cancel an identity phase whose flac pick was already
+    # cached and racing. Auto keeps first-confirmed latency.
     phase_grace = (BACKGROUND_MIN_HIGHER_EXPOSURE
-                   if background and not upgrade else None)
+                   if background and not upgrade
+                   else HIGHER_TIER_GRACE
+                   if not background and not upgrade
+                   and req.quality != "auto" else None)
     while pending:
         # Once one phase holds an unconfirmed (probe-timeout)
         # fallback, the sibling gets only PHASE_FALLBACK_GRACE to
@@ -5824,14 +5977,22 @@ async def _resolve_track_inner(req, user_id, background=False,
         if not done:
             break
         for task in done:
-            if task.cancelled() or task.exception() is not None:
+            if task.cancelled():
+                outcomes[phase_tasks[task]] = None
+            elif task.exception() is not None:
+                # A phase bug was indistinguishable from "every
+                # source failed": log it, keep racing the sibling.
+                log.warning("resolve phase %s failed title=%s",
+                            phase_tasks[task], req.title[:64],
+                            exc_info=task.exception())
                 outcomes[phase_tasks[task]] = None
             else:
                 outcomes[phase_tasks[task]] = task.result()
         confirmed = [o for o in outcomes.values()
                      if o is not None and o[2]]
         if confirmed:
-            best = min(confirmed, key=lambda o: o[0].rank)
+            best = min(confirmed,
+                       key=lambda o: (o[0].rank, o[3]))
             if not pending \
                     or not _below_desired(req, best[0].token) \
                     or (phase_grace is None and not upgrade):
@@ -5849,7 +6010,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             fallback = min(
                 (o for o in outcomes.values()
                  if o is not None and not o[2]),
-                key=lambda o: o[0].rank)
+                key=lambda o: (o[0].rank, o[3]))
             if upgrade and _below_desired(req, fallback[0].token):
                 continue  # wait the sibling out, as above
             wait = PHASE_FALLBACK_GRACE
@@ -5863,7 +6024,8 @@ async def _resolve_track_inner(req, user_id, background=False,
     # whichever phase happens to be listed first.
     confirmed_outcomes = [o for o in outcomes.values()
                           if o is not None and o[2]]
-    outcome = min(confirmed_outcomes, key=lambda o: o[0].rank) \
+    outcome = min(confirmed_outcomes,
+                  key=lambda o: (o[0].rank, o[3])) \
         if confirmed_outcomes else None
     fallbacks = [o for o in outcomes.values()
                  if o is not None and not o[2]]
@@ -5871,7 +6033,8 @@ async def _resolve_track_inner(req, user_id, background=False,
         # Same rule as inside an upgrade race, across phases: an
         # unconfirmed higher tier beats a confirmed low one (the
         # playable low copy exists; the download verifies).
-        best_fallback = min(fallbacks, key=lambda o: o[0].rank)
+        best_fallback = min(fallbacks,
+                            key=lambda o: (o[0].rank, o[3]))
         if best_fallback[0].rank < outcome[0].rank:
             log.info("upgrade prefers unconfirmed %s over "
                      "confirmed %s across phases title=%s",
@@ -5882,7 +6045,7 @@ async def _resolve_track_inner(req, user_id, background=False,
         # Unconfirmed fallbacks from both phases: best tier
         # wins, not whichever phase is listed first (a carried
         # 128k used to beat an identity flac, both unconfirmed).
-        outcome = min(fallbacks, key=lambda o: o[0].rank) \
+        outcome = min(fallbacks, key=lambda o: (o[0].rank, o[3])) \
             if fallbacks else None
     if outcome is not None:
         if pending and _below_desired(req, outcome[0].token):
@@ -6065,6 +6228,11 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
     entry["confirming"] = True
     try:
         verdict = await _probe(url, req.duration_ms, 4.0)
+    except asyncio.CancelledError:
+        # A cancelled confirm left the flag set, so no later hit
+        # ever re-spawned confirmation for this entry.
+        entry.pop("confirming", None)
+        raise
     except Exception:
         verdict = {"ok": False, "kind": "network"}
     if not verdict.get("ok"):
@@ -6147,7 +6315,11 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
 
 
 async def _confirm_retry_later(req, candidate, url, entry):
-    await asyncio.sleep(CONFIRM_RETRY_DELAY)
+    try:
+        await asyncio.sleep(CONFIRM_RETRY_DELAY)
+    except asyncio.CancelledError:
+        entry.pop("confirming", None)
+        raise
     if entry.get("confirmed") or entry["expires"] <= time.monotonic() \
             or not any(item is entry
                        for item in _resolved_cache.values()):
@@ -6308,8 +6480,17 @@ async def _probe_resolved_entry(cached, req, timeout):
     if task is None or task.done():
         async def run():
             try:
-                verdict = await _probe(cached["url"], req.duration_ms,
-                                       timeout)
+                try:
+                    verdict = await _probe(
+                        cached["url"], req.duration_ms, timeout)
+                except Exception:
+                    # A probe bug/transport surprise must read as
+                    # inconclusive, not propagate into every
+                    # waiter and 500 a resolve that could race.
+                    log.warning("resolved re-probe failed title=%s",
+                                req.title[:64], exc_info=True)
+                    return {"ok": False, "kind": "network",
+                            "message": "网络错误"}
                 if verdict.get("ok"):
                     # A stale entry filed under a claimed tier
                     # its bytes do not meet (fake flac stored
@@ -6820,6 +7001,23 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
         raise HTTPException(429, "操作频繁，请稍后再试", headers={
             "Retry-After": str(runtime.retry_after(
                 ("prefetch", user.id), 30))})
+    # Register the generation BEFORE the cache checks below:
+    # registration used to happen after them, so two rapid-skip
+    # batches inverted -- the first batch's slow NAS checks
+    # finished after the second batch had queued, then the
+    # first (stale) batch registered last, stale-dropped the
+    # current next tracks, and cancelled their queued downloads.
+    # Every batch supersedes its own priority class (a next
+    # batch also supersedes head preheat; a head batch never
+    # touches the next window): queued items outside it are
+    # stale whatever this batch's own outcome. Same-window
+    # rewarms are safe via _prefetch_latest_keys.
+    generation = _prefetch_register_batch(
+        user.id, {_prefetch_key(req, user.id) for req in requests},
+        priority=priority)
+    _get_prefetch_gate().drop_stale()
+    if priority == PREFETCH_PRIORITY_NEXT:
+        _cancel_stale_queued_downloads(requests)
     # Cache checks run concurrently off the event loop (file
     # lookup may touch the NAS relay); queueing itself is bounded:
     # repeated prefetch calls used to pile up unbounded tasks
@@ -6842,37 +7040,21 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
     async def check(req, satisfied):
         if satisfied:
             return True
-        async with check_slots:
-            return await _already_cached(req)
+        try:
+            async with check_slots:
+                return await _already_cached(req)
+        except Exception:
+            # One item's cache-check failure must not 500 the
+            # batch and lose every other next track's warm-up;
+            # treat it as not cached and let it queue.
+            log.warning("prefetch cache check failed title=%s",
+                        req.title[:64], exc_info=True)
+            return False
 
     cached_flags = await asyncio.gather(
         *(check(req, satisfied)
           for req, satisfied in zip(requests, satisfied_flags)))
     queued = cached = inflight = dropped = 0
-    # Every batch supersedes its own priority class (a next
-    # batch also supersedes head preheat; a head batch never
-    # touches the next window): queued items outside it are
-    # stale whatever this
-    # batch's own outcome. The old rule (bump only when something
-    # queued) meant an all-dropped batch -- queue full of stale
-    # items from rapid skipping -- never stale-dropped them:
-    # they ran to completion warming skipped songs while the
-    # actual next tracks waited for the client's 3-minute rewarm.
-    # Same-window rewarms are safe via _prefetch_latest_keys.
-    generation = _prefetch_register_batch(
-        user.id, {_prefetch_key(req, user.id) for req in requests},
-        priority=priority)
-    # Queued items this batch superseded leave the gate now
-    # instead of holding queue positions (and queue-limit room)
-    # until a slot frees.
-    _get_prefetch_gate().drop_stale()
-    # Download-side half of the stale-drop: resolves queued
-    # outside this window drop themselves, but downloads they
-    # already scheduled kept warming skipped songs. Head preheat
-    # never cancels: browsing a playlist must not kill the
-    # playing song's or the next window's queued downloads.
-    if priority == PREFETCH_PRIORITY_NEXT:
-        _cancel_stale_queued_downloads(requests)
     for req, is_cached in zip(requests, cached_flags):
         key = _prefetch_key(req, user.id)
         leader = _inflight.get(_dedupe_key(req))

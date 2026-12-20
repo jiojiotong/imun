@@ -1,12 +1,12 @@
 """Qishui QR account bridge. Uses official api.qishui.com and Passport's real browser signer."""
 from __future__ import annotations
-import asyncio, base64, hashlib, json, logging, math, os, re, secrets, time, uuid
+import asyncio, base64, hashlib, json, logging, math, os, re, secrets, time, unicodedata, uuid
 from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
 from .schemas import CatalogItem
 from .provider_base import as_list, is_true
-from .provider_qishui_data import discover_playlists, qishui_song, status_failed, track_entity, unwrap
+from .provider_qishui_data import cursor_text, discover_playlists, qishui_song, status_failed, track_entity, unwrap
 try:
     from playwright.async_api import async_playwright
 except ImportError:  # dependency is optional until this provider is used
@@ -1118,7 +1118,8 @@ class QishuiAccount:
                         data.get('status_code'))
             return None
         if not data.get('playlist') \
-                and not isinstance(data.get('media_resources'), list):
+                and not isinstance(data.get('media_resources'),
+                                   (list, dict)):
             # Shell page (stale session): returning it as healthy
             # cleared the degraded streak so reverify never
             # triggered, and the provider then failed the whole
@@ -1237,12 +1238,23 @@ class QishuiAccount:
         past the end) must not resurrect corpus substring matches."""
         if not self._logged_in:
             return None
-        cache_key = " ".join(str(query).casefold().split())
+        # Clamp like the catalog provider: negative limit/
+        # offset sliced the cache from the wrong end.
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, min(int(offset), 100000))
+        # NFKC like catalog's normalized key: "ＡＢＣ" and "abc"
+        # are one search, not two signer draws (measured).
+        cache_key = " ".join(unicodedata.normalize(
+            'NFKC', str(query)).casefold().split())
         hit = self._search_cache.get(cache_key)
         if hit and hit[0] <= time.monotonic():
             hit = None
         if hit and (hit[2] or len(hit[1]) >= offset + limit):
-            return hit[1][offset:offset + limit]
+            # Copies: cached rows handed out verbatim let a
+            # caller's cover-fill/mutation rewrite the snapshot
+            # every later search served.
+            return [row.model_copy(deep=True)
+                    for row in hit[1][offset:offset + limit]]
         if not self.context:
             await self._open()
         cookie = "; ".join(f"{c['name']}={c['value']}"
@@ -1259,6 +1271,23 @@ class QishuiAccount:
         # presented each cursor page as a brand-new search upstream.
         search_id = hit[4] if hit and len(hit) > 4 and hit[4] else str(uuid.uuid4())
         exhausted = False
+
+        def fail():
+            # A failure after page 1 used to discard every song
+            # already drawn (measured: 20 found, page 2 HTTP 500,
+            # whole search fell back to corpus). Keep the snapshot
+            # resumable from the failed page's cursor so the
+            # retry/load-more continues this ranking instead of
+            # re-drawing page 1 into the same failure. Still
+            # return None: a short partial page served as healthy
+            # would end client paging (short page == end).
+            if found:
+                if len(self._search_cache) >= 64:
+                    self._search_cache.clear()
+                self._search_cache[cache_key] = (
+                    time.monotonic() + 300, list(found.values()),
+                    False, cursor, search_id)
+            return None
         while len(found) < offset + limit and cursor not in visited and len(visited) < 10:
             visited.add(cursor)
             params = [
@@ -1287,7 +1316,7 @@ class QishuiAccount:
                 signed = await self._sign(url, headers)
             except Exception:
                 log.warning("qishui search signer unavailable")
-                return None
+                return fail()
             send = {k: v for k, v in headers.items() if k != 'Cookie'}
             # msToken/a_bogus ride in the query like the Swift
             # signedPCRequest and mode_feed_page; they used to be
@@ -1297,23 +1326,35 @@ class QishuiAccount:
                 if value:
                     url += f"&{name}={quote(value, safe='')}"
             send.update(signed)
-            r = await self.context.request.get(url, headers=send, timeout=7000)
-            if r.status != 200:
-                log.warning("qishui search upstream http=%s", r.status)
-                return None
-            text = await r.text()
-            if not text:
-                log.warning("qishui search upstream empty body")
-                return None
-            body = unwrap(json.loads(text))
+            try:
+                r = await self.context.request.get(
+                    url, headers=send, timeout=7000)
+                if r.status != 200:
+                    log.warning("qishui search upstream http=%s",
+                                r.status)
+                    return fail()
+                text = await r.text()
+                if not text:
+                    log.warning("qishui search upstream empty body")
+                    return fail()
+                body = unwrap(json.loads(text))
+            except Exception:
+                # Transport/parse failure mid-paging is the same
+                # partial-page loss as an HTTP failure above; it
+                # used to raise out and discard the snapshot.
+                log.warning("qishui search page failed",
+                            exc_info=True)
+                return fail()
             if status_failed(body):
                 # Degraded/empty_search answers carry a status_code and
                 # an empty result_groups; that is a failure, not a
                 # legitimate zero-result.
                 log.warning("qishui search upstream status_code=%s",
                             body.get('status_code'))
-                return None
+                return fail()
             groups = body.get('result_groups')
+            if isinstance(groups, dict):
+                groups = list(groups.values())
             if not isinstance(groups, list) or not groups:
                 # Empty result_groups is a shell answer, not a
                 # legitimate zero result (that carries a group
@@ -1321,23 +1362,49 @@ class QishuiAccount:
                 # cleared the degraded streak and cached [].
                 log.warning("qishui search upstream no result_groups "
                             "status_code=%s", body.get('status_code'))
-                return None
+                return fail()
+            contributed = set()
             for group in groups[:64]:
                 if not isinstance(group, dict):
                     continue
                 # data=123 raised TypeError out of the None-fallback
                 # contract; as_list treats any non-list as empty.
-                for row in as_list(group.get('data'))[:500]:
+                # A {id: row} map is the same page shape variant.
+                rows_data = group.get('data')
+                if isinstance(rows_data, dict):
+                    rows_data = list(rows_data.values())
+                for row in as_list(rows_data)[:500]:
                     if isinstance(row, dict):
                         item = qishui_song(track_entity(row))
                         if item:
                             found.setdefault(item.id, item)
+                            contributed.add(id(group))
+            # The cursor belongs to the group that carried the
+            # tracks: the first has_more group could be an artist
+            # group, and following its cursor paged the wrong
+            # stream (measured).
             page = next((g for g in groups if isinstance(g, dict)
+                         and id(g) in contributed
                          and is_true(g.get('has_more'))),
-                        groups[0] if groups else {})
-            nxt = page.get('next_cursor') or body.get('next_cursor') or ''
-            nxt = str(nxt)[:512] if isinstance(nxt, (str, int)) \
-                and not isinstance(nxt, bool) else ''
+                        None)
+            if page is None and not contributed:
+                # No group carried tracks (empty/shell data):
+                # fall back to the first has_more group so an
+                # empty first page can still page forward. When
+                # tracks did arrive but their group is exhausted,
+                # an artist group's has_more must not page the
+                # wrong stream.
+                page = next((g for g in groups
+                             if isinstance(g, dict)
+                             and is_true(g.get('has_more'))), {})
+            elif page is None:
+                page = {}
+            # cursor_text, not str()[:512]: a float cursor
+            # (12345.0) is the same cursor and read as no cursor
+            # ended paging, an overlong cursor was truncated
+            # into a different one, and cursor 0 is a cursor.
+            nxt = (cursor_text(page.get('next_cursor'))
+                   or cursor_text(body.get('next_cursor')))
             if not is_true(page.get('has_more')) or not nxt:
                 exhausted = True
                 break
@@ -1360,7 +1427,8 @@ class QishuiAccount:
             '' if exhausted else cursor, search_id)
         _note_healthy()
         await self._persist_throttled()
-        return rows[offset:offset + limit]
+        return [row.model_copy(deep=True)
+                for row in rows[offset:offset + limit]]
 
     async def signed_feed_page_full(self, path, payload):
         """One logged-in feed page: POST /luna/pc/feed/<path> with
@@ -1441,7 +1509,10 @@ class QishuiAccount:
                         path, data.get('status_code'))
             return None
         songs = {}
-        for row in as_list(data.get('items'))[:500]:
+        items = data.get('items')
+        if isinstance(items, dict):
+            items = list(items.values())
+        for row in as_list(items)[:500]:
             if isinstance(row, dict):
                 item = qishui_song(track_entity(row))
                 if item:
@@ -1451,9 +1522,10 @@ class QishuiAccount:
         else:
             _note_healthy()
         await self._absorb_response_cookies(r)
-        cursor = data.get('next_cursor') or data.get('cursor') or ''
-        cursor = str(cursor)[:512] if isinstance(cursor, (str, int)) \
-            and not isinstance(cursor, bool) else ''
+        # cursor_text: float cursors survive, overlong ones are
+        # discarded instead of truncated into a different cursor.
+        cursor = cursor_text(data.get('next_cursor')) \
+            or cursor_text(data.get('cursor'))
         has_more = is_true(data.get('has_more'))
         return list(songs.values()), cursor, has_more
 

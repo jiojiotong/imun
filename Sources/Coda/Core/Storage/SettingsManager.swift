@@ -111,8 +111,9 @@ final class SettingsManager: ObservableObject {
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
         static let verbatimLyrics = "settings.verbatimLyrics"
-        static let volume = "settings.volume"
-        static let fmMode = "settings.fmMode"
+        /// Volume / FM mode are session state, not settings; older builds
+        /// persisted them and nothing reads them back.
+        static let legacySessionState = ["settings.volume", "settings.fmMode"]
         /// Gray-track unblocking is always on; these settings were removed.
         static let legacyUnblock = ["settings.enableUnblock", "settings.enabledUnblockSources"]
         static let autoCheckUpdates = "settings.autoCheckUpdates"
@@ -160,7 +161,7 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(audioCacheAutomatic, forKey: Keys.audioCacheAutomatic) }
     }
 
-    static func normalizedAudioCacheSizeMB(_ value: Int) -> Int {
+    nonisolated static func normalizedAudioCacheSizeMB(_ value: Int) -> Int {
         let boundedValue = min(
             max(value, audioCacheSizeRangeMB.lowerBound),
             audioCacheSizeRangeMB.upperBound
@@ -173,12 +174,15 @@ final class SettingsManager: ObservableObject {
 
     @Published var audioCacheSizeMB: Int {
         didSet {
+            // Assigning inside didSet does not re-fire it, so the
+            // normalized value must be persisted here explicitly --
+            // otherwise the UI showed the rounded size while the
+            // stored (pre-rounding) size came back on next launch.
             let normalizedValue = Self.normalizedAudioCacheSizeMB(audioCacheSizeMB)
-            guard normalizedValue == audioCacheSizeMB else {
+            if normalizedValue != audioCacheSizeMB {
                 audioCacheSizeMB = normalizedValue
-                return
             }
-            UserDefaults.standard.set(audioCacheSizeMB, forKey: Keys.audioCacheSizeMB)
+            UserDefaults.standard.set(normalizedValue, forKey: Keys.audioCacheSizeMB)
         }
     }
 
@@ -257,8 +261,15 @@ final class SettingsManager: ObservableObject {
     /// same defaults key at startup and receives changes from here.
     @Published var audioCacheLimit: Int64 {
         didSet {
-            UserDefaults.standard.set(audioCacheLimit, forKey: Keys.audioCacheLimit)
-            Task { await EngineAudioCache.shared.setLimitBytes(audioCacheLimit) }
+            // 0 means unlimited; a negative stored value (older build,
+            // hand-edited defaults) read as "unlimited" in the engine
+            // but rendered as a negative size in the picker.
+            let normalizedValue = max(0, audioCacheLimit)
+            if normalizedValue != audioCacheLimit {
+                audioCacheLimit = normalizedValue
+            }
+            UserDefaults.standard.set(normalizedValue, forKey: Keys.audioCacheLimit)
+            Task { await EngineAudioCache.shared.setLimitBytes(normalizedValue) }
         }
     }
 
@@ -287,11 +298,24 @@ final class SettingsManager: ObservableObject {
     /// Retained for compatibility with existing views and older sync records.
     @Published private(set) var showMainWindowAmbientBackground = false
 
+    nonisolated static func normalizedAmbientBackgroundIntensity(_ value: Double) -> Double {
+        // NaN survives min/max clamping and would poison every tint
+        // computation downstream; non-finite means "unset".
+        guard value.isFinite else { return 1 }
+        return min(max(value, mainWindowAmbientBackgroundIntensityRange.lowerBound),
+                   mainWindowAmbientBackgroundIntensityRange.upperBound)
+    }
+
     /// Multiplier applied to the main interface's artwork tint.
     @Published var mainWindowAmbientBackgroundIntensity: Double {
         didSet {
+            let normalizedValue = Self.normalizedAmbientBackgroundIntensity(
+                mainWindowAmbientBackgroundIntensity)
+            if normalizedValue != mainWindowAmbientBackgroundIntensity {
+                mainWindowAmbientBackgroundIntensity = normalizedValue
+            }
             UserDefaults.standard.set(
-                mainWindowAmbientBackgroundIntensity,
+                normalizedValue,
                 forKey: Keys.mainWindowAmbientBackgroundIntensity
             )
         }
@@ -330,6 +354,7 @@ final class SettingsManager: ObservableObject {
         defaults.set(annotation.rawValue, forKey: Keys.annotation)
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacyUnblock.forEach(defaults.removeObject(forKey:))
+        Keys.legacySessionState.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         #if os(macOS)
@@ -339,8 +364,14 @@ final class SettingsManager: ObservableObject {
         automixOrderEnabled = defaults.object(forKey: Keys.automixOrder) as? Bool ?? false
         loudnessCompensationEnabled =
             defaults.object(forKey: Keys.loudnessCompensation) as? Bool ?? true
-        audioCacheLimit = (defaults.object(forKey: Keys.audioCacheLimit) as? Int64)
-            ?? Self.defaultAudioCacheLimit
+        // Read the same way EngineAudioCache does (integer(forKey:)):
+        // a non-numeric stored value used to read as the 2 GB default
+        // here but as 0 = unlimited in the engine. Write the
+        // normalized value back so both sides agree from now on.
+        audioCacheLimit = defaults.object(forKey: Keys.audioCacheLimit) != nil
+            ? max(0, Int64(defaults.integer(forKey: Keys.audioCacheLimit)))
+            : Self.defaultAudioCacheLimit
+        defaults.set(audioCacheLimit, forKey: Keys.audioCacheLimit)
         outputDeviceUID = defaults.string(forKey: Keys.outputDevice) ?? ""
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
@@ -348,9 +379,7 @@ final class SettingsManager: ObservableObject {
         let storedAmbientBackgroundIntensity = defaults.object(
             forKey: Keys.mainWindowAmbientBackgroundIntensity
         ) as? Double ?? 1
-        mainWindowAmbientBackgroundIntensity = min(
-            max(storedAmbientBackgroundIntensity, Self.mainWindowAmbientBackgroundIntensityRange.lowerBound),
-            Self.mainWindowAmbientBackgroundIntensityRange.upperBound
-        )
+        mainWindowAmbientBackgroundIntensity =
+            Self.normalizedAmbientBackgroundIntensity(storedAmbientBackgroundIntensity)
     }
 }

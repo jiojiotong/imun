@@ -30,6 +30,12 @@ struct ImunLibraryView: View {
     /// start a second load and restart playback from the top.
     @State private var playingListIDs: Set<Int> = []
     @State private var listsGeneration = 0
+    @State private var profileLoading = false
+    /// In-flight refreshAll, keyed by account revision so a
+    /// pull-to-refresh, the sync icon and a foreground return
+    /// share one pass instead of tripling the requests -- while
+    /// an account switch still starts its own pass.
+    @State private var refreshInFlight: (revision: UUID, task: Task<Void, Never>)?
     /// Renames landed here that an in-flight list load may not
     /// contain yet; merging the load honors them instead of
     /// resurrecting the old title until the next refresh.
@@ -39,20 +45,25 @@ struct ImunLibraryView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ScrollView {
+        // Group favorites once per pass: items(kind) filtered the
+        // whole list again for the wash, the liked card, every
+        // shelf and the all-empty check (nine passes per render).
+        let grouped = Dictionary(grouping: store.favorites, by: \.kind)
+            .mapValues { $0.map(\.item) }
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 28) {
                 pageHeader
-                ImunAccountPanel(isSyncing: store.isLoading || listsLoading) { Task { await refreshAll() } }
+                ImunAccountPanel(isSyncing: store.isLoading || listsLoading || profileLoading) { Task { await refreshAll() } }
                 if api.isLoggedIn {
-                    likedSection
+                    likedSection(grouped["song"] ?? [])
                     personalListsSection
-                    favoritesContent
+                    favoritesContent(grouped)
                 }
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
         }
-        .background(alignment: .top) { coverWash }
+        .background(alignment: .top) { coverWash(grouped["song"]?.first) }
         .background(Theme.Mono.background(colorScheme))
         .preference(key: AppPageBackgroundKey.self,
                     value: Theme.Mono.background(colorScheme))
@@ -68,6 +79,12 @@ struct ImunLibraryView: View {
             // while the new account's list is still loading.
             personalLists = []; listsLoaded = false; listsError = nil
             pendingRenames = [:]
+            // Sheets/alerts opened for the previous account must
+            // not survive into the next one: the rename alert
+            // would rename the old list id under the new token,
+            // and the detail sheet kept showing its songs.
+            detailList = nil; renamingList = nil; showLiked = false
+            playingListIDs = []
             if api.isLoggedIn { await refreshAll() }
         }
         .onChange(of: scenePhase) { phase in
@@ -163,10 +180,22 @@ struct ImunLibraryView: View {
     }
 
     private func refreshAll() async {
-        async let favorites: Void = store.refresh()
-        async let lists: Void = loadPersonalLists()
-        async let profile: Void = api.refreshProfile()
-        _ = await (favorites, lists, profile)
+        let revision = api.tokenRevision
+        if let inFlight = refreshInFlight, inFlight.revision == revision {
+            await inFlight.task.value
+            return
+        }
+        let task = Task { @MainActor in
+            profileLoading = true
+            async let favorites: Void = store.refresh()
+            async let lists: Void = loadPersonalLists()
+            async let profile: Void = api.refreshProfile()
+            _ = await (favorites, lists, profile)
+            if revision == api.tokenRevision { profileLoading = false }
+        }
+        refreshInFlight = (revision, task)
+        await task.value
+        if refreshInFlight?.revision == revision { refreshInFlight = nil }
     }
 
     private func loadPersonalLists() async {
@@ -219,8 +248,8 @@ struct ImunLibraryView: View {
 
     /// Faint blurred wash from the first liked cover behind the
     /// header and account row; artwork is the page's only colour.
-    @ViewBuilder private var coverWash: some View {
-        if let cover = items("song").first?.coverURL, !cover.isEmpty {
+    @ViewBuilder private func coverWash(_ first: ImunCatalogItem?) -> some View {
+        if let cover = first?.coverURL, !cover.isEmpty {
             CachedAsyncImage(url: cover.resizedImageURL(256))
                 .frame(height: 300)
                 .frame(maxWidth: .infinity)
@@ -238,8 +267,7 @@ struct ImunLibraryView: View {
 
     // MARK: - Liked songs
 
-    @ViewBuilder private var likedSection: some View {
-        let songs = items("song")
+    @ViewBuilder private func likedSection(_ songs: [ImunCatalogItem]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             sectionHeader("我喜欢的音乐") {
                 if !songs.isEmpty {
@@ -255,7 +283,7 @@ struct ImunLibraryView: View {
                 HStack(spacing: 16) {
                     Button { showLiked = true } label: {
                         HStack(spacing: 16) {
-                            ImunCoverCollage(covers: songs.map(\.coverURL))
+                            ImunCoverCollage(songs: songs)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("喜欢的歌").font(.headline)
                                     .foregroundStyle(.primary)
@@ -426,7 +454,7 @@ struct ImunLibraryView: View {
 
     // MARK: - Collected shelves
 
-    @ViewBuilder private var favoritesContent: some View {
+    @ViewBuilder private func favoritesContent(_ grouped: [String: [ImunCatalogItem]]) -> some View {
         if let error = store.errorMessage {
             notice(error) {
                 Button { Task { await store.refresh() } } label: {
@@ -435,13 +463,13 @@ struct ImunLibraryView: View {
                 .font(.subheadline)
             }
         }
-        shelf("收藏的歌单", kind: "playlist")
-        shelf("收藏的电台", kind: "radio")
-        shelf("收藏的专辑", kind: "album")
-        shelf("收藏的歌手", kind: "artist")
+        shelf("收藏的歌单", values: grouped["playlist"] ?? [])
+        shelf("收藏的电台", values: grouped["radio"] ?? [])
+        shelf("收藏的专辑", values: grouped["album"] ?? [])
+        shelf("收藏的歌手", values: grouped["artist"] ?? [])
         if !store.isLoading && store.errorMessage == nil
-            && items("playlist").isEmpty && items("radio").isEmpty
-            && items("album").isEmpty && items("artist").isEmpty {
+            && (grouped["playlist"] ?? []).isEmpty && (grouped["radio"] ?? []).isEmpty
+            && (grouped["album"] ?? []).isEmpty && (grouped["artist"] ?? []).isEmpty {
             // Also covers "only liked songs": the shelves area
             // used to render as unexplained blank space.
             notice("还没有收藏的歌单、专辑或歌手。点歌单旁的星标试试。") { EmptyView() }
@@ -469,12 +497,7 @@ struct ImunLibraryView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private func items(_ kind: String) -> [ImunCatalogItem] {
-        store.favorites.filter { $0.kind == kind }.map(\.item)
-    }
-
-    @ViewBuilder private func shelf(_ name: String, kind: String) -> some View {
-        let values = items(kind)
+    @ViewBuilder private func shelf(_ name: String, values: [ImunCatalogItem]) -> some View {
         if !values.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 Text(name)
@@ -685,6 +708,14 @@ struct ImunPersonalLists: View {
             lists = []; listsLoaded = false
             pendingCreatedIDs = []; deletedListIDs = []
             pendingRenames = [:]
+            // The typed title, the status line, the create
+            // idempotency key and any open sub-sheet/dialog also
+            // belong to the previous account: reusing the key
+            // under a new account (or renaming/deleting the old
+            // list id with the new token) must not happen.
+            title = ""; message = ""
+            pendingCreateKey = nil; pendingCreateSignature = nil
+            detailList = nil; pendingDelete = nil; renamingList = nil
             listsRevision = revision
         }
         loadFailed = false
@@ -904,6 +935,35 @@ struct ImunCoverCollage: View {
     var side: CGFloat = 92
     @Environment(\.colorScheme) private var colorScheme
 
+    init(covers: [String], side: CGFloat = 92) {
+        self.covers = covers
+        self.side = side
+    }
+
+    /// Distinct covers straight from the songs, stopping at four:
+    /// mapping every liked song's coverURL per render (and then
+    /// showing the same album cover four times when the first
+    /// songs share an album) was the old behaviour.
+    init(songs: [ImunCatalogItem], side: CGFloat = 92) {
+        var distinct: [String] = []
+        var nonEmpty = 0
+        for song in songs {
+            if distinct.count == 4 { break }
+            guard !song.coverURL.isEmpty else { continue }
+            nonEmpty += 1
+            if !distinct.contains(song.coverURL) { distinct.append(song.coverURL) }
+        }
+        // Fewer than four distinct covers among four or more
+        // songs: cycle what there is so the tile stays filled
+        // (ABAB) instead of three gray discs beside one cover.
+        if distinct.count < 4, nonEmpty >= 4, !distinct.isEmpty {
+            let base = distinct
+            while distinct.count < 4 { distinct.append(base[distinct.count % base.count]) }
+        }
+        self.covers = distinct
+        self.side = side
+    }
+
     var body: some View {
         let cells = Array(covers.prefix(4))
         let cell = (side - 2) / 2
@@ -1003,6 +1063,12 @@ struct ImunPersonalListDetail: View {
             Button("取消", role: .cancel) {}
         }
         .task { await load() }
+        .onChange(of: api.tokenRevision) { _ in
+            // Logout / account switch while the sheet is up: the
+            // songs on screen belong to the previous account.
+            songs = []
+            dismiss()
+        }
     }
 
     private var topBar: some View {
@@ -1034,7 +1100,7 @@ struct ImunPersonalListDetail: View {
 
     private var header: some View {
         HStack(spacing: 16) {
-            ImunCoverCollage(covers: songs.map(\.coverURL), side: 96)
+            ImunCoverCollage(songs: songs, side: 96)
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     renameTitle = title
@@ -1294,12 +1360,14 @@ struct ImunPersonalListDetail: View {
         for song in removed { deletedGenerations[song.key] = Int.max }
         let revision = api.tokenRevision
         Task { @MainActor in
+            var deleted: [ImunCatalogItem] = []
             do {
                 for song in removed {
                     try await api.deleteSong(song, from: list.id)
+                    deleted.append(song)
                 }
                 guard revision == api.tokenRevision else { return }
-                for song in removed {
+                for song in deleted {
                     deletedGenerations[song.key] = loadGeneration
                 }
                 ToastCenter.shared.show("已从歌单移除")
@@ -1307,10 +1375,21 @@ struct ImunPersonalListDetail: View {
                 return
             } catch {
                 guard revision == api.tokenRevision else { return }
-                // The delete did not land: unmark so the reload
-                // below shows the songs that are still there.
-                for song in removed { deletedGenerations[song.key] = nil }
-                message = error.localizedDescription
+                // Partial failure: the songs already deleted stay
+                // tombstoned; only the failed and unattempted
+                // ones unmark so the reload shows what is still
+                // there. Unmarking all resurrected deleted songs
+                // until the reload landed (and forever if the
+                // reload snapshot predated the deletes).
+                for song in deleted {
+                    deletedGenerations[song.key] = loadGeneration
+                }
+                for song in removed where !deleted.contains(where: { $0.key == song.key }) {
+                    deletedGenerations[song.key] = nil
+                }
+                message = deleted.isEmpty
+                    ? error.localizedDescription
+                    : "已移除 \(deleted.count) 首，其余移除失败：\(error.localizedDescription)"
                 await load()
             }
         }

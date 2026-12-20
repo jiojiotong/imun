@@ -120,7 +120,12 @@ final class IOSUpdater: NSObject, ObservableObject {
             return
         }
         downloadInFlight = true
-        pendingDownloadFilename = "imun-\(release.version).ipa"
+        // The version comes from a release tag: strip path separators
+        // so it can never escape the Documents folder.
+        let safeVersion = release.version
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:"))
+            .joined(separator: "-")
+        pendingDownloadFilename = "imun-\(safeVersion.isEmpty ? "update" : safeVersion).ipa"
         phase = .downloading(0)
         Task {
             defer { downloadInFlight = false }
@@ -156,9 +161,18 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// document handler — the direct import path requested in #50. Re-invokable
     /// from the "导入到签名工具" button in the sheet.
     func share(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            phase = .failed(String(localized: "下载的 IPA 已不在原位置，请重新下载"))
+            showSheet = true
+            return
+        }
         guard let scene = UIApplication.shared.connectedScenes
             .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
-              let root = scene.keyWindow?.rootViewController else { return }
+              let root = scene.keyWindow?.rootViewController else {
+            // Silently doing nothing made the button look dead.
+            ToastCenter.shared.show(String(localized: "暂时无法打开分享面板，请在「文件」App 中打开已下载的 IPA"))
+            return
+        }
         // Present on top of whatever is frontmost (the update sheet is itself a
         // presented controller).
         var presenter = root
@@ -180,7 +194,10 @@ extension IOSUpdater: URLSessionDownloadDelegate {
                                 didWriteData bytesWritten: Int64,
                                 totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         guard totalBytesExpectedToWrite > 0 else { return }
-        let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        // A server that under-reports its length must not drive the
+        // ring (or the percentage) past 100%.
+        let fraction = min(1, max(0,
+            Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
         Task { @MainActor in
             if case .downloading = self.phase { self.phase = .downloading(fraction) }
         }
@@ -188,6 +205,18 @@ extension IOSUpdater: URLSessionDownloadDelegate {
 
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
+        // A download task does not fail on HTTP errors: without this
+        // check a 404 page was saved as imun-x.y.z.ipa and reported
+        // as a finished download.
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            Task { @MainActor in
+                self.progressContinuation?.resume(
+                    throwing: URLError(.badServerResponse))
+                self.progressContinuation = nil
+            }
+            return
+        }
         // Move into Documents (findable in Files under On My iPhone ▸ imun via
         // UIFileSharingEnabled) before the temp download is reaped.
         let dir = (try? FileManager.default.url(for: .documentDirectory,
@@ -197,10 +226,20 @@ extension IOSUpdater: URLSessionDownloadDelegate {
             ?? FileManager.default.temporaryDirectory
         let dest = dir.appendingPathComponent(pendingDownloadFilename)
         try? FileManager.default.removeItem(at: dest)
-        let moved = (try? { try FileManager.default.moveItem(at: location, to: dest); return true }()) ?? false
-        let result = moved ? dest : location
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+        } catch {
+            // The temp location is deleted when this delegate method
+            // returns, so handing it back as "downloaded" pointed
+            // the share sheet at a file that no longer exists.
+            Task { @MainActor in
+                self.progressContinuation?.resume(throwing: error)
+                self.progressContinuation = nil
+            }
+            return
+        }
         Task { @MainActor in
-            self.progressContinuation?.resume(returning: result)
+            self.progressContinuation?.resume(returning: dest)
             self.progressContinuation = nil
         }
     }
@@ -286,7 +325,10 @@ struct IOSUpdaterSheet: View {
                 doneButton
 
             case .idle:
-                EmptyView()
+                // The sheet can be presented before a check starts;
+                // a blank 360pt sheet read as a hang.
+                ProgressView()
+                Text("正在检查更新…").foregroundStyle(.secondary)
             }
         }
         .padding(Theme.Spacing.largeSection)

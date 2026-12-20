@@ -120,6 +120,53 @@ struct EqualizerPreset: Identifiable, Equatable, Sendable, Codable {
     }
 }
 
+/// Whether the current audio route really is a lone AirPods 4.
+///
+/// The recommendation used to substring-match the joined names of
+/// every output: an AirPlay speaker renamed "AirPods 4 客厅", a
+/// multi-output route that merely included the AirPods alongside
+/// another sink (the curve would colour both), or a future
+/// "AirPods 40" all counted. Require exactly one output, on a
+/// Bluetooth port, whose name carries "airpods" as its own word
+/// followed by a standalone "4".
+enum AirPods4Route {
+    struct Output: Equatable, Sendable {
+        let name: String
+        let isBluetooth: Bool
+    }
+
+    static func isAirPods4(outputs: [Output]) -> Bool {
+        guard outputs.count == 1, let output = outputs.first, output.isBluetooth else {
+            return false
+        }
+        let name = output.name.lowercased()
+        var searchFrom = name.startIndex
+        while let hit = name.range(of: "airpods", range: searchFrom..<name.endIndex) {
+            // "airpods" must start a word, not end one ("myairpods").
+            let before = hit.lowerBound == name.startIndex
+                ? nil : name[name.index(before: hit.lowerBound)]
+            // A CJK character before it ("小明的AirPods 4") is a
+            // word boundary too; only ASCII letters/digits glue.
+            let startsWord = before.map { !($0.isASCII && ($0.isLetter || $0.isNumber)) } ?? true
+            var cursor = hit.upperBound
+            while cursor < name.endIndex, name[cursor] == " " || name[cursor] == "-" {
+                cursor = name.index(after: cursor)
+            }
+            if startsWord, cursor < name.endIndex, name[cursor] == "4" {
+                let after = name.index(after: cursor)
+                // A standalone 4: "AirPods 40" / "AirPods 4s" are
+                // different (or renamed) hardware.
+                if after == name.endIndex
+                    || (!name[after].isNumber && !(name[after].isASCII && name[after].isLetter)) {
+                    return true
+                }
+            }
+            searchFrom = hit.upperBound
+        }
+        return false
+    }
+}
+
 /// Shared equalizer state. Changes publish immediately so the active audio
 /// player can update its EQ bands live without restarting playback.
 @MainActor
@@ -162,6 +209,12 @@ final class EqualizerSettings: ObservableObject {
             enabled: defaults.bool(forKey: Keys.enabled),
             gains: storedGains,
             preamp: storedPreamp)
+        // Migrate a persisted enabled-but-flat state (selecting
+        // 原声 used to leave the switch on): flat means off.
+        if (defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id) == EqualizerPreset.flat.id,
+           configuration.gains.allSatisfy({ $0 == 0 }), configuration.preamp == 0 {
+            configuration.enabled = false
+        }
         let decodedCustomPresets: [EqualizerPreset]
         if let data = defaults.data(forKey: Keys.customPresets),
            let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {
@@ -238,12 +291,18 @@ final class EqualizerSettings: ObservableObject {
         // Load the base curve too: the saved preset becomes the
         // selection, so leaving the old curve loaded made the
         // first slider edit overwrite the copy with the old sound.
+        // Only after the save succeeds, though: loading it first
+        // changed what the listener hears even when the save was
+        // rejected (blank name, preset cap reached).
         var next = configuration
         next.gains = EqualizerConfiguration.normalizedGains(base.gains)
         next.preamp = EqualizerConfiguration.clampedPreamp(base.preamp)
         next.enabled = true
+        guard saveCustomPreset(named: name, gains: next.gains, preamp: next.preamp) else {
+            return false
+        }
         configuration = next
-        return saveCustomPreset(named: name, gains: next.gains, preamp: next.preamp)
+        return true
     }
 
     private func saveCustomPreset(named name: String, gains: [Float], preamp: Float) -> Bool {
@@ -261,14 +320,16 @@ final class EqualizerSettings: ObservableObject {
         return true
     }
 
-    func renameCustomPreset(id: String, to name: String) {
+    @discardableResult
+    func renameCustomPreset(id: String, to name: String) -> Bool {
         let clean = normalizedPresetName(name)
-        guard !clean.isEmpty, let index = customPresets.firstIndex(where: { $0.id == id }) else { return }
+        guard !clean.isEmpty, let index = customPresets.firstIndex(where: { $0.id == id }) else { return false }
         customPresets[index] = EqualizerPreset(
             id: id, name: clean,
             gains: customPresets[index].gains,
             preamp: customPresets[index].preamp)
         persistCustomPresets()
+        return true
     }
 
     func overwriteCustomPreset(id: String) {
@@ -353,8 +414,11 @@ final class EqualizerSettings: ObservableObject {
         next.gains = EqualizerConfiguration.normalizedGains(preset.gains)
         next.preamp = EqualizerConfiguration.clampedPreamp(preset.preamp)
         // Picking a real curve is an explicit request to hear it; leaving the
-        // switch off here would silently do nothing.
-        if preset.id != EqualizerPreset.flat.id { next.enabled = true }
+        // switch off here would silently do nothing. Flat is the
+        // opposite: "原声" means the EQ unit is off (as reset()
+        // already treats it), not an enabled all-zero curve still
+        // running through the chain and reporting 原声 for 关闭.
+        next.enabled = preset.id != EqualizerPreset.flat.id
         configuration = next
         selectedPresetID = preset.id
     }

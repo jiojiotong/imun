@@ -100,7 +100,9 @@ def exercise():
                        content=b'\xff\xd8\xff\xe0' + b'0' * 50,
                        headers=auth)
         assert r.status_code == 422, r.text  # truncated, no trailer
-        jpg = b'\xff\xd8\xff\xe0' + b'0' * 50 + b'\xff\xd9'
+        import base64 as _b64
+        jpg = _b64.b64decode(
+            '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==')
         r = client.put('/v1/me/avatar', content=jpg, headers=auth)
         assert r.json()['has_avatar'], r.text
         v1 = r.json()['avatar_version']

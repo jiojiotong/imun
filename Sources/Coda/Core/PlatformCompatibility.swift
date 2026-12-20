@@ -17,6 +17,7 @@ public extension Image {
 public extension PlatformImage {
     /// Renders the image into a circle of the given point diameter.
     func circularCropped(diameter: CGFloat) -> PlatformImage {
+        guard diameter > 0, diameter.isFinite, size.width > 0, size.height > 0 else { return self }
         let target = NSImage(size: NSSize(width: diameter, height: diameter))
         target.lockFocus()
         let rect = NSRect(x: 0, y: 0, width: diameter, height: diameter)
@@ -77,6 +78,7 @@ public extension Image {
 public extension PlatformImage {
     /// Renders the image into a circle of the given point diameter.
     func circularCropped(diameter: CGFloat) -> PlatformImage {
+        guard diameter > 0, diameter.isFinite, self.size.width > 0, self.size.height > 0 else { return self }
         let size = CGSize(width: diameter, height: diameter)
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { _ in

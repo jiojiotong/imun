@@ -2197,7 +2197,13 @@ struct NowPlayingScrubber: View {
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
     @State private var dragDuration: TimeInterval = 0
-    @State private var dragTrackID: Int?
+    /// Occurrence identity, not just the song id: a duplicate copy
+    /// starting mid-drag has the same id, and the seek landed on
+    /// the new copy at the old copy's drag position.
+    @State private var dragTrackKey: String?
+    private var currentTrackKey: String? {
+        player.currentTrack.map { "\($0.id)|\(player.currentIndex)" }
+    }
     @State private var cancelledDuringGesture = false
 
     private var updatesContinuously: Bool {
@@ -2234,7 +2240,7 @@ struct NowPlayingScrubber: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nowPlayingProgress")
-        .onChange(of: player.currentTrack?.id) { _ in
+        .onChange(of: currentTrackKey) { _ in
             if isDragging {
                 cancelledDuringGesture = true
                 cancelScrubbing()
@@ -2253,18 +2259,18 @@ struct NowPlayingScrubber: View {
                     if !isDragging {
                         guard player.duration.isFinite, player.duration > 0 else { return }
                         dragDuration = player.duration
-                        dragTrackID = player.currentTrack?.id
+                        dragTrackKey = currentTrackKey
                         isDragging = true
                         player.isScrubbing = true
                     }
-                    guard dragTrackID == player.currentTrack?.id else {
+                    guard dragTrackKey == currentTrackKey else {
                         cancelledDuringGesture = true
                         cancelScrubbing()
                         return
                     }
                     dragProgress = value * dragDuration
                 }, onEnded: { value in
-                    if isDragging, dragTrackID == player.currentTrack?.id {
+                    if isDragging, dragTrackKey == currentTrackKey {
                         player.seek(to: value * dragDuration)
                     }
                     cancelScrubbing()
@@ -2278,29 +2284,35 @@ struct NowPlayingScrubber: View {
                 .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
 
                 if !alignsWithTrackSummary {
-                    timeLabels(elapsed: elapsed)
+                    timeLabels(elapsed: elapsed,
+                               duration: isDragging ? dragDuration : player.duration)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .overlay {
                 if alignsWithTrackSummary {
                     // Match the dock's 18pt title + 3pt gap above its 16pt artist line.
-                    timeLabels(elapsed: elapsed).offset(y: (18 + 3) / 2)
+                    timeLabels(elapsed: elapsed,
+                               duration: isDragging ? dragDuration : player.duration)
+                        .offset(y: (18 + 3) / 2)
                 }
             }
         }
     }
 
-    private func timeLabels(elapsed: TimeInterval) -> some View {
+    private func timeLabels(elapsed: TimeInterval, duration: TimeInterval) -> some View {
         HStack {
             Text(Formatters.duration(elapsed))
                 .accessibilityIdentifier("nowPlayingElapsedTime")
             Spacer()
             if showsRemainingTime {
-                Text("−" + Formatters.duration(max(0, player.duration - elapsed)))
+                // The drag's captured duration, not the live one: a
+                // measured-duration update mid-drag made the
+                // remaining label jump against the thumb.
+                Text("−" + Formatters.duration(max(0, duration - elapsed)))
                     .accessibilityIdentifier("nowPlayingRemainingTime")
             } else {
-                Text(Formatters.duration(player.duration))
+                Text(Formatters.duration(duration))
             }
         }
         .font(Theme.Typography.caption.monospacedDigit())
@@ -2310,7 +2322,7 @@ struct NowPlayingScrubber: View {
     private func cancelScrubbing() {
         guard isDragging else { return }
         isDragging = false
-        dragTrackID = nil
+        dragTrackKey = nil
         dragDuration = 0
         player.isScrubbing = false
     }
@@ -2326,7 +2338,7 @@ private struct LyricsSourceMenu: View {
     @EnvironmentObject private var player: PlayerService
 
     private var selectedSourceTitle: String {
-        let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
+        let mode = player.currentTrack.map { LyricsSource.saved(for: $0) } ?? .automatic
         if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
         guard let source = player.resolvedLyricsSource else { return "" }
         let wordTimed = player.lyrics?.lines.contains { ($0.words?.count ?? 0) > 1 } == true

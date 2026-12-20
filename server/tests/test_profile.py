@@ -43,8 +43,10 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(client.patch(
             '/v1/me/profile', json={'display_name': '  '},
             headers=h).status_code, 422)
-        # Avatar: magic bytes decide, round-trip, delete restores 404.
-        jpg = b'\xff\xd8\xff\xe0' + b'0' * 100 + b'\xff\xd9'
+        # Avatar: decoded format decides, round-trip, delete restores 404.
+        import base64 as _b64
+        jpg = _b64.b64decode(
+            '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==')
         r = client.put('/v1/me/avatar', content=jpg, headers=h)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertTrue(r.json()['has_avatar'])

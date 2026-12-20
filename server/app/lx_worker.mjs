@@ -46,8 +46,22 @@ const send = (obj) => {
 process.stdout.on('error', () => process.exit(0))
 
 const errText = (err) => String((err && err.message) || err || 'failed').slice(0, 300)
-process.on('uncaughtException', (err) => send({ type: 'scriptError', error: errText(err) }))
-process.on('unhandledRejection', (err) => send({ type: 'scriptError', error: errText(err) }))
+// A repeat timer throwing every 10ms used to flood the parent
+// reader with a scriptError line per throw, forever; the parent
+// ignores them by design, so rate-limit to a trickle.
+let scriptErrorWindow = 0
+let scriptErrorCount = 0
+const reportScriptError = (err) => {
+  const now = Date.now()
+  if (now - scriptErrorWindow > 60000) {
+    scriptErrorWindow = now
+    scriptErrorCount = 0
+  }
+  if (++scriptErrorCount > 10) return
+  send({ type: 'scriptError', error: errText(err) })
+}
+process.on('uncaughtException', reportScriptError)
+process.on('unhandledRejection', reportScriptError)
 
 // --- host side of the bridge (JSON strings in, strings out) ----------------
 const hostTimers = new Map()
@@ -164,6 +178,11 @@ globalThis.__lx_setup__ = (key, infoJson) => {
           i++
         }
       }
+      // Lone surrogates encode as U+FFFD (TextEncoder/Buffer
+      // parity); the old path emitted CESU-8 bytes for them,
+      // so buffer.from/md5 inputs signed different bytes than
+      // every other host for the same string.
+      if (code >= 0xd800 && code < 0xe000) code = 0xfffd
       if (code < 0x80) bytes.push(code)
       else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63))
       else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63))
@@ -328,10 +347,11 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         bodySize(opts.formData) > MAX_BODY) {
       return failSoon('Request body too large')
     }
+    if (String(url).length > 4096) return failSoon('Request URL too long')
     const message = {
       type: 'request',
       reqId: String(requestSeq++),
-      url: String(url).slice(0, 4096),
+      url: String(url),
       method: String(opts.method || 'get').toUpperCase().slice(0, 16),
       timeout: typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0,
       headers,
@@ -479,10 +499,26 @@ globalThis.__lx_setup__ = (key, infoJson) => {
     Promise.resolve(result).then((value) => {
       if (cancelledCalls.has(id)) return
       if (data.action === 'musicUrl') {
-        if (typeof value !== 'string' || value.length > 4096 || !/^https?:/i.test(value)) {
+        // Scripts in the wild answer with a padded string, a
+        // protocol-relative address, or an envelope object/array
+        // ({url}, {data:{url}}, [url]) instead of the bare string
+        // the spec asks for; each used to fail the candidate as
+        // 'Invalid music URL' and record a health failure for an
+        // address that was right there.
+        let url = value
+        if (Array.isArray(url)) url = url[0]
+        if (url && typeof url === 'object') {
+          url = url.url || url.play_url || url.audio_url ||
+            (url.data && (typeof url.data === 'string' ? url.data : url.data.url))
+        }
+        if (typeof url === 'string') {
+          url = url.trim()
+          if (url.startsWith('//')) url = 'https:' + url
+        }
+        if (typeof url !== 'string' || url.length > 4096 || !/^https?:\/\//i.test(url)) {
           return fail('Invalid music URL')
         }
-        return forward({ type: 'reply', id, ok: true, url: value })
+        return forward({ type: 'reply', id, ok: true, url })
       }
       if (data.action === 'search' || data.action === 'musicSearch') {
         if (!Array.isArray(value)) return fail('Invalid search results')
@@ -507,7 +543,21 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       },
       aesEncrypt(buffer, mode, keyBytes, iv) {
         if (typeof mode !== 'string' ||
-            !/cbc|ecb/i.test(mode)) throw new Error('aesEncrypt failed')
+            !/^(aes-)?(128|192|256)?-?(cbc|ecb)$/i.test(mode.trim())) {
+          throw new Error('aesEncrypt failed')
+        }
+        // Length-check key/iv from their shape before toBytes
+        // copies them: a multi-MB "key" array was copied and
+        // base64-encoded whole only for the host to refuse it.
+        const shapeLen = (v) => typeof v === 'string' ? v.length
+          : Array.isArray(v) || ArrayBuffer.isView(v) ? v.length ?? v.byteLength
+          : v instanceof ArrayBuffer ? v.byteLength : -1
+        if (![16, 24, 32].includes(shapeLen(keyBytes))) {
+          throw new Error('aesEncrypt failed')
+        }
+        if (/cbc/i.test(mode) && iv != null && shapeLen(iv) !== 16) {
+          throw new Error('aesEncrypt failed')
+        }
         const data = toBytes(buffer)
         if (data.length > MAX_TEXT) throw new Error('Input too long')
         const result = hostCall('aes', JSON.stringify({
@@ -533,8 +583,21 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       from(input, encoding) {
         if (typeof input === 'string') {
           switch (encoding) {
-            case 'base64': return b64Decode(input)
-            case 'hex': return new Uint8Array((input.match(/.{1,2}/g) || []).map(b => parseInt(b, 16)))
+            case 'base64':
+            case 'base64url': return b64Decode(input)
+            case 'hex': {
+              // Node parity: only whole hex pairs decode; an
+              // odd trailing nibble or a non-hex pair stops
+              // the decode instead of becoming a 0 byte
+              // (parseInt('zz') is NaN, Uint8Array made it 0).
+              const bytes = []
+              for (let i = 0; i + 1 < input.length; i += 2) {
+                const pair = input.slice(i, i + 2)
+                if (!/^[0-9a-fA-F]{2}$/.test(pair)) break
+                bytes.push(parseInt(pair, 16))
+              }
+              return new Uint8Array(bytes)
+            }
             case 'binary':
             case 'latin1': return new Uint8Array(Array.from(input, ch => ch.charCodeAt(0) & 0xff))
             default: return new Uint8Array(utf8Encode(input))
@@ -547,6 +610,9 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         switch (format) {
           case 'hex': return bytes.map(b => b.toString(16).padStart(2, '0')).join('')
           case 'base64': return b64Encode(bytes)
+          case 'base64url':
+            return b64Encode(bytes).replace(/\+/g, '-')
+              .replace(/\//g, '_').replace(/=+$/, '')
           case 'binary':
           case 'latin1': return bytes.map(b => String.fromCharCode(b)).join('')
           default: return utf8Decode(bytes)
@@ -563,13 +629,17 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         switch (eventName) {
           case EVENT_NAMES.inited:
             if (isInited) return reject(new Error('Script is inited'))
+            // Validate before consuming the once-flag: a
+            // throwing sources getter used to burn the one
+            // inited slot, so the retry that would have worked
+            // was refused and the worker never became ready.
+            try { handleInited(data) } catch (err) { return reject(err) }
             isInited = true
-            handleInited(data)
             return resolve()
           case EVENT_NAMES.updateAlert:
             if (isAlerted) return reject(new Error('The update alert can only be called once.'))
-            isAlerted = true
             if (!data || typeof data.log !== 'string') return reject(new Error('log is required.'))
+            isAlerted = true
             forward({
               type: 'updateAlert',
               log: data.log.slice(0, 1024),
@@ -584,6 +654,9 @@ globalThis.__lx_setup__ = (key, infoJson) => {
     on(eventName, handler) {
       if (eventName !== EVENT_NAMES.request) {
         return Promise.reject(new Error('The event is not supported: ' + eventName))
+      }
+      if (typeof handler !== 'function') {
+        return Promise.reject(new Error('handler required a function'))
       }
       requestHandler = handler
       return Promise.resolve()

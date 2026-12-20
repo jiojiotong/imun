@@ -10,14 +10,33 @@ struct CollectionsView: View {
     }
 
     private var trackLayout = MusicLibraryTrackLayout()
-    @State private var tab: Tab = .albums
+    @AppStorage("collections.tab") private var tab: Tab = .albums
     @State private var isLoading = true
+    /// Account/provider scope the current isLoading=false
+    /// belongs to; a switch re-enters the loading state instead
+    /// of flashing the new account's empty state, while the
+    /// 60-second panel cycle for the same scope does not.
+    @State private var loadedScope: String?
 
     @EnvironmentObject private var account: AccountStore
 
     var body: some View {
         if ImunServerAPI.isConfigured { ImunLibraryView() }
         else { platformCollections }
+    }
+
+    /// The persisted/selected tab may name a collection the
+    /// current provider does not support (provider switch while
+    /// the page lives): the picker then had no matching segment
+    /// while the body kept showing the unsupported tab.
+    private func validateTab() {
+        if tab == .albums, !account.provider.supports(.collectionAlbums),
+           account.provider.supports(.collectionArtists) {
+            tab = .artists
+        } else if tab == .artists, !account.provider.supports(.collectionArtists),
+                  account.provider.supports(.collectionAlbums) {
+            tab = .albums
+        }
     }
 
     private var platformCollections: some View {
@@ -104,9 +123,13 @@ struct CollectionsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .onAppear { if !account.provider.supports(.collectionAlbums) { tab = .artists } }
+        .onAppear { validateTab() }
+        .onChange(of: account.provider) { _ in validateTab() }
         .panelRefresh(key: "collections") { force in
+            let scope = account.offlineScope ?? "pending"
+            if loadedScope != scope { isLoading = true }
             await account.refreshSublists(force: force)
+            loadedScope = scope
             isLoading = false
         }
     }
@@ -130,6 +153,7 @@ struct LibrarySectionView: View {
     let section: LibrarySection
     @EnvironmentObject private var account: AccountStore
     @State private var isLoading = true
+    @State private var loadedScope: String?
 
     private var playlists: [PlaylistSummary] {
         if section == .subscribedPlaylists { return account.subscribedPlaylists }
@@ -205,8 +229,15 @@ struct LibrarySectionView: View {
     }
 
     private func refresh(force: Bool) async {
-        isLoading = true
-        defer { isLoading = false }
+        // Only a scope change (or first load) shows the skeleton:
+        // setting isLoading on every 60-second panel cycle made
+        // an empty section flicker skeleton/empty forever.
+        let scope = "\(section):\(account.offlineScope ?? "pending")"
+        if loadedScope != scope { isLoading = true }
+        defer {
+            loadedScope = scope
+            isLoading = false
+        }
         switch section {
         case .createdPlaylists, .subscribedPlaylists: await account.refreshLibrary(force: force)
         case .albums, .artists: await account.refreshSublists(force: force)

@@ -451,6 +451,105 @@ struct DownloadManagerTests {
         try await waitForDownload { h.manager.jobs.first?.status == .complete }
     }
 
+    @Test func downloadedAndTaskPagesAreIsolatedByAccount() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        await h.enqueue(owner: "playlist:mine")
+        try await waitForDownload { h.transport.started.count == 1 }
+        try h.transport.finish(h.transport.started[0])
+        try await waitForDownload { h.manager.downloadedTracks.count == 1 }
+        #expect(h.manager.downloadedSongs().map(\.id) == [h.track.id])
+        #expect(h.manager.downloadedSongs(in: "playlist:mine").map(\.id) == [h.track.id])
+
+        // Switching account clears the published surfaces at
+        // once: no downloaded songs, no collections, no tasks,
+        // no stale error from the previous account.
+        h.manager.activate(accountScope: "another")
+        #expect(h.manager.jobs.isEmpty)
+        #expect(h.manager.pendingJobs.isEmpty)
+        #expect(h.manager.collections.isEmpty)
+        #expect(h.manager.downloadedTracks.isEmpty)
+        #expect(h.manager.downloadedSongs().isEmpty)
+        #expect(h.manager.downloadedSongs(in: "playlist:mine").isEmpty)
+        #expect(!h.manager.isDownloaded(trackID: h.track.id))
+        #expect(h.manager.errorMessage == nil)
+
+        // Logged out is isolated too.
+        h.manager.activate(accountScope: nil)
+        #expect(h.manager.pendingJobs.isEmpty)
+        #expect(h.manager.downloadedSongs().isEmpty)
+
+        // And the original account gets its downloads back.
+        h.manager.activate(accountScope: "test-account")
+        try await waitForDownload { h.manager.downloadedTracks.count == 1 }
+        #expect(h.manager.downloadedSongs(in: "playlist:mine").map(\.id) == [h.track.id])
+    }
+
+    @Test func batchEnqueueSkipsUnsupportedTracksInsteadOfFailingWholeBatch() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        let lxSong = ProviderSong(id: 99, name: "酷我歌", artists: "歌手", album: "专辑",
+                                  coverURL: nil, duration: 200, source: .netease,
+                                  lxPlatform: "kw", lxPlatformID: "12345")
+        let lxTrack = Track(id: 99, song: lxSong, artists: [], album: AlbumRef(id: 0, name: "专辑", picUrl: nil))
+        let accepted = await h.manager.enqueue(
+            tracks: [lxTrack, h.track], owner: "playlist:mixed", name: "mixed",
+            quality: "exhigh", allowsMetered: true)
+        #expect(accepted)
+        #expect(h.manager.jobs.map(\.track.id) == [h.track.id])
+        #expect(h.manager.collections.first?.tracks.map(\.id) == [h.track.id])
+        #expect(h.manager.errorMessage?.contains("已跳过") == true)
+        // A batch with nothing downloadable still fails cleanly.
+        let rejected = await h.manager.enqueue(
+            tracks: [lxTrack], owner: "playlist:lx", name: "lx",
+            quality: "exhigh", allowsMetered: true)
+        #expect(!rejected)
+        #expect(h.manager.jobs.count == 1)
+    }
+
+    @Test func enqueuePersistFailureRollsBackItsOwnChanges() async throws {
+        let h = try DownloadHarness()
+        defer { h.close() }
+        await h.enqueue()
+        try await waitForDownload { h.transport.started.count == 1 }
+        let catalogDir = h.root.appendingPathComponent("catalog")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: catalogDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: catalogDir.path) }
+        let second = try JSONDecoder().decode(Track.self, from: Data(
+            "{\"id\":2,\"name\":\"Second\",\"dt\":3000}".utf8))
+        let accepted = await h.manager.enqueue(
+            tracks: [second], owner: "playlist:second", name: "second",
+            quality: "exhigh", allowsMetered: true)
+        #expect(!accepted)
+        // The new job and collection are gone; the running job
+        // and its owner are untouched.
+        #expect(h.manager.jobs.map(\.track.id) == [h.track.id])
+        #expect(h.manager.jobs.first?.owners == ["single:1"])
+        #expect(h.manager.collections.isEmpty)
+        #expect(h.manager.errorMessage != nil)
+    }
+
+    @Test func reservationCanGrowWithinFreeSpaceAndRefusesBeyondIt() async throws {
+        let h = try DownloadHarness(freeBytes: 80_000)
+        defer { h.close() }
+        try await h.store.reserveDownload(token: "transfer", bytes: 30_000)
+        // Growth is allowed while the floor still holds...
+        try await h.store.updateDownloadReservation(token: "transfer", remainingBytes: 70_000)
+        await #expect(throws: OfflineAudioError.insufficientSpace) {
+            try await h.store.reserveDownload(token: "probe", bytes: 10_001)
+        }
+        // ...and refused past it, leaving the old reservation.
+        await #expect(throws: OfflineAudioError.insufficientSpace) {
+            try await h.store.updateDownloadReservation(token: "transfer", remainingBytes: 80_001)
+        }
+        await #expect(throws: OfflineAudioError.insufficientSpace) {
+            try await h.store.updateDownloadReservation(token: "transfer", remainingBytes: .max)
+        }
+        try await h.store.reserveDownload(token: "probe", bytes: 10_000)
+        // Shrinking always succeeds.
+        try await h.store.updateDownloadReservation(token: "transfer", remainingBytes: 0)
+    }
+
     @Test(arguments: ["missing", "changed", "negative", "beyond", "minimum", "maximum"])
     func unusableResumeProgressStillRequiresTheFullDownloadSize(reason: String) async throws {
         let h = try DownloadHarness(freeBytes: 60_000)

@@ -23,11 +23,25 @@ import UIKit
 struct AudioEffectsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var equalizer = EqualizerSettings.shared
-    @State private var routeName = ""
+    @State private var routeOutputs: [AirPods4Route.Output] = []
 
     private var isAirPods4ANC: Bool {
-        routeName.localizedCaseInsensitiveContains("airpods 4")
-            || routeName.localizedCaseInsensitiveContains("airpods4")
+        AirPods4Route.isAirPods4(outputs: routeOutputs)
+    }
+
+    /// Whether this tab already carries the recommended curve, so
+    /// the card can say so instead of offering 应用 forever.
+    private var recommendationApplied: Bool {
+        switch tab {
+        case .equalizer:
+            return equalizer.configuration.enabled
+                && equalizer.selectedPresetID == EqualizerPreset.airpods4.id
+                && equalizer.configuration.gains == EqualizerPreset.airpods4.gains
+                && equalizer.configuration.preamp == EqualizerPreset.airpods4.preamp
+        case .effects:
+            return soundEffects.configuration.presetID == SoundEffectPreset.airpods4.id
+                && soundEffects.configuration.isEnabled
+        }
     }
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
     @Environment(\.dismiss) private var dismiss
@@ -79,17 +93,19 @@ struct AudioEffectsView: View {
             }
         }
         .preferredColorScheme(nil)
-        .onAppear(perform: updateRouteName)
+        .onAppear(perform: updateRoute)
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: RunLoop.main)) { _ in
-            updateRouteName()
+            updateRoute()
         }
     }
 
-    private func updateRouteName() {
-        routeName = AVAudioSession.sharedInstance().currentRoute.outputs
-            .map(\.portName)
-            .joined(separator: " ")
+    private func updateRoute() {
+        routeOutputs = AVAudioSession.sharedInstance().currentRoute.outputs.map { port in
+            AirPods4Route.Output(
+                name: port.portName,
+                isBluetooth: [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP].contains(port.portType))
+        }
     }
 
     private var airPods4Recommendation: some View {
@@ -107,7 +123,7 @@ struct AudioEffectsView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("应用") {
+            Button(recommendationApplied ? "已应用" : "应用") {
                 if tab == .equalizer {
                     EqualizerSettings.shared.select(.airpods4)
                 } else {
@@ -115,6 +131,7 @@ struct AudioEffectsView: View {
                 }
             }
             .font(.caption.weight(.semibold))
+            .disabled(recommendationApplied)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous)

@@ -86,6 +86,9 @@ def _clear_search_missing(provider, query, count, offset=None):
 
 
 def _adapter(name):
+    # Search already lowercases the provider; the shelf/detail
+    # routes 404'd "NetEase" / " netease " for the same name.
+    name = name.strip().lower() if isinstance(name, str) else name
     if name not in PROVIDERS:
         raise HTTPException(404, '不支持的目录平台')
     runtime.available(name)
@@ -335,7 +338,11 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
 async def playlists(response: Response, provider: str,
                     limit: int = Query(30, ge=1, le=100),
                     refresh: bool = False):
+    # Same normalization search already did: " Qishui " 404'd
+    # here while search accepted it.
+    provider = provider.strip().lower()
     adapter = _adapter(provider)
+    provider = adapter.name
     count = min(limit, settings.catalog_max_limit)
     # No fresh-local shelf snapshot: it is valid for 24h in the index,
     # which hid the refresh button and would keep serving the old
@@ -356,7 +363,9 @@ async def playlists(response: Response, provider: str,
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
 async def playlist(response: Response, provider: str, remote_id: str,
                    refresh: bool = False):
+    provider = provider.strip().lower()
     adapter = _adapter(provider)
+    provider = adapter.name
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
         raise HTTPException(422, '歌单编号格式无效')
     # No fresh-local detail snapshot either: it is valid for 7 days
@@ -379,6 +388,9 @@ async def playlist(response: Response, provider: str, remote_id: str,
 
 
 _CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]+')
+_FORMAT_CHARS = re.compile(
+    r'[\u00ad\u061c\u180e\u200b\u200e\u200f'
+    r'\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+')
 
 
 def _clean_search_text(q: str) -> str:
@@ -386,7 +398,13 @@ def _clean_search_text(q: str) -> str:
     # the upstream query and the local-index token match verbatim;
     # an overlong paste 422'd instead of searching its head. Clean
     # and truncate like every other client-supplied text field.
-    return _CONTROL_CHARS.sub(' ', q).strip()[:200]
+    # Invisible format/bidi characters too: a zero-width-only
+    # query searched upstream instead of 422ing as blank, an
+    # embedded U+200B ("晴\u200b天" pasted from a web page) never
+    # matched the local index, and the format chars split the
+    # cache key from the clean spelling (measured).
+    return _CONTROL_CHARS.sub(
+        ' ', _FORMAT_CHARS.sub('', q)).strip()[:200].strip()
 
 
 @router.get('/search/songs', response_model=list[CatalogItem])
@@ -441,6 +459,14 @@ async def search(response: Response, q: str = Query(min_length=1),
             # page up to `count` used to report hasMore forever, and
             # the next page then repeated fill rows the client had
             # already deduped away.
+            def songs_only(rows):
+                # A wrong-kind/wrong-provider row (malformed
+                # upstream group, licensed export drift) counted
+                # toward a full page, then the client dropped it
+                # and paging ended on a short page.
+                return [x for x in rows
+                        if x.kind == 'song'
+                        and x.provider == adapter.name and x.title]
             if adapter.name == 'qishui' and (
                     time.monotonic() - _qishui_search_failed_at >= 60):
                 # Logged-in account search (official /luna/pc/search/track
@@ -457,7 +483,8 @@ async def search(response: Response, q: str = Query(min_length=1),
                                 exc_info=True)
                     rows = None
                 if rows is not None:
-                    rows = list({x.id: x for x in rows}.values())
+                    rows = list({x.id: x
+                                 for x in songs_only(rows)}.values())
                     # [] is a legitimate zero-result / past-the-end
                     # page, not a failure: corpus substring matches
                     # must not resurrect songs upstream ruled out.
@@ -476,10 +503,12 @@ async def search(response: Response, q: str = Query(min_length=1),
                 account_qishui.note_degraded()
                 log.warning('qishui account search unavailable; corpus fallback')
             if adapter is not PROVIDERS[adapter.name]:
-                rows = await adapter.search_songs(text, count, page_offset)
-                return rows, len({x.id for x in rows}) >= count, False
-            local = await library.run(
-                library.matches, adapter.name, 'song', text, count, page_offset) or []
+                rows = songs_only(
+                    await adapter.search_songs(text, count, page_offset))
+                rows = list({x.id: x for x in rows}.values())
+                return rows, len(rows) >= count, False
+            local = songs_only(await library.run(
+                library.matches, adapter.name, 'song', text, count, page_offset) or [])
             # Upstream first, local index only as fallback/fill: a full
             # local page used to short-circuit search forever, so rows
             # stored by the degraded anonymous NetEase search (10
@@ -502,6 +531,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                                 exc_info=True)
                     return local, len({x.id for x in local}) >= count, True
                 raise
+            result = songs_only(result)
             _store_later(adapter.name, 'songs', result)
             deduped = list({x.id: x for x in result}.values())
             # Upstream-full from the deduped upstream page, before
@@ -624,7 +654,31 @@ async def modes(response: Response = None, refresh: bool = False):
         rows, degraded = [dict(m) for m in _BUILTIN_MODES], True
     if degraded and response is not None:
         _degraded_header(response, ['qishui'])
-    return rows
+    # The client renders modes by id (ForEach identity): a
+    # duplicate id or a blank title from a malformed upstream
+    # list glitched the tile row. First sighting wins, like
+    # every other catalog list; an all-invalid list falls back
+    # to the built-ins instead of blanking the row.
+    seen = set()
+    clean = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mode_id = str(row.get('id') or '')
+        title = str(row.get('title') or '').strip()[:64]
+        if not re.fullmatch('[a-zA-Z0-9_]{1,64}', mode_id) \
+                or not title or mode_id in seen:
+            continue
+        seen.add(mode_id)
+        clean.append({'id': mode_id, 'title': title,
+                      'scene': str(row.get('scene') or '')})
+        if len(clean) >= 64:
+            break
+    if not clean:
+        clean = [dict(m) for m in _BUILTIN_MODES]
+        if response is not None:
+            _degraded_header(response, ['qishui'])
+    return clean
 
 
 @router.get('/modes/{mode_id}', response_model=list[CatalogItem])

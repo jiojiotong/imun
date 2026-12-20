@@ -47,14 +47,21 @@ enum CarPlayTemplateFactory {
         onPlayAll: @escaping () -> Void,
         onTrackTap: @escaping (Track, [Track]) -> Void
     ) -> CPListTemplate {
-        let playAllItem = CPListItem(text: "播放全部 · \(trackCount) 首", detailText: nil)
+        // CarPlay drops rows past maximumItemCount silently; the old
+        // fixed 300 cap could exceed it while driving, and the list
+        // gave no sign it was partial. Play-all still plays all.
+        let visibleLimit = max(0, CPListTemplate.maximumItemCount - 1)
+        let playAllTitle = tracks.count > visibleLimit
+            ? "播放全部 · \(trackCount) 首（列表显示前 \(visibleLimit) 首）"
+            : "播放全部 · \(trackCount) 首"
+        let playAllItem = CPListItem(text: playAllTitle, detailText: nil)
         playAllItem.accessoryType = .none
         playAllItem.handler = { _, completion in
             onPlayAll()
             completion()
         }
 
-        let cappedTracks = Array(tracks.prefix(300))
+        let cappedTracks = Array(tracks.prefix(visibleLimit))
         let trackItems = cappedTracks.map { track -> CPListItem in
             let item = CPListItem(text: track.name, detailText: track.artistNames)
             item.accessoryType = .none
@@ -67,7 +74,12 @@ enum CarPlayTemplateFactory {
 
         let sections = [
             CPListSection(items: [playAllItem]),
-            CPListSection(items: trackItems),
+            // Rows cap at 300 while Play All plays everything;
+            // say the list is partial instead of ending silently.
+            CPListSection(items: trackItems,
+                          header: tracks.count > cappedTracks.count
+                              ? "显示前 \(cappedTracks.count) 首" : nil,
+                          sectionIndexTitle: nil),
         ]
         let template = CPListTemplate(title: title, sections: sections)
         template.emptyViewTitleVariants = ["暂无曲目"]
@@ -92,6 +104,7 @@ enum CarPlayTemplateFactory {
     static func queueTemplate(
         current: Track?,
         upcoming: [Track],
+        upcomingTotal: Int? = nil,
         onCurrentTap: @escaping () -> Void,
         onTrackTap: @escaping (Int, Track) -> Void
     ) -> CPListTemplate {
@@ -124,8 +137,10 @@ enum CarPlayTemplateFactory {
                 }
                 return item
             }
+            // `upcoming` is capped at 200 rows by the player; the
+            // header reports the true total, not the cap.
             sections.append(
-                CPListSection(items: items, header: "即将播放 · \(upcoming.count) 首", sectionIndexTitle: nil)
+                CPListSection(items: items, header: "即将播放 · \(upcomingTotal ?? upcoming.count) 首", sectionIndexTitle: nil)
             )
         }
 
@@ -149,8 +164,18 @@ enum CarPlayTemplateFactory {
 
     /// Compact play-count formatter that returns Chinese-locale units when the count is large enough; smaller values are returned as a plain integer.
     private static func formattedCount(_ count: Int) -> String {
-        if count >= 100_000_000 { return "\(count / 100_000_000)亿" }
-        if count >= 10_000 { return String(format: "%.1f万", Double(count) / 10_000) }
+        if count >= 100_000_000 {
+            let value = Double(count) / 100_000_000
+            return value == value.rounded()
+                ? "\(Int(value))亿" : String(format: "%.1f亿", value)
+        }
+        if count >= 10_000 {
+            // 99,999,999 must not render as "10000.0万".
+            let value = (Double(count) / 10_000 * 10).rounded() / 10
+            if value >= 10_000 { return "1亿" }
+            return value == value.rounded()
+                ? "\(Int(value))万" : String(format: "%.1f万", value)
+        }
         return "\(count)"
     }
 }

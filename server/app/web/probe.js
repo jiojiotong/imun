@@ -63,8 +63,13 @@
       return Math.min(Math.round(declared), 86400000);
     }
     const parts = String(hit.interval || '').split(':').map(Number);
-    if (parts.length === 2 && parts.every(Number.isFinite)) return (parts[0] * 60 + parts[1]) * 1000;
-    if (parts.length === 3 && parts.every(Number.isFinite)) return ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * 1000;
+    // Negative or fractional fields ("-1:30", "4:29.5") used
+    // to produce a negative/fractional duration_ms the server
+    // schema refused, skipping a playable address.
+    const sane = parts.every((p) => Number.isInteger(p) && p >= 0)
+      && parts.slice(1).every((p) => p < 60);
+    if (sane && parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+    if (sane && parts.length === 3) return ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * 1000;
     return 0;
   }
   function musicInfo(platform, hit) {
@@ -161,9 +166,14 @@
       if (msg.type === 'inited') {
         const declared = {};
         for (const [platform, source] of Object.entries(msg.sources || {})) {
+          // A null/primitive source entry (forged envelope)
+          // threw here and the inited waiter never settled:
+          // the probe burned its whole init timeout as
+          // "skipped" instead of reading the declaration.
+          const entry = source && typeof source === 'object' ? source : {};
           declared[platform] = {
-            actions: Array.isArray(source.actions) ? Array.from(source.actions) : [],
-            qualitys: Array.isArray(source.qualitys) ? Array.from(source.qualitys) : [],
+            actions: Array.isArray(entry.actions) ? Array.from(entry.actions) : [],
+            qualitys: Array.isArray(entry.qualitys) ? Array.from(entry.qualitys) : [],
           };
         }
         capabilities = Object.keys(declared).length ? declared : null;
@@ -331,15 +341,18 @@
                 if (attempt === 0 && keyword === PROBE_KEYWORDS[0]) continue;
                 break;
               } catch (err) {
-                if (unsupported(err)) return skippedCrypto;
-                if (isEnvError(err.message)) return skippedEnv;
+                // A verified-dead address from an earlier
+                // platform is stronger evidence than this
+                // platform's probe-environment limit.
+                if (unsupported(err)) return deadFailure ? strip(deadFailure) : skippedCrypto;
+                if (isEnvError(err.message)) return deadFailure ? strip(deadFailure) : skippedEnv;
                 if (/不支持|not support|unsupported/i.test(err.message || '')) {
                   try {
                     const reply = await call(platform, 'musicSearch', { keyword, page: 1, limit: 20 });
                     hits = (reply.results || []).filter((r) => r && typeof r === 'object');
                   } catch (err2) {
-                    if (unsupported(err2)) return skippedCrypto;
-                    if (isEnvError(err2.message)) return skippedEnv;
+                    if (unsupported(err2)) return deadFailure ? strip(deadFailure) : skippedCrypto;
+                    if (isEnvError(err2.message)) return deadFailure ? strip(deadFailure) : skippedEnv;
                     error = oneLine(err2.message);
                   }
                 } else {
@@ -431,6 +444,7 @@
 
     let budgetTimer = null;
     const signal = options && options.signal;
+    let onAbort = null;
     try {
       const racers = [
         run(),
@@ -445,7 +459,13 @@
         racers.push(new Promise((resolve) => {
           const stopped = { status: 'skipped', message: '已停止探活，未能确认' };
           if (signal.aborted) resolve(stopped);
-          else signal.addEventListener('abort', () => resolve(stopped), { once: true });
+          else {
+            // Removed in finally: a batch reuses one signal
+            // for every source, and each finished probe left
+            // its listener (and worker closure) on it.
+            onAbort = () => resolve(stopped);
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
         }));
       }
       const verdict = await Promise.race(racers);
@@ -455,6 +475,7 @@
       return { status: 'skipped', message: '探活未完成（' + oneLine(err && err.message) + '），未能确认', capabilities };
     } finally {
       if (budgetTimer) clearTimeout(budgetTimer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       worker.terminate();
     }
   }
@@ -470,7 +491,8 @@
      receives a fresh summary after every completion. */
   async function runBatch(items, task, options) {
     const opts = options || {};
-    const wanted = Number.isFinite(opts.concurrency) ? opts.concurrency : 3;
+    const wanted = Number.isFinite(opts.concurrency)
+      ? Math.floor(opts.concurrency) : 3;
     const concurrency = Math.max(1, Math.min(wanted, items.length || 1));
     const summary = { total: items.length, done: 0, ok: 0, failed: 0, skipped: 0, stopped: false };
     let next = 0;
@@ -494,7 +516,11 @@
         if (status === 'ok') summary.ok++;
         else if (status === 'skipped') summary.skipped++;
         else summary.failed++;
-        if (opts.onProgress) opts.onProgress({ ...summary });
+        // A throwing progress callback must not reject the
+        // batch while sibling runners keep probing.
+        if (opts.onProgress) {
+          try { opts.onProgress({ ...summary }); } catch (err) {}
+        }
       }
     };
     await Promise.all(Array.from({ length: concurrency }, (_, slot) => runner(slot)));
@@ -511,12 +537,13 @@
     if (!capabilities || typeof capabilities !== 'object') return null;
     const platforms = Object.keys(PLATFORM_NAMES).filter((p) => capabilities[p]);
     if (!platforms.length) return null;
+    const list = (value) => Array.isArray(value) ? value : [];
     const searchable = platforms.some((p) => {
-      const actions = capabilities[p].actions || [];
+      const actions = list(capabilities[p] && capabilities[p].actions);
       return actions.includes('search') || actions.includes('musicSearch');
     });
     const bestQuality = TOKEN_ORDER.slice().reverse().find((token) =>
-      platforms.some((p) => (capabilities[p].qualitys || []).includes(token))) || null;
+      platforms.some((p) => list(capabilities[p] && capabilities[p].qualitys).includes(token))) || null;
     const parts = [searchable ? '支持搜索' : '仅换地址',
                    platforms.map((p) => PLATFORM_NAMES[p]).join('/')];
     if (bestQuality) parts.push('最高 ' + bestQuality);

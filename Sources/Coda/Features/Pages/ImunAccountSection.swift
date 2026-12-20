@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import ImageIO
 #if os(iOS)
 import PhotosUI
 #endif
@@ -14,6 +15,7 @@ struct ImunAccountSection: View {
     @State private var error: String?
     @State private var confirmLogout = false
     @State private var submitTask: Task<Void, Never>?
+    @State private var submitGeneration = 0
     @State private var showChangePassword = false
     @State private var currentPassword = ""
     @State private var newPassword = ""
@@ -51,6 +53,11 @@ struct ImunAccountSection: View {
                 if registering {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
+                        .onChange(of: displayName) { value in
+                            if value.unicodeScalars.count > 32 {
+                                displayName = ImunServerAPI.cappedScalars(value, 32)
+                            }
+                        }
                 }
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
@@ -66,6 +73,7 @@ struct ImunAccountSection: View {
                     busy = true
                     error = nil
                     submitTask?.cancel()
+                    submitGeneration += 1
                     submitTask = Task { await submit() }
                 } label: {
                     HStack {
@@ -118,7 +126,16 @@ struct ImunAccountSection: View {
     }
 
     @MainActor private func submit() async {
-        defer { busy = false; submitTask = nil }
+        // Only the current submit may clear busy/submitTask: a
+        // cancelled predecessor finishing after a re-appearance
+        // used to nil the new task and re-enable the button
+        // mid-login, allowing a double submit.
+        let generation = submitGeneration
+        defer {
+            if generation == submitGeneration {
+                busy = false; submitTask = nil
+            }
+        }
         guard !Task.isCancelled else { return }
         do {
             try await api.authenticate(email: email, password: password,
@@ -126,7 +143,11 @@ struct ImunAccountSection: View {
                                        displayName: displayName)
             password = ""
         } catch is CancellationError { return }
-        catch { self.error = error.localizedDescription }
+        catch {
+            if generation == submitGeneration {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -171,6 +192,7 @@ struct ImunAccountPanel: View {
     @State private var error: String?
     @State private var confirmLogout = false
     @State private var submitTask: Task<Void, Never>?
+    @State private var submitGeneration = 0
     @State private var showChangePassword = false
     @State private var currentPassword = ""
     @State private var newPassword = ""
@@ -181,6 +203,9 @@ struct ImunAccountPanel: View {
     @State private var renameBusy = false
     @State private var showAvatarMenu = false
     @State private var avatarBusy = false
+    /// Decoded avatar, cached by byte identity: avatarImage used
+    /// to re-decode the JPEG on every body pass.
+    @State private var decodedAvatar: (data: Data, image: Image)?
     private enum LoginField { case name, email, password }
     @FocusState private var loginField: LoginField?
     #if os(iOS)
@@ -205,11 +230,33 @@ struct ImunAccountPanel: View {
         }
         .onChange(of: api.isLoggedIn) { _ in
             // A fresh login/logout starts from a clean form, not the
-            // previous account's register mode or error.
+            // previous account's register mode or error. The email
+            // stayed prefilled after logout, inviting a login (or
+            // a registration) under the previous account's address.
             registering = false
             displayName = ""
+            email = ""
             password = ""
+            currentPassword = ""
+            newPassword = ""
+            renameText = ""
             error = nil
+        }
+        .task(id: api.avatarData) {
+            guard let data = api.avatarData else {
+                decodedAvatar = nil
+                return
+            }
+            if decodedAvatar?.data == data { return }
+            #if os(iOS)
+            if let image = UIImage(data: data) {
+                decodedAvatar = (data, Image(uiImage: image))
+            } else { decodedAvatar = nil }
+            #else
+            if let image = NSImage(data: data) {
+                decodedAvatar = (data, Image(nsImage: image))
+            } else { decodedAvatar = nil }
+            #endif
         }
         .alert("修改 imun 密码", isPresented: $showChangePassword) {
             SecureField("原密码", text: $currentPassword)
@@ -232,6 +279,11 @@ struct ImunAccountPanel: View {
         }
         .alert("修改名字", isPresented: $showRename) {
             TextField("名字", text: $renameText)
+                .onChange(of: renameText) { value in
+                    if value.unicodeScalars.count > 32 {
+                        renameText = ImunServerAPI.cappedScalars(value, 32)
+                    }
+                }
             Button("保存") { rename() }
                 .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
@@ -266,7 +318,7 @@ struct ImunAccountPanel: View {
         }
         #else
         .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [.jpeg, .png]) { result in
+                      allowedContentTypes: [.image]) { result in
             if case .success(let urls) = result, let url = urls.first {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -359,21 +411,8 @@ struct ImunAccountPanel: View {
     /// Custom avatar when set, otherwise the imun icon.
     @ViewBuilder
     private var avatarImage: some View {
-        if let data = api.avatarData {
-            #if os(iOS)
-            if let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Image("ImunLogo").resizable().scaledToFill()
-            }
-            #else
-            if let image = NSImage(data: data) {
-                Image(nsImage: image).resizable().scaledToFill()
-            } else {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable().scaledToFill()
-            }
-            #endif
+        if let decodedAvatar, decodedAvatar.data == api.avatarData {
+            decodedAvatar.image.resizable().scaledToFill()
         } else {
             #if os(iOS)
             Image("ImunLogo").resizable().scaledToFill()
@@ -390,15 +429,23 @@ struct ImunAccountPanel: View {
         // longer held (or vice versa).
         guard !renameBusy else { return }
         let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        guard !name.isEmpty, name != api.displayName else { return }
         renameBusy = true
+        let userID = api.userID
         Task { @MainActor in
             defer { renameBusy = false }
             do {
                 try await api.updateDisplayName(name)
+                guard api.userID == userID else { return }
                 error = nil
                 ToastCenter.shared.show("名字已修改")
+            } catch is CancellationError {
+                // Account switched mid-request: the send layer
+                // cancels, and its error must not land on the
+                // next account's panel.
+                return
             } catch {
+                guard api.userID == userID else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -407,12 +454,19 @@ struct ImunAccountPanel: View {
     private func removeAvatar() {
         guard !avatarBusy else { return }
         avatarBusy = true
+        let userID = api.userID
         Task { @MainActor in
             defer { avatarBusy = false }
             do {
                 try await api.deleteAvatar()
+                guard api.userID == userID else { return }
                 error = nil
-            } catch { self.error = error.localizedDescription }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard api.userID == userID else { return }
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -426,16 +480,24 @@ struct ImunAccountPanel: View {
         guard !avatarBusy else { return }
         avatarBusy = true
         defer { avatarBusy = false }
+        let userID = api.userID
         do {
             try await api.uploadAvatar(jpeg)
+            guard api.userID == userID else { return }
             error = nil
             ToastCenter.shared.show("头像已更新")
+        } catch is CancellationError {
+            return
         } catch {
+            guard api.userID == userID else { return }
             self.error = error.localizedDescription
         }
     }
 
-    private static func avatarJPEG(_ data: Data) -> Data? {
+    private static func avatarJPEG(_ rawData: Data) -> Data? {
+        // Thumbnail-decode first: a 50MP original was fully
+        // decoded (twice, with the renderer) for a 512px avatar.
+        let data = boundedImageData(rawData) ?? rawData
         #if os(iOS)
         guard let image = UIImage(data: data) else { return nil }
         let side: CGFloat = 512
@@ -473,6 +535,23 @@ struct ImunAccountPanel: View {
         return resized.representation(using: .jpeg,
                                       properties: [.compressionFactor: 0.82])
         #endif
+    }
+
+    private static func boundedImageData(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1024,
+                kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+                output, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, bitmap, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
     }
 
     /// Email prefix as the display name; the full address stays
@@ -514,6 +593,11 @@ struct ImunAccountPanel: View {
                 field {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
+                        .onChange(of: displayName) { value in
+                            if value.unicodeScalars.count > 32 {
+                                displayName = ImunServerAPI.cappedScalars(value, 32)
+                            }
+                        }
                         .submitLabel(.next)
                         .focused($loginField, equals: .name)
                         .onSubmit { loginField = .email }
@@ -541,6 +625,7 @@ struct ImunAccountPanel: View {
                         busy = true
                         error = nil
                         submitTask?.cancel()
+                        submitGeneration += 1
                         submitTask = Task { await submit() }
                     }
             }
@@ -548,6 +633,7 @@ struct ImunAccountPanel: View {
                 busy = true
                 error = nil
                 submitTask?.cancel()
+                submitGeneration += 1
                 submitTask = Task { await submit() }
             } label: {
                 HStack(spacing: Theme.Spacing.small) {
@@ -627,7 +713,16 @@ struct ImunAccountPanel: View {
     }
 
     @MainActor private func submit() async {
-        defer { busy = false; submitTask = nil }
+        // Only the current submit may clear busy/submitTask: a
+        // cancelled predecessor finishing after a re-appearance
+        // used to nil the new task and re-enable the button
+        // mid-login, allowing a double submit.
+        let generation = submitGeneration
+        defer {
+            if generation == submitGeneration {
+                busy = false; submitTask = nil
+            }
+        }
         guard !Task.isCancelled else { return }
         do {
             try await api.authenticate(email: email, password: password,
@@ -635,6 +730,10 @@ struct ImunAccountPanel: View {
                                        displayName: displayName)
             password = ""
         } catch is CancellationError { return }
-        catch { self.error = error.localizedDescription }
+        catch {
+            if generation == submitGeneration {
+                self.error = error.localizedDescription
+            }
+        }
     }
 }

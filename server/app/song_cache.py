@@ -555,6 +555,23 @@ def _nas_readable():
     return _nas_ready(write=False)
 
 
+def _local_readable():
+    """Local cache readable, writable or not. A local dir that
+    came back read-only (remount, permission loss) used to fail
+    lookup's writable check for every path, so the whole local
+    cache went invisible and NAS-only logic took over -- the
+    same failure the NAS readable check already fixed for the
+    archive. A missing dir is created via the writable check,
+    as before."""
+    local = _local_dir()
+    try:
+        if local.is_dir():
+            return os.access(local, os.R_OK | os.X_OK)
+    except OSError:
+        return False
+    return _ready(local)
+
+
 def request_digest(cache_key):
     """Stable per-song digest from resolve's request identity key
     (title/artist/carried IDs, quality stripped by the caller)."""
@@ -891,21 +908,25 @@ def _nas_better_pick(digest, quality, local_hit):
         cached = _index.get(str(nas))
     if cached is None:
         return None
-    local_rank = QUALITY_RANK.get(local_hit["quality"], 9)
-    better = [info for info in list(cached[1].get(digest, []))
-              if QUALITY_RANK.get(info["quality"], 9) < local_rank]
+    # "Better" follows the request's own ordering: auto prefers
+    # flac over flac24bit (QUALITY_RANK), an explicit tier wants
+    # the highest tier at or below itself (TOKEN_RANK). Using the
+    # auto rank for explicit requests both hid a NAS flac24bit
+    # behind a local flac on a flac24bit request and served a NAS
+    # flac over a local flac24bit on that same request.
+    if quality == "auto":
+        local_rank = QUALITY_RANK.get(local_hit["quality"], 9)
+        better = [info for info in list(cached[1].get(digest, []))
+                  if QUALITY_RANK.get(info["quality"], 9)
+                  < local_rank]
+    else:
+        want = TOKEN_RANK.get(quality, 0)
+        local_token = TOKEN_RANK.get(local_hit["quality"], -1)
+        better = [info for info in list(cached[1].get(digest, []))
+                  if local_token
+                  < TOKEN_RANK.get(info["quality"], 9) <= want]
     if not better:
         return None
-    # _pick applies the explicit-tier ceiling; a better-than-
-    # local tier that is above an explicit request is refused
-    # there, but then a lower NAS tier might still beat local:
-    # filter to acceptable tiers first.
-    if quality != "auto":
-        want = TOKEN_RANK.get(quality, 0)
-        better = [info for info in better
-                  if TOKEN_RANK.get(info["quality"], 9) <= want]
-        if not better:
-            return None
     candidates = []
     for info in better:
         stat = _regular_file_stat(info["path"])
@@ -1038,7 +1059,7 @@ def lookup(digest, quality):
     A NAS-only hit schedules the pull-back to local disk; this play
     streams from the NAS path meanwhile."""
     local = _local_dir()
-    if _ready(local):
+    if _local_readable():
         hit = _indexed_pick(local, digest, quality)
         if quality != "auto" and (
                 hit is None
@@ -1535,7 +1556,7 @@ def _actual_already_on_disk(digest, url):
     if actual is None:
         return False
     local = _local_dir()
-    if not _ready(local):
+    if not _local_readable():
         return False
     try:
         return _indexed_pick(local, digest, actual,
@@ -1658,8 +1679,14 @@ def _file_magic(part):
                 offset = 10 + size + (10 if head[5] & 0x10 else 0)
                 source.seek(offset)
                 inner = source.read(64)
-                if inner:
+                if len(inner) >= 16:
                     return _magic_ext(inner), inner
+                # The tag claims the whole file (declared size at
+                # or past EOF, or a stub of audio behind it):
+                # falling back to the ID3 head labelled a tag-only
+                # file "mp3" and it landed, won picks and synced
+                # to the NAS as a song with no audio in it.
+                return "", head
             return _magic_ext(head), head
     except OSError:
         return "", b""
@@ -1681,7 +1708,14 @@ def _actual_quality(claimed, ext, head, total, duration_ms):
     Unknown duration keeps the claimed lossy tier but still
     caps a lossy container below lossless."""
     if ext in ("flac", "wav", "ape"):
+        # 24-bit WAV demoted to plain flac here while the probe
+        # classified the same bytes flac24bit: an explicit
+        # flac24bit request then re-raced the upgrade spell for
+        # a tier already on disk, forever.
         if ext == "flac" and _flac_bits_per_sample(head) > 16:
+            return "flac24bit"
+        if ext == "wav" and audio_sources._pcm_bits_per_sample(
+                head) > 16:
             return "flac24bit"
         return "flac"
     # Lossy container (mp3/aac/m4a/wma) -- except m4a, which
@@ -1851,7 +1885,7 @@ def _fetch_song_file(meta, part, started, title):
         # a hard DecodingError failure with backoff instead of
         # the single-stream fallback.
         try:
-            close_ctx(ctx)
+            ctx.__exit__(None, None, None)
         except Exception:
             pass
 
@@ -2202,6 +2236,7 @@ def _download(meta):
     prefetch-done -> file-landed is traceable in production logs.
     Failures back off per (digest, url) in schedule_download."""
     started = time.monotonic()
+    wall_started = time.time()
     title = str(meta.get("title") or "")[:64]
 
     def fail(reason, backoff=True):
@@ -2224,15 +2259,14 @@ def _download(meta):
         return False
 
     local = _local_dir()
-    if not _ready(local):
-        # The address is fine; the disk is not. Backing the URL
-        # off for 600s meant a transient mount/permission spell
-        # kept the song uncached long after the dir recovered
-        # (same reasoning as the disk-full path below).
-        return fail("local-dir-not-ready", backoff=False)
+    # Existing-file checks need only readability: a read-only
+    # local dir holding the song used to fail every re-ensure
+    # download instead of healing the NAS sync from the copy
+    # already on disk.
     # Index pick, not a listdir scan per download.
     existing = _indexed_pick(local, meta["digest"], meta["quality"],
-                             exact_or_better=True)
+                             exact_or_better=True) \
+        if _local_readable() else None
     if existing:
         # Already cached at this quality or better. Still ensure
         # the NAS copy: the sync that should have followed the
@@ -2241,7 +2275,7 @@ def _download(meta):
         schedule_sync(existing["filename"])
         return True
     actual = _download_actual_quality(meta["digest"], meta["url"])
-    if actual is not None:
+    if actual is not None and _local_readable():
         landed = _indexed_pick(local, meta["digest"], actual,
                                exact_or_better=True)
         if landed:
@@ -2249,6 +2283,12 @@ def _download(meta):
             # fetching it again lands the same bytes.
             schedule_sync(landed["filename"])
             return True
+    if not _ready(local):
+        # The address is fine; the disk is not. Backing the URL
+        # off for 600s meant a transient mount/permission spell
+        # kept the song uncached long after the dir recovered
+        # (same reasoning as the disk-full path below).
+        return fail("local-dir-not-ready", backoff=False)
     safe_id = _safe_song_id(meta["song_id"])
     # A missing ID falls back to the literal "song" (resolve
     # passes that when the winner carried no ID): same-ID
@@ -2384,6 +2424,28 @@ def _download(meta):
                 target.rmdir()
             except OSError:
                 return fail("target-is-directory", backoff=False)
+        existing_stat = _regular_file_stat(target)
+        if existing_stat is not None and existing_stat.st_size > 0:
+            # The target landed while this download was in flight
+            # (a claimed-tier download whose bytes measured to
+            # this same actual tier, deduped under a different
+            # quality key): replacing it swapped a verified
+            # landing for this one and overwrote its sidecar,
+            # with the NAS sync of either racing the other. Keep
+            # the first landing; an old sidecar stamp means the
+            # file is an archive pull-back / alias of an older
+            # take, which this fresh download should replace.
+            try:
+                cached_at = int(_sidecar_data(target).get(
+                    "cached_at") or 0)
+            except (TypeError, ValueError):
+                cached_at = 0
+            if not cached_at or cached_at >= wall_started - 60:
+                _index_add(local, filename)
+                schedule_sync(filename)
+                log.info("song download kept first landing "
+                         "title=%s file=%s", title, filename)
+                return True
         try:
             # fsync before the rename: without it a crash can
             # leave a size-exact file of zeros that lookup
@@ -2520,6 +2582,17 @@ def _copy_verified(source, target, deadline_seconds=None,
         if copied != size or part.stat().st_size != size:
             raise OSError(
                 f"copy size mismatch {part.stat().st_size} != {size}")
+        if target.is_dir() and not target.is_symlink():
+            # An empty directory wearing the cache name (torn
+            # extraction, operator mistake) made every sync /
+            # pull-back / alias copy fail IsADirectory forever,
+            # backing off and retrying into the same wall. An
+            # empty one is safe to remove; a non-empty one is
+            # not ours to delete and the replace fails as before.
+            try:
+                target.rmdir()
+            except OSError:
+                pass
         os.replace(part, target)
     finally:
         try:
@@ -2644,11 +2717,20 @@ def _sync_to_nas(filename):
     try:
         if _target_is_newer(source, target):
             # Archive holds the newer take: converge local to it
-            # instead of clobbering it with the stale copy.
+            # instead of clobbering it with the stale copy. No
+            # sync-ok stamp: local and archive do NOT agree yet,
+            # and stamping it made schedule_sync refuse the heal
+            # path for an hour when the pull-back was dropped
+            # (queue full) or failed -- the stale local copy
+            # served on with nothing re-ensuring convergence.
+            # The pull-back stamps sync-ok when it lands.
             log.info("song cache sync kept newer NAS copy "
                      "file=%s", filename)
             _index_add(nas, filename)
             schedule_pull_back(filename)
+            with _lock:
+                _sync_failed.pop(("sync", filename), None)
+            return
         elif _same_file_verified(source, target):
             _index_add(nas, filename)
             _ensure_sidecar(source, target)
@@ -2698,7 +2780,19 @@ def _pull_back(filename):
                 # local hit's heal-sync re-stats the NAS at once.
                 _sync_ok[filename] = time.monotonic()
             return
-        _copy_verified(source, target, fsync=True)
+        try:
+            _copy_verified(source, target, fsync=True)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            # The local cache filled its own disk: prune and
+            # retry once instead of backing off for 300s into
+            # the same full disk (the download path already
+            # prunes on ENOSPC; pull-back never did, so a NAS
+            # hit on a full disk re-streamed from the archive
+            # on every play).
+            _prune_local(force=True)
+            _copy_verified(source, target, fsync=True)
         _index_add(local, filename)
         _ensure_sidecar(source, target, force=True)
         _prune_local(keep=filename, force=False)
@@ -3007,11 +3101,20 @@ def _sync_missing_worker(names):
     queued = 0
     try:
         while remaining and not _shutdown.is_set():
-            if _nas_dir() is None or not _nas_ready():
-                log.warning("song cache startup sync stopped: NAS "
-                            "not ready, %d files left "
-                            "(lookup-triggered sync will heal)",
+            if _nas_dir() is None:
+                break
+            if not _nas_ready():
+                # Mount dropped mid-backlog: park the tail in
+                # the deferred set (its feeder waits for the NAS
+                # and drains as slots free) instead of dropping
+                # it until the next restart or a lucky play of
+                # each song.
+                log.warning("song cache startup sync deferring "
+                            "%d files: NAS not ready",
                             len(remaining))
+                for name in remaining:
+                    _defer_sync(name)
+                remaining = []
                 break
             if _pending_count("_sync_to_nas") >= _MAX_PENDING_SYNCS:
                 time.sleep(_STARTUP_SYNC_POLL_SECONDS)
@@ -3052,8 +3155,22 @@ def sync_missing_to_nas():
     if nas is None or not _ready(local):
         return
     if not _nas_ready():
-        log.warning("song cache startup sync skipped: NAS not "
-                    "ready (lookup-triggered sync will heal)")
+        # NAS mount down at boot (the relay often mounts after
+        # the container starts): park every local song in the
+        # deferred set so the archive catches up when the mount
+        # lands, instead of silently staying behind until the
+        # next restart or a play of each song.
+        try:
+            names = [name for name in os.listdir(local)
+                     if _parse(name)]
+        except OSError as exc:
+            log.warning("song cache startup sync scan failed: %s",
+                        exc)
+            return
+        log.warning("song cache startup sync deferring %d files: "
+                    "NAS not ready", len(names))
+        for name in names:
+            _defer_sync(name)
         return
     # Sweep crashed syncs' part files from the archive: prune
     # only scans the local dir, so NAS parts leaked forever,

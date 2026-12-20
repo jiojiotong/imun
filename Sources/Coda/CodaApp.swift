@@ -39,6 +39,12 @@ public struct CodaApp: App {
             // Settings live in the main window's content column, like iPad.
             CommandGroup(replacing: .appSettings) {
                 Button("设置…") {
+                    // Record the request before reopening: when the
+                    // window has to be recreated (or deminiaturised),
+                    // the notification below can fire before any
+                    // MainWindow exists to receive it, and the user
+                    // just got a window on whatever page it left.
+                    AppDelegate.shared?.pendingSettingsRequest = true
                     _ = AppDelegate.shared?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
                     NotificationCenter.default.post(name: .showSettings, object: nil)
                 }
@@ -130,6 +136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// interceptor hides (orders out) the window instead of destroying the
     /// single-instance `Window` scene, so we can always bring it back here.
     weak var mainWindow: NSWindow?
+    /// A 设置… request that may not have reached a MainWindow yet
+    /// (window recreated/miniaturised); consumed on appear/receive.
+    var pendingSettingsRequest = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -159,9 +168,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard MusicProviderContext.shared.current == .kugou else { return .terminateNow }
         guard !finishingPlaybackReport else { return .terminateLater }
         finishingPlaybackReport = true
+        // A hung report (dead network) must not make the app
+        // unquittable short of Force Quit: reply after a grace
+        // period whichever finishes first, exactly once.
+        let replied = TerminateReplyOnce()
         Task { @MainActor in
             await PlayerService.shared.finishPlaybackReporting()
-            sender.reply(toApplicationShouldTerminate: true)
+            if replied.claim() { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if replied.claim() { sender.reply(toApplicationShouldTerminate: true) }
         }
         return .terminateLater
     }
@@ -174,9 +191,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
         // Outside recording, unmodified Esc closes the immersive playback page.
+        // Only in the main window with no sheet up and no text being
+        // edited: Esc in a sheet or a search field belongs to that
+        // context, not to the page behind it.
         if event.keyCode == 53,
            event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-           PlayerService.shared.showNowPlaying {
+           PlayerService.shared.showNowPlaying,
+           (AppDelegate.shared?.mainWindow == nil
+               || event.window === AppDelegate.shared?.mainWindow),
+           event.window?.attachedSheet == nil,
+           !(event.window?.firstResponder is NSText) {
             PlayerService.shared.showNowPlaying = false
             return nil
         }
@@ -228,6 +252,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // enqueuing another SwiftUI scene request (which re-created #58's
         // duplicate window).
         return false
+    }
+}
+
+/// Exactly-once claim for the terminate reply race above.
+@MainActor
+private final class TerminateReplyOnce {
+    private var claimed = false
+    func claim() -> Bool {
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
 #endif

@@ -22,7 +22,7 @@ struct TemporarySettingsSection: View {
         } header: {
             Text("临时测试")
         } footer: {
-            Text("仅开发版可见，用于预览临时功能；不会修改账号或向导完成状态。")
+            Text("仅开发版可见，用于预览临时功能；不会修改向导完成状态，但在预览里登录会真实登录账号。")
         }
     }
 }

@@ -198,8 +198,20 @@ private final class SpectrumStore: @unchecked Sendable {
 
     /// Published band levels, written by the audio thread, read by the UI.
     private let levels: UnsafeMutablePointer<Float>
-    /// Whether the tap has produced audio recently.
-    private let liveFlag: UnsafeMutablePointer<Int32>
+    /// When the tap last produced actual signal (system uptime).
+    /// A plain "has ever produced" flag stayed true forever once
+    /// set: pausing, stopping, or a silent stretch kept reporting
+    /// live with the last frame frozen. Readers compare against
+    /// now instead, so liveness expires on its own.
+    private let lastSignalTime: UnsafeMutablePointer<Double>
+    /// Serializes the audio thread against main-thread resets.
+    /// reset() rewrites ringFill, detectors, windows and pending
+    /// peaks — the exact state process()/analyze() mutate — so an
+    /// unlocked reset could tear a buffer mid-analysis (a stale
+    /// ringFill alone can index the ring out of bounds). The audio
+    /// side only try-locks and drops a buffer on contention; the
+    /// main side may wait out one analysis.
+    private let stateLock = OSAllocatedUnfairLock()
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -236,8 +248,8 @@ private final class SpectrumStore: @unchecked Sendable {
         let n = Self.fftSize
         levels = .allocate(capacity: AudioSpectrum.bandCount)
         levels.initialize(repeating: 0, count: AudioSpectrum.bandCount)
-        liveFlag = .allocate(capacity: 1)
-        liveFlag.initialize(to: 0)
+        lastSignalTime = .allocate(capacity: 1)
+        lastSignalTime.initialize(to: 0)
         window = .allocate(capacity: n)
         mono = .allocate(capacity: n)
         ring = .allocate(capacity: n)
@@ -272,7 +284,7 @@ private final class SpectrumStore: @unchecked Sendable {
         detectors.deinitialize(count: AudioSpectrum.bandCount)
         detectors.deallocate()
         levels.deallocate()
-        liveFlag.deallocate()
+        lastSignalTime.deallocate()
         window.deallocate()
         mono.deallocate()
         ring.deallocate()
@@ -286,14 +298,28 @@ private final class SpectrumStore: @unchecked Sendable {
         if let fftSetup { vDSP_destroy_fftsetup(fftSetup) }
     }
 
-    var isLive: Bool { liveFlag.pointee != 0 }
+    /// Signal within the last second. Buffers arrive every few
+    /// milliseconds while playing, so a second of silence (or no
+    /// buffers at all) means the tap is not feeding the bars.
+    var isLive: Bool {
+        stateLock.withLock {
+            lastSignalTime.pointee > 0
+                && ProcessInfo.processInfo.systemUptime - lastSignalTime.pointee < 1
+        }
+    }
 
     func level(at index: Int) -> Float {
         guard index >= 0, index < AudioSpectrum.bandCount else { return 0 }
-        return levels[index]
+        return stateLock.withLock { levels[index] }
     }
 
     func reset() {
+        stateLock.withLock { resetLocked() }
+    }
+
+    /// Caller must hold `stateLock` (the audio thread's adopt()
+    /// path already does).
+    private func resetLocked() {
         for i in 0..<AudioSpectrum.bandCount {
             levels[i] = 0
             // Start each track from the calibrated window rather than inheriting
@@ -308,7 +334,7 @@ private final class SpectrumStore: @unchecked Sendable {
         pendingBass = 0
         pendingMelody = 0
         _ = onsets.take(now: ProcessInfo.processInfo.systemUptime)
-        liveFlag.pointee = 0
+        lastSignalTime.pointee = 0
     }
 
     // MARK: PCM input
@@ -319,8 +345,13 @@ private final class SpectrumStore: @unchecked Sendable {
     /// first buffer of the list either way, which is the left channel there and
     /// the interleaved frames if the format ever changes under us.
     func ingest(_ buffer: AVAudioPCMBuffer) {
-        adoptIfNeeded(buffer.format.streamDescription.pointee)
-        process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
+        // Never block the audio thread behind a main-thread
+        // reset: dropping one buffer costs a few milliseconds of
+        // bars, waiting costs a glitch.
+        _ = stateLock.withLockIfAvailable {
+            adoptIfNeeded(buffer.format.streamDescription.pointee)
+            process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
+        }
     }
 
     /// Re-resolve the band bins when the source format actually changes.
@@ -335,7 +366,7 @@ private final class SpectrumStore: @unchecked Sendable {
         adopt(format: format)
     }
     private func adopt(format: AudioStreamBasicDescription) {
-        reset()
+        resetLocked()
         sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 44_100
         channelCount = max(1, Int(format.mChannelsPerFrame))
         isInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
@@ -492,9 +523,11 @@ private final class SpectrumStore: @unchecked Sendable {
             var sum: Float = 0
             vDSP_sve(magnitudes.advanced(by: lo), 1, &sum, vDSP_Length(hi - lo + 1))
             let mean = sum / Float(hi - lo + 1)
-            if mean > 1e-7 { sawSignal = true }
 
             let db = 20 * log10f(max(mean, 1e-9))
+            // Digital silence sits near -180 dB and dither far
+            // below audibility; only real signal counts as live.
+            if db > Self.noSignalDB { sawSignal = true }
             // Log compression makes changes in softer partials useful without
             // letting a loud sustained fundamental dominate the onset measure.
             var flux: Float = 0
@@ -547,6 +580,6 @@ private final class SpectrumStore: @unchecked Sendable {
             pendingBass = 0
             pendingMelody = 0
         }
-        if sawSignal { liveFlag.pointee = 1 }
+        if sawSignal { lastSignalTime.pointee = ProcessInfo.processInfo.systemUptime }
     }
 }

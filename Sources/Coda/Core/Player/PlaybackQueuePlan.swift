@@ -95,6 +95,17 @@ enum PlaybackQueuePlan {
             + Array(others.prefix(others.count - currentIndex))
     }
 
+    /// Rows the queue header counts: the current song plus the
+    /// upcoming list. Under repeat-all the upcoming list already
+    /// ends with the current song's next-cycle copy, so adding the
+    /// current song again double-counted it (a 4-song loop read
+    /// "5 首"); an inserted current song is not in that list and
+    /// still counts once.
+    static func displayTotal(upcomingCount: Int, hasCurrent: Bool,
+                             upcomingIncludesCurrentCopy: Bool) -> Int {
+        upcomingCount + (hasCurrent && !upcomingIncludesCurrentCopy ? 1 : 0)
+    }
+
     /// A fresh shuffle cycle: the whole queue re-shuffled, with the
     /// song that just finished kept out of the head slot when any
     /// other song exists, so repeat-all + shuffle neither replays

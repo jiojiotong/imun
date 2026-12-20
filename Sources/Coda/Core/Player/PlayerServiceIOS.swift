@@ -261,6 +261,8 @@ final class PlayerService: ObservableObject {
     }
     @Published var volume: Float = 1 {
         didSet {
+            let sanitized = volume.isFinite ? min(max(volume, 0), 1) : 0.8
+            if sanitized != volume { volume = sanitized; return }
             engine.volume = volume
             UserDefaults.standard.set(volume, forKey: "player.volume")
         }
@@ -343,6 +345,19 @@ final class PlayerService: ObservableObject {
     /// True upcoming count; `upcomingTracks` is capped at 200 rows for
     /// display, so headers must not count it directly.
     var upcomingTrackCount: Int { nextCandidates().count }
+
+    /// Current + upcoming for the queue header, without counting
+    /// the repeat-all wrap copy of the current song twice.
+    var queueDisplayTotal: Int {
+        let includesCurrentCopy = !isFMMode && repeatMode == .all
+            && source.qishuiFeed == nil
+            && activeQueue.indices.contains(currentIndex)
+            && activeQueue[currentIndex].id == currentTrack?.id
+        return PlaybackQueuePlan.displayTotal(
+            upcomingCount: upcomingTrackCount,
+            hasCurrent: hasCurrentTrack,
+            upcomingIncludesCurrentCopy: includesCurrentCopy)
+    }
 
     /// The song a user-initiated "next" would start, when it can be known
     /// locally. Drives the interactive swipe-up page preview.
@@ -588,6 +603,15 @@ final class PlayerService: ObservableObject {
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
                       reason == .oldDeviceUnavailable else { return }
+                // The old device is gone but the route landed on
+                // another private output (wired unplugged while
+                // AirPods are connected): playback continuing
+                // there is not blasting the speaker, so do not
+                // pause for it.
+                let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+                if outputs.contains(where: {
+                    $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+                }) { return }
                 // Headphones gone mid-interruption: the recorded
                 // resume intent must not blast the speaker after.
                 if self.interruptionActive {
@@ -597,6 +621,33 @@ final class PlayerService: ObservableObject {
                 guard self.isPlaying else { return }
                 self.advancingAfterFailure = false
                 self.pause()
+            }
+        }
+        // Media services reset (mediaserverd restart): the session
+        // category and every player item are invalidated. Without
+        // this the player stayed "playing" over a dead item and
+        // the play button toggled that corpse forever.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                try? AVAudioSession.sharedInstance().setCategory(
+                    .playback, mode: .default, policy: .longFormAudio, options: [])
+                self.interruptionActive = false
+                self.wasPlayingBeforeInterruption = false
+                if self.engine.hasCurrentItem, self.livePlaybackTime.isFinite {
+                    self.progress = max(0, self.livePlaybackTime)
+                }
+                self.advancingAfterFailure = false
+                self.pause()
+                // Drop the invalidated item so the next play press
+                // re-resolves at the saved position instead of
+                // resuming a dead deck.
+                self.clearEngine()
+                self.releaseCurrentPlaybackResources()
+                NowPlayingManager.shared.updateElapsed(self.progress, rate: 0)
             }
         }
         #endif
@@ -1566,7 +1617,20 @@ final class PlayerService: ObservableObject {
             activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == current.id }.count - 1
         } ?? 0
         shuffleEnabled.toggle()
-        guard let current = currentTrack else { return }
+        guard let current = currentTrack else {
+            // No playhead to keep: the shuffled order must still be
+            // built from the queue (a restored/legacy queue with no
+            // current song left `activeQueue` empty or stale, so
+            // upcoming/next saw nothing), and a stale index hid the
+            // head of the list from the upcoming derivation.
+            shuffledQueue = shuffleEnabled ? queue.shuffled() : []
+            currentIndex = -1
+            // No persistState: with no current song the session is
+            // nil and persisting would erase a restored legacy
+            // queue; the shuffle preference itself is already
+            // saved by its didSet.
+            return
+        }
         if shuffleEnabled {
             // Leaving the listed order: currentIndex is the exact
             // queue occurrence being kept at the head.
@@ -2347,7 +2411,7 @@ final class PlayerService: ObservableObject {
         lastFailureMessage = nil
         isTrial = false
         lyrics = nil
-        lyricsSource = LyricsSource.saved(for: track.id)
+        lyricsSource = LyricsSource.saved(for: track)
         resolvedLyricsSource = nil
         lyricsLoadFailed = false
         scrobbled = false
@@ -3129,7 +3193,7 @@ final class PlayerService: ObservableObject {
         // failure must not restore the old source over the new pick.
         guard selectionID == lyricsSourceSelectionID else { return }
         if loaded {
-            source.save(for: track.id)
+            source.save(for: track)
         } else if currentTrack?.id == track.id {
             lyricsSource = previousSource
         }
@@ -3155,7 +3219,7 @@ final class PlayerService: ObservableObject {
         // useful request. Startup and presentation share this same task.
         let requestID = UUID()
         lyricsRequestID = requestID
-        let source = explicitSource ?? LyricsSource.saved(for: track.id)
+        let source = explicitSource ?? LyricsSource.saved(for: track)
         if lyrics == nil { lyricsSource = source }
         lyricsSourceLoading = true
         let task = Task { await fetchLyrics(for: track, generation: generation, source: source, requestID: requestID, userInitiated: userInitiated) }
@@ -3835,7 +3899,7 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         pause()
         applyPlaybackSession(session)
-        startPlaying(session.currentTrack, resumeAt: session.progress, userInitiated: true)
+        startPlaying(session.currentTrack, resumeAt: progress, userInitiated: true)
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
@@ -3872,8 +3936,14 @@ final class PlayerService: ObservableObject {
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
         isFMMode = session.isFM
         fmUpcoming = []
-        progress = min(max(0, session.progress), max(0, session.currentTrack.duration))
-        duration = session.currentTrack.duration
+        // Unknown duration (0/NaN metadata) must not clamp the
+        // saved position to 0: the resume point is the only
+        // record of where the listener was.
+        let knownDuration = session.currentTrack.duration
+        progress = knownDuration.isFinite && knownDuration > 0
+            ? min(max(0, session.progress), knownDuration)
+            : max(0, session.progress)
+        duration = knownDuration.isFinite && knownDuration > 0 ? knownDuration : 0
         scrobbled = true
     }
 

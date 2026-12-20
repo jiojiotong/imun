@@ -120,6 +120,30 @@ def _remote_id_match(column, provider: str, normalized: str):
                and_(normalized == "0", stripped == ""))
 
 
+def _canonical_remote_id(provider: str, remote_id: str | None) -> str:
+    """The identity a stored row reads back as.
+
+    Rows written before clean_remote_id existed (or hand-edited)
+    can carry surrounding/internal whitespace or invisible format
+    characters (" 456 ", "4\\u200b56"): normalization alone left
+    those spellings intact, so the row read back under a key the
+    client never sends -- re-adding created a second copy beside
+    it, and playlist delete/reorder matched nothing. Canonicalize
+    through the same cleaning new writes get; an id that is empty
+    after cleaning (or still overlong) stays visibly unusable for
+    the caller's length/empty checks instead of raising here.
+    """
+    raw = remote_id or ""
+    try:
+        return _normalize_remote_id(provider, clean_remote_id(raw))
+    except ValueError:
+        stripped = re.sub(
+            r"[\s\x00-\x1f\x7f\u00ad\u061c\u180e\u200b\u200e\u200f"
+            r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+",
+            "", raw)
+        return _normalize_remote_id(provider, stripped)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.validate_runtime()
@@ -163,7 +187,11 @@ async def lifespan(app: FastAPI):
         except (TimeoutError, asyncio.CancelledError):
             log.warning('startup NAS sync still running at '
                         'shutdown; abandoning it')
-        runtime.flush()
+        try:
+            runtime.flush()
+        except Exception:
+            log.warning('traffic flush failed at shutdown',
+                        exc_info=True)
         await lx_pool.shutdown()
 
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -236,8 +264,7 @@ class _BodyLimit:
         return settings.body_limit_bytes
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http" or scope.get("method") in (
-                "GET", "HEAD", "OPTIONS"):
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
         limit = self._limit(scope.get("path", ""))
@@ -250,6 +277,12 @@ class _BodyLimit:
                     declared = None
         if declared is not None and declared > limit:
             await self._reject(send, limit, scope.get("path", ""))
+            return
+        if scope.get("method") in ("GET", "HEAD", "OPTIONS"):
+            # No pre-read for bodyless methods, but a declared
+            # oversize body is still refused above instead of
+            # being uploaded whole and discarded unread.
+            await self.app(scope, receive, send)
             return
         chunks, total = [], 0
         while True:
@@ -339,7 +372,11 @@ async def controls(request, call_next):
         # Probe prepare ('/audio-sources/probe') belongs in the probe
         # bucket too: a batch import spends one prepare per source,
         # and on the 90/min console bucket it starved mid-batch.
-        key = 'console-auth' if path.endswith(('/activate','/login','/password')) else 'console-probe' if path.endswith(('/audio-sources/probe','/audio-sources/probe-request','/audio-sources/probe-media','/audio-sources/probe-confirm','/reprobe','/verify_shot','/verify_input','/verify_cancel')) or (path.startswith('/admin/api/accounts/') and path.endswith('/check')) else 'console'
+        # Exact admin-auth paths only: endswith('/password')
+        # also caught the per-user password reset
+        # (/admin/api/users/<id>/password), so resetting a few
+        # users shared the 10/min login bucket and 429'd.
+        key = 'console-auth' if path in ('/admin/api/activate','/admin/api/login','/admin/api/password') else 'console-probe' if path.endswith(('/audio-sources/probe','/audio-sources/probe-request','/audio-sources/probe-media','/audio-sources/probe-confirm','/reprobe','/verify_shot','/verify_input','/verify_cancel')) or (path.startswith('/admin/api/accounts/') and path.endswith('/check')) else 'console'
     elif path.startswith('/v1/me/cache/'):
         key = None  # signed stream URL; Range requests must not 429
     elif path.startswith('/v1/'):
@@ -594,6 +631,12 @@ def healthz():
             raw = engine.raw_connection()
             try:
                 cursor = raw.cursor()
+                # Save/restore: the raw connection returns to
+                # the pool, and a bare PRAGMA set left every
+                # later user of that connection with a 1s busy
+                # timeout instead of the configured one.
+                cursor.execute("PRAGMA busy_timeout")
+                _saved_timeout = cursor.fetchone()[0]
                 cursor.execute("PRAGMA busy_timeout=1000")
                 try:
                     cursor.execute("BEGIN IMMEDIATE")
@@ -602,6 +645,11 @@ def healthz():
                     if "locked" not in str(exc).lower():
                         raise
                 finally:
+                    try:
+                        cursor.execute(
+                            f"PRAGMA busy_timeout={int(_saved_timeout)}")
+                    except Exception:
+                        pass
                     cursor.close()
             finally:
                 raw.close()
@@ -742,6 +790,18 @@ def auth_result(user: User, db: Session | None = None,
             avatar_version=user.avatar_version or 0)
 
 
+def _user_by_email(db: Session, email: str) -> User | None:
+    # Accounts created before emails were lowercased on write (or
+    # restored from an older database) can carry a mixed-case
+    # address: an exact match on the lowercased login email missed
+    # them entirely (401 with the right password), and the
+    # registration duplicate check missed them too, minting a
+    # second account for the same address. Match case-insensitively;
+    # the oldest row wins if duplicates already exist.
+    return db.scalar(select(User).where(
+        func.lower(User.email) == email.lower()).order_by(User.id))
+
+
 def create_user(credentials: Credentials, db: Session) -> User:
     if not settings.register_enabled or not runtime.controls.registration: raise HTTPException(403, "注册暂未开放")
     # Same rule as password change / admin reset: leading/trailing
@@ -753,9 +813,16 @@ def create_user(credentials: Credentials, db: Session) -> User:
             or not credentials.password.strip():
         raise HTTPException(422, "密码不要带首尾空格")
     email = credentials.email.lower()
-    if db.scalar(select(User).where(User.email == email)):
+    if _user_by_email(db, email) is not None:
         raise HTTPException(409, "这个邮箱已经注册")
-    user = User(email=email, password_hash=hash_password(credentials.password),
+    hashed = hash_password(credentials.password)
+    # Hashing takes ~270ms: an admin closing registration in that
+    # window must stop this signup too, not just the next one --
+    # the gate was only checked before the hash started.
+    if not settings.register_enabled \
+            or not runtime.controls.registration:
+        raise HTTPException(403, "注册暂未开放")
+    user = User(email=email, password_hash=hashed,
                 display_name=clean_display_name(credentials.display_name))
     db.add(user)
     try:
@@ -786,7 +853,7 @@ _DUMMY_HASH = hash_password("imun-login-timing-equalizer")
 @app.post("/v1/auth/login", response_model=TokenResponse)
 def login(request: Request, credentials: LoginCredentials,
           db: Session = Depends(db_session)):
-    user = db.scalar(select(User).where(User.email == credentials.email.lower()))
+    user = _user_by_email(db, credentials.email)
     encoded = user.password_hash if user is not None and user.is_active else _DUMMY_HASH
     # Verify unconditionally, before the existence/active check:
     # `user is None or not user.is_active or not verify(...)`
@@ -839,6 +906,17 @@ def refresh_token(request: Request, user: User = Depends(current_user),
         # token's issue time instead.
         origin = min(int(claims.get("iat") or _time.time()),
                      int(_time.time()))
+    if session is not None and not session.chain:
+        # A legacy/hand-edited row with an empty chain: minting the
+        # refreshed token under a fresh chain (auth_result's
+        # fallback) unlinked it from this token, so logging out the
+        # new token left this one valid for its whole lifetime.
+        # Stamp a real chain on the presented row first so both
+        # tokens share it. A logout racing this either revokes the
+        # row before auth_result rechecks it (refused there) or
+        # after issuance (and revokes the whole chain).
+        session.chain = secrets.token_hex(16)
+        db.commit()
     chain = session.chain if session is not None else None
     if _time.time() - origin > settings.refresh_absolute_days * 86400:
         log.warning("refresh refused past absolute cap user=%s "
@@ -886,9 +964,18 @@ def logout(request: Request, db: Session = Depends(db_session)):
             log.warning("logout session row user mismatch user=%s",
                         user_id)
             rows = [session]
-        elif session is not None:
+        elif session is not None and session.chain:
+            # Filter by account as well as chain: an empty or
+            # collided chain value shared with another account's
+            # rows (legacy rows, a mixed restore) made one user's
+            # logout revoke every token carrying that chain.
             rows = list(db.scalars(select(TokenSession).where(
-                TokenSession.chain == session.chain)))
+                TokenSession.chain == session.chain,
+                TokenSession.user_id == user_id)))
+        elif session is not None:
+            # Empty chain names no family; revoke only the
+            # presented token instead of every empty-chain row.
+            rows = [session]
         else:
             claims = _token_claims(presented)
             rows = [TokenSession(
@@ -970,6 +1057,20 @@ def _profile_response(user: User) -> ProfileResponse:
         avatar_version=user.avatar_version or 0)
 
 
+def _require_active_user(db: Session, user_id: int) -> User:
+    """Re-read account state inside the write lock.
+
+    current_user checked is_active when the request started; an
+    admin disable (or account deletion) landing while the request
+    queued on _write_lock must not let the write through anyway --
+    profile/avatar already rechecked, favorites/playlists did not.
+    """
+    fresh = db.get(User, user_id, populate_existing=True)
+    if fresh is None or not fresh.is_active:
+        raise HTTPException(401, "账号不可用，请重新登录")
+    return fresh
+
+
 @app.get("/v1/me/profile", response_model=ProfileResponse)
 def my_profile(user: User = Depends(current_user)):
     return _profile_response(user)
@@ -997,20 +1098,50 @@ def update_profile(value: ProfileUpdate,
 
 
 # Avatar upload: raw image bytes (client downsizes/crops to a
-# small JPEG). Magic bytes decide the type, never the header the
-# client claims; anything else is refused before storage. The
-# trailer must be there too: a truncated upload (magic only)
-# used to store happily, after which has_avatar was true, the
-# client rendered its fallback icon, and only a manual remove
-# cleared the broken image.
+# small JPEG). The decoded format decides the type, never the
+# header the client claims; anything else is refused before
+# storage.
 _AVATAR_MAX_BYTES = 512 * 1024
-_AVATAR_TYPES = ((b"\xff\xd8\xff", b"\xff\xd9", "image/jpeg"),
-                 (b"\x89PNG\r\n\x1a\n", b"IEND\xaeB`\x82",
-                  "image/png"))
+_AVATAR_MAX_SIDE = 2048
 
 
-def _store_avatar(user_id: int, data: bytes,
-                  content_type: str) -> ProfileResponse:
+def _avatar_content_type(data: bytes) -> str | None:
+    """Real image check, not magic+trailer.
+
+    A 4-byte "JPEG" (SOI+EOI) and a signature+IEND "PNG" passed
+    the old magic/trailer test, stored happily, and left
+    has_avatar true over an image no client could render. Decode
+    with Pillow (already a dependency via qrcode[pil]): format
+    must be JPEG/PNG, dimensions bounded (a tiny compressed file
+    can declare a 10000x10000 canvas the phone then tries to
+    decode), and the pixel data must actually load.
+    """
+    import io
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as image:
+            kind = {"JPEG": "image/jpeg",
+                    "PNG": "image/png"}.get(image.format or "")
+            width, height = image.size
+            if (kind is None or width < 1 or height < 1
+                    or width > _AVATAR_MAX_SIDE
+                    or height > _AVATAR_MAX_SIDE):
+                return None
+            image.verify()
+        # verify() leaves the image unusable; reopen and load the
+        # pixels so a truncated scan/IDAT is refused too.
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+        return kind
+    except Exception:
+        return None
+
+
+def _store_avatar(user_id: int, data: bytes) -> ProfileResponse:
+    # Validate in this worker thread, not on the event loop.
+    content_type = _avatar_content_type(data)
+    if content_type is None:
+        raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
     with _write_lock, SessionLocal() as db:
         fresh = db.get(User, user_id, populate_existing=True)
         if fresh is None or not fresh.is_active:
@@ -1034,18 +1165,10 @@ async def upload_avatar(request: Request,
         raise HTTPException(422, "头像图片为空，请换一张")
     if len(data) > _AVATAR_MAX_BYTES:
         raise HTTPException(422, "头像图片过大，请换一张")
-    content_type = next(
-        (kind for magic, trailer, kind in _AVATAR_TYPES
-         if data.startswith(magic) and data.endswith(trailer)), None)
-    if content_type is None:
-        raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
-    # The DB write runs in a thread: this handler is async, and
-    # taking _write_lock + committing inline blocked the event
-    # loop for every concurrent request whenever a sync route
-    # held the lock (or SQLite was busy), stalling the whole
-    # service behind one avatar upload.
-    return await asyncio.to_thread(
-        _store_avatar, user.id, data, content_type)
+    # Validation + DB write run in a thread: this handler is
+    # async, and decoding/taking _write_lock/committing inline
+    # blocked the event loop for every concurrent request.
+    return await asyncio.to_thread(_store_avatar, user.id, data)
 
 
 @app.delete("/v1/me/avatar", response_model=ProfileResponse)
@@ -1078,8 +1201,16 @@ def my_avatar(user: User = Depends(current_user),
     # changed it (the client's version check triggers a fetch,
     # the HTTP cache would answer it stale). The route used to
     # set max-age=86400 that the middleware silently overwrote.
+    # Whitelist the stored type: a hand-edited row must not turn
+    # this authenticated route into an arbitrary-content one.
+    media_type = fresh.avatar_content_type
+    if media_type not in ("image/jpeg", "image/png"):
+        media_type = ("image/png"
+                      if fresh.avatar_data.startswith(
+                          b"\x89PNG\r\n\x1a\n")
+                      else "image/jpeg")
     return Response(content=fresh.avatar_data,
-                    media_type=fresh.avatar_content_type or "image/jpeg")
+                    media_type=media_type)
 
 
 def _favorite_response(row: Favorite) -> FavoriteResponse:
@@ -1087,10 +1218,10 @@ def _favorite_response(row: Favorite) -> FavoriteResponse:
     # id, so the client's provider/kind/id key matches the catalog
     # item it came from instead of lighting up as a second song.
     return FavoriteResponse(
-        id=row.id, kind=row.kind, provider=row.provider,
-        remote_id=_normalize_remote_id(row.provider, row.remote_id),
-        title=row.title, subtitle=row.subtitle,
-        cover_url=row.cover_url, payload=row.payload,
+        id=row.id, kind=row.kind or "song", provider=row.provider or "",
+        remote_id=_canonical_remote_id(row.provider, row.remote_id),
+        title=row.title or "未知标题", subtitle=row.subtitle or "",
+        cover_url=row.cover_url or "", payload=row.payload,
         created_at=row.created_at)
 
 
@@ -1146,8 +1277,14 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
         else:
             merged.pop(key, None)
     existing.payload = json.dumps(merged, ensure_ascii=False)
+    # Repair a legacy spelling (" 456 ") to the canonical id the
+    # client sends, so the row stops being a second identity.
+    existing.remote_id = value.remote_id
     try:
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "收藏冲突，请重试")
     except StaleDataError:
         # Deleted on another device between the lookup and here.
         db.rollback()
@@ -1170,15 +1307,52 @@ def add_favorite(value: FavoriteCreate, user: User = Depends(current_user), db: 
         return _add_favorite(value, user, db)
 
 
+def _find_favorite(db, user_id, provider, kind, remote_id):
+    rows = list(db.scalars(select(Favorite).where(and_(
+        Favorite.user_id == user_id, Favorite.provider == provider,
+        Favorite.kind == kind,
+        _remote_id_match(Favorite.remote_id, provider, remote_id)))))
+    for row in rows:
+        if row.remote_id == remote_id:
+            return row
+    if rows:
+        return rows[0]
+    # Legacy spellings the SQL predicate cannot see (whitespace /
+    # format characters inside the stored id): compare canonical
+    # identities in Python. Columns only; this runs on a miss.
+    for row in db.scalars(select(Favorite).where(and_(
+            Favorite.user_id == user_id,
+            Favorite.provider == provider,
+            Favorite.kind == kind))):
+        if _canonical_remote_id(provider, row.remote_id) == remote_id:
+            return row
+    return None
+
+
 def _add_favorite(value, user, db):
+    _require_active_user(db, user.id)
     value.remote_id = _normalize_remote_id(value.provider,
                                            value.remote_id)
-    existing = db.scalar(select(Favorite).where(and_(Favorite.user_id == user.id, Favorite.provider == value.provider,
-                                                     Favorite.kind == value.kind,
-                                                     _remote_id_match(Favorite.remote_id, value.provider, value.remote_id))))
+    existing = _find_favorite(db, user.id, value.provider,
+                              value.kind, value.remote_id)
     if existing: return _refresh_favorite(existing, value, db)
     count = db.scalar(select(func.count(Favorite.id)).where(Favorite.user_id == user.id))
-    if count >= settings.max_favorites_per_user: raise HTTPException(413, "收藏数量已达到上限")
+    if count >= settings.max_favorites_per_user:
+        # Legacy variant rows ("0123" beside "123") read back as
+        # one favorite; counting rows left the user stuck at the
+        # cap with fewer visible favorites and no way to free a
+        # slot by unliking (delete already removes both variants).
+        # Recount what actually reads back, like the playlist-song
+        # cap; the decode pass only runs at the cap.
+        visible = {
+            (provider, kind,
+             _canonical_remote_id(provider, remote_id))
+            for provider, kind, remote_id in db.execute(
+                select(Favorite.provider, Favorite.kind,
+                       Favorite.remote_id)
+                .where(Favorite.user_id == user.id))}
+        if len(visible) >= settings.max_favorites_per_user:
+            raise HTTPException(413, "收藏数量已达到上限")
     favorite = Favorite(user_id=user.id, provider=value.provider, kind=value.kind, remote_id=value.remote_id,
                         title=value.title, subtitle=value.subtitle, cover_url=value.cover_url,
                         # Empty entries are clear signals for the
@@ -1191,8 +1365,8 @@ def _add_favorite(value, user, db):
         db.commit()
     except IntegrityError:
         db.rollback()
-        existing = db.scalar(select(Favorite).where(and_(Favorite.user_id == user.id, Favorite.provider == value.provider,
-                                                        Favorite.kind == value.kind, Favorite.remote_id == value.remote_id)))
+        existing = _find_favorite(db, user.id, value.provider,
+                                  value.kind, value.remote_id)
         if existing is not None:
             return _refresh_favorite(existing, value, db)
         raise HTTPException(409, "收藏冲突，请重试")
@@ -1204,20 +1378,24 @@ def _add_favorite(value, user, db):
 @app.delete("/v1/me/favorites/{favorite_id}", status_code=204)
 def delete_favorite(favorite_id: IdPath, user: User = Depends(current_user), db: Session = Depends(db_session)):
     with _write_lock:
+        _require_active_user(db, user.id)
         favorite = db.scalar(select(Favorite).where(and_(Favorite.id == favorite_id, Favorite.user_id == user.id)))
         if favorite is None: raise HTTPException(404, "收藏不存在")
-        # Legacy variant rows of the same song ("0123" beside
-        # "123") read back as one favorite; deleting only the
-        # named row let the variant reappear on the next refresh
-        # as if the unlike never happened.
-        db.execute(sql_delete(Favorite).where(
+        # Legacy variant rows of the same song ("0123" or " 123 "
+        # beside "123") read back as one favorite; deleting only
+        # the named row let the variant reappear on the next
+        # refresh as if the unlike never happened.
+        canonical = _canonical_remote_id(favorite.provider,
+                                         favorite.remote_id)
+        ids = [row.id for row in db.scalars(select(Favorite).where(
             Favorite.user_id == user.id,
             Favorite.provider == favorite.provider,
-            Favorite.kind == favorite.kind,
-            _remote_id_match(
-                Favorite.remote_id, favorite.provider,
-                _normalize_remote_id(favorite.provider,
-                                     favorite.remote_id))))
+            Favorite.kind == favorite.kind))
+            if _canonical_remote_id(favorite.provider,
+                                    row.remote_id) == canonical]
+        if ids:
+            db.execute(sql_delete(Favorite).where(
+                Favorite.id.in_(ids)))
         db.commit()
     log.info("favorite deleted user=%s id=%s", user.id, favorite_id)
 
@@ -1442,6 +1620,7 @@ def create_playlist(value: PlaylistCreate, response: Response,
     fingerprint = hashlib.sha256(
         f"playlist\0{value.title}".encode()).hexdigest()
     with _write_lock:
+        _require_active_user(db, user.id)
         replay = _idempotent_replay(user, db, idempotency_key,
                                     fingerprint, response)
         if replay is not None:
@@ -1496,6 +1675,7 @@ def create_playlist_with_song(value: PlaylistWithSongCreate,
         f"with-song\0{value.title}\0{value.song.provider}\0"
         f"{value.song.id}".encode()).hexdigest()
     with _write_lock:
+        _require_active_user(db, user.id)
         replay = _idempotent_replay(user, db, idempotency_key,
                                     fingerprint, response)
         if replay is not None:
@@ -1551,6 +1731,7 @@ def _fresh_playlist(db: Session, playlist_id: int) -> Playlist:
     current = db.get(Playlist, playlist_id, populate_existing=True)
     if current is None:
         raise HTTPException(404, "歌单不存在")
+    _require_active_user(db, current.user_id)
     return current
 
 
@@ -1593,12 +1774,13 @@ def _decode_song(payload: str, row: PlaylistSong | None = None
             # key, so the client could neither delete nor reorder
             # that song: both silently matched nothing. The row
             # wins; display fields still come from the payload.
+            canonical = _canonical_remote_id(row.provider,
+                                             row.remote_id)
             if row.provider in ("netease", "qishui", "qq",
                                 "kugou", "bodian") \
-                    and row.remote_id and len(row.remote_id) <= 256:
+                    and canonical and len(canonical) <= 256:
                 song.provider = row.provider
-                song.id = _normalize_remote_id(row.provider,
-                                               row.remote_id)
+                song.id = canonical
             else:
                 # The row identity itself is unusable (unknown
                 # provider, empty/overlong id): showing the song
@@ -1647,6 +1829,10 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
     position): non-empty incoming fields win and metadata merges
     key-wise, so a copy carrying playback handles is never
     downgraded by a poorer one, and a stale cover/title heals."""
+    # Repair a legacy spelling to the canonical id (see
+    # _canonical_remote_id) so delete/reorder match the row.
+    existing.provider = value.provider
+    existing.remote_id = value.id
     old = _decode_song(existing.payload, existing)
     if old is None:
         existing.payload = _stored_song(value).model_dump_json()
@@ -1675,6 +1861,9 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
 def _commit_song_merge(db):
     try:
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "歌单歌曲冲突，请重试")
     except StaleDataError:
         db.rollback()
         raise HTTPException(404, "歌单不存在")
@@ -1692,11 +1881,23 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
 
 def _add_playlist_song(value, playlist, db):
     key = dict(playlist_id=playlist.id, provider=value.provider, remote_id=value.id)
-    existing = db.scalar(select(PlaylistSong).where(
+    matches = list(db.scalars(select(PlaylistSong).where(
         PlaylistSong.playlist_id == playlist.id,
         PlaylistSong.provider == value.provider,
         _remote_id_match(PlaylistSong.remote_id, value.provider,
-                         value.id)))
+                         value.id))))
+    existing = next((row for row in matches
+                     if row.remote_id == value.id),
+                    matches[0] if matches else None)
+    if existing is None:
+        # Legacy whitespace/format spellings (see _find_favorite).
+        for row in db.scalars(select(PlaylistSong).where(
+                PlaylistSong.playlist_id == playlist.id,
+                PlaylistSong.provider == value.provider)):
+            if _canonical_remote_id(value.provider,
+                                    row.remote_id) == value.id:
+                existing = row
+                break
     if existing is not None:
         # Adding to a playlist used to log nothing on either path,
         # so a landed add and a deduped re-add were both invisible
@@ -1721,6 +1922,19 @@ def _add_playlist_song(value, playlist, db):
             raise HTTPException(413, "歌单歌曲数量已达到上限")
     tail = db.scalar(select(func.max(PlaylistSong.position))
                      .where(PlaylistSong.playlist_id == playlist.id))
+    if tail is not None and tail >= 2**62:
+        # A legacy/hand-edited position near int64 max made the
+        # append overflow the driver (surfaced as a misleading
+        # 401 by the OverflowError handler) and the song could
+        # never be added. Renumber in current order, then append.
+        rows = list(db.scalars(
+            select(PlaylistSong)
+            .where(PlaylistSong.playlist_id == playlist.id)
+            .order_by(PlaylistSong.position, PlaylistSong.id)))
+        for index, row in enumerate(rows):
+            row.position = index
+        db.flush()
+        tail = len(rows) - 1
     db.add(PlaylistSong(**key, payload=_stored_song(value).model_dump_json(),
                         position=(tail if tail is not None else -1) + 1))
     try:
@@ -1790,7 +2004,7 @@ def _reorder_playlist_songs(value, playlist, db):
     # exist, the first keeps the listed slot and the other stays
     # in the unlisted tail instead of being dropped or doubled.
     def row_key(row):
-        return (row.provider, _normalize_remote_id(row.provider,
+        return (row.provider, _canonical_remote_id(row.provider,
                                                    row.remote_id))
     by_key = {}
     for row in rows:
@@ -1831,11 +2045,17 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
         raise HTTPException(422, str(exc))
     with _write_lock:
         _fresh_playlist(db, playlist.id)
-        db.execute(sql_delete(PlaylistSong).where(
+        # Canonical scan: a legacy " 456 " row reads back as 456,
+        # so deleting 456 must remove it (the SQL predicate only
+        # knew leading-zero variants).
+        ids = [row.id for row in db.scalars(select(PlaylistSong).where(
             PlaylistSong.playlist_id == playlist.id,
-            PlaylistSong.provider == provider,
-            _remote_id_match(PlaylistSong.remote_id, provider,
-                             remote_id)))
+            PlaylistSong.provider == provider))
+            if _canonical_remote_id(provider,
+                                    row.remote_id) == remote_id]
+        if ids:
+            db.execute(sql_delete(PlaylistSong).where(
+                PlaylistSong.id.in_(ids)))
         db.commit()
     log.info("playlist song deleted playlist=%s provider=%s",
              playlist.id, provider)

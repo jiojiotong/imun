@@ -31,6 +31,12 @@ final class MainWindowVisibility: ObservableObject {
     private var observers: [NSObjectProtocol] = []
 
     private init() {
+        // Launched into the background (CarPlay, a remote command):
+        // starting "visible" ran per-frame animations nobody saw
+        // until the first resign/become-active pair.
+        if UIApplication.shared.applicationState != .active {
+            isVisible = false
+        }
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil,
@@ -40,6 +46,14 @@ final class MainWindowVisibility: ObservableObject {
             center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
                                queue: .main) { [weak self] _ in
                 self?.update(isVisible: true, isOnScreen: true)
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
+                               queue: .main) { [weak self] _ in
+                self?.update(isVisible: false, isOnScreen: false)
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
+                               queue: .main) { [weak self] _ in
+                self?.update(isVisible: false, isOnScreen: true)
             },
         ]
     }

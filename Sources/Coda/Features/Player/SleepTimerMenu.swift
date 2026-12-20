@@ -38,7 +38,18 @@ struct SleepTimerMenu: View {
                 }
             }
         } label: {
-            Label(menuTitle, systemImage: sleepTimer.state.isActive ? "timer.circle.fill" : "timer")
+            // The remaining time is derived from the deadline, so
+            // without a tick the label froze at the value from
+            // when it last rendered ("剩余 29:59" for half an
+            // hour). Only the label ticks: rebuilding the whole
+            // menu every second can dismiss it while open.
+            if case .countdown = sleepTimer.state {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Label(menuTitle, systemImage: "timer.circle.fill")
+                }
+            } else {
+                Label(menuTitle, systemImage: sleepTimer.state.isActive ? "timer.circle.fill" : "timer")
+            }
         }
         .disabled(!player.hasCurrentTrack && !sleepTimer.state.isActive)
     }
@@ -116,7 +127,15 @@ struct SleepTimerWheelSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
-                if let activeStatus {
+                if case .countdown = sleepTimer.state {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        if let activeStatus {
+                            Text(activeStatus)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if let activeStatus {
                     Text(activeStatus)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

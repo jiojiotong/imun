@@ -62,6 +62,7 @@ struct PlaylistDetailView: View {
     @State private var confirmDelete = false
     @State private var showRename = false
     @State private var isRenaming = false
+    @State private var isHeartbeatLoading = false
     @State private var playlistName = ""
     @Environment(\.dismiss) private var dismiss
     @State private var searchFocused = false
@@ -163,7 +164,10 @@ struct PlaylistDetailView: View {
     }
 
     private func deletePlaylist() {
-        guard !isDeleting, isOwnPlaylist, !isLikedPlaylist else { return }
+        // Rename and delete raced: the delete dismissed the page
+        // and the rename toast landed afterwards on whatever
+        // page replaced it.
+        guard !isDeleting, !isRenaming, isOwnPlaylist, !isLikedPlaylist else { return }
         isDeleting = true
         Task {
             defer { isDeleting = false }
@@ -232,7 +236,14 @@ struct PlaylistDetailView: View {
                 .transition(.opacity)
             }
 
-            if supportsPlaylistSearch && !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            #endif
+
+            // The wide header carries a search field on macOS and
+            // iPad too, but the match count / clear / no-match
+            // state were iOS-only: on Mac the list silently
+            // filtered with no count and no way back but deleting
+            // the text by hand.
+            if !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Text("找到 \(filteredTracks.count) 首匹配歌曲")
                     if !isSearchActive {
@@ -250,7 +261,6 @@ struct PlaylistDetailView: View {
                         .frame(minHeight: 180)
                 }
             }
-            #endif
 
             if !filteredTracks.isEmpty {
                 MusicTrackPanel(
@@ -315,11 +325,25 @@ struct PlaylistDetailView: View {
             title: detail.name,
             subtitle: detail.creator?.nickname ?? account.provider.name,
             avatarURL: detail.creator?.avatarUrl,
-            metadataText: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放",
+            metadataText: playlistMetadata(detail),
             filter: $model.filter, searchFocused: $searchFocused
         ) {
             detailActions(detail)
         }
+    }
+
+    /// Unknown counts arrive as 0: a fresh own playlist read
+    /// "0 首歌曲 · 0 次播放" above its loaded rows. Omit what
+    /// the provider did not tell us; loaded rows are a floor
+    /// for the track count.
+    private func playlistMetadata(_ detail: PlaylistDetail) -> String {
+        var parts: [String] = []
+        let count = max(detail.trackCount, model.tracks.count)
+        if count > 0 { parts.append("\(count) 首歌曲") }
+        if detail.playCount > 0 {
+            parts.append("\(Formatters.playCount(detail.playCount)) 次播放")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
@@ -334,6 +358,8 @@ struct PlaylistDetailView: View {
                 player.play(tracks: playable, source: detail.playSource,
                             context: .playlist(id: playlistID, name: detail.name))
             },
+            primaryTitle: model.filter.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ? "播放" : "播放筛选结果",
             showsSaveButton: supportsSave,
             horizontalPadding: horizontalPadding
         ) {
@@ -349,7 +375,7 @@ struct PlaylistDetailView: View {
                 }
                 if isLikedPlaylist {
                     Button(action: startHeartbeat) { Label("心动", image: "HeartPulse") }
-                        .disabled(playable.isEmpty)
+                        .disabled(playable.isEmpty || isHeartbeatLoading)
                 }
             if isOwnPlaylist, !isLikedPlaylist, account.provider.supportsPlaylistRename {
                 Button("重命名歌单") {
@@ -360,7 +386,7 @@ struct PlaylistDetailView: View {
             }
             if isOwnPlaylist, !isLikedPlaylist, account.provider.supports(.playlistDeletion) {
                 Button("删除歌单", role: .destructive) { confirmDelete = true }
-                    .disabled(isDeleting)
+                    .disabled(isDeleting || isRenaming)
             }
             Menu {
                 Picker("排序方式", selection: $model.sortOrder) {
@@ -400,10 +426,17 @@ struct PlaylistDetailView: View {
     }
 
     private func startHeartbeat() {
+        // Repeated taps queued parallel intelligence lists and
+        // whichever answered last replaced the queue.
+        guard !isHeartbeatLoading else { return }
+        isHeartbeatLoading = true
+        let binding = MusicProviderContext.shared.authenticationKey
         Task {
+            defer { isHeartbeatLoading = false }
             guard let seed = playable.randomElement() else { return }
             do {
                 let tracks = try await NeteaseAPI.intelligenceList(songID: seed.id, playlistID: playlistID)
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 guard !tracks.isEmpty else {
                     ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
                     return
@@ -411,6 +444,7 @@ struct PlaylistDetailView: View {
                 player.play(tracks: tracks, source: .playlist(playlistID), context: .heartbeat)
                 ToastCenter.shared.show(String(localized: "已开启心动模式"))
             } catch {
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

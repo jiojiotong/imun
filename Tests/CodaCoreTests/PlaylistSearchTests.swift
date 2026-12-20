@@ -6,7 +6,7 @@ import Testing
 @MainActor
 struct PlaylistSearchTests {
     @Test func searchesAllLoadedTracksInPlaylistOrder() throws {
-        let model = PlaylistContent(playlistID: 1)
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
         model.tracks = try (1...2_500).map { try track(id: $0, name: "Ordinary") }
         model.tracks[499] = try track(id: 500, name: "夜曲")
         model.tracks[2_499] = try track(id: 2_500, name: "夜曲 (Live)")
@@ -24,7 +24,7 @@ struct PlaylistSearchTests {
 
     @Test(arguments: ["\n 夜曲 \n", "周杰伦", "NOVEMBER", "cafe"])
     func searchesSongArtistAndAlbum(query: String) throws {
-        let model = PlaylistContent(playlistID: 1)
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
         model.tracks = [
             try track(id: 1, name: "夜曲", artist: "周杰伦", album: "November Café"),
             try track(id: 2, name: "Other", artist: "Other", album: "Other"),
@@ -35,7 +35,7 @@ struct PlaylistSearchTests {
     }
 
     @Test func updatesResultsAsMoreTracksArriveOrAreRemoved() async throws {
-        let model = PlaylistContent(playlistID: 1)
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
         model.tracks = [try track(id: 1, name: "Other")]
         model.filter = "夜曲"
         #expect(model.filteredTracks.isEmpty)
@@ -59,7 +59,7 @@ struct PlaylistSearchTests {
         (.artistName, [10, 20, 30]),
     ])
     func sortsStablyWithoutChangingCanonicalOrder(order: PlaylistTrackSort, expected: [Int]) throws {
-        let model = PlaylistContent(playlistID: 1)
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
         model.tracks = [
             try track(id: 30, name: "Song 10", artist: "B", album: "A"),
             try track(id: 10, name: "Song 2", artist: "A", album: "B"),
@@ -72,7 +72,7 @@ struct PlaylistSearchTests {
     }
 
     @Test func keepsSortOrderWhileSearchingLoadingAndClearing() async throws {
-        let model = PlaylistContent(playlistID: 1)
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
         model.tracks = [try track(id: 1, name: "Song 10")]
         model.sortOrder = .songName
         model.filter = "song"
@@ -89,6 +89,37 @@ struct PlaylistSearchTests {
 
         await model.remove(earlier)
         #expect(model.filteredTracks.map(\.id) == [1])
+    }
+
+    @Test func sortOrderPersistsAcrossModels() throws {
+        let defaults = Self.isolatedDefaults()
+        let model = PlaylistContent(playlistID: 1, defaults: defaults)
+        model.sortOrder = .artistName
+        let reopened = PlaylistContent(playlistID: 2, defaults: defaults)
+        #expect(reopened.sortOrder == .artistName)
+    }
+
+    private static func isolatedDefaults() -> UserDefaults {
+        let suite = "PlaylistSearchTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    @Test func filteredCacheTracksFilterAndSortChanges() throws {
+        let model = PlaylistContent(playlistID: 1, defaults: Self.isolatedDefaults())
+        model.tracks = [
+            try track(id: 1, name: "Song 10"),
+            try track(id: 2, name: "Song 2"),
+        ]
+        model.filter = "song"
+        #expect(model.filteredTracks.map(\.id) == [1, 2])
+        model.sortOrder = .songName
+        #expect(model.filteredTracks.map(\.id) == [2, 1])
+        model.filter = "10"
+        #expect(model.filteredTracks.map(\.id) == [1])
+        model.filter = ""
+        #expect(model.filteredTracks.map(\.id) == [2, 1])
     }
 
     private func track(id: Int, name: String, artist: String = "Artist", album: String = "Album") throws -> Track {

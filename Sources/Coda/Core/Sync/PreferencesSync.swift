@@ -84,6 +84,13 @@ final class PreferencesSync {
     private func captureLocalEdits(clock: SyncRevisionClock) throws {
         let currentPreferences = settingsManager.syncPreferences
         guard currentPreferences != localPreferences.lastObservedValues else { return }
+        // Fields this build no longer projects (removed settings) must
+        // not keep publishing their last merged value forever. Only
+        // keys we previously observed locally are dropped; unknown
+        // fields from newer peers were never in lastObservedValues.
+        for key in localPreferences.lastObservedValues.keys where currentPreferences[key] == nil {
+            localPreferences.mergedPreferences.fields.removeValue(forKey: key)
+        }
         for (key, value) in currentPreferences where localPreferences.lastObservedValues[key] != value {
             localPreferences.mergedPreferences.fields[key] = PreferenceEdit(value: value, revision: try clock.nextRevision())
         }

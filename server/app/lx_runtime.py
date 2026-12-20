@@ -101,6 +101,7 @@ def _node_binary():
 
 
 _permission_flags = None
+_permission_flags_node = None
 _permission_flags_until = 0.0
 _PROBE_CACHE_SECONDS = 300.0
 _permission_lock = threading.Lock()
@@ -114,9 +115,15 @@ def _node_permission_flags(node):
     child-process access to the worker; it does not restrict network,
     which is why lx.request is still parent-forwarded.
     """
-    global _permission_flags, _permission_flags_until
+    global _permission_flags, _permission_flags_node
+    global _permission_flags_until
     with _permission_lock:
+        # Keyed by the binary probed: IMUN_NODE can point at a
+        # different Node after an upgrade/config change, and the
+        # old binary's flags (or lack of them) must not be
+        # applied to the new one for the rest of the TTL.
         if (_permission_flags is not None
+                and _permission_flags_node == node
                 and time.monotonic() < _permission_flags_until):
             return _permission_flags
         flags = _probe_permission_flags(node)
@@ -125,6 +132,7 @@ def _node_permission_flags(node):
         # used to leave every worker unsandboxed until the
         # server restarted, with only the first warning logged.
         _permission_flags = flags
+        _permission_flags_node = node
         _permission_flags_until = time.monotonic() + _PROBE_CACHE_SECONDS
         return flags
 
@@ -165,6 +173,7 @@ def _probe_permission_flags(node):
 # cap and the log says so instead of every source dying.
 _MEMORY_LIMIT_CANDIDATES = (1536, 2048, 3072)  # MiB of address space
 _memory_limit = None
+_memory_limit_node = None
 _memory_limit_until = 0.0
 
 
@@ -185,11 +194,13 @@ def _apply_worker_limits(limit_bytes):
 
 def _node_memory_limit(node):
     """Address-space cap (bytes) this Node starts under, or None."""
-    global _memory_limit, _memory_limit_until
+    global _memory_limit, _memory_limit_node, _memory_limit_until
     with _permission_lock:
-        if time.monotonic() < _memory_limit_until:
+        if (_memory_limit_node == node
+                and time.monotonic() < _memory_limit_until):
             return _memory_limit
         _memory_limit_until = time.monotonic() + _PROBE_CACHE_SECONDS
+        _memory_limit_node = node
         _memory_limit = None
         if resource is None:
             return None
@@ -235,25 +246,47 @@ def script_info(name, version, script):
     }
 
 
+def _utf8_len_capped(text, cap):
+    """UTF-8 byte length, stopping once past cap. Counting
+    characters under-measured CJK bodies 3x: a 256K-character
+    Chinese string body is 768KB on the wire and sailed past
+    the 256KB request-body cap it was meant to share."""
+    total = 0
+    for ch in text:
+        code = ord(ch)
+        total += 1 if code < 0x80 else 2 if code < 0x800 \
+            else 3 if code < 0x10000 else 4
+        if total > cap:
+            return total
+    return total
+
+
 def _json_size_estimate(value, cap=256 * 1024):
     """Upper-bound JSON size without serializing: walks the value
-    counting string/key lengths, stopping as soon as the cap is
-    passed. json.dumps of a script-supplied body ran on the event
-    loop purely to measure it."""
+    counting UTF-8 bytes (plus escape headroom for quotes,
+    backslashes and control characters), stopping as soon as
+    the cap is passed. json.dumps of a script-supplied body ran
+    on the event loop purely to measure it; counting characters
+    instead of bytes let CJK-heavy bodies triple the cap."""
     total = 0
     stack = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            total += len(item) + 2
+            total += _utf8_len_capped(item, cap) + 2
+            total += sum(1 for ch in item if ch in ('"', chr(92)) or ord(ch) < 0x20) * 5
         elif isinstance(item, dict):
             total += 2
             for key, sub in item.items():
-                total += len(str(key)) + 3
+                total += _utf8_len_capped(str(key), cap) + 3
                 stack.append(sub)
         elif isinstance(item, (list, tuple)):
             total += 2
             stack.extend(item)
+        elif isinstance(item, bool) or item is None:
+            total += 5
+        elif isinstance(item, (int, float)):
+            total += len(repr(item))
         else:
             total += 8
         if total > cap:
@@ -283,6 +316,7 @@ class _Worker:
         self.last_used = time.monotonic()
         self._fg_calls = 0
         self._checking_alive = False
+        self._last_ping = 0.0
         self._forward_error_sends = 0
         self._wire_error_logged = False
         self._death_noted = False
@@ -532,6 +566,8 @@ class _Worker:
                     message.get("error") or "脚本错误")[:300]
                 self.ready.set()
         elif kind == "reply":
+            if not isinstance(message.get("id"), str):
+                return
             future = self.calls.pop(message.get("id"), None)
             if future is not None and not future.done():
                 # ok must be exactly True (the string "false" is
@@ -555,13 +591,16 @@ class _Worker:
         elif kind == "request":
             self._handle_request_message(message)
         elif kind == "cancelRequest":
-            task = self.requests.pop(
-                str(message.get("reqId") or ""), None)
-            self.request_calls.pop(
-                str(message.get("reqId") or ""), None)
+            if not isinstance(message.get("reqId"), str) \
+                    or len(message["reqId"]) > 128:
+                return
+            task = self.requests.pop(message["reqId"], None)
+            self.request_calls.pop(message["reqId"], None)
             if task is not None:
                 task.cancel()
         elif kind == "pong":
+            if not isinstance(message.get("id"), str):
+                return
             future = self.pongs.pop(message.get("id"), None)
             if future is not None and not future.done():
                 future.set_result(True)
@@ -574,8 +613,12 @@ class _Worker:
         (the script callback fires) instead of queueing without
         bound behind the forward executor."""
         global _forward_pending
-        req_id = str(message.get("reqId") or "")
-        if not req_id or req_id in self.requests:
+        # The worker mints short numeric ids; anything else is a
+        # malformed envelope. str()-ing a dict/list reqId stored
+        # a multi-MB repr as a dict key for the request's life.
+        req_id = message.get("reqId")
+        if not isinstance(req_id, str) or not req_id \
+                or len(req_id) > 128 or req_id in self.requests:
             return False
         owner = message.get("callId")
         if owner is not None and not isinstance(owner, str):
@@ -667,7 +710,8 @@ class _Worker:
             # dict/list were measured), so a multi-MB string body
             # rode the wire and killed the worker at the stream
             # limit instead of erroring the one request.
-            if isinstance(body, str) and len(body) \
+            if isinstance(body, str) and _utf8_len_capped(
+                    body, _MAX_REQUEST_BODY_BYTES) \
                     > _MAX_REQUEST_BODY_BYTES:
                 raise audio_sources.ScriptError("请求体过大")
             if isinstance(body, (dict, list)) and _json_size_estimate(
@@ -676,7 +720,8 @@ class _Worker:
                 raise audio_sources.ScriptError("请求体过大")
             for field in ("form", "formData"):
                 value = message.get(field)
-                if isinstance(value, str) and len(value) \
+                if isinstance(value, str) and _utf8_len_capped(
+                        value, _MAX_REQUEST_BODY_BYTES) \
                         > _MAX_REQUEST_BODY_BYTES:
                     raise audio_sources.ScriptError("请求体过大")
                 if isinstance(value, (dict, list)) \
@@ -901,6 +946,7 @@ class _Worker:
         if self.dead or self._checking_alive:
             return
         self._checking_alive = True
+        self._last_ping = time.monotonic()
         ping_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self.pongs[ping_id] = future
@@ -1118,11 +1164,17 @@ class LXPool:
                     self._forget(worker)
                     asyncio.create_task(worker.kill())
                 elif now - worker.last_used > IDLE_PING_SECONDS \
+                        and now - worker._last_ping > IDLE_PING_SECONDS \
                         and worker.capabilities is not None:
                     # A sync loop in a timer callback wedges the
                     # worker with no call in flight; without an
                     # idle ping the next tap paid the full call
                     # timeout + a health failure to discover it.
+                    # Throttled to one ping per idle interval:
+                    # the reaper runs every 30s and last_used
+                    # never moves on a pong, so an idle worker
+                    # was pinged every 30s for its whole 30min
+                    # idle life.
                     asyncio.create_task(worker._check_alive())
 
     async def shutdown(self):

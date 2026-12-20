@@ -13,28 +13,60 @@ struct AppAboutInfo {
     init(bundle: Bundle = .main, repository: String = CodaIdentity.releaseRepository) {
         let info = bundle.infoDictionary ?? [:]
         func value(_ key: String) -> String? {
-            (info[key] as? String).map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
+            (info[key] as? String)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { text in
+                    // An unexpanded build-setting placeholder is not a
+                    // value: showing "$(CODA_DEVELOPER_NAME)" on the
+                    // About page helps nobody.
+                    text.isEmpty || (text.hasPrefix("$(") && text.hasSuffix(")")) ? nil : text
+                }
         }
-        self.repository = repository
+        self.repository = repository.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         name = value("CFBundleDisplayName") ?? value("CFBundleName") ?? Self.repositoryName(repository)
         version = value("CFBundleShortVersionString") ?? "dev"
         build = value("CFBundleVersion") ?? "—"
-        commit = value("CodaGitCommit").flatMap { $0 == "unknown" ? nil : $0 }
+        commit = value("CodaGitCommit").flatMap {
+            $0.caseInsensitiveCompare("unknown") == .orderedSame ? nil : $0
+        }
         developer = value("CodaDeveloperName") ?? Self.repositoryOwner(repository)
     }
 
-    var repositoryURL: URL? { URL(string: "https://github.com/\(repository)") }
+    /// Owner/repo path segments, percent-encoded: a repository string
+    /// with spaces or reserved characters must not silently produce
+    /// a nil (or worse, a different) URL.
+    private var repositoryPath: String? {
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return parts.map {
+            $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+    }
+
+    var repositoryURL: URL? {
+        repositoryPath.flatMap { URL(string: "https://github.com/\($0)") }
+    }
     var issuesURL: URL? { repositoryURL?.appendingPathComponent("issues") }
     var releasesURL: URL? { repositoryURL?.appendingPathComponent("releases") }
     /// The project site is the repository's GitHub Pages address.
     var websiteURL: URL? { Self.pagesURL(for: repository) }
 
-    func fileURL(_ path: String) -> URL? { URL(string: "https://github.com/\(repository)/blob/main/\(path)") }
+    func fileURL(_ path: String) -> URL? {
+        guard let repositoryPath else { return nil }
+        let encoded = path.split(separator: "/").map {
+            $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+        return URL(string: "https://github.com/\(repositoryPath)/blob/main/\(encoded)")
+    }
 
     static func pagesURL(for repository: String) -> URL? {
-        let parts = repository.split(separator: "/")
-        guard parts.count == 2 else { return nil }
-        return URL(string: "https://\(parts[0].lowercased()).github.io/\(parts[1])/")
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        let owner = parts[0].lowercased()
+            .addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? String(parts[0])
+        let repo = parts[1]
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(parts[1])
+        return URL(string: "https://\(owner).github.io/\(repo)/")
     }
 
     /// `host/path` without scheme or trailing slash, for compact display.
@@ -102,16 +134,21 @@ enum ThirdPartyNotices {
 
         for raw in markdown.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("## ") {
+            if line.hasPrefix("## ") || line.hasPrefix("### ") {
+                // A ### sub-table used to merge into the previous
+                // group, with its header row parsed as an entry.
                 flush()
-                title = stripNumbering(String(line.dropFirst(3)))
+                title = stripNumbering(String(line.drop(while: { $0 == "#" || $0 == " " })))
                 continue
             }
             guard title != nil, line.hasPrefix("|") else { continue }
             let cells = splitRow(line)
             if !sawHeader {
                 sawHeader = true
-                licenseColumn = cells.firstIndex(of: "许可证")
+                licenseColumn = cells.firstIndex {
+                    $0.replacingOccurrences(of: "*", with: "")
+                        .trimmingCharacters(in: .whitespaces) == "许可证"
+                }
                 continue
             }
             if cells.allSatisfy({ $0.allSatisfy { $0 == "-" || $0 == ":" || $0 == " " } }) { continue }
@@ -128,9 +165,27 @@ enum ThirdPartyNotices {
     private static func splitRow(_ line: String) -> [String] {
         var body = Substring(line)
         if body.hasPrefix("|") { body = body.dropFirst() }
-        if body.hasSuffix("|") { body = body.dropLast() }
-        return body.split(separator: "|", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if body.hasSuffix("|"), !body.hasSuffix("\\|") { body = body.dropLast() }
+        // An escaped pipe is cell content, not a separator.
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for character in body {
+            if escaped {
+                current.append(character == "|" ? "|" : "\\\(character)")
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == "|" {
+                cells.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        if escaped { current.append("\\") }
+        cells.append(current)
+        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     private static func stripNumbering(_ heading: String) -> String {
@@ -143,8 +198,12 @@ enum ThirdPartyNotices {
     private static func firstLink(in text: String) -> (text: String, url: URL?)? {
         let ns = text as NSString
         guard let match = linkPattern.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        // A link title (`[x](url "title")`) is not part of the URL,
+        // and only real http(s) targets become tappable rows.
         let target = ns.substring(with: match.range(at: 2))
-        let url = target.hasPrefix("http") ? URL(string: target) : nil
+            .split(separator: " ").first.map(String.init) ?? ""
+        let url = (target.hasPrefix("https://") || target.hasPrefix("http://"))
+            ? URL(string: target) : nil
         return (ns.substring(with: match.range(at: 1)), url)
     }
 
@@ -156,7 +215,12 @@ enum ThirdPartyNotices {
 
     private static func cleanLicense(_ cell: String) -> String? {
         var text = stripLinks(cell)
-        if let cut = text.firstIndex(where: { $0 == "（" || $0 == "(" }) { text = String(text[..<cut]) }
+        // "(MIT OR Apache-2.0)" starts with the parenthesis: cutting
+        // there erased the whole license. Only a parenthetical that
+        // follows actual text is a footnote.
+        if let cut = text.firstIndex(where: { $0 == "（" || $0 == "(" }), cut != text.startIndex {
+            text = String(text[..<cut])
+        }
         text = text.trimmingCharacters(in: .whitespaces)
         if text.isEmpty || text == "—" || text == "-" || text.hasPrefix("见") { return nil }
         return text

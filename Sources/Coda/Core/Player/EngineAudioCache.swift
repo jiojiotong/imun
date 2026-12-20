@@ -41,8 +41,8 @@ actor EngineAudioCache {
     private init() {
         directory = CodaDirectories.caches("Audio")
         if UserDefaults.standard.object(forKey: SettingsManager.Keys.audioCacheLimit) != nil {
-            limitBytes = Int64(UserDefaults.standard
-                .integer(forKey: SettingsManager.Keys.audioCacheLimit))
+            limitBytes = max(0, Int64(UserDefaults.standard
+                .integer(forKey: SettingsManager.Keys.audioCacheLimit)))
         } else {
             limitBytes = SettingsManager.defaultAudioCacheLimit
         }

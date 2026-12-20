@@ -38,7 +38,24 @@ function lxWorkerMain() {
   };
   const toBytes = (data) => {
     if (typeof data === 'string') return new TextEncoder().encode(data);
-    if (Array.isArray(data) || ArrayBuffer.isView(data)) return new Uint8Array(data);
+    // DataView / wider typed arrays: new Uint8Array(view)
+    // copies element VALUES (DataView has none, so it sent
+    // zero bytes; Uint16Array values truncated mod 256)
+    // instead of the underlying bytes the server worker sends.
+    if (data instanceof DataView) {
+      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    }
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    }
+    if (Array.isArray(data)) {
+      for (const byte of data) {
+        if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+          throw new Error('Invalid byte value');
+        }
+      }
+      return new Uint8Array(data);
+    }
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
     throw new Error('Unsupported data type');
   };
@@ -139,7 +156,11 @@ function lxWorkerMain() {
       }
       for (let j = 0; j < 4; j++) roundKeys[i + j] = roundKeys[i - 16 + j] ^ temp[j];
     }
-    const isCBC = String(mode).toLowerCase().includes('cbc');
+    if (typeof mode !== 'string' ||
+        !/^(aes-)?(128|192|256)?-?(cbc|ecb)$/i.test(mode.trim())) {
+      throw new Error('aesEncrypt failed');
+    }
+    const isCBC = /cbc/i.test(mode);
     let data = Array.from(toBytes(buffer));
     if (isCBC) {
       const pad = 16 - (data.length % 16);
@@ -160,7 +181,9 @@ function lxWorkerMain() {
     return out;
   };
   const rsaEncrypt = (buffer, publicKey) => {
-    if (typeof publicKey !== 'string') throw new Error('Invalid RSA key');
+    if (typeof publicKey !== 'string' || publicKey.length > 65536) {
+      throw new Error('Invalid RSA key');
+    }
     const der = b64Decode(publicKey.replace(/-----BEGIN PUBLIC KEY-----/g, '')
       .replace(/-----END PUBLIC KEY-----/g, '').replace(/\s+/g, ''));
     // Minimal DER walk: SEQUENCE { SEQUENCE { OID, NULL }, BIT STRING {
@@ -200,6 +223,12 @@ function lxWorkerMain() {
     if (exponentTlv.tag !== 0x02) throw new Error('Invalid RSA key');
     const exponentBytes = der.slice(exponentTlv.start, exponentTlv.start + exponentTlv.len);
     const toBigInt = (bytes) => bytes.reduce((acc, b) => (acc << 8n) | BigInt(b), 0n);
+    // A forged oversized modulus/exponent turned the BigInt
+    // modexp into a worker-freezing computation; real LX keys
+    // are 1024-4096 bit with a small exponent.
+    if (modulusBytes.length > 1024 || exponentBytes.length > 8) {
+      throw new Error('Invalid RSA key');
+    }
     const modulus = toBigInt(modulusBytes);
     const exponent = toBigInt(exponentBytes);
     const blockSize = modulusBytes.length - (modulusBytes[0] === 0 ? 1 : 0);
@@ -237,6 +266,44 @@ function lxWorkerMain() {
       // flooding lx.request used to queue unbounded proxy
       // fetches in the admin page for the whole probe budget.
       if (pending.size >= 64) return failSoon('Too many pending requests');
+      // Same caps the server worker enforces before the wire:
+      // an unbounded body/form/headers object rode postMessage
+      // to the host page and into a JSON body the proxy then
+      // refused wholesale, instead of failing this request.
+      if (String(url).length > 4096) return failSoon('Request URL too long');
+      const bodySize = (value) => {
+        if (typeof value === 'string') return value.length;
+        try {
+          const text = JSON.stringify(value);
+          return text ? text.length : 0;
+        } catch (e) { return Infinity; }
+      };
+      for (const field of ['body', 'form', 'formData', 'headers']) {
+        const value = opts[field];
+        if (value !== undefined && value !== null &&
+            typeof value !== 'object' && field !== 'body' &&
+            field !== 'formData') {
+          return failSoon('Invalid request options');
+        }
+        if (value && typeof value === 'object' &&
+            !ArrayBuffer.isView(value) &&
+            !(value instanceof ArrayBuffer) &&
+            bodySize(value) > 256 * 1024) {
+          return failSoon('Request body too large');
+        }
+        if (typeof value === 'string' && value.length > 256 * 1024) {
+          return failSoon('Request body too large');
+        }
+      }
+      if ((opts.form !== undefined && opts.form !== null &&
+           (typeof opts.form !== 'object' || Array.isArray(opts.form))) ||
+          (opts.formData !== undefined && opts.formData !== null &&
+           typeof opts.formData !== 'string' &&
+           (typeof opts.formData !== 'object' || Array.isArray(opts.formData))) ||
+          (opts.headers !== undefined && opts.headers !== null &&
+           (typeof opts.headers !== 'object' || Array.isArray(opts.headers)))) {
+        return failSoon('Invalid form data');
+      }
       let body = opts.body === undefined ? null : opts.body;
       let bodyBase64 = null;
       if (body !== null && typeof body === 'object' &&
@@ -255,18 +322,20 @@ function lxWorkerMain() {
       pending.set(id, callback);
       self.postMessage({
         type: 'request', id, url: String(url),
-        method: String(opts.method || 'get').toUpperCase(),
+        method: String(opts.method || 'get').toUpperCase().slice(0, 16),
         headers: opts.headers || {},
         body, bodyBase64,
         form: opts.form || null,
         formData: opts.formData === undefined ? null : opts.formData,
         binary: opts.binary === true,
-        timeout: typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0,
+        timeout: typeof opts.timeout === 'number' && opts.timeout > 0
+          ? Math.min(opts.timeout, 120000) : 0,
       });
       return () => { pending.delete(id); };
     },
     on(eventName, fn) {
       if (eventName !== EVENT_NAMES.request) return Promise.reject(new Error('The event is not supported: ' + eventName));
+      if (typeof fn !== 'function') return Promise.reject(new Error('handler required a function'));
       handler = fn;
       return Promise.resolve();
     },
@@ -274,7 +343,6 @@ function lxWorkerMain() {
       return new Promise((resolve, reject) => {
         if (eventName === EVENT_NAMES.inited) {
           if (isInited) return reject(new Error('Script is inited'));
-          isInited = true;
           const sources = {};
           const declared = (data && data.sources) || {};
           for (const platform of PLATFORMS) {
@@ -286,10 +354,19 @@ function lxWorkerMain() {
               qualitys: Array.isArray(source.qualitys) ? source.qualitys.filter((q) => typeof q === 'string') : [],
             };
           }
+          // Consume the once-flag only after the declaration
+          // parsed: a throwing getter burned it and the
+          // retry was refused (server-worker parity).
+          isInited = true;
           if (initedResolve) initedResolve(sources);
           return resolve();
         }
-        if (eventName === EVENT_NAMES.updateAlert) return resolve();
+        if (eventName === EVENT_NAMES.updateAlert) {
+          if (!data || typeof data.log !== 'string') {
+            return reject(new Error('log is required.'));
+          }
+          return resolve();
+        }
         return reject(new Error('The event is not supported: ' + eventName));
       });
     },
@@ -309,8 +386,16 @@ function lxWorkerMain() {
       buffer: {
         from(input, encoding) {
           if (typeof input === 'string') {
-            if (encoding === 'base64') return b64Decode(input);
-            if (encoding === 'hex') return new Uint8Array((input.match(/.{1,2}/g) || []).map((h) => parseInt(h, 16)));
+            if (encoding === 'base64' || encoding === 'base64url') return b64Decode(input);
+            if (encoding === 'hex') {
+              const bytes = [];
+              for (let i = 0; i + 1 < input.length; i += 2) {
+                const pair = input.slice(i, i + 2);
+                if (!/^[0-9a-fA-F]{2}$/.test(pair)) break;
+                bytes.push(parseInt(pair, 16));
+              }
+              return new Uint8Array(bytes);
+            }
             if (encoding === 'binary' || encoding === 'latin1') {
               return new Uint8Array(Array.from(input, (ch) => ch.charCodeAt(0) & 0xff));
             }
@@ -322,6 +407,10 @@ function lxWorkerMain() {
           const bytes = toBytes(buf);
           if (format === 'hex') return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
           if (format === 'base64') return b64Encode(bytes);
+          if (format === 'base64url') {
+            return b64Encode(bytes).replace(/\+/g, '-')
+              .replace(/\//g, '_').replace(/=+$/, '');
+          }
           if (format === 'binary' || format === 'latin1') return Array.from(bytes, (b) => String.fromCharCode(b)).join('');
           return new TextDecoder().decode(bytes);
         },
@@ -391,7 +480,12 @@ function lxWorkerMain() {
               return;
             }
             if (!Array.isArray(result)) throw new Error('Invalid search results');
-            self.postMessage({ type: 'reply', id: msg.id, ok: true, results: result });
+            const results = result.slice(0, 100);
+            let size = 0;
+            try { size = JSON.stringify(results).length; }
+            catch (e) { throw new Error('Invalid search results'); }
+            if (size > 2 * 1024 * 1024) throw new Error('Search results too large');
+            self.postMessage({ type: 'reply', id: msg.id, ok: true, results });
           }).catch(fail);
       } catch (err) { fail(err); }
     }

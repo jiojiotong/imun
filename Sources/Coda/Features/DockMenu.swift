@@ -71,7 +71,11 @@ final class DockMenu: NSObject, NSMenuDelegate {
             menu.addItem(header)
 
             for context in player.recentContexts {
-                let item = add(to: menu, title: context.name,
+                // A context restored without a name rendered as a
+                // blank, unidentifiable menu row.
+                let title = context.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let item = add(to: menu,
+                               title: title.isEmpty ? String(localized: "最近播放") : title,
                                action: #selector(playRecent(_:)), enabled: true)
                 item.representedObject = context
                 item.indentationLevel = 1
