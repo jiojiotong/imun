@@ -58,22 +58,25 @@ public struct AudioPlayerConfiguration: Equatable {
     /// Normalize values on any zero values passed
     func normalizeValues() -> AudioPlayerConfiguration {
         let defaults = AudioPlayerConfiguration.default
-
-        let bufferSizeInSeconds = self.bufferSizeInSeconds == 0
-            ? defaults.bufferSizeInSeconds
-            : self.bufferSizeInSeconds
-
-        let secondsRequiredToStartPlaying = self.secondsRequiredToStartPlaying == 0
-            ? defaults.secondsRequiredToStartPlaying
-            : self.secondsRequiredToStartPlaying
-
+        // Only zero was normalized: NaN/negative/huge values
+        // reached buffer sizing and comparisons verbatim.
+        func sane(_ value: Double, _ fallback: Double, _ cap: Double) -> Double {
+            value.isFinite && value > 0 ? min(value, cap) : fallback
+        }
+        let bufferSizeInSeconds = sane(self.bufferSizeInSeconds,
+                                       defaults.bufferSizeInSeconds, 120)
+        let secondsRequiredToStartPlaying = min(
+            sane(self.secondsRequiredToStartPlaying,
+                 defaults.secondsRequiredToStartPlaying, 120),
+            bufferSizeInSeconds)
         let gracePeriodAfterSeekInSeconds = self.gracePeriodAfterSeekInSeconds == 0
-            ? defaults.gracePeriodAfterSeekInSeconds
-            : self.gracePeriodAfterSeekInSeconds
-
-        let secondsRequiredToStartPlayingAfterBufferUnderrun = self.secondsRequiredToStartPlayingAfterBufferUnderrun == 0
-            ? defaults.secondsRequiredToStartPlayingAfterBufferUnderrun
-            : self.secondsRequiredToStartPlayingAfterBufferUnderrun
+            ? 0
+            : sane(self.gracePeriodAfterSeekInSeconds,
+                   defaults.gracePeriodAfterSeekInSeconds, 30)
+        let secondsRequiredToStartPlayingAfterBufferUnderrun =
+            self.secondsRequiredToStartPlayingAfterBufferUnderrun > 0
+            ? min(self.secondsRequiredToStartPlayingAfterBufferUnderrun, 120)
+            : defaults.secondsRequiredToStartPlayingAfterBufferUnderrun
 
         return AudioPlayerConfiguration(flushQueueOnSeek: flushQueueOnSeek,
                                         bufferSizeInSeconds: bufferSizeInSeconds,

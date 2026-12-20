@@ -2,6 +2,7 @@
 // Adapted from MeloX a41ea0e1 (GPL-3.0-only). See ThirdPartyNotices/MeloX.md.
 #if os(iOS) || CODA_STREAMING_TESTS
 @preconcurrency import AVFoundation
+import Foundation
 
 enum AudioPlaybackFormat {
     /// Remote metadata load cap. The deck awaits this before it
@@ -28,7 +29,9 @@ enum AudioPlaybackFormat {
                 loadLocalFormat(from: url)
             }.value
             : await loadRemoteFormat(from: url)
-        guard let remote = loaded else { return nil }
+        guard let remote = loaded,
+              remote.sampleRate.isFinite, remote.sampleRate > 0,
+              remote.channelCount > 0 else { return nil }
         if let layoutTag = remote.layoutTag,
            let layout = AVAudioChannelLayout(layoutTag: layoutTag) {
             return AVAudioFormat(
@@ -57,24 +60,42 @@ enum AudioPlaybackFormat {
     }
 
     private static func loadRemoteFormat(from url: URL) async -> RemoteFormat? {
-        await withTaskGroup(of: RemoteFormat?.self) { group in
-            group.addTask {
+        // Not a task group: its scope waits for every child, so a
+        // hung AVURLAsset load that ignores cancellation held the
+        // deck past the cap the timeout was meant to enforce.
+        await withCheckedContinuation { continuation in
+            let gate = ResumeOnce(continuation)
+            Task {
                 let asset = AVURLAsset(url: url)
                 guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
-                      let description = try? await track.load(.formatDescriptions).first else { return nil }
+                      let description = try? await track.load(.formatDescriptions).first else {
+                    gate.resume(nil); return
+                }
                 let format = AVAudioFormat(cmAudioFormatDescription: description)
-                return RemoteFormat(
+                gate.resume(RemoteFormat(
                     sampleRate: format.sampleRate,
                     channelCount: format.channelCount,
-                    layoutTag: format.channelLayout?.layoutTag
-                )
+                    layoutTag: format.channelLayout?.layoutTag))
             }
-            group.addTask {
+            Task {
                 try? await Task.sleep(for: remoteLoadTimeout)
-                return nil
+                gate.resume(nil)
             }
-            defer { group.cancelAll() }
-            return await group.next() ?? nil
+        }
+    }
+
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<RemoteFormat?, Never>?
+        init(_ continuation: CheckedContinuation<RemoteFormat?, Never>) {
+            self.continuation = continuation
+        }
+        func resume(_ value: RemoteFormat?) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(returning: value)
         }
     }
 }

@@ -183,7 +183,10 @@ enum LyricsMatching {
         // A catalog that knows the track by id has the final word
         // on instrumentals — but pick that word by rank, not by
         // which provider happened to answer first.
-        if let native = ranked.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
+        // ...unless another native candidate has real lyrics: an
+        // instrumental native must not outvote a singing native.
+        if !ranked.contains(where: { $0.candidate.matchedByID && !$0.instrumental }),
+           let native = ranked.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
             return LyricsSelection(source: native.candidate.source, response: native.candidate.response,
                                    candidateID: native.candidate.id, score: native.score)
         }
@@ -202,7 +205,10 @@ actor LyricsSelectionCache {
     private var entries: [Track: (date: Date, selection: LyricsSelection)] = [:]
 
     func value(for track: Track) -> LyricsSelection? {
-        guard let entry = entries[track], Date().timeIntervalSince(entry.date) < 900 else {
+        let age = entries[track].map { Date().timeIntervalSince($0.date) } ?? -1
+        // A future-dated entry (clock moved back) has negative age
+        // and never expired under a bare `< 900` check.
+        guard let entry = entries[track], age >= 0, age < 900 else {
             entries[track] = nil
             return nil
         }
@@ -210,7 +216,9 @@ actor LyricsSelectionCache {
     }
 
     func store(_ selection: LyricsSelection, for track: Track) {
-        if entries.count >= 40, let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
+        // Re-storing an existing track must not evict another entry.
+        while entries[track] == nil, entries.count >= 40,
+              let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
             entries[oldest] = nil
         }
         entries[track] = (Date(), selection)

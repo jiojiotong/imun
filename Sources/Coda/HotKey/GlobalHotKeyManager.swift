@@ -146,6 +146,7 @@ public final class GlobalHotKeyManager {
     private var hotKeyIDCounter: UInt32 = 0
     private let kHotKeySignature = OSType(0x4B4D4E31) // 'KMN1'
     private var actionHotKeyId: [ShortcutAction: UInt32] = [:]
+    private var actionCombo: [ShortcutAction: (keyCode: UInt32, modifiers: UInt32)] = [:]
     private let logger = Logger(subsystem: "Coda", category: "GlobalHotKey")
     
     private init() {
@@ -246,11 +247,22 @@ public final class GlobalHotKeyManager {
     public func registerForAction(_ action: ShortcutAction, shortcut: UserShortcut) -> GlobalHotKeyRegistrationResult {
         guard let keyCode = resolveKeyCode(shortcut.key) else { return .invalidShortcut }
         let carbonMods = resolveCarbonModifiers(shortcut.modifiers)
+        // Re-recording the same physical combination under another
+        // spelling ("!" vs ⇧"1", "S" vs "s") must not register a
+        // second Carbon hotkey while the first is still live:
+        // RegisterEventHotKey rejects the duplicate and the user
+        // was told a working shortcut was unavailable.
+        if let existing = actionCombo[action],
+           existing.keyCode == keyCode, existing.modifiers == carbonMods,
+           actionHotKeyId[action] != nil {
+            return .registered
+        }
         guard let newId = registerHotKey(keyCode: keyCode, modifiers: carbonMods, handler: { [weak self] in self?.executeAction(action) }) else {
             return .registrationFailed
         }
         if let oldId = actionHotKeyId[action] { _unregisterByID(oldId) }
         actionHotKeyId[action] = newId
+        actionCombo[action] = (keyCode, carbonMods)
         logger.info("Registered \(action.rawValue): keyCode=\(keyCode) mods=\(carbonMods)")
         return .registered
     }
@@ -260,11 +272,13 @@ public final class GlobalHotKeyManager {
             _unregisterByID(id)
             actionHotKeyId.removeValue(forKey: action)
         }
+        actionCombo.removeValue(forKey: action)
     }
     
     func refreshAll(from manager: ShortcutManager) {
         unregisterAll()
         actionHotKeyId.removeAll()
+        actionCombo.removeAll()
         for (action, shortcut) in manager.globalShortcuts {
             guard !shortcut.key.isEmpty else { continue }
             _ = registerForAction(action, shortcut: shortcut)

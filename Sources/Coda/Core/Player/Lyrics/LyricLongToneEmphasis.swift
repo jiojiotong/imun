@@ -62,7 +62,7 @@ enum LyricLongToneEmphasis {
 
             let distanceFromCenter = Double(count - 1) * 0.5
                 - Double(index)
-            let em = max(glyphBounds.height, 1)
+            let em = glyphBounds.height.isFinite ? max(glyphBounds.height, 1) : 1
             let intensity = CGFloat(envelope * expansionAmount)
             return CGSize(
                 width: -intensity
@@ -252,7 +252,9 @@ enum LyricLongToneEmphasis {
     }
 
     private static func unitProgress(_ value: Double) -> Double {
-        min(max(value, 0), 1)
+        // min/max pass NaN through; a NaN progress/envelope
+        // reached SwiftUI opacity/scale verbatim.
+        value.isFinite ? min(max(value, 0), 1) : 0
     }
 }
 

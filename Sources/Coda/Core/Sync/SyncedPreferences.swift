@@ -48,29 +48,14 @@ extension SettingsManager {
          Keys.mainWindowAmbientBackgroundIntensity: .number(mainWindowAmbientBackgroundIntensity)]
     }
 
-    func applySyncPreferences(_ preferences: SyncedPreferences) throws {
-        // Validate the entire known projection before any setter runs its side effects.
-        for (key, edit) in preferences.fields {
-            switch (key, edit.value) {
-            case (Keys.quality, .string(let value)):
-                guard AudioQuality(rawValue: value) != nil else { throw SyncError.invalidRecord }
-            case (Keys.appearance, .string(let value)):
-                guard AppAppearance(rawValue: value) != nil else { throw SyncError.invalidRecord }
-            case (Keys.annotation, .string(let value)):
-                guard LyricsAnnotation(rawValue: value) != nil else { throw SyncError.invalidRecord }
-            case (Keys.mainWindowAmbientBackgroundIntensity, .number(let value)):
-                guard value.isFinite, Self.mainWindowAmbientBackgroundIntensityRange.contains(value) else {
-                    throw SyncError.invalidRecord
-                }
-            case (Keys.highestQuality, .boolean), (Keys.showTranslation, .boolean), (Keys.verbatimLyrics, .boolean),
-                 (Keys.mainWindowAmbientBackground, .boolean): break
-            case (Keys.highestQuality, _), (Keys.quality, _), (Keys.appearance, _), (Keys.annotation, _),
-                 (Keys.mainWindowAmbientBackgroundIntensity, _), (Keys.showTranslation, _),
-                 (Keys.verbatimLyrics, _), (Keys.mainWindowAmbientBackground, _):
-                throw SyncError.invalidRecord
-            default: break
-            }
-        }
+    func applySyncPreferences(_ preferences: SyncedPreferences) {
+        // Unknown values, wrong-typed fields and non-finite numbers
+        // from a newer/corrupt peer are skipped field by field in
+        // the apply loop below, never thrown: throwing poisoned
+        // every preferences sync forever, including unrelated
+        // fields, with no way to heal short of deleting the peer's
+        // record by hand. Skipped fields stay in the merged record
+        // for a peer that understands them.
         let current = syncPreferences
         for (key, edit) in preferences.fields where current[key] != edit.value {
             switch (key, edit.value) {
@@ -89,7 +74,8 @@ extension SettingsManager {
             case (Keys.showTranslation, .boolean(let value)): showLyricsTranslation = value
             case (Keys.verbatimLyrics, .boolean): break // Word-by-word lyrics are always enabled.
             case (Keys.mainWindowAmbientBackground, .boolean): break // Main interface tint has been removed.
-            case (Keys.mainWindowAmbientBackgroundIntensity, .number(let value)): mainWindowAmbientBackgroundIntensity = value
+            case (Keys.mainWindowAmbientBackgroundIntensity, .number(let value)) where value.isFinite:
+                mainWindowAmbientBackgroundIntensity = value
             default: break
             }
         }

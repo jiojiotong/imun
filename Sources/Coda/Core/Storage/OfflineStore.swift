@@ -31,9 +31,9 @@ actor OfflineStore {
         self.validateAudio = validateAudio
         self.freeSpace = freeSpace
         #if os(macOS)
-        self.minimumFreeBytes = minimumFreeBytes ?? 2_000_000_000
+        self.minimumFreeBytes = max(0, minimumFreeBytes ?? 2_000_000_000)
         #else
-        self.minimumFreeBytes = minimumFreeBytes ?? 1_000_000_000
+        self.minimumFreeBytes = max(0, minimumFreeBytes ?? 1_000_000_000)
         #endif
     }
 
@@ -89,7 +89,12 @@ actor OfflineStore {
     /// free-space floor. Growing re-checks the floor and throws
     /// so the caller can stop the transfer instead.
     func updateDownloadReservation(token: String, remainingBytes: Int64) throws {
-        guard let existing = downloadReservations[token] else { return }
+        // An unknown token (reservation lost/released) must not
+        // silently run unreserved: create it through the floor check.
+        guard let existing = downloadReservations[token] else {
+            try reserveDownload(token: token, bytes: max(0, remainingBytes))
+            return
+        }
         let bytes = max(0, remainingBytes)
         if bytes > existing { try checkReservation(token: token, bytes: bytes) }
         downloadReservations[token] = bytes
@@ -141,7 +146,22 @@ actor OfflineStore {
     func reusableDescriptor(accountScope: String, trackID: Int, quality: String, retainingFor owner: String? = nil) async throws -> OfflineAudioDescriptor? {
         let db = try preparedDatabase()
         guard let requested = Self.qualityRank(quality) else { return nil }
-        for record in try db.records(scope: accountScope, trackID: trackID) where record.state == .complete {
+        // Closest sufficient quality first: database order could
+        // retain the hires copy for a standard request while a
+        // standard copy sat beside it.
+        let candidates = try db.records(scope: accountScope, trackID: trackID)
+            .filter { $0.state == .complete }
+            .sorted {
+                let lhsRank = Self.qualityRank($0.descriptor.identity.quality) ?? -1
+                let rhsRank = Self.qualityRank($1.descriptor.identity.quality) ?? -1
+                if lhsRank != rhsRank { return lhsRank < rhsRank }
+                // Deterministic tie-break: retain the smaller copy.
+                if $0.descriptor.byteCount != $1.descriptor.byteCount {
+                    return $0.descriptor.byteCount < $1.descriptor.byteCount
+                }
+                return $0.id < $1.id
+            }
+        for record in candidates {
             guard Self.supportsOfflineSource(record.descriptor.identity.source),
                   (Self.qualityRank(record.descriptor.identity.quality) ?? -1) >= requested else { continue }
             if var available = try await availableRecord(record, database: db) {
@@ -167,8 +187,19 @@ actor OfflineStore {
             // Removed while it plays: the file goes when playback lets go of it,
             // and this copy has to wait for that.
             guard existing.state != .deleting else { throw OfflineAudioError.busy }
-            if existing.state == .complete { return }
-            record = existing
+            if existing.state == .complete {
+                // A complete record whose file vanished or rotted
+                // behind the app's back must not swallow this
+                // fresh copy: returning success left the job
+                // complete and the song unplayable offline.
+                if try await availableRecord(existing, database: db) != nil { return }
+                guard !leases.values.contains(id) else { throw OfflineAudioError.busy }
+                guard let current = try db.record(id: id),
+                      current.state != .deleting else { throw OfflineAudioError.busy }
+                record = current
+            } else {
+                record = existing
+            }
         } else {
             record = OfflineAudioRecord(descriptor: descriptor)
         }
@@ -245,7 +276,13 @@ actor OfflineStore {
             .sorted {
                 let lhs = $0.descriptor.identity.quality, rhs = $1.descriptor.identity.quality
                 if (lhs == preferredQuality) != (rhs == preferredQuality) { return lhs == preferredQuality }
-                return (Self.qualityRank(lhs) ?? -1) > (Self.qualityRank(rhs) ?? -1)
+                let lhsRank = Self.qualityRank(lhs) ?? -1
+                let rhsRank = Self.qualityRank(rhs) ?? -1
+                if lhsRank != rhsRank { return lhsRank > rhsRank }
+                if $0.descriptor.byteCount != $1.descriptor.byteCount {
+                    return $0.descriptor.byteCount > $1.descriptor.byteCount
+                }
+                return $0.id < $1.id
             }
     }
 
@@ -272,10 +309,21 @@ actor OfflineStore {
                 }
                 validating.remove(record.id)
                 // The actor was reentrant during validation: a
-                // removal may have won meanwhile.
+                // removal may have won meanwhile. remove() defers
+                // to validating, so finish its deletion here or
+                // the .deleting record and file leak until relaunch.
                 guard let current = try db.record(id: record.id),
                       current.state == .complete,
-                      current.descriptor == record.descriptor else { return nil }
+                      current.descriptor == record.descriptor else {
+                    if let current = try db.record(id: record.id),
+                       current.state == .deleting,
+                       !leases.values.contains(current.id),
+                       !importing.contains(current.id) {
+                        try removeFiles(current)
+                        try db.remove(id: current.id)
+                    }
+                    return nil
+                }
                 record = current
                 record.verifiedModificationDate = values?.contentModificationDate
                 try db.save(record)

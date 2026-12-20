@@ -26,7 +26,10 @@ enum OfflineAudioValidator {
                 frames += Int64(buffer.frameLength)
             }
             let duration = Double(frames) / audio.processingFormat.sampleRate
-            guard frames > 0, abs(duration - descriptor.duration) <= max(2, descriptor.duration * 0.03) else {
+            // Cap the relative tolerance: an absurd descriptor
+            // duration (ms stored as seconds) made 3% of it pass
+            // any take at all.
+            guard frames > 0, abs(duration - descriptor.duration) <= min(60, max(2, descriptor.duration * 0.03)) else {
                 throw OfflineAudioError.invalidAudio
             }
         } catch { throw OfflineAudioError.invalidAudio }

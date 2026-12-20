@@ -171,6 +171,11 @@ async def request_json(
     except ValueError:
         raise UpstreamProviderError(
             provider, f"{provider} upstream request failed") from None
+    if parts.username or parts.password:
+        # Credentials in an upstream URL ride into logs and
+        # the Authorization header of a host that never asked.
+        raise UpstreamProviderError(
+            provider, f"{provider} upstream request failed")
     if parts.scheme not in ("http", "https") or not host:
         # A redirect target or config slip must never turn this
         # into a file/ftp fetch; httpx would raise a bare
@@ -305,12 +310,14 @@ async def _request_once(client, provider, method, url, budget,
                 raise _RetrySignal(status, None, hint,
                                    cooldown_seconds=hint)
             if hint is not None and hint > 5:
-                # 503/408/425 with a real wait: the old code
+                # 5xx/408/425 with a real wait: the old code
                 # retried after 0.4s regardless, straight back
-                # into the limiter/maintenance window.
+                # into the limiter/maintenance window. Only 503
+                # engaged the cooldown; a 500 with Retry-After
+                # was re-hit by every following tap.
                 raise _RetrySignal(
                     status, None, hint,
-                    cooldown_seconds=hint if status == 503 else 0)
+                    cooldown_seconds=hint if status >= 500 else 0)
             raise _RetrySignal(
                 status,
                 float(hint) if hint else 0.4 * (2 ** attempt),
@@ -319,7 +326,9 @@ async def _request_once(client, provider, method, url, budget,
             raise UpstreamProviderError(
                 provider,
                 f"{provider} upstream returned HTTP {status}",
-                status)
+                status,
+                retry_after=parse_retry_after(
+                    response.headers.get("retry-after")))
         chunks = []
         total = 0
         stream = response.aiter_bytes(64 * 1024)
@@ -341,6 +350,10 @@ async def _request_once(client, provider, method, url, budget,
         content = b"".join(chunks)
     finally:
         await stream_ctx.__aexit__(None, None, None)
+    if status == 204 and not content:
+        # No-content is a successful empty answer, not invalid
+        # JSON to fail the whole provider call on.
+        return {}
     try:
         text = content.decode(response.encoding or "utf-8")
     except (UnicodeDecodeError, LookupError) as exc:

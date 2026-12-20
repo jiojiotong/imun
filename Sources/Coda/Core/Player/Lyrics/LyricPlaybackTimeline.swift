@@ -36,14 +36,35 @@ struct LyricFocusCascadeTiming: Equatable {
 enum LyricPlaybackTimeline {
     static func position(
         at playbackTime: TimeInterval,
-        in lyrics: [TimedLyricLine]
+        in inputLyrics: [TimedLyricLine]
     ) -> LyricPlaybackPosition {
-        guard playbackTime.isFinite, !lyrics.isEmpty else {
+        // NaN made every binary-search comparison false, landing
+        // on index 0 with a spurious next-transition at the first
+        // line; infinity highlighted the last line forever.
+        guard playbackTime.isFinite, !inputLyrics.isEmpty else {
             return LyricPlaybackPosition(
                 highlightedLyricID: nil,
                 activeLyricIDs: [],
                 nextTransitionTime: nil
             )
+        }
+        // The binary search below assumes sorted, finite line
+        // times; provider timelines that violate it highlighted
+        // the wrong line. Repair only when actually violated so
+        // the common path stays allocation-free.
+        let lyrics: [TimedLyricLine]
+        if zip(inputLyrics, inputLyrics.dropFirst())
+            .allSatisfy({ $0.time.isFinite && $0.time <= $1.time }),
+           inputLyrics.last?.time.isFinite == true {
+            lyrics = inputLyrics
+        } else {
+            lyrics = inputLyrics.filter { $0.time.isFinite }
+                .sorted { $0.time < $1.time }
+            guard !lyrics.isEmpty else {
+                return LyricPlaybackPosition(
+                    highlightedLyricID: nil, activeLyricIDs: [],
+                    nextTransitionTime: nil)
+            }
         }
         var lowerBound = lyrics.startIndex
         var upperBound = lyrics.endIndex
@@ -105,7 +126,7 @@ enum LyricPlaybackTimeline {
         // cursor; only finite future transitions schedule a wake.
         let nextTransitionTime = [nextStartTime, nextEndTime]
             .compactMap { $0 }
-            .filter { $0.isFinite }
+            .filter { $0.isFinite && $0 > playbackTime }
             .min()
         return LyricPlaybackPosition(
             highlightedLyricID: highlightedLyricID,

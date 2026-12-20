@@ -1,7 +1,8 @@
 import asyncio
+import math
 import re
+import unicodedata
 from abc import ABC, abstractmethod
-import re
 from typing import Any
 
 import httpx
@@ -50,7 +51,16 @@ class CatalogProvider(ABC):
                                     max_keepalive_connections=16))
             self._shared_client = client
             self._shared_client_loop = loop
-        elif client.timeout != httpx.Timeout(timeout):
+        # The pool is account-free by design (account cookies ride
+        # as explicit headers), but httpx still stores every
+        # Set-Cookie in the shared jar and replays it on later
+        # requests: a rotated MUSIC_U from an account search was
+        # sent on the next anonymous/stale-withheld request,
+        # defeating the withholding (measured). Clear on acquire;
+        # the caller that just made an account request absorbs
+        # rotation from the jar before its next acquire.
+        client.cookies.clear()
+        if client.timeout != httpx.Timeout(timeout):
             # A later caller's timeout was silently ignored once
             # the pool existed (settings change / tighter budget
             # never took effect for the process lifetime).
@@ -68,6 +78,24 @@ class CatalogProvider(ABC):
     @abstractmethod
     async def playlist(self, remote_id: str) -> CatalogDetail:
         raise NotImplementedError
+
+
+def clamp_int(value: Any, low: int, high: int,
+              default: int) -> int:
+    """Limit/offset/count clamp that survives nan/inf/None/str.
+
+    int(limit) at every provider entry crashed on a nan/inf/None
+    limit (measured) instead of clamping like the negative and
+    overlarge values already did."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return max(low, min(int(number), high))
 
 
 def as_dict(value: Any) -> dict[str, Any]:
@@ -92,18 +120,37 @@ def string(value: Any) -> str:
     # schema cleaned it to "" and the shelf/search row rendered
     # blank instead of dropping or falling back (measured).
     text = re.sub(
-        r"[\u00ad\u061c\u180e\u200b\u200e\u200f"
-        r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+",
+        r"[\x7f-\u009f\u2028\u2029\u00ad\u061c\u180e"
+        r"\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064"
+        r"\u2066-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+        r"\U000e0001\U000e0020-\U000e007f"
+        r"\U000e0100-\U000e01ef]+",
         "", str(value))
+    # Lone surrogates / C0 controls are not display text either:
+    # a surrogate title rode into the JSON response and broke
+    # encoding, a control-char nickname broke log lines.
+    text = "".join(
+        ch for ch in text
+        if not 0xD800 <= ord(ch) <= 0xDFFF)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
     return text.strip()[:4096]
 
 
 def is_true(value: Any) -> bool:
-    """Upstream boolean flags arrive as true/1/"true"/"1"."""
-    return (value is True
-            or (value == 1 and not isinstance(value, bool))
-            or (isinstance(value, str)
-                and value.strip().lower() in ("true", "1")))
+    """Upstream boolean flags arrive as true/1/"true"/"1".
+
+    has_more spellings "yes"/"y"/"on"/2 read as False here while
+    _flag_true accepted them for privacy: paging stopped after
+    page 1 on a page that said it had more (measured)."""
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # Numeric 1 only: 2 is an enum value on some surfaces,
+        # not a boolean (established helper semantics).
+        return value == 1
+    return (isinstance(value, str)
+            and unicodedata.normalize("NFKC", value).strip().lower()
+            in ("true", "1", "yes", "y", "on"))
 
 
 def _flag_true(value: Any) -> bool:
@@ -112,7 +159,8 @@ def _flag_true(value: Any) -> bool:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value != 0
     if isinstance(value, str):
-        return value.strip().lower() in (
+        return unicodedata.normalize(
+            "NFKC", value).strip().lower() in (
             "1", "true", "yes", "y", "private", "hidden", "only_me")
     return False
 
@@ -123,12 +171,16 @@ def _flag_false(value: Any) -> bool:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value == 0
     if isinstance(value, str):
-        text = value.strip().lower()
-        # "00" / "0.0" / "+0" are the same false a
-        # re-serializing proxy sends: public="00" leaked a
-        # private playlist, privacy="0.0" dropped a public one.
+        text = unicodedata.normalize(
+            "NFKC", value).strip().lower()
+        # "00" / "0.0" / "+0" / "0e0" / ".0" / fullwidth zero are
+        # the same false a re-serializing proxy sends:
+        # public="00" leaked a private playlist,
+        # privacy="0.0" dropped a public one.
         return text in ("false", "no", "n", "public", "") or bool(
-            re.fullmatch(r"[+-]?0+([.]0+)?", text))
+            re.fullmatch(
+                r"[+-]?(0+([.]0*)?|[.]0+)([eE][+-]?[0-9]+)?",
+                text))
     return False
 
 
@@ -163,16 +215,25 @@ def is_private_row(row: dict) -> bool:
                 return True
         else:
             return True
+    # Fail closed in every privacy field, not just `privacy`:
+    # is_private="garbage" / public="garbage" /
+    # visibility="friends" used to read as public and leak the
+    # row onto the shelf, against this function's own rule.
     for key in ("is_private", "isPrivate", "private"):
-        if key in row and _flag_true(row[key]):
+        if key in row and row[key] not in (None, "") \
+                and not _flag_false(row[key]):
             return True
-    if "public" in row and _flag_false(row["public"]) \
-            and row["public"] not in (None, ""):
-        return True
-    visibility = row.get("visibility")
-    if isinstance(visibility, str) and visibility.strip().lower() \
-            in ("private", "hidden", "only_me", "onlyme", "self"):
-        return True
+    for key in ("public", "is_public", "isPublic",
+                "visible", "is_visible"):
+        if key in row and row[key] not in (None, "") \
+                and not _flag_true(row[key]):
+            return True
+    if "visibility" in row and row["visibility"] not in (None, ""):
+        visibility = row["visibility"]
+        if not (isinstance(visibility, str)
+                and visibility.strip().lower()
+                in ("public", "open", "all", "everyone")):
+            return True
     return False
 
 
@@ -180,20 +241,29 @@ def first_text(*values: Any) -> str:
     return next((text for value in values if (text := string(value))), "")
 
 
-def image_url(value: Any) -> str:
+def image_url(value: Any, _depth: int = 0) -> str:
+    # A cover nested thousands of lists deep (hostile/malformed
+    # body) recursed to RecursionError out of the song parse.
+    if _depth > 8:
+        return ""
     if isinstance(value, dict):
         # Field-wise, not `or`: a present-but-unusable url must
         # not shadow a usable picUrl/uri beside it.
         for key in ("url", "picUrl", "uri"):
-            if url := image_url(value.get(key)):
+            if url := image_url(value.get(key), _depth + 1):
                 return url
         return ""
     if isinstance(value, list):
         # Try every entry: a plain-http/garbage head used to end
         # the chain even when a later https cover was fine.
-        for entry in value:
-            if url := image_url(entry):
+        for entry in value[:256]:
+            if url := image_url(entry, _depth + 1):
                 return url
+        return ""
+    if isinstance(value, str) and len(value.strip()) > 4096:
+        # string() would truncate it into a broken 4096-char
+        # address the schema accepts, suppressing every later
+        # candidate; an overlong cover is a missing cover.
         return ""
     url = string(value)
     # Whitespace/control/backslash anywhere is not a usable
@@ -215,13 +285,49 @@ def image_url(value: Any) -> str:
     if not match:
         return ""
     url = match.group(1).lower() + url[match.end(1):]
+    # Authority must be a real host[:port]: https:///x.jpg (no
+    # host), https://user:pass@cdn/x.jpg (credentials riding
+    # into responses/logs) and https://cdn:99999/x.jpg all read
+    # as usable covers, suppressing the fallback/cover-fill,
+    # then failed to load on the client (measured).
+    authority = url.split("://", 1)[1].split("/", 1)[0] \
+        .split("?", 1)[0].split("#", 1)[0]
+    host_port = re.fullmatch(
+        r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?",
+        authority)
+    if not host_port or not any(ch.isalnum()
+                                for ch in host_port.group(1)):
+        return ""
+    # ".cdn" / "cdn.." / "-cdn-" are not hosts a client can
+    # resolve; returning them suppressed the usable fallback.
+    host_name = host_port.group(1)
+    if not host_name.startswith("["):
+        if host_name.endswith(".."):
+            return ""
+        labels = host_name.removesuffix(".").split(".")
+        if any(not re.fullmatch(
+                r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?",
+                label) for label in labels):
+            return ""
+    if host_port.group(2) and not 1 <= int(host_port.group(2)) <= 65535:
+        return ""
     # NetEase's cover CDN serves the same object over https; the plain-http
     # form it still returns for most playlists is blocked by ATS on iOS
     # and blanked by the licensed export, so upgrade it here once.
     if url.startswith("http://"):
         host = url[7:].split("/", 1)[0].split(":", 1)[0].lower()
         if host == "music.126.net" or host.endswith(".music.126.net"):
-            url = "https://" + url[7:]
+            # http://p1.music.126.net:80/… upgraded to
+            # https://…:80/… (TLS to the plain-http port, dead
+            # cover); a nonstandard port is a different service
+            # entirely, not this cover over https.
+            port = host_port.group(2)
+            if port and int(port) != 80:
+                return ""
+            tail = url[7:]
+            cut = min((tail.find(ch) for ch in "/?#"
+                       if tail.find(ch) >= 0), default=len(tail))
+            url = "https://" + host + tail[cut:]
         else:
             # Any other plain-http cover is blocked by ATS exactly
             # the same way, but a non-empty cover_url suppressed
@@ -253,7 +359,12 @@ def bounded_int(value: Any, default: int = 0) -> int:
         # Display-count spellings upstream sends for play
         # counts: "1,234", "12.3万", "1.2亿", "3千" all read
         # as 0 through float().
-        text = value.strip().replace(",", "").replace("，", "")
+        # "1 234" / "12.3 万" spaced display forms read as 0.
+        text = re.sub(r"\s+", "", value.strip()) \
+            .replace(",", "").replace("，", "")
+        # Display counts arrive as "10万+" / "1,234+": the plus
+        # read as malformed and zeroed the count.
+        text = text.removesuffix("+").strip()
         multiplier = 1
         for suffix, mult in (("亿", 10 ** 8), ("万", 10 ** 4),
                              ("千", 10 ** 3)):
@@ -270,3 +381,42 @@ def bounded_int(value: Any, default: int = 0) -> int:
         return min(10 ** 15, max(0, int(float(value))))
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def search_norm(text: Any) -> str:
+    """Punctuation/width/case-insensitive search term form,
+    shared by the qishui corpus, licensed export and local
+    index so the three legs tokenize identically."""
+    import unicodedata
+    return "".join(
+        ch for ch in unicodedata.normalize(
+            "NFKC", text or "").casefold()
+        if not unicodedata.category(ch).startswith(("P", "Z", "C")))
+
+
+# Separators a pasted "歌手、歌名" / "歌手，歌名" / "歌手_歌名"
+# query actually carries. The old split set (space/hyphen/
+# middot/slash/pipe) left CJK punctuation and underscore
+# inside one joined token, so the reversed-order query never
+# matched a song indexed title-first (measured dig500-i).
+# Apostrophes stay inside the token: "don't" norms to "dont".
+_SEARCH_SPLIT = re.compile(
+    r"[\s\-·・/\\|、，。：；！？…—–_~～+&@#%*=<>《》〈〉"
+    r"「」『』【】()（）\[\]{}<>\"“”«»‹›]+")
+
+
+def search_tokens(query: Any) -> list[str]:
+    """Order-free AND tokens for a search query.
+
+    No 16-token cap: the 17th token was silently ignored, so
+    a query whose first 16 tokens matched returned songs the
+    full query ruled out (measured dig500-i). Real queries
+    arrive cleaned to 200 chars (catalog) / 100 (admin), so
+    the deduped token count is naturally bounded; the 1000-
+    char input bound keeps a direct caller from building an
+    unbounded LIKE/AND chain."""
+    text = str(query or "")[:1000]
+    return list(dict.fromkeys(
+        token for token in (
+            search_norm(part)
+            for part in _SEARCH_SPLIT.split(text)) if token))

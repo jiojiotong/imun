@@ -66,7 +66,7 @@ final class PlayerQueueEntries {
     func insert(item: AudioEntry, type: PlayerQueueType, after afterItem: AudioEntry) {
         lock.lock(); defer { lock.unlock() }
         if let indexForAfterItem = queue(for: type).items.firstIndex(of: afterItem) {
-            queue(for: .upcoming).insert(item: item, at: indexForAfterItem)
+            queue(for: type).insert(item: item, at: indexForAfterItem)
         }
     }
 
@@ -155,7 +155,9 @@ final class PlayerQueueEntries {
 
 extension PlayerQueueEntries: CustomDebugStringConvertible {
     var debugDescription: String {
-        "PlayerQueue upcoming: \(upcoming.count), buffering: \(bufferring.count)"
+        lock.withLock {
+            "PlayerQueue upcoming: \(upcoming.count), buffering: \(bufferring.count)"
+        }
     }
 }
 #endif

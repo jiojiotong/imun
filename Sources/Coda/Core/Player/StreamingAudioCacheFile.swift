@@ -54,7 +54,8 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             guard totalLength == chunk.totalLength,
                   validator == nil || chunk.validator == nil || validator == chunk.validator,
                   contentType == nil || chunk.contentType == nil
-                    || contentType?.lowercased() == chunk.contentType?.lowercased() else {
+                    || Self.normalizedContentType(contentType)
+                        == Self.normalizedContentType(chunk.contentType) else {
                 finish(.failure(URLError(.resourceUnavailable)))
                 return
             }
@@ -78,10 +79,17 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         }
     }
 
-    private static func isCacheableContentType(_ contentType: String?) -> Bool {
-        guard let contentType else { return true }
-        let type = contentType.split(separator: ";", maxSplits: 1).first?
+    /// "audio/mpeg; charset=x" and "Audio/MPEG" are one type;
+    /// comparing the raw header failed the whole cache write
+    /// when a CDN varied parameters between range responses.
+    private static func normalizedContentType(_ contentType: String?) -> String {
+        contentType?.split(separator: ";", maxSplits: 1).first?
             .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+    }
+
+    private static func isCacheableContentType(_ contentType: String?) -> Bool {
+        guard contentType != nil else { return true }
+        let type = normalizedContentType(contentType)
         return !type.hasPrefix("text/") && type != "application/json"
     }
 

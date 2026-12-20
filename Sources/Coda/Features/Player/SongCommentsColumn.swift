@@ -190,7 +190,7 @@ struct SongCommentsColumn: View {
                                 .font(.system(size: 14))
                         }
                         .foregroundStyle(.white.opacity(comment.liked ? 1 : 0.5))
-                        .frame(minWidth: 44, minHeight: 34)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -221,6 +221,8 @@ struct SongCommentsColumn: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.5))
                 .buttonStyle(.plain)
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
         .contextMenu {
@@ -258,7 +260,7 @@ struct SongCommentsColumn: View {
                         Button { model.replyingTo = nil } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.white.opacity(0.6))
-                                .frame(width: 32, height: 32)
+                                .frame(width: 44, height: 44)
                         }
                         .accessibilityLabel("取消回复")
                     }
@@ -283,7 +285,7 @@ struct SongCommentsColumn: View {
                             if model.isSubmitting { ProgressView().tint(.white) }
                             else { Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)) }
                         }
-                        .frame(width: 42, height: 42)
+                        .frame(width: 44, height: 44)
                         .background(.white.opacity(0.15), in: Circle())
                     }
                     .buttonStyle(.plain)

@@ -84,7 +84,9 @@ enum LyricHighlightRevealProgress {
     }
 
     private static func unitProgress(_ value: Double) -> Double {
-        min(max(value, 0), 1)
+        // min/max pass NaN through; a NaN progress/envelope
+        // reached SwiftUI opacity/scale verbatim.
+        value.isFinite ? min(max(value, 0), 1) : 0
     }
 }
 

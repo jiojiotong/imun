@@ -338,7 +338,11 @@ final class QueuePrefetcher {
                 continue
             }
             if (try? await cache.entry(for: track.id, requestedQuality: request.quality)) != nil {
-                visitedTrackIDs.insert(track.id)
+                // A suspend during the await rewound visited to the
+                // settled set; inserting now (stale ticket) marked
+                // the song visited for the resumed window, which
+                // then skipped it for the rest of the song.
+                if isCurrent(ticket) { visitedTrackIDs.insert(track.id) }
                 continue
             }
             candidates.append(track)
@@ -413,8 +417,12 @@ final class QueuePrefetcher {
             // A spoken notice is a few seconds whatever the song's
             // length; the old >60s gate cached notices as short
             // songs. NaN/inf durations are not a measured song.
-            if seconds.isNaN || seconds == .infinity { return nil }
-            if seconds >= 0, seconds < min(15, track.duration / 2) { return nil }
+            // A failed/indefinite duration probe (-1 sentinel,
+            // NaN, infinity) is not a measured song: committing
+            // it cached corrupt/non-audio bodies the probe was
+            // meant to keep out.
+            guard seconds.isFinite, seconds >= 0 else { return nil }
+            if seconds < min(15, track.duration / 2) { return nil }
         }
         let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })

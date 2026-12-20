@@ -79,29 +79,50 @@ enum ImunListeningHistory {
     private static let key = "imun.listenedArtists"
     private static let limit = 50
 
-    static func record(artists: [String]) {
+    private static let maximumCount = 1_000_000
+
+    static func normalizedCounts(_ raw: [String: Any]) -> [String: Int] {
         var counts: [String: Int] = [:]
-        for (artist, value) in UserDefaults.standard.dictionary(forKey: key) ?? [:] {
-            if let number = value as? NSNumber { counts[artist] = number.intValue }
+        for (artist, value) in raw {
+            let name = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, let number = value as? NSNumber else { continue }
+            let count = min(maximumCount, max(0, number.intValue))
+            guard count > 0 else { continue }
+            counts[name] = min(maximumCount, (counts[name] ?? 0) + count)
         }
-        for artist in artists where !artist.isEmpty {
-            counts[artist, default: 0] += 1
+        return counts
+    }
+
+    static func rankedArtists(_ counts: [String: Int], limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
+        return counts
+            .filter { $0.value > 0 }
+            .sorted {
+                if $0.value != $1.value { return $0.value > $1.value }
+                return $0.key.localizedStandardCompare($1.key) == .orderedAscending
+            }
+            .prefix(limit)
+            .map(\.key)
+    }
+
+    static func record(artists: [String]) {
+        var counts = normalizedCounts(UserDefaults.standard.dictionary(forKey: key) ?? [:])
+        var seen = Set<String>()
+        for artist in artists {
+            let name = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name).inserted else { continue }
+            counts[name] = min(maximumCount, (counts[name] ?? 0) + 1)
         }
         if counts.count > limit {
-            counts = Dictionary(uniqueKeysWithValues:
-                counts.sorted { $0.value > $1.value }.prefix(limit).map { ($0.key, $0.value) })
+            let keep = Set(rankedArtists(counts, limit: limit))
+            counts = counts.filter { keep.contains($0.key) }
         }
         UserDefaults.standard.set(counts, forKey: key)
     }
 
     static func topArtists(limit: Int = 3) -> [String] {
-        (UserDefaults.standard.dictionary(forKey: key) ?? [:])
-            .compactMap { (artist, value) -> (String, Int)? in
-                guard let number = value as? NSNumber else { return nil }
-                return (artist, number.intValue)
-            }
-            .sorted { $0.1 > $1.1 }
-            .prefix(limit)
-            .map(\.0)
+        rankedArtists(
+            normalizedCounts(UserDefaults.standard.dictionary(forKey: key) ?? [:]),
+            limit: limit)
     }
 }

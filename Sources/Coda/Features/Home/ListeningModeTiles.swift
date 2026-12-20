@@ -58,8 +58,10 @@ struct ListeningModeTile: View {
         .buttonStyle(PressableButtonStyle(pressScale: 1))
         .hoverEffect(reduceMotion ? .highlight : .lift)
         #endif
+        .disabled(isPending)
         .accessibilityLabel(title)
-        .accessibilityHint("播放此场景的推荐歌曲")
+        .accessibilityValue(isPending ? "正在加载" : (isSelected ? "已选中" : ""))
+        .accessibilityHint(isPending ? "正在加载推荐歌曲" : "播放此场景的推荐歌曲")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

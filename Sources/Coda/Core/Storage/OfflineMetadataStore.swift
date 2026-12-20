@@ -26,8 +26,18 @@ actor OfflineMetadataStore {
     }
 
     func track(id: Int, scope: String) -> Track? {
-        guard let data = try? Data(contentsOf: folder(scope).appendingPathComponent("track-\(id).json")) else { return nil }
+        guard let data = boundedData(
+            at: folder(scope).appendingPathComponent("track-\(id).json"),
+            limit: 4 * 1024 * 1024) else { return nil }
         return try? JSONDecoder().decode(Track.self, from: data)
+    }
+
+    /// Metadata files are small; a corrupt/planted huge file must
+    /// not be read whole into memory on the playback path.
+    private func boundedData(at url: URL, limit: Int) -> Data? {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              size <= limit else { return nil }
+        return try? Data(contentsOf: url)
     }
 
     func saveArtwork(_ data: Data, url: URL, scope: String) throws {
@@ -38,14 +48,18 @@ actor OfflineMetadataStore {
         guard data.count <= 12 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0 else {
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              width > 0, width <= 8_192,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              height > 0, height <= 8_192 else {
             throw OfflineAudioError.invalidResource
         }
         try write(data, to: artworkURL(url, scope: scope))
     }
 
-    func artwork(url: URL, scope: String) -> Data? { try? Data(contentsOf: artworkURL(url, scope: scope)) }
+    func artwork(url: URL, scope: String) -> Data? {
+        boundedData(at: artworkURL(url, scope: scope), limit: 12 * 1024 * 1024)
+    }
 
     /// Lyrics kept beside a cached/downloaded song so it shows
     /// words offline like a download. `requestedSource` is the
@@ -93,7 +107,9 @@ actor OfflineMetadataStore {
     }
 
     func lyrics(trackID: Int, scope: String) -> StoredLyrics? {
-        guard let data = try? Data(contentsOf: folder(scope).appendingPathComponent("lyrics-\(trackID).json"))
+        guard let data = boundedData(
+            at: folder(scope).appendingPathComponent("lyrics-\(trackID).json"),
+            limit: 4 * 1024 * 1024)
         else { return nil }
         return try? JSONDecoder().decode(StoredLyrics.self, from: data)
     }
@@ -106,6 +122,11 @@ actor OfflineMetadataStore {
     func fetchDisplayData(track: Track, scope: String) async {
         guard !Task.isCancelled else { return }
         do { try save(track: track, scope: scope) } catch { return }
+        // Already holding the cover: refetching on every network
+        // change (metadataPending jobs are retried there) burned
+        // a round trip per flap for bytes already on disk.
+        if let url = track.album.picUrl.flatMap(URL.init(string:)),
+           artwork(url: url, scope: scope) != nil { return }
         guard let key = artworkFetchKey(track: track, scope: scope),
               artworkFetches.insert(key).inserted else { return }
         defer { artworkFetches.remove(key) }
@@ -205,6 +226,14 @@ actor OfflineMetadataStore {
         if components?.queryItems?.isEmpty == true { components?.queryItems = nil }
         // http/https and thumbnail sizes refer to the same artwork.
         components?.scheme = "https"
+        components?.host = components?.host?.lowercased()
+        components?.fragment = nil
+        if components?.port == 80 || components?.port == 443 {
+            components?.port = nil
+        }
+        components?.queryItems = components?.queryItems?.sorted {
+            ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "")
+        }
         return folder(scope).appendingPathComponent("art-\(Self.key(components?.string ?? url.absoluteString))")
     }
 

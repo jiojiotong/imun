@@ -12,7 +12,7 @@ import unicodedata
 
 
 from .config import settings
-from .provider_base import CatalogProvider, as_dict, as_list, first_text, is_true, string
+from .provider_base import CatalogProvider, as_dict, as_list, clamp_int, first_text, is_true, search_tokens, string
 from .provider_qishui_data import cursor_text as _cursor_text, discover_playlists, qishui_playlist, qishui_song, status_failed, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
@@ -24,7 +24,11 @@ def _term(s: str) -> str:
     # Punctuation-insensitive: "周杰伦-晴天" / "周杰伦·晴天"
     # missed every corpus song whose index is title+artist
     # concatenated without the separator the user typed.
-    text = unicodedata.normalize('NFKC', s).casefold()
+    # NFC after NFKC: decomposed "e\u0301" and composed "é"
+    # are the same title but NFKC alone left them different
+    # needles/indexes.
+    text = unicodedata.normalize(
+        'NFC', unicodedata.normalize('NFKC', s)).casefold()
     return ''.join(
         ch for ch in text
         if not unicodedata.category(ch).startswith(('P', 'Z', 'C')))
@@ -168,7 +172,7 @@ class QishuiCatalog(CatalogProvider):
 
     async def playlists_with_status(
             self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
-        limit = max(1, min(int(limit), 100))
+        limit = clamp_int(limit, 1, 100, 30)
         self._check_account_flag()
         shelf_deadline = time.monotonic() + self._SHELF_DEADLINE
         # 推荐歌单 shelf: logged-in account first. The anonymous
@@ -205,7 +209,7 @@ class QishuiCatalog(CatalogProvider):
             # toward a full healthy shelf either.
             deduped = {}
             for row in rows:
-                if row.kind == 'playlist' \
+                if row.kind == 'playlist' and row.id.strip() \
                         and row.provider == self.name and row.title:
                     deduped.setdefault(row.id, row)
             rows = sorted(deduped.values(),
@@ -221,6 +225,8 @@ class QishuiCatalog(CatalogProvider):
                 short = len(rows) < limit
                 self.degraded_shelf = short
                 if short:
+                    from . import account_qishui as _acct
+                    _acct.note_degraded()
                     log.warning('qishui shelf short account page '
                                 'playlists=%d limit=%d',
                                 len(rows), limit)
@@ -240,6 +246,7 @@ class QishuiCatalog(CatalogProvider):
         # count; reroll (each call is a fresh random page) and dedupe until
         # the shelf is full. Measured 2026-12-18: 5 rounds -> 41 unique.
         found: dict[str, CatalogItem] = {}
+        saw_page = False
         # Rerolls are independent draws; three at a time instead of
         # six serial RTTs in front of the shelf.
         for _ in range(2):
@@ -263,11 +270,18 @@ class QishuiCatalog(CatalogProvider):
                 if isinstance(page, Exception):
                     errors.append(page)
                     continue
+                saw_page = True
                 for item in discover_playlists(page):
                     found.setdefault(item.id, item)
-            if not found and errors:
+            # One empty-but-successful page beside two errors
+            # raised immediately, skipping the second reroll
+            # round that exists exactly for empty draws.
+            if not found and errors and not saw_page:
                 raise errors[0]
-            if len(found) >= limit or len(found) == before:
+            # No growth breaks only on a clean round: an
+            # errored round may succeed on the reroll.
+            if len(found) >= limit or (
+                    len(found) == before and not errors):
                 break
         if not found:
             raise UpstreamProviderError(self.name, 'Public playlists unavailable')
@@ -308,6 +322,15 @@ class QishuiCatalog(CatalogProvider):
                         'version_code': '30030000'})
 
         for _ in range(40):
+            if summary is not None and not songs \
+                    and time.monotonic() >= detail_deadline:
+                # Empty/unparseable pages with advancing cursors
+                # never checked the deadline (only the songs
+                # branch did): 40 pages ran ~16s at a 1s scaled
+                # deadline, so catalog's cap cancelled the whole
+                # detail instead of this raising promptly.
+                raise UpstreamProviderError(
+                    self.name, 'Playlist detail deadline')
             if songs and time.monotonic() >= detail_deadline:
                 # Partial detail beats a cancelled one: serve the
                 # pages collected, marked degraded (short TTL, so
@@ -499,6 +522,12 @@ class QishuiCatalog(CatalogProvider):
             degraded = True
         if summary is None or (summary.track_count and not songs):
             raise UpstreamProviderError(self.name, 'No available public tracks')
+        if summary.track_count > len(songs):
+            # Truncated/unavailable remainder (garbage final
+            # page, stalled cursor, null page): the partial
+            # list must not pin for the full detail TTL, like
+            # the media_resources=null branch already ensured.
+            degraded = True
         now = time.monotonic()
         for song in songs.values():
             key = _term(' '.join((song.title, song.subtitle, song.metadata.get('album', ''))))
@@ -525,6 +554,18 @@ class QishuiCatalog(CatalogProvider):
         async with self._lock:
             if self._songs and time.monotonic() - self._seeded <= 1800:
                 return
+            if not self._songs and self._seeded \
+                    and time.monotonic() - self._seeded <= 60:
+                # Concurrent searches queued on this lock each
+                # re-ran the whole seed when it produced nothing
+                # (5 searches = 5 serial seeds, measured): the
+                # 60s cooldown in search only guarded callers
+                # that arrived after the failure was recorded.
+                return
+            if not self._songs \
+                    and time.monotonic() - self._seed_failed_at < 60:
+                raise UpstreamProviderError(
+                    self.name, 'Playlist index not ready')
             try:
                 # Seed wide: 3 playlists held only a handful of songs,
                 # so almost every query missed Qishui entirely. The
@@ -570,7 +611,14 @@ class QishuiCatalog(CatalogProvider):
                                 # stale entries behind it never
                                 # expired).
                                 self._songs.move_to_end(song.id)
-                self._seeded = time.monotonic()
+                if self._songs:
+                    self._seeded = time.monotonic()
+                else:
+                    # Every detail/feed failed: stamping _seeded
+                    # made the empty corpus look freshly seeded
+                    # and the 60s empty-seed guard then blocked
+                    # the retry that could fill it.
+                    self._seed_failed_at = time.monotonic()
             except UpstreamProviderError:
                 self._seed_failed_at = time.monotonic()
                 if not self._songs:
@@ -601,9 +649,12 @@ class QishuiCatalog(CatalogProvider):
         # almost the whole corpus, a blank query's empty needle
         # matched every song, and negative offset sliced from
         # the wrong end.
-        limit = max(1, min(int(limit), 100))
-        offset = max(0, min(int(offset), 100000))
-        if not _term(query or ''):
+        limit = clamp_int(limit, 1, 100, 50)
+        offset = clamp_int(offset, 0, 100000, 0)
+        # Cap before _term/split: a 100k-char query built a
+        # 100k needle scanned against every corpus index.
+        query = string(query)[:512]
+        if not _term(query):
             return [], True, False
         self._check_account_flag()
         # Only the public playlist corpus. Never return user favorites as search results.
@@ -643,10 +694,11 @@ class QishuiCatalog(CatalogProvider):
         # despaced whole query only matched in title order, so
         # "周杰伦 晴天" missed a corpus song indexed
         # "晴天周杰伦..." (measured).
-        terms = list(dict.fromkeys(
-            _term(part) for part in
-            re.split(r'[\s\-·・/\\|]+', query)
-            if _term(part)))[:16]
+        # Shared tokenization: CJK punctuation separators
+        # ("周杰伦、晴天") and >16-token queries behaved
+        # differently here than on the other search legs
+        # (measured dig500-i).
+        terms = search_tokens(query)
         hits = [s for _, s, index in self._songs.values()
                 if needle in index
                 or (terms and all(t in index for t in terms))]
@@ -725,7 +777,10 @@ class QishuiCatalog(CatalogProvider):
                 # is filled by a later covered repeat.
                 cover = next((c for c in (_cover(x)
                                           for x in as_list(covers))
-                              if c), '')
+                              if c), '') or next(
+                    (c for c in (_cover(res.get(key)) for key in
+                                 ('cover_url', 'cover', 'pic_url',
+                                  'coverImgUrl')) if c), '')
                 existing_station = stations.get(rid)
                 if existing_station is None:
                     stations[rid] = CatalogItem(
@@ -752,8 +807,11 @@ class QishuiCatalog(CatalogProvider):
                                       '[+-]?[0-9]{1,9}([.]0+)?',
                                       flow)
                                   else existing.get('flow_type', 2)),
-                    'trigger_info': trigger or existing.get(
-                        'trigger_info', ''),
+                    # A 4k trigger_info rode into every radio
+                    # feed payload verbatim.
+                    'trigger_info': (trigger[:512]
+                                     or existing.get(
+                                         'trigger_info', '')),
                 }
                 self._radio_meta.move_to_end(rid)
                 self._radio_meta_at[rid] = time.monotonic()
@@ -770,7 +828,7 @@ class QishuiCatalog(CatalogProvider):
     async def radios_with_status(
             self, limit: int = 100) -> tuple[list[CatalogItem], bool]:
         self._check_account_flag()
-        limit = max(1, min(int(limit), 100))
+        limit = clamp_int(limit, 1, 100, 100)
         # Logged-in discover/mix first: the anonymous radio shelf is a
         # generic draw (anon-vs-anon overlap 19/30 vs anon-vs-cookie
         # 9/30, 2026-12-19).
@@ -797,14 +855,20 @@ class QishuiCatalog(CatalogProvider):
         from . import account_qishui
         account_qishui.note_degraded()
         log.warning('qishui radios anonymous fallback')
-        async with asyncio.timeout(max(
-                0.5, radios_deadline - time.monotonic())):
-            result = await self._read(
-                'https://api.qishui.com/luna/pc/discover/mix',
-                params=self._params,
-                json={'block_type': 'discover_playlist_mix',
-                      'sub_channel_id': -2,
-                      'exposure_radio_list': []})
+        try:
+            async with asyncio.timeout(max(
+                    0.5, radios_deadline - time.monotonic())):
+                result = await self._read(
+                    'https://api.qishui.com/luna/pc/discover/mix',
+                    params=self._params,
+                    json={'block_type': 'discover_playlist_mix',
+                          'sub_channel_id': -2,
+                          'exposure_radio_list': []})
+        except TimeoutError:
+            # Bare TimeoutError escaped the provider contract
+            # (every other path raises UpstreamProviderError).
+            raise UpstreamProviderError(
+                self.name, 'Radio metadata unavailable') from None
         stations = self._parse_radios(result)
         if not stations:
             raise UpstreamProviderError(self.name, 'Radio metadata unavailable')
@@ -839,7 +903,8 @@ class QishuiCatalog(CatalogProvider):
                 key = string(obj.get('sub_queue_type'))
                 title = (string(entry.get('text'))
                          or string(entry.get('title'))
-                         or string(obj.get('text')))[:64]
+                         or string(obj.get('text'))
+                         or string(obj.get('title')))[:64]
                 sid = _cursor_text(obj.get('scene_mode_id'))
                 # A scene entry keyed like a built-in mode must not
                 # overwrite it (熟悉模式 silently becoming a scene).
@@ -932,6 +997,16 @@ class QishuiCatalog(CatalogProvider):
             self._last_shelf_ids = set()
             self._radio_meta.clear()
             self._radio_meta_at.clear()
+            # Prefetch slots belong to the old account's session:
+            # a pending slot blocked scheduling for the new
+            # account until its draw discarded itself, and the
+            # degraded mirrors / seed cooldown described the old
+            # account's failures.
+            self._feed_prefetch.clear()
+            self.degraded_shelf = False
+            self.degraded_radios = False
+            self.degraded_modes = False
+            self._seed_failed_at = -3600.0
             # Failure cooldowns belong to the previous account's
             # signer/session too: a fresh login used to stay on the
             # anonymous path for up to 60s because the old account's
@@ -1010,7 +1085,7 @@ class QishuiCatalog(CatalogProvider):
         # and could draw an error page for the whole session.
         return [{'media_id': sid, 'type': 'track',
                  'duration': max(1, min(mills, 86_400_000) // 1000),
-                 'played_mills': min(mills, 86_400_000)}
+                 'played_mills': max(0, min(mills, 86_400_000))}
                 for sid, mills in list(seen.items())[-QishuiCatalog._FEED_PLAYED_LIMIT:][::-1]]
 
     async def feed(self, *, radio=None, mode=None, session: bool = True) -> list[CatalogItem]:
@@ -1259,6 +1334,7 @@ class QishuiCatalog(CatalogProvider):
                             # dropped it and the batch came up short.
                             if song.kind != 'song' \
                                     or song.provider != self.name \
+                                    or not song.id.strip() \
                                     or not song.title \
                                     or song.id in seen \
                                     or song.id in collected_ids \
@@ -1705,6 +1781,7 @@ class QishuiCatalog(CatalogProvider):
                         # dropped it and the batch came up short.
                         if song.kind != 'song' \
                                 or song.provider != self.name \
+                                or not song.id.strip() \
                                 or not song.title \
                                 or song.id in seen \
                                 or song.id in collected_ids \

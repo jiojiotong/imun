@@ -190,6 +190,12 @@ class PlaybackLog(Base):
 def _add_column(bind, table, column, ddl):
     columns = {c["name"] for c in inspect(bind).get_columns(table)}
     if column not in columns:
+        if bind.dialect.name != "sqlite":
+            # DATETIME/BLOB are SQLite spellings; Postgres
+            # (a supported DATABASE_URL) rejects both, so the
+            # profile/playlist migrations crashed boot there.
+            ddl = ddl.replace("DATETIME", "TIMESTAMP") \
+                     .replace("BLOB", "BYTEA")
         with bind.begin() as connection:
             connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
 
@@ -250,7 +256,9 @@ def init_db(bind=None) -> None:
     with bind.begin() as connection:
         connection.execute(text(
             "CREATE TABLE IF NOT EXISTS imun_schema_migrations ("
-            "name VARCHAR(128) PRIMARY KEY, applied_at DATETIME)"))
+            "name VARCHAR(128) PRIMARY KEY, applied_at "
+            + ("DATETIME" if bind.dialect.name == "sqlite"
+               else "TIMESTAMP") + ")"))
         applied = {row[0] for row in connection.execute(text(
             "SELECT name FROM imun_schema_migrations"))}
     for name, step in MIGRATIONS:

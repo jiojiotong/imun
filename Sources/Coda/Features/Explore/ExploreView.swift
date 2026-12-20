@@ -74,7 +74,15 @@ final class ExploreViewModel: ObservableObject {
     }
 
     func select(_ category: String) {
-        guard category != selectedCategory else { return }
+        guard category != selectedCategory else {
+            // Tapping the current chip is the natural retry gesture
+            // after an error or an empty first page.
+            if !isLoading, errorMessage != nil || (playlists.isEmpty && toplists.isEmpty) {
+                loadTask?.cancel()
+                loadTask = Task { await refresh(force: true) }
+            }
+            return
+        }
         loadTask?.cancel()
         requestID = UUID()
         isLoading = false
@@ -108,7 +116,7 @@ final class ExploreViewModel: ObservableObject {
             selectedCategory = chips.first?.id ?? "全部"
             restore(selectedCategory)
         }
-        if !force, let saved = snapshots[selectedCategory], Date().timeIntervalSince(saved.fetchedAt) < 900 { return }
+        if !force, let saved = snapshots[selectedCategory], Date().timeIntervalSince(saved.fetchedAt) < 900 { errorMessage = nil; return }
         await loadMore(reset: true)
     }
 
@@ -162,8 +170,8 @@ final class ExploreViewModel: ObservableObject {
             }
             guard !Task.isCancelled, requestID == request, selectedCategory == category,
                   binding == MusicProviderContext.shared.authenticationKey else { return }
-            let existing = reset ? Set<Int>() : Set(playlists.map(\.id))
-            let additions = fresh.filter { !existing.contains($0.id) }
+            var seenIDs = reset ? Set<Int>() : Set(playlists.map(\.id))
+            let additions = fresh.filter { seenIDs.insert($0.id).inserted }
             playlists = (reset ? [] : playlists) + additions
             pageRevision += 1
             toplists = charts
@@ -175,7 +183,9 @@ final class ExploreViewModel: ObservableObject {
                                            before: before, exposureIDs: exposureIDs, hasMore: hasMore,
                                            fetchedAt: reset ? Date() : snapshots[category]?.fetchedAt ?? Date())
         } catch {
-            guard !Task.isCancelled, requestID == request else { return }
+            guard !Task.isCancelled, requestID == request, selectedCategory == category,
+                  binding == MusicProviderContext.shared.authenticationKey,
+                  provider == MusicProviderContext.shared.current else { return }
             errorMessage = error.localizedDescription
         }
     }

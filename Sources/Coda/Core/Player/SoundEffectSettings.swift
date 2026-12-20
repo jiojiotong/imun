@@ -328,7 +328,9 @@ struct SoundEffectConfiguration: Equatable, Sendable {
     }
 
     static func clampedIntensity(_ value: Float) -> Float {
-        guard value.isFinite else { return 1 }
+        // Non-finite is corruption, not a request for full effect:
+        // transparent (0), matching NaN gain/profile handling.
+        guard value.isFinite else { return 0 }
         return max(0, min(1, value))
     }
 
@@ -372,6 +374,12 @@ final class SoundEffectSettings: ObservableObject {
     var isActive: Bool { configuration.isEnabled }
 
     func select(_ preset: SoundEffectPreset) {
+        // Mutating presetID directly bypassed the configuration
+        // initializer's validation: an unknown preset (stale chip,
+        // renamed id) persisted as-is, fell back to .off for
+        // playback, yet left the intensity slider enabled and no
+        // card selected until the next launch silently reset it.
+        guard SoundEffectPreset.preset(withID: preset.id) != nil else { return }
         var next = configuration
         next.presetID = preset.id
         if preset.id != SoundEffectPreset.offID, next.intensity <= 0.001 {

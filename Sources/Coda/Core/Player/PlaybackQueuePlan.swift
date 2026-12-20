@@ -103,7 +103,9 @@ enum PlaybackQueuePlan {
     /// still counts once.
     static func displayTotal(upcomingCount: Int, hasCurrent: Bool,
                              upcomingIncludesCurrentCopy: Bool) -> Int {
-        upcomingCount + (hasCurrent && !upcomingIncludesCurrentCopy ? 1 : 0)
+        let base = max(upcomingCount, 0)
+        guard hasCurrent, !upcomingIncludesCurrentCopy, base < Int.max else { return base }
+        return base + 1
     }
 
     /// A fresh shuffle cycle: the whole queue re-shuffled, with the
@@ -139,7 +141,7 @@ enum PlaybackQueuePlan {
         guard limit > 0 else { return [] }
         if isFM { return fm.prefix(limit).enumerated().map { .init(track: $0.element, origin: .fm($0.offset)) } }
         var result = inserted.prefix(limit).enumerated().map { PlaybackQueueCandidate(track: $0.element, origin: .inserted($0.offset)) }
-        let start = min(queue.count, max(0, currentIndex + 1))
+        let start = currentIndex < 0 ? 0 : min(queue.count, currentIndex + 1)
         for index in queue.indices.dropFirst(start).prefix(limit - result.count) {
             result.append(.init(track: queue[index], origin: .queue(index)))
         }
@@ -168,6 +170,9 @@ struct PrefetchLimits: Equatable {
     static let playback = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
 
     func window(_ candidates: [Track]) -> [Track] {
+        // A NaN/negative budget admitted only the first track (or
+        // none) forever; treat it as the default window's budget.
+        let seconds = seconds.isFinite && seconds > 0 ? seconds : Self.playback.seconds
         var result: [Track] = []
         var duration: TimeInterval = 0
         for track in candidates {
@@ -241,7 +246,10 @@ enum OfflineQueueSelector {
                 if Task.isCancelled { try? await store.release(lease); throw CancellationError() }
                 return .init(candidate: candidate, lease: lease, skipped: skipped)
             }
-            if await isCached(candidate.track.id) { return .init(candidate: candidate, lease: nil, skipped: skipped) }
+            if await isCached(candidate.track.id) {
+                try Task.checkCancellation()
+                return .init(candidate: candidate, lease: nil, skipped: skipped)
+            }
         }
         return nil
     }
@@ -333,6 +341,7 @@ enum PlaybackAdvancePlan {
         if isFM { return .personalFM }
         if hasPlayNext { return .playNext }
         guard queueCount > 0 else { return .idle }
+        if currentIndex < 0 { return .queue(index: 0) }
         let index = currentIndex + 1
         if index < queueCount { return .queue(index: index) }
         if let qishuiFeed, qishuiFeed.hasMore || qishuiFeed.isScene {
@@ -348,7 +357,11 @@ enum PlaybackAdvancePlan {
     static func previousIndex(queueCount: Int, currentIndex: Int, isFM: Bool,
                               repeatMode: RepeatMode) -> Int? {
         guard !isFM, queueCount > 0 else { return nil }
-        let index = currentIndex - 1
+        if currentIndex <= 0 {
+            guard repeatMode == .all, queueCount > 1 else { return nil }
+            return queueCount - 1
+        }
+        let index = min(currentIndex, queueCount) - 1
         if index >= 0 { return index }
         guard repeatMode == .all, queueCount > 1 else { return nil }
         return queueCount - 1
@@ -387,7 +400,7 @@ enum PlaybackFailurePlan {
     ///   failure being handled.
     static func action(consecutiveFailures: Int, wantsPlayback: Bool) -> Action {
         guard wantsPlayback else { return .stopRetryable }
-        return consecutiveFailures < maxConsecutiveFailures ? .skipToNext : .stopAfterStreak
+        return max(consecutiveFailures, 1) < maxConsecutiveFailures ? .skipToNext : .stopAfterStreak
     }
 }
 
@@ -412,7 +425,9 @@ enum PlaybackStallPlan {
     /// a stream still delivering audio is slow, not dead.
     static func shouldFail(bufferingFor elapsed: TimeInterval,
                            positionAdvanced: Bool) -> Bool {
-        !positionAdvanced && elapsed >= timeout
+        // NaN elapsed never reached the timeout and the spinner
+        // stayed forever; a non-finite clock is a stalled stream.
+        !positionAdvanced && (!elapsed.isFinite || elapsed >= timeout)
     }
 }
 
@@ -433,7 +448,7 @@ enum PlaybackPausedIntentPlan {
     }
 
     static func action(pausedFor elapsed: TimeInterval, nudged: Bool) -> Action {
-        if elapsed >= failAfter { return .fail }
+        if !elapsed.isFinite || elapsed >= failAfter { return .fail }
         if !nudged, elapsed >= nudgeAfter { return .nudge }
         return .wait
     }
@@ -460,7 +475,9 @@ struct PlayedSecondsTracker {
     /// Feeds one clock sample; returns true once the song has
     /// actually played long enough to end a failure streak.
     mutating func sample(position: TimeInterval, advancing: Bool) -> Bool {
-        defer { lastPosition = position }
+        // A NaN/inf sample used to become the anchor and poison
+        // the next real delta too; keep the last finite anchor.
+        defer { if position.isFinite { lastPosition = position } }
         guard advancing, position.isFinite, let lastPosition else {
             return playedSeconds >= Self.streakResetSeconds
         }
@@ -488,11 +505,14 @@ enum PersonalFMRefill {
                      retryDelay: Duration = .seconds(1),
                      isCurrent: () -> Bool) async -> Result {
         for attempt in 0..<3 {
+            if Task.isCancelled { return .superseded }
             let tracks = try? await fetch()
+            if Task.isCancelled { return .superseded }
             guard isCurrent() else { return .superseded }
             if let tracks, !tracks.isEmpty { return .loaded(tracks) }
             if attempt < 2 {
-                try? await Task.sleep(for: retryDelay)
+                try? await Task.sleep(for: retryDelay >= .zero ? retryDelay : .zero)
+                if Task.isCancelled { return .superseded }
                 guard isCurrent() else { return .superseded }
             }
         }

@@ -99,8 +99,15 @@ struct SeamLatencyCalibration: Codable, Equatable, Sendable {
     /// and there is no reason to spend six seams crawling towards it.
     private static func folded(_ current: Double, _ measured: Double,
                                first: Bool, clamped: Bool = true) -> Double {
-        let next = first ? measured : current + smoothing * (measured - current)
-        guard clamped else { return next }
+        // A NaN measurement poisoned the estimate permanently
+        // (and made JSON persistence fail silently).
+        guard measured.isFinite else {
+            return current.isFinite ? current : fieldDefaultMilliseconds
+        }
+        let base = current.isFinite ? current : fieldDefaultMilliseconds
+        let next = first ? measured : base + smoothing * (measured - base)
+        guard next.isFinite else { return base }
+        guard clamped else { return min(max(next, -1_000), 1_000) }
         return min(max(next, bounds.lowerBound), bounds.upperBound)
     }
 }
@@ -138,7 +145,16 @@ final class SeamLatencyStore: @unchecked Sendable {
     private init() {
         var restored = Report()
         if let data = UserDefaults.standard.data(forKey: Self.key),
-           let stored = try? JSONDecoder().decode(SeamLatencyCalibration.self, from: data) {
+           var stored = try? JSONDecoder().decode(SeamLatencyCalibration.self, from: data) {
+            // Stored values are untrusted: sanitize on restore.
+            let bounds = SeamLatencyCalibration.bounds
+            stored.headMilliseconds = stored.headMilliseconds.isFinite
+                ? min(max(stored.headMilliseconds, bounds.lowerBound), bounds.upperBound)
+                : SeamLatencyCalibration.fieldDefaultMilliseconds
+            stored.tailMilliseconds = stored.tailMilliseconds.isFinite
+                ? min(max(stored.tailMilliseconds, -1_000), 1_000) : 0
+            stored.headCount = max(stored.headCount, 0)
+            stored.tailCount = max(stored.tailCount, 0)
             restored.calibration = stored
         }
         report = restored
@@ -154,7 +170,8 @@ final class SeamLatencyStore: @unchecked Sendable {
     /// a pin typed into the panel is still not allowed to invert the seam.
     func headCompensationSeconds(pin: Double?) -> TimeInterval {
         let bounds = SeamLatencyCalibration.bounds
-        let milliseconds = pin ?? current.calibration.headMilliseconds
+        let raw = pin ?? current.calibration.headMilliseconds
+        let milliseconds = raw.isFinite ? raw : SeamLatencyCalibration.fieldDefaultMilliseconds
         return min(max(milliseconds, bounds.lowerBound), bounds.upperBound) / 1000
     }
 
@@ -241,7 +258,10 @@ enum SeamRelease {
     static func lead(rawLead: TimeInterval, deckRate: Double,
                      compensation: TimeInterval) -> TimeInterval {
         let rate = deckRate.isFinite && deckRate > 0.001 ? deckRate : 1
-        return max(0, rawLead / rate + compensation)
+        let lead = rawLead.isFinite ? rawLead : 0
+        let comp = compensation.isFinite ? compensation : 0
+        let value = lead / rate + comp
+        return value.isFinite ? max(0, value) : 0
     }
 }
 #endif

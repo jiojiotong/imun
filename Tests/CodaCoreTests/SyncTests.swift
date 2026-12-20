@@ -99,26 +99,25 @@ struct SyncTests {
         let original = settings.alwaysHighestAudioQuality
         defer { settings.alwaysHighestAudioQuality = original }
         let revision = SyncRevision(counter: 501, deviceID: UUID())
-        try settings.applySyncPreferences(SyncedPreferences(fields: [
+        settings.applySyncPreferences(SyncedPreferences(fields: [
             SettingsManager.Keys.highestQuality: .init(value: .boolean(true), revision: revision)
         ]))
         #expect(settings.alwaysHighestAudioQuality)
         #expect(UserDefaults.standard.bool(forKey: SettingsManager.Keys.highestQuality))
         #expect(settings.syncPreferences[SettingsManager.Keys.highestQuality] == .boolean(true))
-        try settings.applySyncPreferences(SyncedPreferences())
+        settings.applySyncPreferences(SyncedPreferences())
         #expect(settings.alwaysHighestAudioQuality)
-        #expect(throws: SyncError.self) {
-            try settings.applySyncPreferences(SyncedPreferences(fields: [
-                SettingsManager.Keys.highestQuality: .init(value: .string("true"), revision: revision)
-            ]))
-        }
+        // Wrong-typed field skipped, current value kept (dig500).
+        settings.applySyncPreferences(SyncedPreferences(fields: [
+            SettingsManager.Keys.highestQuality: .init(value: .string("true"), revision: revision)
+        ]))
         #expect(settings.alwaysHighestAudioQuality)
     }
 
     @Test @MainActor func retiredAppearancePreferencesCannotOverrideFixedDefaults() throws {
         let settings = SettingsManager.shared
         let revision = SyncRevision(counter: 500, deviceID: UUID())
-        try settings.applySyncPreferences(SyncedPreferences(fields: [
+        settings.applySyncPreferences(SyncedPreferences(fields: [
             SettingsManager.Keys.appearance: .init(value: .string("dark"), revision: revision),
             SettingsManager.Keys.verbatimLyrics: .init(value: .boolean(false), revision: revision),
             SettingsManager.Keys.mainWindowAmbientBackground: .init(value: .boolean(true), revision: revision)

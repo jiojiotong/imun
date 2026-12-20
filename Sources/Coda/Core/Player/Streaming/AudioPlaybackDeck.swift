@@ -69,7 +69,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var isReady: Bool { state == .playing || state == .paused }
     var currentPlaybackTime: TimeInterval? {
         guard let player, !isSeeking, initialSeek == nil else { return nil }
-        return finishedPosition ?? max(player.progress, 0)
+        let raw = finishedPosition ?? player.progress
+        return raw.isFinite ? max(raw, 0) : nil
     }
     func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
         Self.validatedDuration(player?.exactDuration, referenceDuration: referenceDuration)
@@ -80,6 +81,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     /// Shorter media remains valid (for example a 30-second preview).
     static func validatedDuration(_ duration: TimeInterval?, referenceDuration: TimeInterval) -> TimeInterval? {
         guard let duration, duration.isFinite, duration > 0 else { return nil }
+        // A 1e308 "exact" duration with no reference was trusted.
+        if duration > 86_400 { return nil }
         if referenceDuration.isFinite, referenceDuration > 0,
            duration > referenceDuration + max(30, referenceDuration * 0.2) {
             return nil
@@ -96,9 +99,11 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var rate: Float {
         get { state == .playing ? playbackRate : 0 }
         set {
-            if newValue == 0 { pause() }
+            // Negative/NaN rate used to clamp to 0.25/1 and start
+            // playback; only a positive finite rate means play.
+            if !(newValue.isFinite && newValue > 0) { pause() }
             else {
-                let clamped = newValue.isFinite ? min(max(newValue, 0.25), 4) : 1
+                let clamped = min(max(newValue, 0.25), 4)
                 playbackRate = clamped
                 player?.rate = clamped
                 play()
@@ -128,9 +133,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         transition(to: .loading)
         let format = await AudioPlaybackFormat.load(from: source)
         guard itemID == id, !Task.isCancelled else { return false }
+        // NaN/inf/huge bufferDuration trapped the Int() below.
+        let bufferDuration = bufferDuration.isFinite
+            ? min(max(bufferDuration, 8), 60) : 8
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
-                bufferSizeInSeconds: max(bufferDuration, 8),
+                bufferSizeInSeconds: bufferDuration,
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1,
                 // After an underrun the initializer's default
                 // resumed on 1s of audio: on a marginal link the
@@ -140,7 +148,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
                 // third of the buffer, capped so a local file's
                 // floor stays snappy; first start stays at 0.3s.
                 secondsRequiredToStartPlayingAfterBufferUnderrun:
-                    min(5, max(2, Int(max(bufferDuration, 8) / 3)))),
+                    min(5, max(2, Int(bufferDuration / 3)))),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
         player.applyEqualizer(EqualizerSettings.shared.configuration)
@@ -362,7 +370,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
             return
         }
         endedNaturally = true
-        finishedPosition = progress
+        finishedPosition = progress.isFinite ? max(progress, 0) : nil
         isSeeking = false
         wantsPlayback = false
         transition(to: .paused)

@@ -46,6 +46,7 @@ final class SearchViewModel: ObservableObject {
         let cardPages: [Tab: CardPage]
     }
     private var snapshots: [Tab: Snapshot] = [:]
+    private var contextKey: String?
     private var generation = UUID()
     @Published var errorMessage: String?
     var query: String
@@ -108,11 +109,25 @@ final class SearchViewModel: ObservableObject {
     func load(tab: Tab) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        var activeTab = tab
+        let currentContext = "\(MusicProviderContext.shared.current.rawValue):\(MusicProviderContext.shared.authenticationKey ?? "guest")"
+        if contextKey != currentContext {
+            contextKey = currentContext
+            generation = UUID()
+            snapshots = [:]
+            loadedTabs.removeAll()
+            songs = []; artists = []; albums = []; playlists = []
+            songOffset = 0; hasMoreSongs = false; cardPages = [:]
+            if !Self.supports(activeTab, provider: MusicProviderContext.shared.current) {
+                activeTab = .all
+                self.tab = .all
+            }
+        }
         isLoadingMoreSongs = false
         songPageError = nil
         loadingCards = []
         cardErrors = [:]
-        if let saved = snapshots[tab] {
+        if let saved = snapshots[activeTab] {
             generation = UUID(); isLoading = false; errorMessage = nil
             songs = saved.songs; artists = saved.artists
             albums = saved.albums; playlists = saved.playlists
@@ -126,31 +141,43 @@ final class SearchViewModel: ObservableObject {
         errorMessage = nil
         defer { if generation == request { isLoading = false } }
         do {
-            switch tab {
+            switch activeTab {
             case .all:
                 async let songsTask = loadSongs(keyword: trimmed, limit: 28, offset: 0)
                 async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
                 async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
                 async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
-                let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
+                // One failing shelf must not discard the sections
+                // that answered; only a total failure is an error.
+                var firstError: Error?
+                var loadedSongs: [Track]?
+                var loadedArtists: NeteaseAPI.SearchResult?
+                var loadedAlbums: NeteaseAPI.SearchResult?
+                var loadedPlaylists: NeteaseAPI.SearchResult?
+                do { loadedSongs = try await songsTask } catch { firstError = error }
+                do { loadedArtists = try await artistsTask } catch { if firstError == nil { firstError = error } }
+                do { loadedAlbums = try await albumsTask } catch { if firstError == nil { firstError = error } }
+                do { loadedPlaylists = try await playlistsTask } catch { if firstError == nil { firstError = error } }
                 guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                songs = result.0
-                songOffset = sourceSongSearch == nil ? result.0.count : 28
-                hasMoreSongs = sourceSongSearch == nil ? result.0.count == 28 : result.0.count >= 28
-                updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
-                updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
-                updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
-                artists = result.1.artists ?? []
-                albums = result.2.albums ?? []; playlists = result.3.playlists ?? []
+                if loadedSongs == nil, loadedArtists == nil, loadedAlbums == nil, loadedPlaylists == nil,
+                   let firstError { throw firstError }
+                songs = loadedSongs ?? []
+                songOffset = sourceSongSearch == nil ? songs.count : 28
+                hasMoreSongs = sourceSongSearch == nil ? songs.count == 28 : songs.count >= 28
+                updateCardPage(.artists, count: loadedArtists?.artists?.count ?? 0, total: loadedArtists?.artistCount, limit: 10)
+                updateCardPage(.albums, count: loadedAlbums?.albums?.count ?? 0, total: loadedAlbums?.albumCount, limit: 10)
+                updateCardPage(.playlists, count: loadedPlaylists?.playlists?.count ?? 0, total: loadedPlaylists?.playlistCount, limit: 10)
+                artists = loadedArtists?.artists ?? []
+                albums = loadedAlbums?.albums ?? []; playlists = loadedPlaylists?.playlists ?? []
             default:
                 let type: NeteaseAPI.SearchType
-                switch tab {
+                switch activeTab {
                 case .songs: type = .songs
                 case .artists: type = .artists
                 case .albums: type = .albums
                 default: type = .playlists
                 }
-                if tab == .songs, sourceSongSearch != nil {
+                if activeTab == .songs, sourceSongSearch != nil {
                     let sourceTracks = try await loadSongs(keyword: trimmed, limit: 100, offset: 0)
                     guard !Task.isCancelled, generation == request else { return }
                     songs = sourceTracks
@@ -158,26 +185,26 @@ final class SearchViewModel: ObservableObject {
                                          playlists: nil, songCount: sourceTracks.count,
                                          albumCount: nil, artistCount: nil, playlistCount: nil), limit: 100)
                 } else {
-                    let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
+                    let result = try await search(trimmed, type, activeTab == .songs ? 100 : 50, 0)
                     guard !Task.isCancelled, generation == request else { return }
-                    switch tab {
+                    switch activeTab {
                     case .songs:
                         songs = result.songs ?? []
                         updateSongPage(result, limit: 100)
                     case .artists:
                         artists = result.artists ?? []
-                        updateCardPage(tab, count: artists.count, total: result.artistCount, limit: 50)
+                        updateCardPage(activeTab, count: artists.count, total: result.artistCount, limit: 50)
                     case .albums:
                         albums = result.albums ?? []
-                        updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
+                        updateCardPage(activeTab, count: albums.count, total: result.albumCount, limit: 50)
                     default:
                         playlists = result.playlists ?? []
-                        updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                        updateCardPage(activeTab, count: playlists.count, total: result.playlistCount, limit: 50)
                     }
                 }
             }
-            snapshots[tab] = Snapshot(songs: songs, artists: artists, albums: albums, playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
-            loadedTabs.insert(tab)
+            snapshots[activeTab] = Snapshot(songs: songs, artists: artists, albums: albums, playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
+            loadedTabs.insert(activeTab)
         } catch {
             guard !Task.isCancelled, generation == request else { return }
             errorMessage = error.localizedDescription
@@ -327,7 +354,7 @@ struct SearchView: View {
         .appRootNavigationTitle(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? String(localized: "探索")
                                 : String(localized: "搜索：\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))"))
-        .task(id: "\(model.tab.rawValue):\(searchText)") {
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):\(MusicProviderContext.shared.authenticationKey ?? "guest"):\(model.tab.rawValue):\(searchText)") {
             do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
             await model.load(tab: model.tab)
         }
@@ -340,7 +367,12 @@ struct SearchView: View {
                 try await Task.sleep(for: .milliseconds(250))
                 let items = try await SearchKeywords.load(provider: provider, keyword: keyword)
                 guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-                searchKeywords = Array(items.filter { $0 != keyword }.prefix(8))
+                var seenKeywords = Set<String>()
+                searchKeywords = Array(items.compactMap { item -> String? in
+                    let value = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !value.isEmpty, value != keyword, seenKeywords.insert(value).inserted else { return nil }
+                    return value
+                }.prefix(8))
             } catch { }
         }
         .overlay(alignment: .top) {
@@ -548,7 +580,8 @@ struct SearchView: View {
             Button("加载更多失败，点击重试") {
                 Task { await model.loadMoreSongs() }
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
     }
 
@@ -594,12 +627,12 @@ struct SearchView: View {
                     playlistCards(model.playlists.prefix(visibleCount))
                 }
             }
-            if currentEmpty, !model.isLoading {
+            if currentEmpty, !model.isLoading, model.loadedTabs.contains(.all) {
                 EmptyStateView(icon: "magnifyingglass", title: "没有找到相关结果")
                     .frame(minHeight: 300)
             }
         case .songs:
-            if model.songs.isEmpty, !model.isLoading {
+            if model.songs.isEmpty, !model.isLoading, model.loadedTabs.contains(.songs) {
                 EmptyStateView(icon: "music.note", title: "没有找到相关歌曲")
                     .frame(minHeight: 300)
             } else {
@@ -607,7 +640,7 @@ struct SearchView: View {
                 songPageFooter
             }
         case .artists:
-            if model.artists.isEmpty, !model.isLoading {
+            if model.artists.isEmpty, !model.isLoading, model.loadedTabs.contains(.artists) {
                 EmptyStateView(icon: "person.crop.circle", title: "没有找到相关歌手")
                     .frame(minHeight: 300)
             } else {
@@ -617,7 +650,7 @@ struct SearchView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
         case .albums:
-            if model.albums.isEmpty, !model.isLoading {
+            if model.albums.isEmpty, !model.isLoading, model.loadedTabs.contains(.albums) {
                 EmptyStateView(icon: "square.stack", title: "没有找到相关专辑")
                     .frame(minHeight: 300)
             } else {
@@ -627,7 +660,7 @@ struct SearchView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
         case .playlists:
-            if model.playlists.isEmpty, !model.isLoading {
+            if model.playlists.isEmpty, !model.isLoading, model.loadedTabs.contains(.playlists) {
                 EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
                     .frame(minHeight: 300)
             } else {

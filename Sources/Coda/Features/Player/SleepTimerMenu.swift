@@ -143,11 +143,13 @@ struct SleepTimerWheelSheet: View {
                 DatePicker("睡眠定时", selection: $selectedDate, displayedComponents: [.hourAndMinute])
                     .datePickerStyle(.wheel)
                     .labelsHidden()
+                    .accessibilityLabel("睡眠定时长")
                 Button("开始") {
                     sleepTimer.schedule(afterMinutes: totalMinutes)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent).tint(Theme.accentDeep)
+                .frame(minWidth: 120, minHeight: 44)
                 .disabled(totalMinutes == 0 || !player.hasCurrentTrack)
                 Button {
                     sleepTimer.scheduleAtEndOfCurrentTrack()
@@ -155,6 +157,7 @@ struct SleepTimerWheelSheet: View {
                 } label: {
                     Label("当前歌曲结束时停止", systemImage: "music.note")
                 }
+                .frame(minHeight: 44)
                 .disabled(!player.hasCurrentTrack)
                 if sleepTimer.state.isActive {
                     Button("取消睡眠定时") {

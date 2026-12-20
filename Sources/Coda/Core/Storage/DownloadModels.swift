@@ -91,7 +91,14 @@ struct OfflineLibraryTrack: Identifiable {
     let assets: [OfflineAudioRecord]
     var id: Int { track.id }
     var isDownloaded: Bool { assets.contains { !$0.retainedBy.isEmpty } }
-    var byteCount: Int64 { assets.reduce(0) { $0 + $1.descriptor.byteCount } }
+    var byteCount: Int64 {
+        // Saturating: corrupt records must not trap the library list.
+        assets.reduce(Int64(0)) { total, asset in
+            let (sum, overflow) = total.addingReportingOverflow(
+                max(0, asset.descriptor.byteCount))
+            return overflow ? .max : sum
+        }
+    }
 }
 
 struct DownloadCatalog: Codable {

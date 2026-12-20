@@ -125,6 +125,11 @@ public final class CarPlayConnector: NSObject {
                 // Tapping like with nothing loaded used to do
                 // nothing at all; disable it instead.
                 self.likeButton?.isEnabled = track != nil
+                // The FM tab's "正在漫游" row names the current
+                // track, but only isFMMode/isPlaying refreshed it:
+                // FM advancing to the next song (both stay true)
+                // left the previous song on the tab indefinitely.
+                self.updateFMTab()
             }
             .store(in: &cancellables)
 
@@ -187,6 +192,8 @@ public final class CarPlayConnector: NSObject {
         loadTask?.cancel()
         loadTask = nil
         interfaceController = nil
+        likeButton = nil
+        dislikeButton = nil
         tabBar = nil
         recommendTab = nil
         curatedTab = nil
@@ -240,6 +247,9 @@ public final class CarPlayConnector: NSObject {
         nowPlaying.isUpNextButtonEnabled = true
         nowPlaying.upNextTitle = "播放队列"
         nowPlaying.isAlbumArtistButtonEnabled = true
+        // A reconnect without a disconnect must not stack a second
+        // observer registration (duplicate Up Next / album pushes).
+        nowPlaying.remove(self)
         nowPlaying.add(self)
 
         // "Like" button — uses the system's "add to library" styled button.
@@ -331,9 +341,22 @@ public final class CarPlayConnector: NSObject {
     }
 
     private func showQueue() {
+        // Tapping Up Next again while the queue is already the
+        // top template pushed a second copy each time, burying
+        // the tab bar under identical lists.
+        if let playbackQueueTemplate,
+           interfaceController?.topTemplate === playbackQueueTemplate {
+            return
+        }
         let template = queueSnapshot()
         playbackQueueTemplate = template
-        interfaceController?.pushTemplate(template, animated: true, completion: nil)
+        interfaceController?.pushTemplate(template, animated: true) { [weak self, weak template] success, _ in
+            // A failed push left the orphan as the "open" queue:
+            // updateQueue kept refreshing a template nobody sees.
+            guard !success, let self, let template,
+                  self.playbackQueueTemplate === template else { return }
+            self.playbackQueueTemplate = nil
+        }
     }
 
     private func updateQueue() {
@@ -502,7 +525,7 @@ public final class CarPlayConnector: NSObject {
             ))
         }
 
-        recommendTab.updateSections(sections)
+        recommendTab.updateSections(CarPlayTemplateFactory.limitSections(sections))
         recommendTab.emptyViewTitleVariants = sections.isEmpty
             ? ["暂无推荐歌单"] : ["正在加载推荐…"]
     }
@@ -617,7 +640,7 @@ public final class CarPlayConnector: NSObject {
                 header: "华语歌单"
             ))
         }
-        curatedTab.updateSections(sections)
+        curatedTab.updateSections(CarPlayTemplateFactory.limitSections(sections))
         curatedTab.emptyViewTitleVariants = sections.isEmpty
             ? ["暂无精选歌单"] : ["正在加载精选…"]
     }
@@ -641,7 +664,7 @@ public final class CarPlayConnector: NSObject {
             currentTrack: player.currentTrack,
             onActionTap: { [weak self] in self?.handleFMTap() }
         )
-        fmTab.updateSections(sections)
+        fmTab.updateSections(CarPlayTemplateFactory.limitSections(sections))
         fmTab.emptyViewTitleVariants = ["正在加载…"]
     }
 
@@ -665,9 +688,12 @@ public final class CarPlayConnector: NSObject {
             player.startFM()
         } else if player.isPlaying {
             player.fmNext()
-        } else {
+        } else if player.currentTrack != nil {
             player.togglePlayPause()
         }
+        // FM on, paused, nothing loaded yet is still preparing:
+        // togglePlayPause there resumed whatever non-FM track was
+        // loaded before, or did nothing behind a "继续漫游" label.
     }
 
     /// Refreshes the Library tab: pulls `userPlaylists` from `AccountStore` and renders 3 sections.
@@ -690,7 +716,7 @@ public final class CarPlayConnector: NSObject {
             onEntryTap: { [weak self] entry in self?.pushLibraryEntry(entry, liked: model.liked) },
             onPlaylistTap: { [weak self] playlist in self?.pushPlaylistDetail(playlist) }
         )
-        libraryTab.updateSections(sections)
+        libraryTab.updateSections(CarPlayTemplateFactory.limitSections(sections))
         libraryTab.emptyViewTitleVariants = ["暂无内容"]
     }
 

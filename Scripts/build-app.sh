@@ -16,13 +16,16 @@ case "$CONF" in
   *) echo "usage: $(basename "$0") [debug|release]" >&2; exit 2 ;;
 esac
 source "$ROOT/Scripts/app-identity.sh"
+case "$APP_NAME" in
+  ''|*/*|*\\*|.*) echo "ERROR: APP_NAME '$APP_NAME' is not a plain app name" >&2; exit 1 ;;
+esac
 # The SwiftPM executable product keeps its historical name
 # (Package.swift: .executable(name: "Coda")); the bundle and
 # the executable inside it carry the app name. Building
 # Building the app-named product (imun) named a product
 # that does not exist, so this script -- and CI/release
 # with it -- failed.
-SWIFT_PRODUCT="$(sed -n 's/.*\.executable(name: "\([^"]*\)".*/\1/p' "$ROOT/Package.swift" | head -n1)"
+SWIFT_PRODUCT="$(grep -v '^[[:space:]]*//' "$ROOT/Package.swift" | sed -n 's/.*\.executable(name: "\([^"]*\)".*/\1/p' | head -n1)"
 [ -n "$SWIFT_PRODUCT" ] || { echo "ERROR: no executable product in Package.swift" >&2; exit 1; }
 BUNDLE_ID="${CODA_BUILD_BUNDLE_ID:-$BUNDLE_ID}"
 # Version resolution: environment > version.env > defaults.
@@ -33,6 +36,25 @@ BUILD_NUMBER="1"
 [ -f "$ROOT/version.env" ] && source "$ROOT/version.env"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
 [ -n "$ENV_BUILD_NUMBER" ] && BUILD_NUMBER="$ENV_BUILD_NUMBER"
+# version.env is sourced AFTER the identity checks above and
+# could overwrite APP_NAME/BUNDLE_ID/REPO/DEVELOPER_NAME (an
+# APP_NAME of ../../x moved the bundle outside .build/app).
+# Re-validate every identity field it may have touched, and
+# reject control characters xml_escape cannot represent.
+case "$APP_NAME" in
+  ''|*/*|*\\*|.*) echo "ERROR: APP_NAME '$APP_NAME' is not a plain app name" >&2; exit 1 ;;
+esac
+for value in "$APP_NAME" "$BUNDLE_ID" "$REPO" "$DEVELOPER_NAME"; do
+  if printf '%s' "$value" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "ERROR: identity value contains control characters" >&2; exit 1
+  fi
+done
+if ! printf '%s' "$BUNDLE_ID" | grep -Eq '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'; then
+  echo "ERROR: BUNDLE_ID '$BUNDLE_ID' is not a bundle identifier" >&2; exit 1
+fi
+if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  echo "ERROR: REPO '$REPO' is not owner/name" >&2; exit 1
+fi
 
 # Dotted-numeric shape, not just the character set: "1..2",
 # "." and "1." passed the old check and landed in the plist.
@@ -50,7 +72,13 @@ BUNDLE_ID_XML="$(xml_escape "$BUNDLE_ID")"
 REPO_XML="$(xml_escape "$REPO")"
 DEVELOPER_NAME_XML="$(xml_escape "$DEVELOPER_NAME")"
 SPARKLE_FEED_URL="https://github.com/$REPO/releases/latest/download/appcast.xml"
-SPARKLE_PUBLIC_ED_KEY="${CODA_SPARKLE_PUBLIC_ED_KEY:-}"
+SPARKLE_PUBLIC_ED_KEY="$(printf '%s' "${CODA_SPARKLE_PUBLIC_ED_KEY:-}" | tr -d '[:space:]')"
+# An Ed25519 public key is 32 bytes: 44 base64 chars with one
+# pad. A truncated/pasted-wrong key shipped in the plist and
+# Sparkle refused every update signature at runtime instead.
+if [ -n "$SPARKLE_PUBLIC_ED_KEY" ] && ! printf '%s' "$SPARKLE_PUBLIC_ED_KEY" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+  echo "ERROR: CODA_SPARKLE_PUBLIC_ED_KEY is not a 32-byte base64 Ed25519 key" >&2; exit 1
+fi
 # These two ride into the plist below too; REPO_XML escaping
 # only covered the separate repository key, so an & in the
 # repo path corrupted the feed URL entry.
@@ -100,6 +128,7 @@ build_slice() { # [triple] — prints nothing; sets SLICE_BIN_PATH
 
 SLICE_BINARIES=()
 if [ -n "${ARCHES:-}" ]; then
+  set -f # ARCHES='*' must not glob-expand to repo filenames
   for arch in $ARCHES; do
     case "$arch" in
       arm64|x86_64) ;;
@@ -115,6 +144,7 @@ if [ -n "${ARCHES:-}" ]; then
     # every slice carries the same resources.
     BIN_PATH="${BIN_PATH:-$SLICE_BIN_PATH}"
   done
+  set +f
 else
   build_slice ""
   BIN_PATH="$SLICE_BIN_PATH"

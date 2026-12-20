@@ -35,7 +35,11 @@ struct SyncSettingsSection: View {
                     }
                 ))
                 .disabled(isWorking)
+                #if os(macOS)
                 Text("在设备间接续播放，同步设置与登录账号。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
+                #else
+                Text("在设备间接续播放，同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
+                #endif
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
             }
@@ -55,8 +59,17 @@ struct SyncSettingsSection: View {
         .fileImporter(isPresented: $showDirectoryPicker, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let directory):
+                // Connect joins the same one-at-a-time rule as the
+                // toggle: toggling during a connect raced enable()
+                // against it and popped the directory picker a
+                // second time after the user had already picked.
+                guard !isWorking else { return }
+                isWorking = true
                 connectionError = nil
-                Task { await sync.connect(to: directory) }
+                Task {
+                    defer { isWorking = false }
+                    await sync.connect(to: directory)
+                }
             case .failure(let error):
                 if (error as? CocoaError)?.code != .userCancelled {
                     connectionError = error.localizedDescription

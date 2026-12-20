@@ -270,7 +270,7 @@ struct AlbumDetailView: View {
     private func albumMetadata(_ album: AlbumDetail) -> String {
         var parts: [String] = []
         if !tracks.isEmpty { parts.append("\(tracks.count) 首歌曲") }
-        let totalMS = tracks.reduce(into: 0) { $0 += max(0, $1.durationMS) }
+        let totalMS = tracks.reduce(into: Int64(0)) { $0 += Int64(min(max(0, $1.durationMS), 86_400_000)) }
         if totalMS > 0 {
             parts.append(Formatters.longDuration(TimeInterval(totalMS) / 1000))
         }

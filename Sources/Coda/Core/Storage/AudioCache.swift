@@ -119,6 +119,13 @@ actor AudioCache {
     private var leases: [UUID: URL] = [:]
     private var clearAfterRelease: Set<URL> = []
     private var maximumSizeMB = AudioCache.defaultMaximumSizeMB
+
+    /// Bytes for a megabyte limit, clamped so a corrupt/huge
+    /// setting cannot overflow Int64 in the multiplication.
+    nonisolated static func bytes(forMaximumSizeMB megabytes: Int) -> Int64 {
+        Int64(min(max(megabytes, 0), 1_000_000)) * 1_000_000
+    }
+
     /// Track ids exempt from expiry and (until nothing else is left) from
     /// size eviction — the device-local liked tracks
     /// (`ImunLikedTracks`). Owners of the liked set keep this current via
@@ -171,7 +178,9 @@ actor AudioCache {
         // refilled. An entry from another request only hits when
         // its served tier is exactly the requested tier.
         _ = requiresServedQuality
-        try touch(entry.fileURL)
+        // LRU bookkeeping must not fail a playable hit (read-only
+        // volume, vanished mtime): touch is best-effort.
+        try? touch(entry.fileURL)
         return entry
     }
 
@@ -194,7 +203,7 @@ actor AudioCache {
 
     func fallbackEntry(for trackID: Int) throws -> AudioCacheEntry? {
         guard let entry = try loadEntry(trackID: trackID) else { return nil }
-        try touch(entry.fileURL)
+        try? touch(entry.fileURL)
         return entry
     }
 
@@ -235,7 +244,7 @@ actor AudioCache {
         // stat every file) on this actor; running it on every track
         // switch queued the next song's cache lookup behind it even
         // when nothing had been written since the last enforce.
-        let limit = Int64(maximumSizeMB) * 1_000_000
+        let limit = Self.bytes(forMaximumSizeMB: maximumSizeMB)
         if enforceDirty || lastEnforcedBytes != limit {
             try enforce(maximumBytes: limit)
         }
@@ -262,7 +271,7 @@ actor AudioCache {
         }
         let id = UUID()
         let normalizedFileExtension = try sanitizedFileExtension(fileExtension)
-        let totalMaximumBytes = Int64(self.maximumSizeMB) * 1_000_000
+        let totalMaximumBytes = Self.bytes(forMaximumSizeMB: self.maximumSizeMB)
         let entryMaximumBytes = maximumEntryBytes.map { max($0, 0) }
         let sessionMaximumBytes = min(totalMaximumBytes, entryMaximumBytes ?? totalMaximumBytes)
         let partialFileURL = partialDirectory.appendingPathComponent("\(id.uuidString).part")
@@ -292,7 +301,10 @@ actor AudioCache {
         contentType: String?,
         fileExtension: String? = nil
     ) throws -> AudioCacheCommitResult {
-        guard activeWrites[session.id] != nil else {
+        // Use the stored session, not the caller's copy: a same-id
+        // forged session could otherwise move an arbitrary file
+        // into the cache under another track.
+        guard let session = activeWrites[session.id] else {
             throw AudioCacheError.missingWriteSession
         }
         guard byteCount > 0 else {
@@ -305,7 +317,7 @@ actor AudioCache {
             return .deferredDiscard
         }
         guard byteCount <= session.maximumBytes,
-              byteCount <= Int64(maximumSizeMB) * 1_000_000 else {
+              byteCount <= Self.bytes(forMaximumSizeMB: maximumSizeMB) else {
             return .rejectedForCurrentLimit
         }
         // The metadata byte count is what loadEntry later trusts;
@@ -367,7 +379,7 @@ actor AudioCache {
         let leaseID = retain(entry)
         enforceDirty = true
         do {
-            try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
+            try enforce(maximumBytes: Self.bytes(forMaximumSizeMB: maximumSizeMB))
         } catch {
             print("Audio cache committed a track but could not enforce its size limit: \(error)")
         }
@@ -375,14 +387,14 @@ actor AudioCache {
     }
 
     func discard(_ session: AudioCacheWriteSession) throws {
-        activeWrites.removeValue(forKey: session.id)
+        guard let stored = activeWrites.removeValue(forKey: session.id) else { return }
         clearAfterWrite.remove(session.id)
-        try removePartialFile(at: session.partialFileURL)
+        try removePartialFile(at: stored.partialFileURL)
     }
 
     func enforce(maximumSizeMB: Int) throws {
         self.maximumSizeMB = max(maximumSizeMB, 0)
-        try enforce(maximumBytes: Int64(self.maximumSizeMB) * 1_000_000)
+        try enforce(maximumBytes: Self.bytes(forMaximumSizeMB: self.maximumSizeMB))
     }
 
     /// Replaces the set of track ids exempt from expiry and size eviction.
@@ -455,7 +467,7 @@ actor AudioCache {
             }
         }
         try enforce(
-            maximumBytes: Int64(self.maximumSizeMB) * 1_000_000,
+            maximumBytes: Self.bytes(forMaximumSizeMB: self.maximumSizeMB),
             entries: survivors)
     }
 
@@ -468,6 +480,7 @@ actor AudioCache {
     }
 
     func clear() throws {
+        try ensureDirectories()
         let entries = try completedEntries()
         for entry in entries {
             if leases.values.contains(entry.fileURL) {
@@ -554,6 +567,13 @@ actor AudioCache {
             print("Audio cache removed invalid metadata for track \(trackID): \(error)")
             return nil
         }
+        guard metadata.byteCount > 0 else {
+            // An empty file with a zero byte count satisfied the
+            // size check below and was served as a complete song.
+            try fileManager.removeItem(at: metadataURL)
+            print("Audio cache removed empty metadata for track \(trackID)")
+            return nil
+        }
         guard metadata.trackID == trackID else {
             try fileManager.removeItem(at: metadataURL)
             print("Audio cache removed metadata stored under the wrong track id: \(trackID)")
@@ -594,7 +614,7 @@ actor AudioCache {
             at: cacheDirectory,
             includingPropertiesForKeys: [.isDirectoryKey]
         )
-        let metadataFiles = cacheContents.filter { $0.pathExtension == "json" }
+        let metadataFiles = cacheContents.filter { $0.pathExtension.lowercased() == "json" }
         var entries: [AudioCacheEntry] = []
         for metadataFile in metadataFiles {
             do {
@@ -602,7 +622,8 @@ actor AudioCache {
                     AudioCacheMetadata.self,
                     from: Data(contentsOf: metadataFile)
                 )
-                guard metadataFile.lastPathComponent == "\(metadata.trackID).json" else {
+                guard metadataFile.lastPathComponent.lowercased() == "\(metadata.trackID).json",
+                      metadata.byteCount > 0 else {
                     throw AudioCacheError.invalidFileName
                 }
                 let fileURL = try completedFileURL(for: metadata)
@@ -633,7 +654,7 @@ actor AudioCache {
             entries.map { $0.fileURL.lastPathComponent }
                 + leases.values.map { $0.lastPathComponent }
         )
-        for fileURL in cacheContents where fileURL.pathExtension != "json" {
+        for fileURL in cacheContents where fileURL.pathExtension.lowercased() != "json" {
             let values = try fileURL.resourceValues(forKeys: [.isDirectoryKey])
             guard values.isDirectory != true,
                   !protectedFileNames.contains(fileURL.lastPathComponent) else { continue }
@@ -648,8 +669,17 @@ actor AudioCache {
     }
 
     private func completedFileURL(for metadata: AudioCacheMetadata) throws -> URL {
+        // "." / ".." pass the lastPathComponent check and point at
+        // the cache directory / its parent; "partial" is the
+        // partial directory and a .json/.part name aliases
+        // metadata/partial files. A size-mismatch cleanup then
+        // removeItem'd that directory recursively.
+        let ext = (metadata.fileName as NSString).pathExtension.lowercased()
         guard metadata.fileName == URL(fileURLWithPath: metadata.fileName).lastPathComponent,
-              !metadata.fileName.isEmpty else {
+              !metadata.fileName.isEmpty,
+              ![".", "..", "partial"].contains(metadata.fileName),
+              ext != "json", ext != "part",
+              metadata.byteCount > 0 else {
             throw AudioCacheError.invalidFileName
         }
         return cacheDirectory.appendingPathComponent(metadata.fileName)
@@ -705,7 +735,7 @@ actor AudioCache {
         let metadataFiles = try fileManager.contentsOfDirectory(
             at: cacheDirectory,
             includingPropertiesForKeys: nil
-        ).filter { $0.pathExtension == "json" }
+        ).filter { $0.pathExtension.lowercased() == "json" }
         for metadataFile in metadataFiles {
             // One corrupt metadata file must not abort the scan
             // (and the release that triggered it) before the

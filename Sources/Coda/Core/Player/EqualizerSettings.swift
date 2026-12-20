@@ -157,7 +157,8 @@ enum AirPods4Route {
                 // A standalone 4: "AirPods 40" / "AirPods 4s" are
                 // different (or renamed) hardware.
                 if after == name.endIndex
-                    || (!name[after].isNumber && !(name[after].isASCII && name[after].isLetter)) {
+                    || (name[after] != "." && !name[after].isNumber
+                        && !(name[after].isASCII && name[after].isLetter)) {
                     return true
                 }
             }
@@ -211,8 +212,7 @@ final class EqualizerSettings: ObservableObject {
             preamp: storedPreamp)
         // Migrate a persisted enabled-but-flat state (selecting
         // 原声 used to leave the switch on): flat means off.
-        if (defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id) == EqualizerPreset.flat.id,
-           initialConfiguration.gains.allSatisfy({ $0 == 0 }),
+        if initialConfiguration.gains.allSatisfy({ $0 == 0 }),
            initialConfiguration.preamp == 0 {
             initialConfiguration.enabled = false
         }
@@ -233,9 +233,7 @@ final class EqualizerSettings: ObservableObject {
                 .map { preset in
                     EqualizerPreset(
                         id: preset.id,
-                        name: String(preset.name
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                            .prefix(32)),
+                        name: Self.normalizedPresetName(preset.name),
                         gains: EqualizerConfiguration.normalizedGains(preset.gains),
                         preamp: EqualizerConfiguration.clampedPreamp(preset.preamp))
                 }
@@ -255,6 +253,10 @@ final class EqualizerSettings: ObservableObject {
             self.selectedPresetID = storedPreset
         } else {
             self.selectedPresetID = EqualizerPreset.flat.id
+            // The stored curve belonged to a hidden/unknown preset:
+            // falling back to flat's name while keeping that curve
+            // loaded reported 原声 and played the hidden curve.
+            self.configuration = EqualizerConfiguration(enabled: false)
         }
     }
 
@@ -299,7 +301,9 @@ final class EqualizerSettings: ObservableObject {
         var next = configuration
         next.gains = EqualizerConfiguration.normalizedGains(base.gains)
         next.preamp = EqualizerConfiguration.clampedPreamp(base.preamp)
-        next.enabled = true
+        // Saving a copy of the flat curve must not switch the EQ
+        // on: flat means off everywhere else (select/reset/init).
+        next.enabled = !(next.gains.allSatisfy { $0 == 0 } && next.preamp == 0)
         guard saveCustomPreset(named: name, gains: next.gains, preamp: next.preamp) else {
             return false
         }
@@ -318,7 +322,7 @@ final class EqualizerSettings: ObservableObject {
         customPresets.append(preset)
         persistCustomPresets()
         selectedPresetID = preset.id
-        configuration.enabled = true
+        configuration.enabled = !(gains.allSatisfy { $0 == 0 } && preamp == 0)
         return true
     }
 
@@ -342,7 +346,8 @@ final class EqualizerSettings: ObservableObject {
             preamp: configuration.preamp)
         persistCustomPresets()
         selectedPresetID = id
-        configuration.enabled = true
+        configuration.enabled = !(configuration.gains.allSatisfy { $0 == 0 }
+            && configuration.preamp == 0)
     }
 
     func deleteCustomPreset(id: String) {
@@ -361,7 +366,19 @@ final class EqualizerSettings: ObservableObject {
         hiddenBuiltInPresetIDs.insert(id)
         persistHiddenBuiltIns()
         guard selectedPresetID == id else { return }
-        if let fallback = EqualizerPreset.all.first(where: { !hiddenBuiltInPresetIDs.contains($0.id) }) {
+        // Deleting flat itself while it is selected (EQ off)
+        // must not "fall back" to a real curve and switch the
+        // EQ on unasked.
+        if id == EqualizerPreset.flat.id {
+            configuration = EqualizerConfiguration(enabled: false)
+            selectedPresetID = Self.customPresetID
+            return
+        }
+        // Prefer a real curve: the first non-hidden preset is
+        // flat, so deleting the selected curve silently turned
+        // the EQ off instead of moving to another preset.
+        let visible = EqualizerPreset.all.filter { !hiddenBuiltInPresetIDs.contains($0.id) }
+        if let fallback = visible.first(where: { $0.id != EqualizerPreset.flat.id }) ?? visible.first {
             select(fallback)
         } else {
             configuration = EqualizerConfiguration(enabled: false)
@@ -389,7 +406,24 @@ final class EqualizerSettings: ObservableObject {
     }
 
     private func normalizedPresetName(_ name: String) -> String {
-        String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        Self.normalizedPresetName(name)
+    }
+
+    /// One line, no control characters: a pasted name carrying a
+    /// newline/tab rendered as a two-line chip and broke the
+    /// preset row's alignment; the load path must apply the same
+    /// rule or a hand-edited blob resurrects it.
+    nonisolated static func normalizedPresetName(_ name: String) -> String {
+        let flattened = name.unicodeScalars.map { scalar -> Character in
+            // Format controls (bidi overrides, zero-width) are not
+            // in .controlCharacters and spoofed chip text order.
+            CharacterSet.controlCharacters.contains(scalar)
+                || scalar.properties.generalCategory == .format ? " " : Character(scalar)
+        }
+        return String(String(flattened)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix(32))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func persistCustomPresets() {
@@ -404,6 +438,15 @@ final class EqualizerSettings: ObservableObject {
     }
 
     func select(_ preset: EqualizerPreset) {
+        // A fabricated/stale preset (unknown id, or a custom preset
+        // deleted since its chip was built) must not become the
+        // selection: it persisted, no chip showed selected, and the
+        // next launch silently fell back to flat with its curve
+        // still loaded. Use the canonical stored preset, not the
+        // caller's copy, so a mutated curve cannot ride a known id.
+        guard let canonical = EqualizerPreset.preset(withID: preset.id)
+                ?? customPresets.first(where: { $0.id == preset.id }) else { return }
+        let preset = canonical
         // Selecting a hidden built-in (e.g. the AirPods 4
         // recommendation after the user deleted that chip) left
         // selectedPresetID pointing at a preset no chip shows, and
@@ -420,7 +463,10 @@ final class EqualizerSettings: ObservableObject {
         // opposite: "原声" means the EQ unit is off (as reset()
         // already treats it), not an enabled all-zero curve still
         // running through the chain and reporting 原声 for 关闭.
-        next.enabled = preset.id != EqualizerPreset.flat.id
+        // Flat by curve, not by id: a custom preset saved from the
+        // flat curve enabled an all-zero EQ (save/overwrite already
+        // treat flat as off).
+        next.enabled = !(next.gains.allSatisfy { $0 == 0 } && next.preamp == 0)
         configuration = next
         selectedPresetID = preset.id
     }
@@ -470,7 +516,8 @@ final class EqualizerSettings: ObservableObject {
         // through the EQ unit (and reporting 原声 instead of 关闭).
         next.enabled = false
         configuration = next
-        selectedPresetID = EqualizerPreset.flat.id
+        selectedPresetID = hiddenBuiltInPresetIDs.contains(EqualizerPreset.flat.id)
+            ? Self.customPresetID : EqualizerPreset.flat.id
     }
 
     private func persist() {

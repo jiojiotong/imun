@@ -1,9 +1,6 @@
 import SwiftUI
 
 struct SettingsView: View {
-    #if os(macOS)
-    @EnvironmentObject private var account: AccountStore
-    #endif
     @EnvironmentObject private var settings: SettingsManager
     #if os(macOS)
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
@@ -75,9 +72,15 @@ struct SettingsView: View {
                 }
                 #endif
 
-                #if os(macOS)
-                if account.provider == .netease { SyncSettingsSection() }
-                #endif
+                // Sync is not macOS/NetEase-only: preferences and
+                // playback handoff are platform-independent, and
+                // the iOS handoff banner/list can never appear if
+                // iOS has no way to enable sync. Gating on the
+                // current provider also hid the toggle (and the
+                // error/reconnect row) from anyone who switched
+                // provider while sync was on, leaving it running
+                // with no way to turn it off.
+                SyncSettingsSection()
 
                 AboutSections()
             }

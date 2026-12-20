@@ -4,9 +4,10 @@ import unicodedata
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select, func, case
+from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select, func, case, or_
 from sqlalchemy.orm import mapped_column, Mapped
 from .db import Base, SessionLocal
+from .provider_base import search_tokens
 from .schemas import CatalogItem, CatalogDetail
 
 
@@ -260,22 +261,14 @@ def matches(provider,kind,text,limit,offset,admin=False):
     query=select(Entry).where(Entry.kind==kind)
     if provider:
         query=query.where(Entry.provider==provider)
-    # Dedupe/cap tokens: "a a a ..." built one LIKE per repeat.
+    # Dedupe tokens: "a a a ..." built one LIKE per repeat.
     # Punctuation-insensitive like the qishui corpus/licensed
     # search: "周杰伦-晴天" and "晴天。" were single tokens that
     # never occur in words, so local fill/fallback missed songs
-    # the other legs found (measured). Split on separators,
-    # then strip remaining punctuation/format from each token.
-    import re as _re
-    def _token(part):
-        return ''.join(
-            ch for ch in unicodedata.normalize(
-                'NFKC',part).casefold()
-            if not unicodedata.category(ch).startswith(
-                ('P','Z','C')))
-    tokens=list(dict.fromkeys(
-        t for t in (_token(part) for part in _re.split(
-            r'[\s\-·・/\\|]+',text or '')) if t))[:16]
+    # the other legs found (measured). Shared tokenization:
+    # CJK punctuation separators and >16-token queries behaved
+    # differently here than on the other legs (dig500-i).
+    tokens=search_tokens(text)
     if not tokens and not admin:
         # A punctuation-only query matched the whole index
         # (no LIKE clauses) and filled search with freshest
@@ -333,18 +326,27 @@ def matches(provider,kind,text,limit,offset,admin=False):
             else:
                 title=subtitle=None
             if title is not None:
-                prefix=needle.replace('\\','\\\\').replace(
-                    '%','\\%').replace('_','\\_')+'%'
+                def _prefix(term):
+                    return term.replace('\\','\\\\').replace(
+                        '%','\\%').replace('_','\\_')+'%'
                 # Token-wise exactness too: "周杰伦 晴天" needle
                 # is the joined string no title/subtitle equals,
                 # so the exact song ranked behind fresher
                 # partial hits (measured 晴天娃娃 before 晴天).
+                # Token-wise prefix likewise: "周杰伦 晴" ranked
+                # a fresher 夜曲晴 above 晴天 because only the
+                # joined needle was prefix-tested (dig500-i).
+                # Ranking only, so the prefix terms stay capped.
+                prefix_terms=[needle]+tokens[:16]
                 order=(
                     case((title==needle,0),
                          (title.in_(tokens),0),else_=1),
                     case((subtitle==needle,0),
                          (subtitle.in_(tokens),0),else_=1),
-                    case((title.like(prefix,escape='\\'),0),else_=1),
+                    case((or_(*[title.like(_prefix(term),
+                                            escape='\\')
+                                for term in prefix_terms]),0),
+                         else_=1),
                     Entry.updated.desc(),Entry.remote)
                 rows=list(db.scalars(
                     query.order_by(*order).limit(limit).offset(offset)))
@@ -361,7 +363,9 @@ def matches(provider,kind,text,limit,offset,admin=False):
                             and title_text not in tokens,
                             artist!=needle
                             and artist not in tokens,
-                            not title_text.startswith(needle),
+                            not title_text.startswith(needle)
+                            and not any(title_text.startswith(t)
+                                        for t in tokens),
                             -entry.updated, entry.remote)
                 rows.sort(key=rank)
                 items=[_item(e.payload)

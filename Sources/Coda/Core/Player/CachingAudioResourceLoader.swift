@@ -93,9 +93,12 @@ final class CachingAudioResourceLoader: NSObject {
             if requestsAllDataToEnd {
                 upperBound = contentLength
             } else {
-                guard requestedLength > 0,
-                      requestedLength <= contentLength - requestedOffset else { return false }
-                upperBound = requestedOffset + requestedLength
+                guard requestedLength > 0 else { return false }
+                // Clamp to EOF instead of failing the request:
+                // AVFoundation may ask past the end for the last
+                // chunk, and the bytes that do exist are playable.
+                upperBound = requestedOffset
+                    + min(requestedLength, contentLength - requestedOffset)
             }
             range = requestedOffset..<upperBound
             return true

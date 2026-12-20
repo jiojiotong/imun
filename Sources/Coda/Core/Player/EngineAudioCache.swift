@@ -31,7 +31,7 @@ actor EngineAudioCache {
 
     private let directory: URL
     private let persistsLimit: Bool
-    private var inflight: [Key: Task<URL, Error>] = [:]
+    private var inflight: [Key: (token: UUID, task: Task<URL, Error>)] = [:]
     private(set) var limitBytes: Int64
     /// Resolved paths of files a deck currently has open (or is about to), as
     /// last reported by the player. Lock-protected rather than actor-isolated
@@ -84,26 +84,35 @@ actor EngineAudioCache {
     func cachedFileURL(trackID: Int) -> URL? {
         let prefix = "\(trackID)-"
         return allFiles()
-            .filter { $0.url.lastPathComponent.hasPrefix(prefix) && !Self.isAuxiliary($0.url) }
+            .filter {
+                $0.size > 0
+                    && $0.url.lastPathComponent.hasPrefix(prefix)
+                    && !Self.isAuxiliary($0.url)
+            }
             .max { $0.modified < $1.modified }?.url
     }
 
     /// Tracks with a complete cached file, for offline availability.
     func cachedTrackIDs() -> Set<Int> {
         Set(allFiles().compactMap { entry in
-            guard !Self.isAuxiliary(entry.url) else { return nil }
+            // A zero-byte leftover is not offline availability.
+            guard entry.size > 0, !Self.isAuxiliary(entry.url) else { return nil }
             // File names are "<trackID>-<level>-<source>.<ext>"; a
             // negative id's first "-" is its sign, not the separator.
             let name = entry.url.lastPathComponent
             let digits = name.hasPrefix("-")
                 ? "-" + String(name.dropFirst().prefix { $0.isNumber })
                 : String(name.prefix { $0.isNumber })
+            // Require the "<id>-" separator: "123abc.mp3" is not
+            // track 123's cache entry.
+            guard name.dropFirst(digits.count).first == "-" else { return nil }
             return Int(digits)
         })
     }
 
     private static func isAuxiliary(_ url: URL) -> Bool {
-        url.lastPathComponent.hasSuffix(partSuffix) || url.pathExtension == lyricsExtension
+        url.lastPathComponent.lowercased().hasSuffix(partSuffix)
+            || url.pathExtension.lowercased() == lyricsExtension
     }
 
     /// Stable temporary path for progressive writes of the same key.
@@ -125,6 +134,11 @@ actor EngineAudioCache {
         guard FileManager.default.fileExists(atPath: part.path) else {
             throw CocoaError(.fileNoSuchFile)
         }
+        // A zero-byte part promoted to final is a permanent miss.
+        guard ((try? part.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 0 else {
+            try? FileManager.default.removeItem(at: part)
+            throw URLError(.zeroByteResource)
+        }
         if FileManager.default.fileExists(atPath: final.path) {
             _ = try FileManager.default.replaceItemAt(final, withItemAt: part)
         } else {
@@ -143,9 +157,15 @@ actor EngineAudioCache {
     func download(from remote: URL, key: Key) async throws -> URL {
         if let cached = cachedFileURL(for: key) { return cached }
         if let existing = inflight[key] {
-            return try await existing.value
+            return try await existing.task.value
         }
+        let token = UUID()
         let task = Task<URL, Error> {
+            // The task clears its own slot on completion: a caller
+            // cancelling its await must not clear it early (that
+            // let a second caller start a duplicate download), and
+            // a finished task must not linger as a stale hit.
+            defer { self.clearInflight(key: key, token: token) }
             let (temp, response) = try await Self.fetch(remote)
             if let http = response as? HTTPURLResponse,
                !(200..<300).contains(http.statusCode) {
@@ -167,9 +187,12 @@ actor EngineAudioCache {
             evictIfNeeded(sparing: final)
             return final
         }
-        inflight[key] = task
-        defer { inflight[key] = nil }
+        inflight[key] = (token, task)
         return try await task.value
+    }
+
+    private func clearInflight(key: Key, token: UUID) {
+        if inflight[key]?.token == token { inflight[key] = nil }
     }
 
     /// Downloads `remote`, starting on its CDN twin when its host failed
@@ -205,7 +228,7 @@ actor EngineAudioCache {
     /// wait for a prefetch already underway instead of opening a second
     /// transfer of the same file.
     func activeDownload(for key: Key) -> Task<URL, Error>? {
-        inflight[key]
+        inflight[key]?.task
     }
 
     // MARK: - In use
@@ -260,9 +283,20 @@ actor EngineAudioCache {
     /// Keeps file-name components free of path separators and other
     /// filesystem-hostile characters.
     private static func sanitize(_ component: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
-        let mapped = component.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        return String(mapped)
+        // Injective escaping: "_" itself and every hostile scalar
+        // become _<hex>, so "unblock:qq" and "unblock_qq" no
+        // longer collide on one filename (wrong audio served).
+        var result = ""
+        for scalar in component.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar)
+                || scalar == "." || scalar == "-" {
+                result.append(Character(scalar))
+            } else {
+                // Fixed width, or "_1"+"a" would collide with U+001A.
+                result += String(format: "_%06x", scalar.value)
+            }
+        }
+        return result.isEmpty ? "_" : result
     }
 
     private nonisolated func ensureDirectory() {

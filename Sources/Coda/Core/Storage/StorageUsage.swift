@@ -83,7 +83,12 @@ struct StorageUsageSnapshot {
     var measuredAt = Date()
 
     subscript(_ category: StorageCategory) -> Int64 { bytes[category] ?? 0 }
-    var appBytes: Int64 { bytes.values.reduce(0, +) }
+    var appBytes: Int64 {
+        bytes.values.reduce(Int64(0)) { total, value in
+            let (sum, overflow) = total.addingReportingOverflow(max(0, value))
+            return overflow ? .max : sum
+        }
+    }
 }
 
 /// Scans only the app's own roots and bundle, never the global Caches folder.
@@ -131,15 +136,25 @@ actor StorageUsageReader {
                     category = .musicCache
                 } else if let asset = assets[path] {
                     category = .downloads
-                    if asset.accountScope != accountScope { snapshot.otherAccountDownloads += size }
-                } else if Self.contains(url, in: downloadDirectory), ["audio", "resume"].contains(url.pathExtension) {
+                    if asset.accountScope != accountScope {
+                        snapshot.otherAccountDownloads = Self.saturatingAdd(
+                            snapshot.otherAccountDownloads, size)
+                    }
+                } else if Self.contains(url, in: downloadDirectory),
+                          // Orphan audio files carry their format
+                          // extension, not "audio" (that is the
+                          // folder name); they were counted as
+                          // app data instead of downloads.
+                          ["mp3", "m4a", "flac", "resume"].contains(url.pathExtension.lowercased()) {
                     category = .downloads
                 } else {
                     category = .appData
                     let kind = appDataLocations.first { Self.contains(url, in: $0.url) }?.kind ?? .other
-                    snapshot.appData[kind, default: 0] += size
+                    snapshot.appData[kind] = Self.saturatingAdd(
+                        snapshot.appData[kind, default: 0], size)
                 }
-                snapshot.bytes[category, default: 0] += size
+                snapshot.bytes[category] = Self.saturatingAdd(
+                    snapshot.bytes[category, default: 0], size)
             } catch {
                 let error = error as NSError
                 if error.domain != NSCocoaErrorDomain || error.code != NSFileReadNoSuchFileError { snapshot.partial = true }
@@ -167,8 +182,14 @@ actor StorageUsageReader {
         return snapshot
     }
 
+    static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(max(0, rhs))
+        return overflow ? .max : sum
+    }
+
     private static func contains(_ url: URL, in root: URL) -> Bool {
         let path = url.standardizedFileURL.path
+        if root.path == "/" { return path.hasPrefix("/") }
         return path == root.path || path.hasPrefix(root.path + "/")
     }
 }

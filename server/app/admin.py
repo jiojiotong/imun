@@ -13,10 +13,10 @@ import secrets
 import sqlite3
 import stat as _stat
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi import Path as PathParam
-from sqlalchemy import select, func, delete, update
+from sqlalchemy import select, func, delete, or_, update
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, SecretStr, Field
 from .admin_auth import admin_only
@@ -25,7 +25,8 @@ from . import audio_sources, playback_logs
 from .audio_sources import ScriptError
 from .db import AudioSource, User, Favorite, db_session, engine
 from .ops import AUTH_WRITE_LOCK, LOCAL, PROVIDERS, Controls, OptionStore, Traffic, Audit, event, runtime, Revocation, sanitize_controls, sanitize_failures
-from .security import hash_password
+from .schemas import clean_display_name
+from .security import hash_password, password_has_invisible_edge
 from . import catalog
 
 log = logging.getLogger('imun.admin')
@@ -89,8 +90,14 @@ def overview(db: Session=Depends(db_session)):
     users = db.scalar(select(func.count(User.id)))
     disabled = db.scalar(select(func.count(User.id)).where(User.is_active.is_(False)))
     new = db.scalar(select(func.count(User.id)).where(User.created_at>=midnight))
-    favorites = dict(db.execute(select(Favorite.kind,func.count(Favorite.id)).group_by(Favorite.kind)).all())
-    traffic = {r.day:r for r in db.scalars(select(Traffic).where(Traffic.day>=(now.date()-timedelta(days=6)).isoformat()))}
+    # Known kinds only: a legacy/hand-edited kind outside the
+    # five the client can favorite inflated the console total
+    # under its "5 类" label with a row no surface can open.
+    favorites = dict(db.execute(select(Favorite.kind,func.count(Favorite.id)).where(Favorite.kind.in_(('song','playlist','album','artist','radio'))).group_by(Favorite.kind)).all())
+    # Bounded above like the logs window: a future-dated row
+    # (clock skew, restored backup) fed its failures into the
+    # overview error list while the 7-day chart excluded it.
+    traffic = {r.day:r for r in db.scalars(select(Traffic).where(Traffic.day>=(now.date()-timedelta(days=6)).isoformat(),Traffic.day<=now.date().isoformat()))}
     seven=[]
     errors=[]
     for n in reversed(range(7)):
@@ -297,7 +304,10 @@ def _scan_song_cache_dir(path):
                     continue
                 if not _stat.S_ISREG(info.st_mode):
                     continue
-                if song:
+                if song and info.st_size > 0:
+                    # Zero-byte names are torn leftovers lookup
+                    # never serves; counting them as cached songs
+                    # overstated the archive on the card.
                     # Alias hardlinks share one inode: counting
                     # every name overstated usage (and the cap
                     # percentage) against prune's own accounting,
@@ -466,13 +476,43 @@ def song_cache(refresh:bool=False):
 
 @router.get('/users')
 def users(q:str=Query('',max_length=120),page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_session)):
-    match=User.email.contains(q.strip().lower(),autoescape=True)
-    total=db.scalar(select(func.count(User.id)).where(match))
-    page=min(page,max(1,(total+19)//20))
+    # Search covers the display name as well as the email: users
+    # register with a name and the console only ever showed the
+    # email, so finding the person who says "我是小明" meant
+    # paging the whole list. SQLite LIKE folds ASCII only, so a
+    # non-ASCII query (a Chinese name, an accented email typed
+    # lowercase against a legacy uppercase row) is matched in
+    # Python over id/email/name; ASCII queries stay on the
+    # indexed SQL path.
+    needle=q.strip().lower()
+    if needle and not needle.isascii():
+        matched=[uid for uid,email,name in db.execute(
+            select(User.id,User.email,User.display_name)
+            .order_by(User.id.desc()))
+            if needle in (email or '').lower()
+            or needle in (name or '').lower()]
+        total=len(matched)
+        page=min(page,max(1,(total+19)//20))
+        page_ids=matched[(page-1)*20:page*20]
+        match=User.id.in_(page_ids)
+    else:
+        match=or_(User.email.contains(needle,autoescape=True),
+                  User.display_name.contains(needle,autoescape=True))
+        total=db.scalar(select(func.count(User.id)).where(match))
+        page=min(page,max(1,(total+19)//20))
+        page_ids=None
     counts=select(func.count(Favorite.id)).where(Favorite.user_id==User.id).scalar_subquery()
-    records=db.execute(select(User,counts).where(match).order_by(User.id.desc()).limit(20).offset((page-1)*20))
+    query=select(User,counts).where(match).order_by(User.id.desc())
+    if page_ids is None:
+        query=query.limit(20).offset((page-1)*20)
+    records=db.execute(query)
     return {'total':total,'page':page,'items':[{'id':u.id,'email':u.email,'active':u.is_active,
-            'since':u.created_at.isoformat()+'Z','favorites':count,
+            'display_name':clean_display_name(u.display_name or ''),
+            # A legacy row can carry a NULL created_at (the column
+            # predates its NOT NULL): isoformat on None 500ed the
+            # whole user list. Empty reads as unknown in the UI.
+            'since':(u.created_at.isoformat()+'Z') if u.created_at else '',
+            'favorites':count,
             # Optimistic-lock token for password reset: changes
             # whenever the password does, reveals nothing about it.
             'password_version':hashlib.sha256(
@@ -527,16 +567,27 @@ def _user_state(uid, value, db):
         event(db,'启用账号' if u.is_active else '禁用账号',f'用户 #{uid}')
         db.commit()
         log.info('admin set user %s active=%s', uid, u.is_active)
+    elif not value.active and db.get(Revocation, uid) is None:
+        # Already disabled without a revocation row (hand-edited
+        # is_active, a restore that kept users but not login
+        # versions): this disable was a no-op, so re-enabling
+        # later revived every token issued before the disable.
+        # Stamp the revocation the transition would have.
+        db.merge(Revocation(user_id=uid, changed=secrets.token_hex(16)))
+        event(db,'禁用账号',f'用户 #{uid}')
+        db.commit()
+        log.info('admin set user %s active=%s', uid, u.is_active)
     return {'ok':True}
 
 
 @router.post('/users/{uid}/password')
 def reset(uid:IdPath,value:PasswordReset,db:Session=Depends(db_session)):
     u=get_user(db,uid)
-    if value.password.get_secret_value() != value.password.get_secret_value().strip():
-        # The hash keeps the spaces but the user will type the
-        # password without them and never get in.
-        raise HTTPException(422,'密码不要带首尾空格')
+    if value.password.get_secret_value() != value.password.get_secret_value().strip() \
+            or password_has_invisible_edge(value.password.get_secret_value()):
+        # The hash keeps the spaces/invisible edge but the user
+        # will type the password without them and never get in.
+        raise HTTPException(422,'密码不要带首尾空格或不可见字符')
     if len(value.password.get_secret_value())<10:
         raise HTTPException(422,'密码至少 10 位')
     new_hash=hash_password(value.password.get_secret_value())
@@ -665,10 +716,17 @@ def _save_settings(patch,db):
         runtime.controls=stored
         runtime.version+=1
         catalog._cache.clear()
+        catalog.reset_search_state()
         for name in changed:
             runtime.checks.pop(name,None)
         adopted=True
-    if all(updates[k]==current[k] for k in updates):
+    # Compare against the effective stored values, not the
+    # masked current view: with registration locked by server
+    # config, current reads False while the stored flag is
+    # still True, and saving registration=False compared equal
+    # to current and persisted nothing -- unlocking the config
+    # later sprang registration back open against the save.
+    if all(updates[k]==getattr(effective,k) for k in updates):
         # Nothing actually changes beyond any adoption above: do
         # not bump the catalog version again, clear the cache or
         # write an audit event for a save that saved nothing.
@@ -683,6 +741,7 @@ def _save_settings(patch,db):
     runtime.controls=value
     runtime.version+=1
     catalog._cache.clear()
+    catalog.reset_search_state()
     log.info('admin settings saved keys=%s', ','.join(sorted(updates)))
     return controls()
 
@@ -763,6 +822,7 @@ def clear_cache(db:Session=Depends(db_session)):
         n=len(catalog._cache)
         runtime.version+=1
         catalog._cache.clear()
+        catalog.reset_search_state()
         event(db,'清空目录响应缓存',f'{n} 条')
         db.commit()
         return {'count':n}
@@ -784,10 +844,26 @@ def _backup(db):
     folder, files=backups()
     if folder is None:
         raise HTTPException(409,'当前数据库请用托管服务备份')
-    if files and time.time()-files[0]['at'] < 60:
+    age = time.time() - files[0]['at'] if files else None
+    if age is not None and 0 <= age < 60:
+        # A future-dated newest backup (clock skew, restored
+        # copy) used to satisfy age < 60 for as long as it was
+        # ahead of the clock, blocking every backup meanwhile.
         raise HTTPException(429,'每分钟可执行一次备份',headers={
-            'Retry-After':str(max(1,int(60-(time.time()-files[0]['at']))+1))})
+            'Retry-After':str(max(1,int(60-age)+1))})
     folder.mkdir(mode=0o700,exist_ok=True)
+    # A crashed backup leaves its .tmp behind: a full database
+    # copy from before the session scrub, invisible to the
+    # backup list/rotation (which only glob imun-*.db) and
+    # kept forever. Sweep stale ones; a fresh tmp may belong
+    # to another process mid-backup and stays.
+    for stale in folder.glob('imun-*.db.tmp'):
+        try:
+            if stale.is_symlink() or \
+                    stale.stat().st_mtime < time.time() - 3600:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            continue
     for _ in range(5):
         label='imun-'+datetime.now(LOCAL).strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3)+'.db'
         tmp=folder/(label+'.tmp')
@@ -909,13 +985,14 @@ class AudioSourceProbeRequest(BaseModel, extra='forbid'):
     body_base64: str | None = Field(default=None, max_length=400_000)
     form: dict | None = None
     form_data: object | None = None
-    binary: bool = False
-    timeout_ms: int = Field(default=0, ge=0, le=120_000)
+    binary: bool = Field(default=False, strict=True)
+    timeout_ms: int = Field(default=0, ge=0, le=120_000, strict=True)
 
 
 class AudioSourceProbeMedia(BaseModel, extra='forbid'):
     url: str = Field(max_length=4096)
-    duration_ms: int = Field(default=0, ge=0, le=86_400_000)
+    duration_ms: int = Field(default=0, ge=0, le=86_400_000,
+                             strict=True)
 
 
 class EmptyBody(BaseModel, extra='forbid'):
@@ -990,7 +1067,8 @@ def _validated(script, name=None, fallback_name=None):
         raise exc.http()
 
 
-def _reject_duplicate(db, script, name, version, exclude_id=None):
+def _reject_duplicate(db, script, name, version, exclude_id=None,
+                      check_script=True):
     """Same script bytes, or same name+version, is already in the library.
 
     Importing it again would sync two copies to the App; updating an
@@ -1000,8 +1078,11 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
         if row.id == exclude_id:
             continue
         # Byte equality, not a sha256 of every stored script
-        # (up to 5MB each) on every create/edit/import.
-        if row.script == script:
+        # (up to 5MB each) on every create/edit/import. A
+        # rename (or re-saving the identical script) introduces
+        # no script, so a legacy duplicate pair must not block
+        # renaming one of them out of the collision.
+        if check_script and row.script == script:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
         if row.name.casefold() == name.casefold():
             # Import upgrades a same-name source in place, so the
@@ -1021,7 +1102,13 @@ def _version_tuple(version):
     match = re.match(r'\s*v?(\d+(?:\.\d+)*)', version or '')
     if not match:
         return None
-    return tuple(int(p) for p in match.group(1).split('.'))
+    parts = match.group(1).split('.')
+    # A repo filename like <5000 digits>.js reached int()
+    # here and raised ValueError (digit cap) as a 500 on
+    # repo-list; an unprovable version claims no downgrade.
+    if len(parts) > 8 or any(len(part) > 9 for part in parts):
+        return None
+    return tuple(int(p) for p in parts)
 
 
 def _downgrade_warning(previous_version, version):
@@ -1222,22 +1309,25 @@ def _repo_match(rows, item):
     preview cannot name one honestly -- row is None, but
     any_candidate still tells the console an import may overwrite
     one of them (the confirm response then says which)."""
-    name = (item.get('name') or '').lower()
+    # casefold, like _store_imported's same-name upgrade:
+    # lower() previewed "straße" vs library "STRASSE" as a
+    # new source while the import overwrote the row.
+    name = (item.get('name') or '').casefold()
     if not name:
         return None, False
     ranked = {0: [], 1: [], 2: []}
     for row in rows:
-        row_name = (row.name or '').lower()
+        row_name = (row.name or '').casefold()
         if row_name == name:
             ranked[0].append(row)
             continue
-        segments = [seg.lower() for seg in
+        segments = [unquote(seg).casefold() for seg in
                     (row.source_url or '').split('/') if seg]
         # Directory entries only: the row's URL must end with the
         # same directory path (…/<dir>/<file>.js). A root-level
         # entry (path "fish.js") gets no URL signal -- its parent
         # segment is the branch name, shared by every root file.
-        item_path = [seg.lower() for seg in
+        item_path = [unquote(seg).casefold() for seg in
                      (item.get('path') or '').split('/') if seg]
         dir_parts = item_path[:-1] if len(item_path) >= 2 else (
             [name] if not item_path else [])
@@ -1488,7 +1578,8 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
         # would leave two copies in the library, exactly what create /
         # import refuse; check before mutating anything.
         _reject_duplicate(db, value.script, checked['name'],
-                          checked['version'], exclude_id=source.id)
+                          checked['version'], exclude_id=source.id,
+                          check_script=value.script != source.script)
         if value.script != source.script:
             # Capabilities describe the old script's declaration; a changed
             # script is unknown again until re-probed. Re-saving the same
@@ -1509,7 +1600,7 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
         if not name:
             raise HTTPException(422, '请填写音源名称')
         _reject_duplicate(db, source.script, name, source.version,
-                          exclude_id=source.id)
+                          exclude_id=source.id, check_script=False)
         source.name = name
     if 'enabled' in fields and value.enabled is not None:
         if source.enabled and not value.enabled:

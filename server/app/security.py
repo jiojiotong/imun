@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import secrets
+import unicodedata
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -17,9 +18,44 @@ bearer = HTTPBearer(auto_error=False)
 _ITERATIONS = 600_000
 
 
+def _normalized(value: str) -> str:
+    return unicodedata.normalize("NFC", value)
+
+
+# Invisible format characters at a password edge are the
+# whitespace-edge trap in another spelling: the user copies a
+# password with a leading zero-width space / BOM / bidi mark,
+# registers happily, then types it back without the invisible
+# character and can never sign in. New-password surfaces reject
+# these edges exactly like leading/trailing whitespace; login
+# stays lenient so accounts created before the rule still work.
+_INVISIBLE_EDGE = frozenset(
+    "\u00ad\u061c\u180e\u200b\u200c\u200d\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063"
+    "\u2064\u2066\u2067\u2068\u2069\ufeff\ufe0f")
+
+
+def password_has_invisible_edge(value: str) -> bool:
+    return bool(value) and (value[0] in _INVISIBLE_EDGE
+                            or value[-1] in _INVISIBLE_EDGE)
+
+
+def same_password(first: str, second: str) -> bool:
+    """Equality the way hashing sees it: composed and decomposed
+    spellings of the same accented password are one password, so
+    "change to the same password" checks must not let the other
+    spelling through as a different one."""
+    return _normalized(first) == _normalized(second)
+
+
 def hash_password(password: str) -> str:
+    # NFC first: the same accented password typed on two devices
+    # can arrive composed (\u00e9) from one keyboard and decomposed
+    # (e + combining acute) from another; hashing the raw bytes
+    # made the second device's correct password a 401 forever.
     salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _ITERATIONS)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", _normalized(password).encode(), salt, _ITERATIONS)
     return f"pbkdf2_sha256${_ITERATIONS}${salt.hex()}${digest.hex()}"
 
 
@@ -40,8 +76,22 @@ def verify_password(password: str, encoded: str) -> bool:
         salt = bytes.fromhex(salt_hex)
         if not 8 <= len(salt) <= 64 or not 32 <= len(digest_hex) <= 128:
             return False
-        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
-        return hmac.compare_digest(digest.hex(), digest_hex.lower())
+        # Candidates: NFC (what hash_password writes now), the raw
+        # spelling, and NFD. A hash stored before normalization
+        # may be of any of them (a mixed composed/decomposed
+        # password hashes to neither pure form), and every
+        # spelling of the same password must still get in. ASCII
+        # passwords collapse to one candidate, so the common path
+        # pays one pbkdf2 exactly as before.
+        candidates = dict.fromkeys((
+            _normalized(password), password,
+            unicodedata.normalize("NFD", password)))
+        for candidate in candidates:
+            digest = hashlib.pbkdf2_hmac(
+                "sha256", candidate.encode(), salt, rounds)
+            if hmac.compare_digest(digest.hex(), digest_hex.lower()):
+                return True
+        return False
     except (TypeError, ValueError):
         return False
 

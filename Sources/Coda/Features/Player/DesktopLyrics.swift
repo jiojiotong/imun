@@ -90,8 +90,14 @@ private struct DesktopLyricsSurface: View {
     var body: some View {
         GeometryReader { geo in
             let centered = settings.desktopLyricsCentered
-            let effectiveX = centered ? 0.5 : xFactor
-            let base = CGPoint(x: geo.size.width * effectiveX, y: geo.size.height * yFactor)
+            // A corrupt/hand-edited factor (NaN, >1) positioned the
+            // box off-screen where it could never be dragged back.
+            func clampedFactor(_ value: Double, fallback: Double) -> Double {
+                value.isFinite ? min(max(value, 0.02), 0.98) : fallback
+            }
+            let effectiveX = centered ? 0.5 : clampedFactor(xFactor, fallback: 0.5)
+            let base = CGPoint(x: geo.size.width * effectiveX,
+                               y: geo.size.height * clampedFactor(yFactor, fallback: 0.9))
             DesktopLyricsBox()
                 .position(x: base.x + (centered ? 0 : dragOffset.width),
                           y: base.y + dragOffset.height)
@@ -106,6 +112,10 @@ private struct DesktopLyricsSurface: View {
                                 : value.translation
                         }
                         .onEnded { value in
+                            guard geo.size.width > 0, geo.size.height > 0 else {
+                                dragOffset = .zero
+                                return
+                            }
                             if !centered {
                                 var x = (base.x + value.translation.width) / geo.size.width
                                 if abs(x - 0.5) * geo.size.width < 8 { x = 0.5 }
@@ -124,6 +134,7 @@ private struct DesktopLyricsSurface: View {
 }
 
 private struct DesktopLyricsBox: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
@@ -131,7 +142,8 @@ private struct DesktopLyricsBox: View {
     private var currentLine: LyricLine? {
         guard player.isPlaying || PlayerService.shared.progress > 0,
               let lyrics = player.lyrics, !lyrics.isEmpty,
-              let index = lyricsCursor.activeIndex else { return nil }
+              let index = lyricsCursor.activeIndex,
+              lyrics.lines.indices.contains(index) else { return nil }
         return lyrics.lines[index]
     }
 
@@ -181,8 +193,8 @@ private struct DesktopLyricsBox: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.3), value: currentLine?.id)
-        .animation(.easeInOut(duration: 0.25), value: currentLine == nil)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: currentLine?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: currentLine == nil)
         .fixedSize()
     }
 }

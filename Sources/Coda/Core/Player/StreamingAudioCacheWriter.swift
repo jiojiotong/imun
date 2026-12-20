@@ -56,10 +56,19 @@ final class StreamingAudioCacheWriter {
     }
 
     private static func fileExtension(url: URL, contentType: String?) -> String? {
-        if CachingAudioResourceLoader.resourceContentType(for: url.pathExtension) != nil {
-            return url.pathExtension.lowercased()
+        // The bytes' own type wins over the URL label: a .mp3 URL
+        // serving FLAC committed an .mp3 entry. audio/mpeg is the
+        // exception -- NetEase labels full FLAC that way, so it
+        // never overrides a known URL extension.
+        let byType = CachingAudioResourceLoader.fileExtension(
+            for: URL(fileURLWithPath: "/audio"), contentType: contentType)
+        let urlExtension = url.pathExtension.lowercased()
+        let urlKnown = CachingAudioResourceLoader
+            .resourceContentType(for: urlExtension) != nil
+        if let byType, byType != "mp3" || !urlKnown {
+            return byType
         }
-        return CachingAudioResourceLoader.fileExtension(for: URL(fileURLWithPath: "/audio"), contentType: contentType)
+        return urlKnown ? urlExtension : byType
     }
 
     nonisolated func receive(_ chunk: HTTPAudioDataChunk) { file.receive(chunk) }

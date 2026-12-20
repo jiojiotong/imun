@@ -105,6 +105,8 @@ struct GlassTabBar: View {
                         itemLabel(item)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                    .accessibilityValue(selection == item.tab ? "已选中" : "")
                     .accessibilityAddTraits(selection == item.tab ? .isSelected : [])
                     .frame(width: cellW, height: contentHeight)
                     .position(x: cellW * (CGFloat(index) + 0.5), y: contentHeight / 2)
@@ -151,7 +153,8 @@ struct GlassTabBar: View {
     }
 
     private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
-        min(max(Int(x / cellW), 0), count - 1)
+        guard count > 0, cellW > 0, x.isFinite else { return 0 }
+        return min(max(Int(x / cellW), 0), count - 1)
     }
 
     private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
@@ -167,7 +170,15 @@ struct GlassTabBar: View {
                 if tab != selection { selection = tab }   // live switch, pill tracks finger
             }
             .onEnded { value in
-                guard isDragging, !items.isEmpty else { return }
+                // Always clear drag state: a gesture that lifted
+                // the pill then ended outside the horizontal-intent
+                // path left isDragging set and the pill parked at
+                // the finger until the bar disappeared.
+                guard isDragging, !items.isEmpty else {
+                    isDragging = false
+                    dragX = nil
+                    return
+                }
                 lastDragEnd = Date()
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
                 withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
@@ -284,8 +295,10 @@ struct IOSMiniPlayerBar: View {
         presentation.isInline ? 30 : 40
     }
 
-    /// 36pt hit area with a `.title3`-sized (20pt) symbol.
-    private let controlSize: CGFloat = 36
+    /// 44pt hit area outside the height-constrained inline
+    /// accessory (36pt there, where the system owns the height),
+    /// with a `.title3`-sized (20pt) symbol.
+    private var controlSize: CGFloat { presentation.isInline ? 36 : 44 }
     private let controlIconSize: CGFloat = 20
 
     private var nowPlayingAccessibilityLabel: String {

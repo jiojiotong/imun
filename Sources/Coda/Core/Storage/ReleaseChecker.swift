@@ -56,11 +56,14 @@ enum ReleaseChecker {
         let ipas = assets.filter {
             ($0["name"] as? String)?.lowercased().hasSuffix(".ipa") == true
         }
+        // No phone IPA among the assets means no direct install:
+        // falling back to a tvOS/debug/unsigned asset handed the
+        // wrong binary to TrollStore instead of the release page.
         let ipa = ipas.first {
             let name = ($0["name"] as? String)?.lowercased() ?? ""
             return !name.contains("tvos") && !name.contains("debug")
                 && !name.contains("unsigned") && !name.contains("macos")
-        } ?? ipas.first
+        }
         let ipaURL = (ipa?["browser_download_url"] as? String)
             .flatMap(URL.init)
             .flatMap { $0.scheme == "https" ? $0 : nil }

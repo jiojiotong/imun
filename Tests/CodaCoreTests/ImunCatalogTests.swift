@@ -145,6 +145,37 @@ struct ImunCatalogTests {
             now: now) == ["qishui"])
     }
 
+    @Test func remoteIDNormalizationMirrorsTheServer() {
+        // Whitespace/format spellings and unicode digits store
+        // under the canonical id server-side; the client must
+        // compare against that identity, not the raw spelling.
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "netease", id: "1 2\u{200B}3") == "123")
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "netease", id: "\u{FF10}\u{FF11}\u{FF12}\u{FF13}") == "123")
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "bodian", id: "0123") == "123")
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "netease", id: "000") == "0")
+        // QQ mids are case-sensitive identities: cleaning strips
+        // whitespace but never rewrites the id itself.
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "qq", id: " 0039MnYb0qxYhV ") == "0039MnYb0qxYhV")
+        #expect(ImunServerAPI.normalizedRemoteID(
+            provider: "netease", id: "\u{200B}") == "")
+    }
+
+    @Test func registerRetryOnlyForUnknownDisplayNameField() {
+        // An older server rejecting the display_name field is
+        // the one 422 a nameless retry can fix; an
+        // invisible-only name must surface, not register
+        // nameless behind the user's back.
+        #expect(ImunServerAPI.isUnknownDisplayNameField(
+            "不认识的字段「display_name」"))
+        #expect(!ImunServerAPI.isUnknownDisplayNameField("名字不能为空"))
+        #expect(!ImunServerAPI.isUnknownDisplayNameField("密码太短"))
+    }
+
     @Test func catalogTimeoutsSitJustPastTheServerBudgets() {
         // Server: 18s shelf/modes/detail, 25s radio/mode feed.
         // The client used to spin 28-32s, past the last moment

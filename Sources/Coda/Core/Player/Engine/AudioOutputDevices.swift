@@ -244,8 +244,11 @@ enum AudioOutputDevices {
         selection: AudioOutputSelection, devices: [AudioOutputDevice],
         defaultID: AudioDeviceID?
     ) -> Bool {
-        if case .device(let uid) = selection, devices.contains(where: { $0.uid == uid }) {
-            return true
+        if case .device(let uid) = selection,
+           let chosen = devices.first(where: { $0.uid == uid }) {
+            // Explicitly choosing the device that is already the
+            // default is not routed away from anything.
+            return chosen.id != defaultID
         }
         return activeDevice(selection: selection, devices: devices, defaultID: defaultID)?
             .isAirPlay == true
@@ -575,7 +578,9 @@ struct OutputRouteChangeDamper: Equatable {
         // would otherwise defer the route forever. Sustained flapping is the
         // breaker's job, not this one's.
         if let deadline { return .coalesce(fireAt: deadline) }
-        let fireAt = now.addingTimeInterval(config.settleWindow)
+        let settle = config.settleWindow.isFinite
+            ? min(max(config.settleWindow, 0), 60) : 2
+        let fireAt = now.addingTimeInterval(settle)
         deadline = fireAt
         return .coalesce(fireAt: fireAt)
     }
@@ -599,9 +604,16 @@ struct OutputRouteChangeDamper: Equatable {
 
         // Breaker check happens *before* the apply that would trip it, so the
         // limit is the number of rebuilds actually performed in the window.
-        recentApplies.removeAll { now.timeIntervalSince($0) > config.breakerWindow }
-        if recentApplies.count >= config.breakerLimit {
-            let retryAt = now.addingTimeInterval(config.breakerBackoff)
+        let window = config.breakerWindow.isFinite
+            ? min(max(config.breakerWindow, 0), 3_600) : 60
+        recentApplies.removeAll {
+            let age = now.timeIntervalSince($0)
+            return age > window || age < -window
+        }
+        if recentApplies.count >= max(config.breakerLimit, 1) {
+            let backoff = config.breakerBackoff.isFinite
+                ? min(max(config.breakerBackoff, 0), 600) : 30
+            let retryAt = now.addingTimeInterval(backoff)
             breakerOpenUntil = retryAt
             return .suppressed(retryAt: retryAt)
         }
@@ -628,6 +640,8 @@ struct OutputRouteChangeDamper: Equatable {
     /// "already there" test keeps telling the truth.
     mutating func noteApplied(_ target: AudioDeviceID?) {
         applied = target
+        // A stale pending target would later override this move.
+        if pending == target { pending = nil; deadline = nil }
     }
 
     private mutating func commit(at now: Date) -> Decision {

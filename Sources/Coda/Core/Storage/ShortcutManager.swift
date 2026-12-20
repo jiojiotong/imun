@@ -47,8 +47,22 @@ public struct UserShortcut: Codable, Equatable {
     /// Comparison form: ⇧S records as "S" (charactersIgnoringModifiers
     /// keeps Shift) while the default spells it "s", so letter keys
     /// compare case-insensitively.
-    var matchKey: String {
-        key.count == 1 && key.first?.isLetter == true ? key.lowercased() : key
+    var matchKey: String { Self.canonicalMatchKey(key) }
+
+    /// ⇧1 records as "!" while a stored/default spelling may be
+    /// "1" with Shift: both are the same physical combination, so
+    /// duplicate checks and event matching canonicalize shifted
+    /// symbols to their unshifted twin (modifiers still compared
+    /// separately, so "!" unshifted never matches plain "1").
+    static func canonicalMatchKey(_ key: String) -> String {
+        if key.count == 1, key.first?.isLetter == true { return key.lowercased() }
+        let unshifted: [String: String] = [
+            "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6",
+            "&": "7", "*": "8", "(": "9", ")": "0", "_": "-", "+": "=",
+            "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'",
+            "<": ",", ">": ".", "?": "/", "~": "`",
+        ]
+        return unshifted[key] ?? key
     }
 
     public var keyboardShortcut: KeyboardShortcut? {
@@ -214,13 +228,14 @@ private struct ShortcutBindings: Codable, Equatable {
 }
 
 enum ShortcutSettingsError: LocalizedError, Equatable {
-    case invalidShortcut, registrationFailed
+    case invalidShortcut, registrationFailed, reservedShortcut
     case duplicateShortcut(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidShortcut: String(localized: "此组合无法用作全局快捷键")
         case .registrationFailed: String(localized: "快捷键不可用，原设置已保留")
+        case .reservedShortcut: String(localized: "此组合为系统保留快捷键，无法使用")
         case .duplicateShortcut(let action):
             String(localized: "此组合已用于「\(action)」，请先清除那边的设置")
         }
@@ -256,10 +271,10 @@ final class ShortcutManager: ObservableObject {
                 var migrated = ShortcutBindings.defaults
                 for action in ShortcutAction.allCases {
                     if let data = userDefaults.data(forKey: appPrefix + action.rawValue) {
-                        migrated.app[action] = try JSONDecoder().decode(UserShortcut.self, from: data)
+                        migrated.app[action] = try JSONDecoder().decode(UserShortcut.self, from: data).normalized
                     }
                     if let data = userDefaults.data(forKey: globalPrefix + action.rawValue) {
-                        migrated.global[action] = try JSONDecoder().decode(UserShortcut.self, from: data)
+                        migrated.global[action] = try JSONDecoder().decode(UserShortcut.self, from: data).normalized
                     }
                 }
                 let data = try JSONEncoder().encode(migrated)
@@ -276,6 +291,14 @@ final class ShortcutManager: ObservableObject {
             ToastCenter.shared.show(String(localized: "无法读取快捷键，暂用默认设置"))
         }
         for (action, shortcut) in globalShortcuts where !shortcut.key.isEmpty {
+            // A dangerous combination stored by an older build
+            // (unmodified Space, ⌘Q) must not re-arm itself at
+            // launch just because it predates the guard.
+            guard Self.canRegisterGlobally(shortcut) else {
+                logger.error("Refusing stored global shortcut for \(action.rawValue)")
+                ToastCenter.shared.show(String(localized: "全局快捷键未能启用"))
+                continue
+            }
             switch hotKeys.registerForAction(action, shortcut: shortcut) {
             case .registered: break
             case .invalidShortcut, .registrationFailed:
@@ -285,11 +308,57 @@ final class ShortcutManager: ObservableObject {
         }
     }
     
+    /// Combinations macOS itself owns. Recording ⌘Q as an app
+    /// shortcut made the local monitor swallow it before the menu,
+    /// so the app could no longer be quit from the keyboard;
+    /// globally it would steal quit from every app.
+    static func isReservedCombination(_ shortcut: UserShortcut) -> Bool {
+        let key = shortcut.matchKey
+        let modifiers = shortcut.normalized.modifiers
+        if modifiers == [.command] {
+            return ["q", "w", "h", "m", ",", " ", "\t"].contains(key)
+        }
+        // Log out (⌘⇧Q, ⌘⌥⇧Q) and Force Quit (⌘⌥⎋).
+        if key == "q", modifiers.contains(.command), modifiers.contains(.shift) {
+            return true
+        }
+        return key == "\u{1B}" && modifiers == [.command, .option]
+    }
+
+    /// A global hotkey with no modifier claims that key in every
+    /// app: recording Space globally made typing impossible.
+    /// Function and arrow keys are the exception -- they type
+    /// nothing. (App-scope unmodified keys stay allowed; the
+    /// monitor already yields while editing text.)
+    static func canRegisterGlobally(_ shortcut: UserShortcut) -> Bool {
+        guard !shortcut.key.isEmpty else { return true }
+        if isReservedCombination(shortcut) { return false }
+        guard shortcut.normalized.modifiers.isEmpty else { return true }
+        let functionOrArrow: Set<String> = [
+            "\u{F700}", "\u{F701}", "\u{F702}", "\u{F703}",
+            "\u{F704}", "\u{F705}", "\u{F706}", "\u{F707}",
+            "\u{F708}", "\u{F709}", "\u{F70A}", "\u{F70B}",
+            "\u{F70C}", "\u{F70D}", "\u{F70E}", "\u{F70F}",
+        ]
+        return functionOrArrow.contains(shortcut.key)
+    }
+
     /// 设置快捷键，采用"先注册新快捷键，成功后再替换旧快捷键"策略。
     /// 若系统注册失败，UserDefaults 不会被修改，原有快捷键保持不变。
     func setShortcut(_ rawShortcut: UserShortcut, for action: ShortcutAction, isGlobal: Bool) throws {
         let shortcut = rawShortcut.normalized
+        // A multi-grapheme key (dead-key composition, hand-edited
+        // store) displayed as a shortcut but could never match an
+        // event in-app, while the global registrar silently used
+        // its first character. Reject it at recording time.
+        guard shortcut.key.count <= 1 else { throw ShortcutSettingsError.invalidShortcut }
         guard shortcut != self.shortcut(for: action, isGlobal: isGlobal) else { return }
+        if !shortcut.key.isEmpty, Self.isReservedCombination(shortcut) {
+            throw ShortcutSettingsError.reservedShortcut
+        }
+        if isGlobal, !Self.canRegisterGlobally(shortcut) {
+            throw ShortcutSettingsError.invalidShortcut
+        }
         // The same combination on two actions in one scope fired
         // whichever the dictionary happened to iterate first --
         // effectively a random action per launch.
@@ -357,10 +426,12 @@ final class ShortcutManager: ObservableObject {
         // Match against registered app shortcuts only, in a stable
         // order (dictionary iteration order varies per launch).
         let eventKey = event.charactersIgnoringModifiers ?? ""
-        let eventMatchKey = eventKey.count == 1 && eventKey.first?.isLetter == true
-            ? eventKey.lowercased() : eventKey
+        let eventMatchKey = UserShortcut.canonicalMatchKey(eventKey)
         for action in ShortcutAction.allCases {
-            guard let shortcut = appShortcuts[action], !shortcut.key.isEmpty else { continue }
+            // A reserved combination stored by an older build
+            // must not keep swallowing ⌘Q in the monitor either.
+            guard let shortcut = appShortcuts[action], !shortcut.key.isEmpty,
+                  !Self.isReservedCombination(shortcut) else { continue }
             if editingText {
                 if shortcut.modifiers.isEmpty || (!shortcut.modifiers.contains(.command) && !shortcut.modifiers.contains(.control)) {
                     continue

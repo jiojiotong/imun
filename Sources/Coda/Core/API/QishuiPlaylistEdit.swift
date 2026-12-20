@@ -67,14 +67,14 @@ extension QishuiMusicAPI {
         query["sug_search_id"] = UUID().uuidString.lowercased()
         let body = try await send(host: .pc, path: "/luna/pc/sug", query: query, cookie: nil,
                                   userAgent: "LunaPC/3.3.0(359450208)").0
-        return Array(Self.keywordTexts(body["sugs"] ?? body["data"] ?? body, excluding: keyword).prefix(limit))
+        return Array(Self.keywordTexts(body["sugs"] ?? body["data"] ?? body, excluding: keyword).prefix(max(limit, 0)))
     }
 
     /// `GET /luna/suggest-words/default`: hot or recommended search words.
     func hotSearchWords(limit: Int = 8) async throws -> [String] {
         let body = try await send(host: .pc, path: "/luna/suggest-words/default", query: Self.keywordQuery, cookie: nil,
                                   userAgent: "LunaPC/3.3.0(359450208)").0
-        return Array(Self.keywordTexts(body, excluding: "").prefix(limit))
+        return Array(Self.keywordTexts(body, excluding: "").prefix(max(limit, 0)))
     }
 
     /// Accepts plain strings or objects; the response shape varies by client version.

@@ -435,8 +435,11 @@ final class SyncService: ObservableObject {
             clock.observe(receivedPlayback.counter)
             clock.persistCounter()
             hasPublishedPlayback = records.contains { $0.id == clock.deviceID && $0.payload != nil }
+            // Logical revision, not wall-clock updatedAt: a peer
+            // with its clock set ahead pinned its stale session
+            // to the top of the handoff banner/list forever.
             let incomingSessions = records.filter { $0.id != clock.deviceID && $0.payload != nil }
-                .sorted { $0.updatedAt > $1.updatedAt }
+                .sorted { $0.revision > $1.revision }
             if !sessions.elementsEqual(incomingSessions, by: { $0.revision == $1.revision }) { sessions = incomingSessions }
         }
         if shouldPublishPlayback {

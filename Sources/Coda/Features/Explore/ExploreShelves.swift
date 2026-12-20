@@ -7,7 +7,10 @@ struct ExploreShelves: View {
 
     /// Charts are not playlists; the recommendation page already lists them.
     private var categories: [String] {
-        account.provider.exploreCategories.filter { $0 != "排行榜" }
+        var seen = Set<String>()
+        return account.provider.exploreCategories.filter {
+            $0 != "排行榜" && seen.insert($0).inserted
+        }
     }
 
     var body: some View {

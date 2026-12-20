@@ -260,6 +260,10 @@ struct QueueOrderScore: Sendable, Equatable {
     /// not compound.
     mutating func applyFuture(_ richness: Double, weight: Double) {
         let clamped = richness.isFinite ? Swift.min(1, Swift.max(0, richness)) : 0
+        // A NaN/inf weight poisoned total, and the sort comparator
+        // is inconsistent on NaN (neither <, ==, nor >).
+        let weight = weight.isFinite ? weight : 0
+        if !total.isFinite { total = tierScore.isFinite ? tierScore : 0 }
         total -= weight * futureRichness
         futureRichness = clamped
         total += weight * clamped
@@ -296,16 +300,18 @@ enum QueueOrderScorer {
             s.styleAffinity = styleAffinity(outgoing, incoming)
             s.energyContinuity = energyContinuity(outgoing, incoming, config: config)
         }
-        s.aging = Double(max(0, lostRounds)) * config.agingEpsilon
-        s.sameArtistPenalty = sharesArtist ? -config.sameArtistPenalty : 0
-        s.tierScore = Double(s.tier.rawValue) * config.tierSpacing
+        func finite(_ v: Double) -> Double { v.isFinite ? v : 0 }
+        s.aging = finite(Double(max(0, lostRounds)) * finite(config.agingEpsilon))
+        s.sameArtistPenalty = sharesArtist ? -finite(config.sameArtistPenalty) : 0
+        s.tierScore = finite(Double(s.tier.rawValue) * finite(config.tierSpacing))
         s.total = s.tierScore
-            + config.tempoWeight * s.tempoAffinity
-            + config.keyWeight * s.keyAffinity
-            + config.styleWeight * s.styleAffinity
-            + config.energyWeight * s.energyContinuity
+            + finite(config.tempoWeight) * s.tempoAffinity
+            + finite(config.keyWeight) * s.keyAffinity
+            + finite(config.styleWeight) * s.styleAffinity
+            + finite(config.energyWeight) * s.energyContinuity
             + s.aging
             + s.sameArtistPenalty
+        if !s.total.isFinite { s.total = s.tierScore }
         return s
     }
 
@@ -338,7 +344,10 @@ enum QueueOrderScorer {
         guard rest.count > cap else { return rest }
         // Evenly spaced indices, endpoints included, no duplicates by
         // construction because `cap < rest.count`.
-        return (0..<cap).map { rest[$0 * rest.count / cap] }
+        if cap == 1 { return [rest[0]] }
+        // Endpoints included, as documented: the old stride's
+        // last index was (cap-1)*count/cap, never the tail.
+        return (0..<cap).map { rest[$0 * (rest.count - 1) / (cap - 1)] }
     }
 
     /// **Design (a): degree.** The share of the remaining pool that this
@@ -557,13 +566,18 @@ enum QueueOrderScorer {
     /// already normalized those the same way — and falling back to the RMS
     /// envelope.
     private static func energy(of a: TrackAnalysis, around t: TimeInterval) -> Double? {
+        // Int(t) below trapped on NaN/inf/huge analysis times
+        // before the clamp ever ran.
+        let t = t.isFinite ? Swift.max(t, 0) : 0
         if let section = a.sections.last(where: { $0.start <= t + 0.01 }) ?? a.sections.first {
-            return Double(section.energy)
+            let value = Double(section.energy)
+            return value.isFinite ? Swift.min(Swift.max(value, 0), 1) : nil
         }
         let env = a.rmsEnvelope
-        guard !env.isEmpty, let peak = env.max(), peak > 1e-9 else { return nil }
-        let start = Swift.max(0, Swift.min(env.count - 1, Int(t)))
-        let end = Swift.max(start + 1, Swift.min(env.count, Int((t + energyWindow).rounded(.up))))
+        guard !env.isEmpty, let peak = env.max(), peak > 1e-9, peak.isFinite else { return nil }
+        let start = Swift.max(0, Swift.min(env.count - 1, Int(Swift.min(t, Double(env.count)))))
+        let end = Swift.max(start + 1, Swift.min(env.count,
+            Int(Swift.min(t + energyWindow, Double(env.count)).rounded(.up))))
         let slice = env[start..<end]
         let mean = slice.reduce(0.0) { $0 + Double($1) } / Double(slice.count)
         return mean / Double(peak)
@@ -631,7 +645,7 @@ extension QueueOrderConfig {
               min: 0, max: 4, step: 1, digits: 0,
               read: { Double($0.satisfyingTier.rawValue) },
               write: { config, raw in
-                  let clamped = Swift.min(Swift.max(Int(raw.rounded()), 0),
+                  let clamped = Swift.min(Swift.max(Int((raw.isFinite ? raw : 0).rounded()), 0),
                                           TransitionTier.rampedBeatMatched.rawValue)
                   config.satisfyingTier = TransitionTier(rawValue: clamped) ?? .beatMatched
               }),
@@ -639,24 +653,24 @@ extension QueueOrderConfig {
               blurb: "第一轮补下载几首。调大 = 更急躁,冷队列更快出结果也更费流量。",
               min: 1, max: 32, step: 1, digits: 0,
               read: { Double($0.escalationFirstRound) },
-              write: { $0.escalationFirstRound = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.escalationFirstRound = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "escalationFactor",
               blurb: "每轮相对上一轮的倍数(1→4→16…)。1 = 每次只加一首。",
               min: 1, max: 8, step: 1, digits: 0,
               read: { Double($0.escalationFactor) },
-              write: { $0.escalationFactor = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.escalationFactor = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "maxDownloadsPerPick",
               blurb: "单次选曲最多买几首。买满就用手上最好的定下,余下的留给后面几首慢慢暖。",
               min: 1, max: 256, step: 1, digits: 0,
               read: { Double($0.maxDownloadsPerPick) },
-              write: { $0.maxDownloadsPerPick = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.maxDownloadsPerPick = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "futureMode",
               blurb: "未来富余项的估法:0=关 1=degree(候选还能接上多少首) "
                   + "2=rollout(往前贪心走几步看档位)。",
               min: 0, max: 2, step: 1, digits: 0,
               read: { Double($0.futureMode.rawValue) },
               write: { config, raw in
-                  let clamped = Swift.min(Swift.max(Int(raw.rounded()), 0), 2)
+                  let clamped = Swift.min(Swift.max(Int((raw.isFinite ? raw : 0).rounded()), 0), 2)
                   config.futureMode = QueueOrderConfig.FutureMode(rawValue: clamped) ?? .off
               }),
         field("futureWeight",
@@ -667,22 +681,22 @@ extension QueueOrderConfig {
               blurb: "对排名前几位的候选算未来项。调大 = 更准也更贵(每位一次 rank)。",
               min: 1, max: 16, step: 1, digits: 0,
               read: { Double($0.futureTopK) },
-              write: { $0.futureTopK = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.futureTopK = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "futurePoolCap",
               blurb: "一次未来评估最多看剩余池里的几首(超出按等距抽样)。这是主 actor 上的价格闸。",
               min: 4, max: 512, step: 4, digits: 0,
               read: { Double($0.futurePoolCap) },
-              write: { $0.futurePoolCap = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.futurePoolCap = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "futureRolloutDepth",
               blurb: "rollout 模式往前走几个 seam。",
               min: 1, max: 8, step: 1, digits: 0,
               read: { Double($0.futureRolloutDepth) },
-              write: { $0.futureRolloutDepth = Swift.max(1, Int($1.rounded())) }),
+              write: { $0.futureRolloutDepth = Swift.min(512, Swift.max(1, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
         Field(name: "lookaheadDepth",
               blurb: "定下下一首后,再往前预演几步(纯计算,不下载、不承诺)。0 = 关掉。",
               min: 0, max: 32, step: 1, digits: 0,
               read: { Double($0.lookaheadDepth) },
-              write: { $0.lookaheadDepth = Swift.max(0, Int($1.rounded())) }),
+              write: { $0.lookaheadDepth = Swift.min(512, Swift.max(0, Int(min(max($1.isFinite ? $1 : 0, 0), 512).rounded()))) }),
     ]
 
     var asDictionary: [String: Double] {
@@ -697,7 +711,7 @@ extension QueueOrderConfig {
         var config = QueueOrderConfig.standard
         for f in fields {
             guard let raw = overrides[f.name] else { continue }
-            f.write(&config, Swift.min(Swift.max(raw, f.min), f.max))
+            f.write(&config, raw.isFinite ? Swift.min(Swift.max(raw, f.min), f.max) : f.min)
         }
         return config
     }

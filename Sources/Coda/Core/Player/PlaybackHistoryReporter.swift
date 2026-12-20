@@ -43,6 +43,9 @@ final class PlaybackHistoryReporter {
         let length = duration.isFinite ? Int(min(max(duration, 0), Double(Int.max / 2))) : 0
         let song = NeteasePlaybackLog.Song(id: trackID, sourceID: sourceID, duration: length, quality: quality, fee: fee, bitrate: bitrate)
         let session = Session(trackID: trackID, sourceID: sourceID, account: account, song: song, startedAt: .now)
+        // Sessions whose finish never arrives (skip/crash paths)
+        // accumulated for the life of the process.
+        if activeSessions.count > 64 { activeSessions.removeAll() }
         activeSessions.insert(session.id)
         enqueue(session, event: .start, seconds: 0) { [upload] _ in
             try await upload(song, .start, 0, false)
@@ -56,7 +59,7 @@ final class PlaybackHistoryReporter {
         let elapsed = playbackTime.isFinite ? max(0, playbackTime) : 0
         let time = completed ? length : (length > 0 ? min(elapsed, length) : elapsed)
         // Clamp before converting to Int, including malformed remote durations.
-        let seconds = Int(min(time, Double(Int.max / 2)))
+        let seconds = Int(min(time.rounded(), Double(Int.max / 2)))
         // No duration event for a selection that never actually played.
         guard seconds > 0 else { return }
         enqueue(session, event: .finish, seconds: seconds) { [upload] _ in

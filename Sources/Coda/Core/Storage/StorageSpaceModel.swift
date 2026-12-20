@@ -25,7 +25,9 @@ final class StorageSpaceModel: ObservableObject {
         self.reader = reader ?? StorageUsageReader(
             roots: CodaPaths.storageRoots + [images.directory, Bundle.main.bundleURL] + musicCaches,
             imageDirectory: images.directory, musicCacheDirectories: musicCaches,
-            downloadDirectory: audio.directory.appendingPathComponent("downloads"),
+            // The whole Offline root: orphan audio sits under
+            // <scope>/audio, not under downloads/ (catalog+resume).
+            downloadDirectory: audio.directory,
             volumeURL: CodaPaths.applicationSupport, appDataLocations: Self.appDataLocations)
         self.accountScope = accountScope
     }
@@ -109,29 +111,52 @@ final class StorageSpaceModel: ObservableObject {
                 if (error as NSError).code != NSFileNoSuchFileError { failed = true }
             }
         }
-        func empty(_ directory: URL) {
+        @discardableResult
+        func empty(_ directory: URL) -> Int {
             let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
-            for child in (try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)) ?? [] {
+            let children: [URL]
+            do {
+                children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys)
+            } catch {
+                // A folder that cannot even be listed (permissions)
+                // was reported as emptied: the page said 已删除
+                // over data that is all still there. Vanishing
+                // mid-clear is the one benign failure.
+                if (error as NSError).code != NSFileNoSuchFileError { failed = true }
+                return 0
+            }
+            for child in children {
                 guard !spared.contains(child.standardizedFileURL.path) else { continue }
                 let info = try? child.resourceValues(forKeys: Set(keys))
                 guard let cutoff else { delete(child); continue }
                 if info?.isDirectory == true, info?.isSymbolicLink != true {
-                    empty(child)
-                    if (try? manager.contentsOfDirectory(atPath: child.path))?.isEmpty == true { try? manager.removeItem(at: child) }
+                    let childCount = empty(child)
+                    // A folder created seconds ago and still empty
+                    // is staging its owner has not written into
+                    // yet; reap it only once it is itself stale.
+                    // One emptied by this pass goes regardless.
+                    if childCount > 0
+                        || (info?.contentModificationDate ?? .distantFuture) < cutoff,
+                       (try? manager.contentsOfDirectory(atPath: child.path))?.isEmpty == true { try? manager.removeItem(at: child) }
                 } else if (info?.contentModificationDate ?? .distantFuture) < cutoff {
                     delete(child)
                 }
             }
+            return children.count
         }
         for url in urls {
-            var isDirectory: ObjCBool = false
-            guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
             // A symlink at a known location must not empty its target:
             // fileExists follows the link and reports a directory.
-            // Removing the link itself is the whole job.
+            // Removing the link itself is the whole job. Checked
+            // before existence: a dangling symlink fails fileExists
+            // and used to survive a "deleted" report.
             if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
                 delete(url)
-            } else if isDirectory.boolValue { empty(url) } else { delete(url) }
+                continue
+            }
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+            if isDirectory.boolValue { empty(url) } else { delete(url) }
         }
         return failed
     }

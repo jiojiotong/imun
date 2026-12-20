@@ -104,7 +104,8 @@ struct ImunRecommendationSection: View {
                 ImunCatalogSnapshotStore.saveShelf(items, provider: provider, scope: scope)
                 if items.isEmpty { error = "暂无公开歌单" }
             } catch {
-                if !Task.isCancelled && id == request {
+                if !Task.isCancelled && id == request,
+                   ImunCatalogSnapshotStore.currentScope == scope {
                     // With a seeded shelf on screen the error is a
                     // notice, not a replacement for the catalog.
                     self.error = items.isEmpty
@@ -282,7 +283,7 @@ struct ImunSongRows: View {
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 .accessibilityLabel(isCurrent(item)
-                    ? "正在播放：\(item.title)，\(item.subtitle)"
+                    ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
                     : "\(item.title)，\(item.subtitle)")
                 ImunSaveButton(item: item)
             }

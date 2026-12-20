@@ -20,6 +20,26 @@ struct ImunAccountSection: View {
     @State private var currentPassword = ""
     @State private var newPassword = ""
     @State private var changingPassword = false
+    private enum LoginField { case name, email, password }
+    @FocusState private var loginField: LoginField?
+
+    private var canSubmit: Bool {
+        !busy
+            && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !password.isEmpty
+            && (!registering
+                || (password.unicodeScalars.count >= 10
+                    && !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+    }
+
+    private func startSubmit() {
+        guard canSubmit else { return }
+        busy = true
+        error = nil
+        submitTask?.cancel()
+        submitGeneration += 1
+        submitTask = Task { await submit() }
+    }
 
     var body: some View {
         Section {
@@ -31,7 +51,7 @@ struct ImunAccountSection: View {
                         SecureField("原密码", text: $currentPassword)
                         SecureField("新密码（至少 10 位）", text: $newPassword)
                         Button("保存") { changePassword() }
-                            .disabled(currentPassword.isEmpty || newPassword.count < 10)
+                            .disabled(currentPassword.isEmpty || newPassword.unicodeScalars.count < 10)
                         Button("取消", role: .cancel) {
                             currentPassword = ""
                             newPassword = ""
@@ -53,6 +73,9 @@ struct ImunAccountSection: View {
                 if registering {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
+                        .submitLabel(.next)
+                        .focused($loginField, equals: .name)
+                        .onSubmit { loginField = .email }
                         .onChange(of: displayName) { value in
                             if value.unicodeScalars.count > 32 {
                                 displayName = ImunServerAPI.cappedScalars(value, 32)
@@ -62,20 +85,20 @@ struct ImunAccountSection: View {
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused($loginField, equals: .email)
+                    .onSubmit { loginField = .password }
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     #endif
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
+                    .submitLabel(.go)
+                    .focused($loginField, equals: .password)
+                    .onSubmit { startSubmit() }
                 if let error { Text(error).font(.caption).foregroundStyle(Theme.danger) }
-                Button {
-                    busy = true
-                    error = nil
-                    submitTask?.cancel()
-                    submitGeneration += 1
-                    submitTask = Task { await submit() }
-                } label: {
+                Button(action: startSubmit) {
                     HStack {
                         if busy { ProgressView() }
                         Text(registering ? "注册并登录" : "登录")
@@ -83,9 +106,7 @@ struct ImunAccountSection: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
-                .disabled(busy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
-                          || (registering && (password.count < 10
-                              || displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
+                .disabled(!canSubmit)
                 Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
                     registering.toggle()
                     error = nil
@@ -138,7 +159,7 @@ struct ImunAccountSection: View {
         }
         guard !Task.isCancelled else { return }
         do {
-            try await api.authenticate(email: email, password: password,
+            try await api.authenticate(email: email.trimmingCharacters(in: .whitespacesAndNewlines), password: password,
                                        register: registering,
                                        displayName: displayName)
             password = ""
@@ -262,7 +283,7 @@ struct ImunAccountPanel: View {
             SecureField("原密码", text: $currentPassword)
             SecureField("新密码（至少 10 位）", text: $newPassword)
             Button("保存") { changePassword() }
-                .disabled(currentPassword.isEmpty || newPassword.count < 10)
+                .disabled(currentPassword.isEmpty || newPassword.unicodeScalars.count < 10)
             Button("取消", role: .cancel) {
                 currentPassword = ""
                 newPassword = ""
@@ -308,9 +329,10 @@ struct ImunAccountPanel: View {
         .onChange(of: photoItem) { item in
             guard let item else { return }
             photoItem = nil
+            let expectedUserID = api.userID
             Task { @MainActor in
                 if let data = try? await item.loadTransferable(type: Data.self) {
-                    await uploadAvatar(data)
+                    await uploadAvatar(data, expectedUserID: expectedUserID)
                 } else {
                     error = "无法读取这张图片"
                 }
@@ -319,11 +341,14 @@ struct ImunAccountPanel: View {
         #else
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.image]) { result in
-            if case .success(let urls) = result, let url = urls.first {
+            if case .failure = result {
+                error = "无法读取这张图片"
+            } else if case .success(let urls) = result, let url = urls.first {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 if let data = try? Data(contentsOf: url) {
-                    Task { @MainActor in await uploadAvatar(data) }
+                    let expectedUserID = api.userID
+                    Task { @MainActor in await uploadAvatar(data, expectedUserID: expectedUserID) }
                 } else {
                     error = "无法读取这张图片"
                 }
@@ -472,15 +497,17 @@ struct ImunAccountPanel: View {
 
     /// Downsize/crop to a 512px square JPEG before upload so the
     /// stored avatar stays small whatever the source photo was.
-    @MainActor private func uploadAvatar(_ data: Data) async {
-        guard let jpeg = Self.avatarJPEG(data) else {
-            error = "无法读取这张图片"
-            return
-        }
+    @MainActor private func uploadAvatar(_ data: Data, expectedUserID: String? = nil) async {
         guard !avatarBusy else { return }
+        let userID = expectedUserID ?? api.userID
+        guard api.userID == userID else { return }
         avatarBusy = true
         defer { avatarBusy = false }
-        let userID = api.userID
+        guard let jpeg = Self.avatarJPEG(data) else {
+            if api.userID == userID { error = "无法读取这张图片" }
+            return
+        }
+        guard api.userID == userID else { return }
         do {
             try await api.uploadAvatar(jpeg)
             guard api.userID == userID else { return }
@@ -501,9 +528,10 @@ struct ImunAccountPanel: View {
         #if os(iOS)
         guard let image = UIImage(data: data) else { return nil }
         let side: CGFloat = 512
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
         let scale = max(side / image.size.width, side / image.size.height)
-        let size = CGSize(width: image.size.width * scale,
-                          height: image.size.height * scale)
+        let size = CGSize(width: min(image.size.width * scale, side * 8),
+                          height: min(image.size.height * scale, side * 8))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let rendered = UIGraphicsImageRenderer(
@@ -518,10 +546,11 @@ struct ImunAccountPanel: View {
               let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
         let side = 512
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
         let scale = max(CGFloat(side) / image.size.width,
                         CGFloat(side) / image.size.height)
-        let width = Int(image.size.width * scale)
-        let height = Int(image.size.height * scale)
+        let width = Int(min(image.size.width * scale, CGFloat(side * 8)))
+        let height = Int(min(image.size.height * scale, CGFloat(side * 8)))
         guard let resized = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
@@ -671,7 +700,7 @@ struct ImunAccountPanel: View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
         return content()
             .padding(.horizontal, Theme.Spacing.component)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background { tileBackground(shape) }
     }
 
@@ -708,7 +737,7 @@ struct ImunAccountPanel: View {
             && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !password.isEmpty
             && (!registering
-                || (password.count >= 10
+                || (password.unicodeScalars.count >= 10
                     && !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
     }
 
@@ -725,7 +754,7 @@ struct ImunAccountPanel: View {
         }
         guard !Task.isCancelled else { return }
         do {
-            try await api.authenticate(email: email, password: password,
+            try await api.authenticate(email: email.trimmingCharacters(in: .whitespacesAndNewlines), password: password,
                                        register: registering,
                                        displayName: displayName)
             password = ""

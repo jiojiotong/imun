@@ -59,7 +59,7 @@ class PaginationWitnessTest(unittest.TestCase):
         class Fake:
             name = "netease"
             async def search_page(self, text, count, offset):
-                return [song(i) for i in range(20)], False, True
+                return [song(i + 1) for i in range(20)], False, True
         rows, more = self._search_with_fake(Fake())
         self.assertEqual(len(rows), 20)
         self.assertEqual(more, "1")
@@ -68,7 +68,7 @@ class PaginationWitnessTest(unittest.TestCase):
         class Fake:
             name = "netease"
             async def search_page(self, text, count, offset):
-                return [song(i) for i in range(24)], False, False
+                return [song(i + 1) for i in range(24)], False, False
         rows, more = self._search_with_fake(Fake())
         self.assertEqual(len(rows), 24)
         self.assertEqual(more, "0")

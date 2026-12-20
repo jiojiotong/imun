@@ -14,7 +14,9 @@ final class BufferContext {
     var frameUsedCount: UInt32 = 0
 
     var end: UInt32 {
-        (frameStartIndex + frameUsedCount) % totalFrameCount
+        guard totalFrameCount > 0 else { return 0 }
+        // Wrapping add: start+used overflowed UInt32 near the cap.
+        return (frameStartIndex &+ frameUsedCount) % totalFrameCount
     }
 
     init(sizeInBytes: UInt32, totalFrameCount: UInt32) {

@@ -31,7 +31,7 @@ struct ByteBuffer {
             storage.count
         }
         set {
-            // Adjusting the length of the buffer
+            let newValue = max(newValue, 0)
             switch true {
             case storage.count < newValue:
                 storage.append(Data(count: newValue - storage.count))
@@ -57,7 +57,7 @@ struct ByteBuffer {
 
     // Initialize the buffer with a specified size, filling it with zeros
     init(size: Int) {
-        storage = Data(repeating: 0x00, count: size)
+        storage = Data(repeating: 0x00, count: max(size, 0))
         offset = 0
     }
 
@@ -75,7 +75,7 @@ struct ByteBuffer {
 
     // Read a specified number of bytes from the buffer
     mutating func readBytes(_ length: Int) throws -> Data {
-        guard length <= bytesAvailable else {
+        guard length >= 0, offset >= 0, length <= bytesAvailable else {
             throw ByteBuffer.Error.eof
         }
         offset += length
@@ -85,18 +85,24 @@ struct ByteBuffer {
     // Write data into the buffer
     @discardableResult
     mutating func writeBytes(_ value: Data) -> Self {
-        // If the offset is at the end, append the value to the data
-        if offset == storage.count {
+        if offset < 0 { offset = 0 }
+        if offset >= storage.count {
+            if offset > storage.count {
+                storage.append(Data(count: offset - storage.count))
+            }
             storage.append(value)
             offset = storage.count
             return self
         }
-        // Otherwise, write the value into the buffer at the current offset
-        let length: Int = min(storage.count, value.count)
-        storage[offset ..< offset + length] = value[0 ..< length]
-        // If the value is longer than the remaining space, append the rest to the data
-        if length == storage.count {
-            storage.append(value[length ..< value.count])
+        // Overwrite what fits in the remaining space, append the
+        // rest. The old length was min(storage.count, value.count)
+        // — not the remaining space — so a write near the end
+        // silently dropped its tail.
+        let remaining = storage.count - offset
+        let overwrite = min(remaining, value.count)
+        storage[offset ..< offset + overwrite] = value[0 ..< overwrite]
+        if value.count > overwrite {
+            storage.append(value[overwrite ..< value.count])
         }
         offset += value.count
         return self
@@ -105,7 +111,9 @@ struct ByteBuffer {
     // Write integer value into the buffer
     @discardableResult
     mutating func put<T: FixedWidthInteger>(_ value: T) -> ByteBuffer {
-        writeBytes(value.data)
+        // getInteger reads big-endian; put wrote native order, so
+        // a put/get round trip byte-swapped on little-endian.
+        writeBytes(value.bigEndian.data)
     }
 
     // Write float value into the buffer
@@ -123,7 +131,7 @@ struct ByteBuffer {
     // Read an integer value from the buffer
     mutating func getInteger<T: FixedWidthInteger>() throws -> T {
         let sizeOfInteger = MemoryLayout<T>.size
-        guard sizeOfInteger <= bytesAvailable else {
+        guard offset >= 0, sizeOfInteger <= bytesAvailable else {
             throw ByteBuffer.Error.eof
         }
         offset += sizeOfInteger
@@ -133,7 +141,7 @@ struct ByteBuffer {
     // Read an integer value from a specific index in the buffer
     func getInteger<T: FixedWidthInteger>(_ index: Int) throws -> T {
         let sizeOfInteger = MemoryLayout<T>.size
-        guard sizeOfInteger + index <= length else {
+        guard index >= 0, sizeOfInteger <= length - index else {
             throw ByteBuffer.Error.eof
         }
         return T(data: storage[index ..< index + sizeOfInteger]).bigEndian
@@ -142,7 +150,7 @@ struct ByteBuffer {
     // Read a float value from the buffer
     mutating func getFloat() throws -> Float {
         let sizeOfFloat = MemoryLayout<UInt32>.size
-        guard sizeOfFloat <= bytesAvailable else {
+        guard offset >= 0, sizeOfFloat <= bytesAvailable else {
             throw ByteBuffer.Error.eof
         }
         offset += sizeOfFloat
@@ -152,7 +160,7 @@ struct ByteBuffer {
     // Read a double value from the buffer
     mutating func getDouble() throws -> Double {
         let sizeOfDouble = MemoryLayout<UInt64>.size
-        guard sizeOfDouble <= bytesAvailable else {
+        guard offset >= 0, sizeOfDouble <= bytesAvailable else {
             throw ByteBuffer.Error.eof
         }
         offset += sizeOfDouble
@@ -169,16 +177,19 @@ extension ExpressibleByIntegerLiteral {
         }
     }
 
-    // Initialize from Data
+    // Initialize from Data (native byte order, zero-padded on the
+    // left when short). Byte-wise: the old version force-unwrapped
+    // baseAddress and read through an assumingMemoryBound pointer
+    // that Data does not guarantee is aligned for Self.
     init(data: Data) {
-        let diff: Int = MemoryLayout<Self>.size - data.count
-        if diff > 0 {
-            var buffer = Data(repeating: 0, count: diff)
-            buffer.append(data)
-            self = buffer.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: Self.self).pointee }
-            return
+        var value: Self = 0
+        let bytes = [UInt8](data.suffix(MemoryLayout<Self>.size))
+        withUnsafeMutableBytes(of: &value) { raw in
+            for (index, byte) in bytes.enumerated() {
+                raw[raw.count - bytes.count + index] = byte
+            }
         }
-        self = data.withUnsafeBytes { $0.baseAddress!.assumingMemoryBound(to: Self.self).pointee }
+        self = value
     }
 
     // Initialize from Data slice

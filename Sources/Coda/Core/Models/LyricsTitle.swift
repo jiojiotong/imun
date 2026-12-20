@@ -18,22 +18,27 @@ struct LyricsTitle: Equatable {
     init(_ raw: String) {
         var outside = ""
         var segments: [String] = []
-        var depth = 0
+        // Stack of openers: "(Live]" must not close a paren segment,
+        // and an unclosed "(Live" is still a version segment, not
+        // part of the base title ("songlive" matched nothing).
+        var stack: [Character] = []
         var current = ""
         for character in raw {
             if Self.openers.contains(character) {
-                if depth == 0 { current = "" } else { current.append(character) }
-                depth += 1
-            } else if Self.closers.contains(character), depth > 0 {
-                depth -= 1
-                if depth == 0 { segments.append(current) } else { current.append(character) }
-            } else if depth > 0 {
+                if stack.isEmpty { current = "" } else { current.append(character) }
+                stack.append(character)
+            } else if Self.closers.contains(character),
+                      let opener = stack.last,
+                      Self.matchingCloser[opener] == character {
+                stack.removeLast()
+                if stack.isEmpty { segments.append(current) } else { current.append(character) }
+            } else if !stack.isEmpty {
                 current.append(character)
             } else {
                 outside.append(character)
             }
         }
-        if depth > 0 { outside += current }
+        if !stack.isEmpty { segments.append(current) }
         // "Title - Live", "Title – 电影《X》插曲": a spaced dash starts a suffix.
         if let dash = outside.range(of: #"\s+[-–—－]\s+"#, options: .regularExpression) {
             segments.append(String(outside[dash.upperBound...]))
@@ -62,6 +67,9 @@ struct LyricsTitle: Equatable {
 
     private static let openers: Set<Character> = ["(", "（", "[", "【", "〔"]
     private static let closers: Set<Character> = [")", "）", "]", "】", "〕"]
+    private static let matchingCloser: [Character: Character] = [
+        "(": ")", "（": "）", "[": "]", "【": "】", "〔": "〕",
+    ]
 
     /// Tags that name a different recording or arrangement, and so different
     /// lyric timing or none at all. Remaster and similar labels are absent on

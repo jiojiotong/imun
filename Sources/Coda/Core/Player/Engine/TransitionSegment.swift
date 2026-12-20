@@ -126,7 +126,8 @@ struct TransitionSegment: @unchecked Sendable {
         }
         let span = timeline[high].offset - timeline[low].offset
         guard span > 1e-12 else { return 0 }
-        return max(0, (timeline[high].source - timeline[low].source) / span)
+        let rate = (timeline[high].source - timeline[low].source) / span
+        return rate.isFinite ? max(0, rate) : 0
     }
 
     /// Where the incoming deck is cued to when it takes over.

@@ -18,7 +18,10 @@ enum LyricFocusCascadePlanner {
         catchUpCompletionRatio: Double,
         availableDuration: TimeInterval
     ) -> [LyricFocusCascadeLineTiming]? {
-        guard maximumLineOrder >= 0,
+        // Cap the allocation: a corrupt order (Int.max) must not
+        // build an unbounded timing array. 10_000 matches the lyric
+        // parser's line cap, so real lyrics never trip it.
+        guard maximumLineOrder >= 0, maximumLineOrder <= 10_000,
               delayPerLine.isFinite,
               delayPerLine >= 0,
               delayIncreasePerLine.isFinite,

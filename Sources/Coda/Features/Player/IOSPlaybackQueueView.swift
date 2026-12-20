@@ -113,14 +113,12 @@ struct IOSInlinePlaybackQueueView: View {
                 Label("从待播清单移除", systemImage: "minus.circle")
             }
         }
-        .accessibilityAction(named: Text("上移")) {
+        .accessibilityActions {
             if upcomingIndex > 0 {
-                moveRow(at: upcomingIndex, to: upcomingIndex - 1)
+                Button("上移") { moveRow(at: upcomingIndex, to: upcomingIndex - 1) }
             }
-        }
-        .accessibilityAction(named: Text("下移")) {
             if upcomingIndex + 1 < rows.count {
-                moveRow(at: upcomingIndex, to: upcomingIndex + 2)
+                Button("下移") { moveRow(at: upcomingIndex, to: upcomingIndex + 2) }
             }
         }
     }

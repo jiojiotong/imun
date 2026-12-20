@@ -47,8 +47,11 @@ struct LyricsPanel: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭歌词面板")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -237,8 +240,11 @@ struct QueuePanel: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("关闭播放队列")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -287,6 +293,9 @@ private struct QueueRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isCurrent)
+            .accessibilityLabel(isCurrent ? "正在播放：\(track.name)，\(track.artistNames)" : "\(track.name)，\(track.artistNames)")
+            .accessibilityHint(isCurrent ? "" : "跳到这首歌")
 
             #if os(macOS)
             TrackDownloadButton(track: track, isVisible: isHovering)
@@ -303,6 +312,8 @@ private struct QueueRow: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.tertiary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.pressable)
                     .accessibilityLabel("移除")
@@ -320,5 +331,15 @@ private struct QueueRow: View {
         .background(.primary.opacity(isHovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.Radius.standard))
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+        .contextMenu {
+            if !isCurrent {
+                Button(role: .destructive) {
+                    if let upcomingIndex { player.removeUpcoming(at: upcomingIndex, matching: track.id) }
+                    else { player.removeFromUpcoming(track) }
+                } label: {
+                    Label("从待播清单移除", systemImage: "minus.circle")
+                }
+            }
+        }
     }
 }

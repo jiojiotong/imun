@@ -97,6 +97,8 @@ struct NowPlayingUpNextPage: View, Equatable {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                            .frame(maxWidth: max(64, (controlsWidth - CGFloat(max(0, artists.count - 1)) * 8) / CGFloat(max(1, artists.count))))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(Capsule().fill(.white.opacity(0.22)))
@@ -190,7 +192,7 @@ struct NowPlayingUpNextPage: View, Equatable {
     private var durationText: String {
         let seconds = track.duration
         guard seconds.isFinite, seconds > 0 else { return "0:00" }
-        let total = Int(seconds.rounded())
+        let total = Int(min(seconds, 35_999_999).rounded())
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

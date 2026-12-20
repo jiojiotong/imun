@@ -269,9 +269,14 @@ def _json_size_estimate(value, cap=256 * 1024):
     on the event loop purely to measure it; counting characters
     instead of bytes let CJK-heavy bodies triple the cap."""
     total = 0
-    stack = [value]
+    stack = [(value, 0)]
     while stack:
-        item = stack.pop()
+        item, depth = stack.pop()
+        if depth > 200:
+            # json.dumps of a 20000-deep body raised
+            # RecursionError on the forward path; depth past
+            # any real API payload counts as over-cap.
+            return cap + 1
         if isinstance(item, str):
             total += _utf8_len_capped(item, cap) + 2
             total += sum(1 for ch in item if ch in ('"', chr(92)) or ord(ch) < 0x20) * 5
@@ -279,14 +284,22 @@ def _json_size_estimate(value, cap=256 * 1024):
             total += 2
             for key, sub in item.items():
                 total += _utf8_len_capped(str(key), cap) + 3
-                stack.append(sub)
+                stack.append((sub, depth + 1))
         elif isinstance(item, (list, tuple)):
             total += 2
-            stack.extend(item)
+            stack.extend((sub, depth + 1) for sub in item)
         elif isinstance(item, bool) or item is None:
             total += 5
-        elif isinstance(item, (int, float)):
-            total += len(repr(item))
+        elif isinstance(item, int):
+            # repr() of a >4300-digit int raises ValueError on
+            # the forward path; estimate digits from bit length.
+            total += int(item.bit_length() * 0.30103) + 2
+        elif isinstance(item, float):
+            # Infinity/-Infinity spell 8/9 chars in JSON, not
+            # repr's 3-char inf: a list of them measured 2.6x
+            # under the cap it was meant to share.
+            total += 9 if item in (float('inf'), float('-inf')) \
+                else len(repr(item))
         else:
             total += 8
         if total > cap:
@@ -440,7 +453,17 @@ class _Worker:
     async def _send(self, message):
         if self.dead or self.proc is None or self.proc.stdin is None:
             raise LXError("音源脚本进程已退出")
-        line = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            line = (json.dumps(message, ensure_ascii=False)
+                    + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            # A lone surrogate in the stored script/info (via a
+            # JSON \ud800 escape at import) made encode() raise
+            # a bare UnicodeEncodeError out of start()/call()
+            # instead of an LXError. ASCII-escaped JSON carries
+            # the surrogate to the worker's JSON.parse intact.
+            line = (json.dumps(message, ensure_ascii=True)
+                    + "\n").encode("ascii")
         async with self._write_lock:
             try:
                 self.proc.stdin.write(line)
@@ -621,6 +644,12 @@ class _Worker:
                 or len(req_id) > 128 or req_id in self.requests:
             return False
         owner = message.get("callId")
+        if isinstance(owner, str) and len(owner) > 128:
+            # Call ids are uuid hex minted here; a megabyte
+            # owner string was stored verbatim in request_calls
+            # for the forward's whole life.
+            self._send_forward_error(req_id, "请求无效")
+            return False
         if owner is not None and not isinstance(owner, str):
             # Malformed envelope: an unhashable callId (list/dict)
             # raised TypeError in the membership test below, which
@@ -810,8 +839,13 @@ class _Worker:
         finally:
             if release_slot is not None:
                 release_slot()
-            self.requests.pop(req_id, None)
-            self.request_calls.pop(req_id, None)
+            # Only pop OUR registration: after a cancelRequest
+            # the worker may reuse the reqId for a new forward,
+            # and the old task's finally used to unregister the
+            # new one (its cancel/response routing then broke).
+            if self.requests.get(req_id) is asyncio.current_task():
+                self.requests.pop(req_id, None)
+                self.request_calls.pop(req_id, None)
 
     async def _send_quiet(self, message):
         try:
@@ -1053,6 +1087,15 @@ class LXPool:
                 if deaths and deaths[0] == script_hash \
                         and deaths[2] > time.monotonic():
                     raise LXError("音源繁忙")
+                # Dead workers stay registered until their own
+                # source is asked again; 32 of them filled the
+                # pool and every NEW source failed 音源繁忙
+                # forever (eviction below only considered live
+                # idle workers).
+                for dead_id in [sid for sid, w in self._workers.items()
+                                if w.dead
+                                and sid not in self._starting]:
+                    del self._workers[dead_id]
                 if len(self._workers) >= MAX_WORKERS:
                     # Evict the idlest worker with no calls in
                     # flight instead of refusing the new source
@@ -1158,7 +1201,11 @@ class LXPool:
             await asyncio.sleep(30)
             now = time.monotonic()
             for worker in list(self._workers.values()):
-                if worker.dead or worker.calls:
+                if worker.dead:
+                    if worker.source_id not in self._starting:
+                        self._forget(worker)
+                    continue
+                if worker.calls:
                     continue
                 if now - worker.last_used > IDLE_SECONDS:
                     self._forget(worker)

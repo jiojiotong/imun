@@ -46,8 +46,11 @@ import re as _re
 # split CJK titles); real controls become a space, as before.
 _FORMAT_CHARS = _re.compile(
     r"[\u00ad\u061c\u180e\u200b\u200e\u200f"
-    r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+")
-_CONTROL_CHARS = _re.compile(r"[\x00-\x1f\x7f]+")
+    r"\u202a-\u202e\u2060-\u2064\u2066-\u206f"
+    r"\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+    r"\U000e0001\U000e0020-\U000e007f"
+    r"\U000e0100-\U000e01ef]+")
+_CONTROL_CHARS = _re.compile(r"[\x00-\x1f\x7f-\u009f\u2028\u2029]+")
 METADATA_KEYS = {'artist', 'artists', 'album', 'artist_id', 'album_id',
                  'duration_ms', 'track_count', 'play_count',
                  'qq_mid', 'qq_media_mid', 'kugou_hash',
@@ -57,10 +60,21 @@ METADATA_KEYS = {'artist', 'artists', 'album', 'artist_id', 'album_id',
 def clean_text(value: str, limit: int) -> str:
     # Truncation can land right after a joiner (emoji ZWJ sequence
     # cut at the cap); a trailing joiner renders as nothing and
-    # can glue the next UI element's text onto this field.
-    return _CONTROL_CHARS.sub(
+    # can glue the next UI element's text onto this field. A cut
+    # inside a flag emoji likewise leaves a lone regional
+    # indicator (clean_display_name already dropped it; titles
+    # and subtitles kept the boxed half-flag, measured dig500-i).
+    text = _CONTROL_CHARS.sub(
         " ", _FORMAT_CHARS.sub("", value)).strip()[:limit] \
-        .rstrip("\u200c\u200d")
+        .rstrip("\u200c\u200d").strip()
+    trailing = 0
+    for ch in reversed(text):
+        if not "\U0001f1e6" <= ch <= "\U0001f1ff":
+            break
+        trailing += 1
+    if trailing % 2:
+        text = text[:-1].rstrip("\u200c\u200d").strip()
+    return text
 
 
 def clean_remote_id(value: str) -> str:
@@ -129,7 +143,11 @@ def clean_metadata(data: dict) -> dict:
     for k, v in data.items():
         if k not in METADATA_KEYS or not isinstance(v, str):
             continue
-        if k in _HANDLE_KEYS:
+        if k in _HANDLE_KEYS or k.endswith('_id'):
+            # artist_id/album_id are identities too: the generic
+            # clean turned a pasted tab into a space inside them
+            # while the catalog surface stripped it, so the same
+            # artist read back under two ids.
             cleaned[k] = _clean_handle(k, v)[:1024]
         else:
             cleaned[k] = clean_text(v, 1024)
@@ -157,7 +175,39 @@ def clean_payload(data: dict) -> dict:
             # inside qq_mid, which resolve sent upstream.
             cleaned[key] = (_clean_handle(key, value)[:1024]
                             if key in _HANDLE_KEYS
+                            or key.endswith('_id')
                             else clean_text(value, 1024))
+    return cleaned
+
+
+def coerce_metadata_input(value):
+    """Metadata as the favorites/playlist surfaces accept it.
+
+    One sanitize-then-store rule for both: numeric values coerce
+    to their string form (a duration_ms sent as a JSON number is
+    the same metadata the catalog surface already coerces), and
+    bool/null/nested values drop instead of 422ing one surface
+    while the other silently stored the song without them.
+    Non-dict input passes through for pydantic to reject."""
+    if not isinstance(value, dict):
+        return value
+    cleaned = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(item, str):
+            cleaned[key] = item
+        elif isinstance(item, bool) or item is None:
+            continue
+        elif isinstance(item, int):
+            # A several-thousand-digit JSON integer must not
+            # reach str() (digit cap) or the stored payload.
+            if abs(item) <= 10 ** 18:
+                cleaned[key] = str(item)
+        elif isinstance(item, float) and item == item \
+                and abs(item) != float('inf'):
+            cleaned[key] = (str(int(item)) if item.is_integer()
+                            else str(item))
     return cleaned
 
 
@@ -377,6 +427,8 @@ class FavoriteCreate(BaseModel):
     )
 
     _valid_cover = field_validator("cover_url")(clean_url)
+    _coerce_metadata = field_validator(
+        "metadata", mode="before")(coerce_metadata_input)
     _clean_remote_id = field_validator("remote_id")(clean_remote_id)
     _clean_title = field_validator("title")(clean_title)
     _clean_subtitle = field_validator("subtitle")(clean_subtitle)

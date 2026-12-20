@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 import time as _time
 from .catalog import router
-from sqlalchemy import and_, delete as sql_delete, or_, select, func, text as sql_text
+from sqlalchemy import and_, delete as sql_delete, inspect as sql_inspect, or_, select, func, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 from sqlalchemy.orm.exc import StaleDataError
@@ -37,12 +37,14 @@ from .db import (AudioSource, Base, Favorite, Playlist,
                  PlaylistIdempotency, PlaylistSong, SessionLocal,
                  User, db_session, engine, init_db)
 from .schemas import (METADATA_KEYS, CatalogItem, Credentials,
+                      coerce_metadata_input,
                       FavoriteCreate, FavoriteResponse, LoginCredentials,
                       ProfileResponse, ProfileUpdate, TokenResponse,
                       clean_display_name, clean_metadata, clean_payload,
                       clean_remote_id, clean_subtitle, clean_text,
-                      clean_title)
+                      clean_title, clean_url)
 from .security import (current_user, hash_password, issue_token,
+                       password_has_invisible_edge, same_password,
                        verified_subject, verify_password)
 
 log = logging.getLogger("imun.main")
@@ -138,8 +140,11 @@ def _canonical_remote_id(provider: str, remote_id: str | None) -> str:
         return _normalize_remote_id(provider, clean_remote_id(raw))
     except ValueError:
         stripped = re.sub(
-            r"[\s\x00-\x1f\x7f\u00ad\u061c\u180e\u200b\u200e\u200f"
-            r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+",
+            r"[\s\x00-\x1f\x7f-\u009f\u2028\u2029\u00ad"
+            r"\u061c\u180e\u200b\u200e\u200f\u202a-\u202e"
+            r"\u2060-\u2064\u2066-\u206f\ufe00-\ufe0f\ufeff"
+            r"\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f"
+            r"\U000e0100-\U000e01ef]+",
             "", raw)
         return _normalize_remote_id(provider, stripped)
 
@@ -197,6 +202,22 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+def _route_path(scope):
+    """Path as the routers see it, root_path stripped.
+
+    Behind a path-prefix proxy (root_path=/imun) scope["path"]
+    still carries the prefix, so every startswith("/admin") /
+    "/v1/" decision in the middleware below -- body limits,
+    rate buckets, CSP, revoked-token refusal, gzip bypass --
+    silently missed and e.g. a 5MB script import hit the
+    64KB ordinary-JSON cap."""
+    path = scope.get("path", "")
+    root = (scope.get("root_path") or "").rstrip("/")
+    if root and (path == root or path.startswith(root + "/")):
+        return path[len(root):] or "/"
+    return path
+
+
 class _SelectiveGZip(GZipMiddleware):
     """GZipMiddleware compresses synchronously on the event loop.
     Admin responses carry whole audio-source scripts (MBs of JSON,
@@ -205,7 +226,7 @@ class _SelectiveGZip(GZipMiddleware):
     and /v1 JSON still compress."""
 
     async def __call__(self, scope, receive, send):
-        path = scope.get("path", "")
+        path = _route_path(scope)
         if scope.get("type") == "http" and (
                 path.startswith("/admin") or "/v1/me/cache/" in path):
             await self.app(scope, receive, send)
@@ -249,9 +270,14 @@ class _BodyLimit:
             # Client downsizes to a small JPEG; 1 MB is headroom,
             # not an invitation to store camera originals.
             return 1024 * 1024
-        if path == "/admin/api/audio-sources/probe-request":
-            # lx.request bodies are capped at 256KB downstream;
-            # the JSON envelope around one needs headroom, not 6MB.
+        if path in ("/admin/api/audio-sources/probe-request",
+                    "/admin/api/audio-sources/probe-confirm"):
+            # probe-confirm carries the script's declared
+            # capabilities verbatim from the browser sandbox; a
+            # verbose declaration passed the probe and then 413'd
+            # at confirm under the ordinary 64 KB cap, so the
+            # source could not be imported at all. Sanitizing
+            # still bounds what is stored.
             return 1024 * 1024
         if cls._ORDER_PATH.match(path):
             # Scales with the song cap it must carry (~384 bytes a
@@ -267,7 +293,7 @@ class _BodyLimit:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        limit = self._limit(scope.get("path", ""))
+        limit = self._limit(_route_path(scope))
         declared = None
         for name, value in scope.get("headers", []):
             if name == b"content-length":
@@ -276,7 +302,7 @@ class _BodyLimit:
                 except ValueError:
                     declared = None
         if declared is not None and declared > limit:
-            await self._reject(send, limit, scope.get("path", ""))
+            await self._reject(send, limit, _route_path(scope))
             return
         if scope.get("method") in ("GET", "HEAD", "OPTIONS"):
             # No pre-read for bodyless methods, but a declared
@@ -294,7 +320,7 @@ class _BodyLimit:
             body = message.get("body", b"")
             total += len(body)
             if total > limit:
-                await self._reject(send, limit, scope.get("path", ""))
+                await self._reject(send, limit, _route_path(scope))
                 return
             chunks.append(body)
             if not message.get("more_body"):
@@ -347,7 +373,7 @@ app.include_router(song_cache_routes)
 @app.middleware('http')
 async def controls(request, call_next):
     _started=_time.monotonic()
-    path = request.scope['path']
+    path = _route_path(request.scope)
     client = request.client.host if request.client else 'unknown'
     key = None
     if path == '/healthz':
@@ -621,7 +647,14 @@ def healthz():
                     raise RuntimeError(
                         f"missing tables: {sorted(missing)}")
             else:
-                connection.execute(sql_text("SELECT 1 FROM users LIMIT 1"))
+                # Same every-table check as SQLite: SELECT 1
+                # FROM users stayed green with the token-session
+                # or traffic table gone on Postgres.
+                names = set(sql_inspect(connection).get_table_names())
+                missing = set(Base.metadata.tables) - names
+                if missing:
+                    raise RuntimeError(
+                        f"missing tables: {sorted(missing)}")
         if engine.dialect.name == "sqlite":
             # BEGIN IMMEDIATE takes the reserved lock without
             # writing anything; rollback releases it. A locked
@@ -785,7 +818,7 @@ def auth_result(user: User, db: Session | None = None,
             access_token=issued,
             expires_in=settings.access_token_minutes * 60,
             user_id=user.id,
-            display_name=user.display_name or "",
+            display_name=clean_display_name(user.display_name or ""),
             has_avatar=_has_avatar(user),
             avatar_version=user.avatar_version or 0)
 
@@ -798,8 +831,25 @@ def _user_by_email(db: Session, email: str) -> User | None:
     # registration duplicate check missed them too, minting a
     # second account for the same address. Match case-insensitively;
     # the oldest row wins if duplicates already exist.
-    return db.scalar(select(User).where(
-        func.lower(User.email) == email.lower()).order_by(User.id))
+    if not settings.database_is_sqlite:
+        # Postgres lower() is Unicode-aware; the match below is
+        # already the whole story there.
+        return db.scalar(select(User).where(
+            func.lower(User.email) == email.lower()).order_by(User.id))
+    # SQLite lower() folds ASCII only: a legacy row stored as
+    # "\u00c4LICE@EXAMPLE.COM" never matched the lowercased login
+    # email (401 with the right password), and the registration
+    # duplicate check minted a second account for the address.
+    # Candidates are the SQL match plus every non-ASCII address
+    # (rare); Python lower() decides, oldest row wins.
+    candidates = db.execute(
+        select(User.id, User.email).where(or_(
+            func.lower(User.email) == email.lower(),
+            User.email.op("GLOB")("*[^ -~]*"))).order_by(User.id))
+    for user_id, stored in candidates:
+        if stored and stored.lower() == email.lower():
+            return db.get(User, user_id)
+    return None
 
 
 def create_user(credentials: Credentials, db: Session) -> User:
@@ -810,8 +860,17 @@ def create_user(credentials: Credentials, db: Session) -> User:
     # spaces and never get in. Login stays lenient so accounts
     # created before this rule can still sign in.
     if credentials.password != credentials.password.strip() \
-            or not credentials.password.strip():
-        raise HTTPException(422, "密码不要带首尾空格")
+            or not credentials.password.strip() \
+            or password_has_invisible_edge(credentials.password):
+        raise HTTPException(422, "密码不要带首尾空格或不可见字符")
+    if credentials.display_name.strip() \
+            and not clean_display_name(credentials.display_name):
+        # A name made only of invisible format characters used
+        # to register as nameless while the client believed the
+        # required name was set (profile rename already refuses
+        # it). A blank/whitespace name stays the documented
+        # email-prefix fallback for older clients.
+        raise HTTPException(422, "名字不能为空")
     email = credentials.email.lower()
     if _user_by_email(db, email) is not None:
         raise HTTPException(409, "这个邮箱已经注册")
@@ -1007,10 +1066,11 @@ def change_password(value: PasswordChange, user: User = Depends(current_user),
     snapshot = user.password_hash
     if not verify_password(value.current, snapshot):
         raise HTTPException(403, "原密码不正确")
-    if value.password == value.current:
+    if same_password(value.password, value.current):
         raise HTTPException(422, "新密码须与原密码不同")
-    if value.password != value.password.strip():
-        raise HTTPException(422, "新密码不要带首尾空格")
+    if value.password != value.password.strip() \
+            or password_has_invisible_edge(value.password):
+        raise HTTPException(422, "新密码不要带首尾空格或不可见字符")
     # Hash outside the lock (pbkdf2 is the slow part); commit inside
     # it after re-reading the row. Concurrent changes used to all
     # return 200 with fresh tokens while only the last hash
@@ -1052,7 +1112,7 @@ def _has_avatar(user: User) -> bool:
 def _profile_response(user: User) -> ProfileResponse:
     return ProfileResponse(
         user_id=user.id, email=user.email,
-        display_name=user.display_name or "",
+        display_name=clean_display_name(user.display_name or ""),
         has_avatar=_has_avatar(user),
         avatar_version=user.avatar_version or 0)
 
@@ -1137,6 +1197,20 @@ def _avatar_content_type(data: bytes) -> str | None:
         return None
 
 
+def _next_avatar_version(current: int | None) -> int:
+    """Monotonic avatar version, clamped to int64.
+
+    A hand-edited (or far-future-clock) version at the int64
+    ceiling made every later upload/delete overflow the driver
+    on commit, which the OverflowError handler reported as a
+    misleading 401 -- the avatar could never change again.
+    Staying at the ceiling keeps the write working; the image
+    bytes and has_avatar still update.
+    """
+    return min(2**63 - 1,
+               max(int(_time.time()), (current or 0) + 1))
+
+
 def _store_avatar(user_id: int, data: bytes) -> ProfileResponse:
     # Validate in this worker thread, not on the event loop.
     content_type = _avatar_content_type(data)
@@ -1146,12 +1220,18 @@ def _store_avatar(user_id: int, data: bytes) -> ProfileResponse:
         fresh = db.get(User, user_id, populate_existing=True)
         if fresh is None or not fresh.is_active:
             raise HTTPException(401, "账号不可用，请重新登录")
+        if fresh.avatar_data == data \
+                and fresh.avatar_content_type == content_type:
+            # Re-uploading the identical image bumped the version
+            # every time, so every other device refetched an
+            # avatar that had not changed.
+            return _profile_response(fresh)
         fresh.avatar_data = data
         fresh.avatar_content_type = content_type
         # Monotonic even for two uploads inside the same second, so
         # clients can compare versions to detect a changed avatar.
-        fresh.avatar_version = max(
-            int(_time.time()), (fresh.avatar_version or 0) + 1)
+        fresh.avatar_version = _next_avatar_version(
+            fresh.avatar_version)
         db.commit()
         log.info("avatar updated user=%s bytes=%d", fresh.id, len(data))
         return _profile_response(fresh)
@@ -1178,13 +1258,16 @@ def delete_avatar(user: User = Depends(current_user),
         fresh = db.get(User, user.id, populate_existing=True)
         if fresh is None or not fresh.is_active:
             raise HTTPException(401, "账号不可用，请重新登录")
-        fresh.avatar_data = None
-        fresh.avatar_content_type = ""
-        # The version only moves forward (see _has_avatar): a
-        # reset to 0 let a same-second re-upload reproduce the
-        # pre-delete version.
-        fresh.avatar_version = max(
-            int(_time.time()), (fresh.avatar_version or 0) + 1)
+        if fresh.avatar_data or fresh.avatar_content_type:
+            fresh.avatar_data = None
+            fresh.avatar_content_type = ""
+            # The version only moves forward (see _has_avatar): a
+            # reset to 0 let a same-second re-upload reproduce the
+            # pre-delete version. Deleting when there is no avatar
+            # is a no-op and must not bump it either: every repeat
+            # delete made other devices refetch a 404.
+            fresh.avatar_version = _next_avatar_version(
+                fresh.avatar_version)
         db.commit()
         return _profile_response(fresh)
 
@@ -1217,11 +1300,16 @@ def _favorite_response(row: Favorite) -> FavoriteResponse:
     # Legacy variant rows ("0123") read back under the normalized
     # id, so the client's provider/kind/id key matches the catalog
     # item it came from instead of lighting up as a second song.
+    # Legacy/hand-edited display fields get the same cleaning
+    # new writes do: a stored bidi-override title reversed the
+    # rendering of everything after it in the client's list,
+    # and a javascript: cover rode through to the image loader.
     return FavoriteResponse(
         id=row.id, kind=row.kind or "song", provider=row.provider or "",
         remote_id=_canonical_remote_id(row.provider, row.remote_id),
-        title=row.title or "未知标题", subtitle=row.subtitle or "",
-        cover_url=row.cover_url or "", payload=row.payload,
+        title=clean_title(row.title or ""),
+        subtitle=clean_subtitle(row.subtitle or ""),
+        cover_url=clean_url(row.cover_url or ""), payload=row.payload,
         created_at=row.created_at)
 
 
@@ -1232,17 +1320,24 @@ def favorites(user: User = Depends(current_user), db: Session = Depends(db_sessi
     # favorites with one client key (duplicate list ids, the
     # song twice in liked songs) for what add/delete treat as
     # one favorite.
-    rows, seen = [], set()
+    rows, slots = [], {}
     for row in db.scalars(
             select(Favorite).where(Favorite.user_id == user.id)
             .order_by(Favorite.created_at.desc(), Favorite.id.desc())):
         response = _favorite_response(row)
         key = (response.provider, response.kind, response.remote_id)
-        if key in seen:
-            continue
-        seen.add(key)
-        rows.append(response)
-    return rows
+        slot = slots.get(key)
+        if slot is None:
+            slots[key] = len(rows)
+            rows.append((response, row.remote_id == response.remote_id))
+        elif not rows[slot][1] \
+                and row.remote_id == response.remote_id:
+            # The exact row is the one re-add refreshes; a newer
+            # legacy variant (" 456 " inserted after "456") used
+            # to shadow it, so the refreshed title/cover never
+            # showed. Exact content wins, at the variant's slot.
+            rows[slot] = (response, True)
+    return [response for response, _exact in rows]
 
 def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) -> FavoriteResponse:
     """Re-adding a favorite refreshes its display data in place.
@@ -1280,6 +1375,21 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
     # Repair a legacy spelling (" 456 ") to the canonical id the
     # client sends, so the row stops being a second identity.
     existing.remote_id = value.remote_id
+    # Other variant rows of the same favorite ("0456" beside
+    # "456") read back as one favorite and delete already
+    # removes them together; leaving them on a re-add let the
+    # variant shadow the refreshed row in the list (and hold a
+    # cap slot) forever. The merge commit below persists this.
+    variant_ids = [row.id for row in db.scalars(select(Favorite).where(
+        Favorite.user_id == existing.user_id,
+        Favorite.provider == existing.provider,
+        Favorite.kind == existing.kind,
+        Favorite.id != existing.id))
+        if _canonical_remote_id(existing.provider,
+                                row.remote_id) == value.remote_id]
+    if variant_ids:
+        db.execute(sql_delete(Favorite).where(
+            Favorite.id.in_(variant_ids)))
     try:
         db.commit()
     except IntegrityError:
@@ -1444,6 +1554,18 @@ class PlaylistResponse(BaseModel):
     id: int
     title: str
 
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_legacy_title(cls, value):
+        # Rows stored before title cleaning (or hand-edited) can
+        # carry an empty/control-only/bidi title: the list showed
+        # a blank, unidentifiable row the user could still rename
+        # or delete by id. Read it back cleaned, with a visible
+        # fallback, like every other display field.
+        if isinstance(value, str):
+            return clean_text(value, 512) or "未命名歌单"
+        return value
+
 
 class SongCreate(CatalogItem):
     # Personal playlists accept songs from every provider the client
@@ -1497,11 +1619,10 @@ class SongCreate(CatalogItem):
     def _truncate_metadata(cls, value):
         # CatalogItem's before-validator drops empty values;
         # here they are clear signals and must survive to the
-        # merge. Non-string entries still drop, as upstream.
-        if isinstance(value, dict):
-            return {k: v for k, v in value.items()
-                    if isinstance(k, str) and isinstance(v, str)}
-        return value
+        # merge. Numeric entries coerce and unrepresentable ones
+        # drop, the same rule favorites apply (they used to
+        # 422 there and vanish here).
+        return coerce_metadata_input(value)
 
     @field_validator("metadata")
     @classmethod
@@ -1597,10 +1718,18 @@ def _recent_same_title(user, db, title):
     window = settings.playlist_dedupe_seconds
     if window <= 0:
         return None
-    since = datetime.utcnow() - timedelta(seconds=window)
+    now = datetime.utcnow()
+    since = now - timedelta(seconds=window)
+    # Upper bound too: a future-dated row (clock rollback after
+    # creation, a restored backup, a hand edit) satisfied
+    # created_at >= since forever, so every later same-title
+    # create replayed that playlist and a new one could never
+    # be made. A minute of skew keeps a just-created row
+    # deduping across a small rollback.
     return db.scalar(select(Playlist).where(
         Playlist.user_id == user.id, Playlist.title == title,
-        Playlist.created_at.is_not(None), Playlist.created_at >= since)
+        Playlist.created_at.is_not(None), Playlist.created_at >= since,
+        Playlist.created_at <= now + timedelta(seconds=60))
         .order_by(Playlist.id.desc()))
 
 
@@ -1805,14 +1934,23 @@ def _decode_rows(rows) -> list[SongCreate]:
     with one identity (duplicate SwiftUI ids, the song twice in
     the play queue) for what delete/reorder treat as one song.
     First by playlist order wins."""
-    songs, seen = [], set()
+    songs, slots = [], {}
     for row in rows:
         song = _decode_song(row.payload, row)
-        if song is None or (song.provider, song.id) in seen:
+        if song is None:
             continue
-        seen.add((song.provider, song.id))
-        songs.append(song)
-    return songs
+        key = (song.provider, song.id)
+        slot = slots.get(key)
+        if slot is None:
+            slots[key] = len(songs)
+            songs.append((song, row.remote_id == song.id))
+        elif not songs[slot][1] and row.remote_id == song.id:
+            # Exact row wins over an earlier legacy variant, at
+            # the variant's position: re-add refreshes the exact
+            # row, and its new title/cover must be what reads
+            # back instead of the variant's stale copy.
+            songs[slot] = (song, True)
+    return [song for song, _exact in songs]
 
 
 @app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
@@ -1899,6 +2037,21 @@ def _add_playlist_song(value, playlist, db):
                 existing = row
                 break
     if existing is not None:
+        # Variant rows of the same song ("0123" / " 123 " beside
+        # "123") read back as one song and delete removes them
+        # together; leaving them on a re-add let a variant shadow
+        # the refreshed row and hold a cap slot. The merge commit
+        # in _merge_song persists the cleanup.
+        variant_ids = [row.id for row in db.scalars(
+            select(PlaylistSong).where(
+                PlaylistSong.playlist_id == playlist.id,
+                PlaylistSong.provider == value.provider,
+                PlaylistSong.id != existing.id))
+            if _canonical_remote_id(value.provider,
+                                    row.remote_id) == value.id]
+        if variant_ids:
+            db.execute(sql_delete(PlaylistSong).where(
+                PlaylistSong.id.in_(variant_ids)))
         # Adding to a playlist used to log nothing on either path,
         # so a landed add and a deduped re-add were both invisible
         # in production logs (unlike favorite added / song deleted).

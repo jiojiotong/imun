@@ -42,6 +42,14 @@ struct DailySongsView: View {
                     EmptyStateView(icon: "calendar.badge.clock", title: "暂无推荐歌曲",
                                    subtitle: account.provider == .netease ? "多听几首歌培养口味，每天 6:00 更新" : "稍后刷新重试")
                         .frame(minHeight: 300)
+                } else if displayed.isEmpty {
+                    VStack(spacing: Theme.Spacing.component) {
+                        EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
+                                       subtitle: "试试其他歌名、歌手或专辑")
+                        Button("清空搜索") { filter = "" }
+                            .frame(minHeight: 44)
+                    }
+                    .frame(minHeight: 300)
                 }
                 if !displayed.isEmpty {
                     MusicTrackPanel(
@@ -71,7 +79,7 @@ struct DailySongsView: View {
         .safeAreaInset(edge: .top) {
             PanelRefreshFailure(message: tracks.isEmpty ? nil : resource.error) { Task { await load() } }
         }
-        .onChange(of: account.offlineScope) { _ in replacements = [:] }
+        .onChange(of: account.offlineScope) { _ in replacements = [:]; filter = "" }
     }
 
     private func libraryHeader(displayed: [Track]) -> some View {

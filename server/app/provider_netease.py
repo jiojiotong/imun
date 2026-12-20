@@ -2,12 +2,13 @@
 account is logged in, public anonymous endpoints as fallback."""
 import asyncio
 import json
+import time
 import logging
 import re
 
 
 from .config import settings
-from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, cover_url, is_private_row, string
+from .provider_base import CatalogProvider, as_dict, as_list, bounded_int, clamp_int, cover_url, is_private_row, string
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
@@ -32,7 +33,11 @@ def _id(value: object) -> str:
     text = string(value)
     if re.fullmatch(r"[0-9]+[.]0+", text):
         text = text.split(".")[0]
-    return text if text.isascii() and text.isdigit() and len(text) <= 20 and text[0] != "0" else ""
+    if not (text.isascii() and text.isdigit() and len(text) <= 20):
+        return ""
+    # "00123" is the same identity _uid_text already
+    # canonicalizes for accounts; rejecting it dropped the song.
+    return text.lstrip("0")
 
 
 def _first_positive(*values) -> int:
@@ -45,18 +50,27 @@ def _first_positive(*values) -> int:
     return 0
 
 
-def _cover_text(value) -> str:
+def _cover_text(value, _depth: int = 0) -> str:
     """Normalize one cover candidate: protocol-relative
     //p1.music.126.net/… and an upper-case scheme are the same
     https cover, not a missing one. Whitespace/control/backslash
     anywhere makes it unusable (schema clean_url bar)."""
+    if _depth > 8:
+        return ""
     if isinstance(value, dict):
-        value = (value.get("url") or value.get("picUrl")
-                 or value.get("uri"))
+        # First *usable* field: {url: http://…, picUrl:
+        # https://…} picked http, cover_url rejected it, and
+        # the https cover beside it was lost (measured).
+        for key in ("url", "picUrl", "uri"):
+            if text := _cover_text(value.get(key), _depth + 1):
+                if cover_url(text):
+                    return text
+        return ""
     if isinstance(value, list):
-        for entry in value:
-            if text := _cover_text(entry):
-                return text
+        for entry in value[:256]:
+            if text := _cover_text(entry, _depth + 1):
+                if cover_url(text):
+                    return text
         return ""
     if not isinstance(value, str):
         return ""
@@ -90,11 +104,15 @@ def _code(value: object) -> int | None:
     if isinstance(value, float) and value.is_integer():
         return int(value)
     text = string(value)
-    # "+200" / "200.0" spellings of the same code (a proxy that
-    # re-serialized the body): strict digit check degraded the
-    # whole chain on a healthy answer, like the string form did.
-    if re.fullmatch(r"[+-]?[0-9]{1,9}([.]0+)?", text):
-        return int(text.split(".")[0])
+    # "+200" / "200.0" / "2e2" spellings of the same code (a
+    # proxy that re-serialized the body): strict digit check
+    # degraded the whole chain on a healthy answer, like the
+    # string form did. status_failed already read e-notation.
+    if re.fullmatch(r"[+-]?[0-9]{1,9}([.]0+)?([eE][+-]?[0-9]{1,3})?",
+                    text):
+        number = float(text)
+        return int(number) if number.is_integer() \
+            and abs(number) < 10 ** 10 else None
     return None
 
 
@@ -140,16 +158,24 @@ def _song(row: dict) -> CatalogItem | None:
             value = [value]
         artists = []
         seen = set()
-        for entry in as_list(value)[:32]:
+        # Scan past shell entries: 32 nulls before the named
+        # singer dropped her entirely (cap is on named credits).
+        for entry in as_list(value)[:256]:
+            if len(artists) >= 32:
+                break
             if isinstance(entry, str) and string(entry):
                 entry = {"name": string(entry)}
             if isinstance(entry, dict) and string(entry.get("name")):
                 # The same singer listed twice (ar + a featured
-                # repeat) rendered "A / A" and skewed identity
-                # matching; dedupe on (id, name), keeping a
-                # same-name different-id singer.
-                key = (_id(entry.get("id")),
-                       string(entry.get("name")).casefold())
+                # repeat, or under an alias spelling with the
+                # same id) rendered "A / A-alias" and skewed
+                # identity matching; dedupe on id when present,
+                # else name, keeping a same-name different-id
+                # singer.
+                artist_id = _id(entry.get("id"))
+                key = (("id", artist_id) if artist_id else
+                       ("name",
+                        string(entry.get("name")).casefold()))
                 if key not in seen:
                     seen.add(key)
                     artists.append(entry)
@@ -197,19 +223,48 @@ def _song(row: dict) -> CatalogItem | None:
     )
 
 
+def _creator_name(creator) -> str:
+    # Creator as a one-entry list is the same spelling variant
+    # as the bare dict/string forms, not a missing subtitle.
+    if isinstance(creator, list):
+        # First *named* entry: a blank head shadowed the named
+        # creator beside it.
+        creator = next((c for c in creator[:32]
+                        if (isinstance(c, str) and string(c))
+                        or (isinstance(c, dict) and (
+                            string(c.get("nickname"))
+                            or string(c.get("name"))
+                            or string(c.get("userName"))))), {})
+    if isinstance(creator, str):
+        return string(creator)
+    creator = as_dict(creator)
+    return (string(creator.get("nickname"))
+            or string(creator.get("name"))
+            or string(creator.get("userName")))
+
+
 def _summary(row: dict) -> CatalogItem | None:
     # Nested {playlist: {...}} wrapper (personalized variant):
     # the wrapper has no id/name of its own.
-    if not (_id(row.get("id")) and string(row.get("name"))):
+    if not ((_id(row.get("id")) or _id(row.get("playlistId")))
+            and (string(row.get("name"))
+                 or string(row.get("title")))):
         nested = as_dict(row.get("playlist"))
-        if _id(nested.get("id")) and string(nested.get("name")):
+        if (_id(nested.get("id"))
+                or _id(nested.get("playlistId"))) and (
+                string(nested.get("name"))
+                or string(nested.get("title"))):
             # Nested identity whole; only privacy flags ride
             # from the wrapper (a private wrapper around a
             # public-looking nested row must stay private).
+            # Every privacy spelling is_private_row reads must
+            # ride: is_public=false on the wrapper leaked.
             row = {**nested, **{k: row[k] for k in
                                  ("privacy", "is_private",
                                   "isPrivate", "private",
-                                  "public", "visibility")
+                                  "public", "is_public",
+                                  "isPublic", "visible",
+                                  "is_visible", "visibility")
                                  if k in row}}
     pid = _id(row.get("id")) or _id(row.get("playlistId"))
     title = string(row.get("name")) or string(row.get("title"))
@@ -219,16 +274,14 @@ def _summary(row: dict) -> CatalogItem | None:
         id=pid, provider="netease", kind="playlist", title=title,
         # creator as a bare nickname string is the same spelling
         # variant as the dict form, not a missing subtitle.
+        # A blank-string creator shadowed the description
+        # (conditional-expression precedence), unlike every
+        # other first-usable chain here.
         subtitle=(string(row.get("creator"))
                   if isinstance(row.get("creator"), str)
-                  else (string(as_dict(row.get("creator"))
-                               .get("nickname"))
-                        or string(as_dict(row.get("creator"))
-                                  .get("name"))
-                        or string(as_dict(row.get("creator"))
-                                  .get("userName")))
-                  or string(row.get("description"))[:256]
-                  or string(row.get("desc"))[:256]),
+                  else _creator_name(row.get("creator")))
+        or string(row.get("description"))[:256]
+        or string(row.get("desc"))[:256],
         cover_url=_covers(row.get("coverImgUrl"), row.get("picUrl"),
                           row.get("cover_url"), row.get("cover")),
         play_count=_first_positive(row.get("playCount"),
@@ -239,6 +292,12 @@ def _summary(row: dict) -> CatalogItem | None:
 
 
 class NeteaseCatalog(CatalogProvider):
+    # Detail batches / cover fill budget themselves below
+    # catalog.py's 16s indexed cap: unbounded, a slow large
+    # playlist was cancelled by that cap and every song already
+    # resolved was discarded instead of served partial.
+    _DETAIL_DEADLINE = 12.0
+    _COVER_FILL_DEADLINE = 6.0
     name = "netease"
     _referer = "https://music.163.com/"
 
@@ -304,7 +363,7 @@ class NeteaseCatalog(CatalogProvider):
 
     async def playlists_with_status(
             self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
-        limit = max(1, min(int(limit), 100))
+        limit = clamp_int(limit, 1, 100, 30)
         self._check_account_key()
         # 推荐歌单 shelf: the logged-in account's personalized playlists
         # first (profile-verified in account_netease; anonymous/bogus
@@ -326,7 +385,7 @@ class NeteaseCatalog(CatalogProvider):
             # Wrong-kind/provider/blank-title rows likewise.
             deduped = {}
             for row in rows:
-                if row.kind == "playlist" \
+                if row.kind == "playlist" and row.id.strip() \
                         and row.provider == self.name and row.title:
                     deduped.setdefault(row.id, row)
             rows = list(deduped.values())[:limit]
@@ -336,6 +395,11 @@ class NeteaseCatalog(CatalogProvider):
                 short = len(rows) < limit
                 self.degraded_shelf = short
                 if short:
+                    # Feed the reverify streak like search/detail
+                    # degraded answers: a stale session answering
+                    # short shelves forever never re-verified.
+                    from . import account_netease as _acct
+                    _acct.note_degraded()
                     log.warning("netease shelf short personalized "
                                 "page playlists=%d limit=%d",
                                 len(rows), limit)
@@ -377,12 +441,18 @@ class NeteaseCatalog(CatalogProvider):
         # Clamp before anything reaches the upstream or a slice:
         # limit=-5/offset=-2 rode into the cloudsearch body
         # verbatim and [:limit] then trimmed from the wrong end.
-        limit = max(1, min(int(limit), 100))
-        offset = max(0, min(int(offset), 100000))
-        if not string(query):
+        limit = clamp_int(limit, 1, 100, 50)
+        offset = clamp_int(offset, 0, 100000, 0)
+        # Send the normalized text, not the raw object: a
+        # list/int/whitespace-padded query rode into the
+        # cloudsearch body verbatim (form-encoded garbage).
+        query = string(query)[:512]
+        if not query:
             # Blank query drew a generic page upstream and
             # cached it as a healthy answer for "" (qishui
-            # already guards this).
+            # already guards this). The mirror must say
+            # degraded too, not keep the last healthy value.
+            self.degraded_search = True
             return [], True, False
         self._check_account_key()
         # Anonymous /search/get silently degrades: it answers 10
@@ -432,6 +502,13 @@ class NeteaseCatalog(CatalogProvider):
             for row in songs[:1000]:
                 if (item := _song(as_dict(row))):
                     found.setdefault(item.id, item)
+            if not found and songs:
+                # Rows arrived but none parsed: a shell/garbage
+                # page, not a healthy zero result to cache for
+                # the long TTL (songCount absent read healthy).
+                raise UpstreamProviderError(
+                    self.name,
+                    "Missing public catalogue results")
             if not found:
                 # songs=[] with a songCount past this offset is
                 # the same malformed shell as songs=null: caching
@@ -515,12 +592,19 @@ class NeteaseCatalog(CatalogProvider):
                     sid = (_id(raw.get("id"))
                            or _id(raw.get("songId"))
                            or _id(raw.get("trackId")))
-                    album = as_dict(raw.get("al")) \
-                        or as_dict(raw.get("album"))
+                    # Merge field-wise: a shell al={picUrl: null}
+                    # shadowed the album cover beside it (the
+                    # _song path above already merges).
+                    album = as_dict(raw.get("al"))
+                    album_alt = as_dict(raw.get("album"))
                     cover = _covers(album.get("picUrl"),
+                                    album_alt.get("picUrl"),
+                                    album.get("url_cover"),
+                                    album_alt.get("url_cover"),
                                     raw.get("picUrl"),
                                     raw.get("coverImgUrl"),
-                                    raw.get("cover_url"))
+                                    raw.get("cover_url"),
+                                    raw.get("url_cover"))
                     if sid and cover:
                         found.append(CatalogItem(
                             id=sid, provider="netease", kind="song",
@@ -528,17 +612,39 @@ class NeteaseCatalog(CatalogProvider):
                 return found
             # Batches are independent; serially they stacked an
             # upstream RTT (plus retry) per 50 songs on search.
-            # return_exceptions: one failed batch used to discard the
-            # covers every other batch had already fetched.
-            for songs in await asyncio.gather(*(
-                    batch_covers(missing[start:start + _BATCH])
-                    for start in range(0, len(missing), _BATCH)),
-                    return_exceptions=True):
-                if isinstance(songs, Exception):
+            # One failed batch must not discard the covers every
+            # other batch fetched, and best-effort artwork must
+            # not eat the whole search budget: bound the wait,
+            # cancel stragglers, keep what landed.
+            tasks = [asyncio.create_task(batch_covers(
+                missing[start:start + _BATCH]))
+                for start in range(0, len(missing), _BATCH)]
+            try:
+                done, pending = await asyncio.wait(
+                    tasks, timeout=self._COVER_FILL_DEADLINE)
+            except asyncio.CancelledError:
+                for task in tasks:
+                    task.cancel()
+                raise
+            for task in pending:
+                task.cancel()
+            if pending:
+                # Await the cancellations: un-awaited stragglers
+                # kept running into the next search, holding the
+                # shared client and logging late failures against
+                # a request that already answered.
+                await asyncio.wait(pending, timeout=1.0)
+                log.warning("netease search cover fill deadline "
+                            "pending=%d/%d", len(pending), len(tasks))
+            for task in done:
+                if task.cancelled():
+                    continue
+                songs = task.exception()
+                if songs is not None:
                     log.warning("netease search cover batch failed",
                                 exc_info=songs)
                     continue
-                for song in songs:
+                for song in task.result():
                     covers[song.id] = song.cover_url
         except UpstreamProviderError:
             # Artwork is best-effort: a detail outage must not fail search.
@@ -557,6 +663,7 @@ class NeteaseCatalog(CatalogProvider):
         self._check_account_key()
         if not remote_id or _id(remote_id) != remote_id:
             raise ValueError("Invalid NetEase playlist ID")
+        detail_deadline = time.monotonic() + self._DETAIL_DEADLINE
         # Account cookie first: anonymous detail answers a shell /
         # truncated trackIds for some playlists the account can see
         # whole. A known-stale cookie is withheld and the answer is
@@ -664,17 +771,43 @@ class NeteaseCatalog(CatalogProvider):
         # describes what is served) and only fail when nothing at
         # all resolved.
         failed_batches = 0
-        for batch_result in await asyncio.gather(*(
-                batch_songs(missing[start:start + _BATCH])
-                for start in range(0, len(missing), _BATCH)),
-                return_exceptions=True):
-            if isinstance(batch_result, Exception):
-                failed_batches += 1
-                log.warning("netease playlist batch failed playlist=%s",
-                            remote_id, exc_info=batch_result)
-                continue
-            for song in batch_result:
-                songs[song.id] = song
+        tasks = [asyncio.create_task(batch_songs(
+            missing[start:start + _BATCH]))
+            for start in range(0, len(missing), _BATCH)]
+        if tasks:
+            try:
+                done, pending = await asyncio.wait(
+                    tasks, timeout=max(
+                        0.0, detail_deadline - time.monotonic()))
+            except asyncio.CancelledError:
+                for task in tasks:
+                    task.cancel()
+                raise
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=1.0)
+                # Deadline, not failure of the whole detail:
+                # serve what resolved (preview + landed batches)
+                # degraded instead of catalog's cap cancelling
+                # everything.
+                failed_batches += len(pending)
+                log.warning("netease playlist batch deadline "
+                            "playlist=%s pending=%d/%d",
+                            remote_id, len(pending), len(tasks))
+            for task in done:
+                if task.cancelled():
+                    failed_batches += 1
+                    continue
+                batch_result = task.exception()
+                if batch_result is not None:
+                    failed_batches += 1
+                    log.warning("netease playlist batch failed "
+                                "playlist=%s", remote_id,
+                                exc_info=batch_result)
+                    continue
+                for song in task.result():
+                    songs[song.id] = song
         if failed_batches:
             degraded = True
         items = [songs[i] for i in ids if i in songs]

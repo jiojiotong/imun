@@ -73,31 +73,15 @@ enum TimedLyricParser {
     /// hostile line (100k characters, timestamps past any song)
     /// must not hang lyric layout or pin a line active for hours.
     private static func sanitized(_ lines: [TimedLyricLine]) -> [TimedLyricLine] {
-        lines.prefix(10_000).compactMap { line in
+        // Cap after dropping invalid lines: prefixing first let
+        // 10k junk lines discard every valid line after them.
+        Array(lines.lazy.compactMap { line -> TimedLyricLine? in
             guard line.time.isFinite else { return nil }
             let time = min(max(line.time, 0), 6 * 3_600)
             let duration = line.duration.flatMap {
                 $0.isFinite && $0 > 0 ? min($0, 180) : nil
             }
-            var remaining = 2_000
-            var syllables: [LyricSyllable] = []
-            var previousStart = 0.0
-            for syllable in line.syllables {
-                guard remaining > 0 else { break }
-                let text = String(syllable.text.prefix(remaining))
-                guard !text.isEmpty else { continue }
-                remaining -= text.count
-                // Out-of-order word timings keep their reading
-                // order; starts only move forward so the karaoke
-                // front never jumps backwards mid-line.
-                let start = min(max(syllable.startTime.isFinite ? syllable.startTime : previousStart,
-                                    previousStart), 6 * 3_600)
-                let end = syllable.endTime.isFinite
-                    ? min(max(syllable.endTime, start), start + 60)
-                    : start
-                syllables.append(LyricSyllable(text: text, startTime: start, endTime: end))
-                previousStart = start
-            }
+            let syllables = sanitizedSyllables(line.syllables)
             let text = syllables.isEmpty
                 ? String(line.text.prefix(2_000))
                 : syllables.map(\.text).joined()
@@ -107,10 +91,51 @@ enum TimedLyricParser {
                 timingKind: line.timingKind, text: text,
                 syllables: syllables,
                 romanization: line.romanization.map { String($0.prefix(2_000)) },
-                romanizationSyllables: line.romanizationSyllables,
+                // Romanization syllables and the background vocal
+                // bypassed sanitizing entirely: NaN/inf timings and
+                // unbounded text reached layout through them.
+                romanizationSyllables: sanitizedSyllables(line.romanizationSyllables),
                 translation: line.translation.map { String($0.prefix(2_000)) },
-                agent: line.agent, backgroundVocal: line.backgroundVocal)
+                agent: line.agent,
+                backgroundVocal: line.backgroundVocal.map(sanitizedBackgroundVocal))
+        }.prefix(10_000))
+    }
+
+    private static func sanitizedSyllables(_ input: [LyricSyllable]) -> [LyricSyllable] {
+        var remaining = 2_000
+        var syllables: [LyricSyllable] = []
+        var previousStart = 0.0
+        for syllable in input {
+            guard remaining > 0 else { break }
+            let text = String(syllable.text.prefix(remaining))
+            guard !text.isEmpty else { continue }
+            remaining -= text.count
+            // Out-of-order word timings keep their reading
+            // order; starts only move forward so the karaoke
+            // front never jumps backwards mid-line.
+            let start = min(max(syllable.startTime.isFinite ? syllable.startTime : previousStart,
+                                previousStart), 6 * 3_600)
+            let end = syllable.endTime.isFinite
+                ? min(max(syllable.endTime, start), start + 60)
+                : start
+            syllables.append(LyricSyllable(text: text, startTime: start, endTime: end))
+            previousStart = start
         }
+        return syllables
+    }
+
+    private static func sanitizedBackgroundVocal(
+        _ vocal: LyricBackgroundVocal
+    ) -> LyricBackgroundVocal {
+        LyricBackgroundVocal(
+            time: vocal.time.isFinite ? min(max(vocal.time, 0), 6 * 3_600) : 0,
+            duration: vocal.duration.flatMap {
+                $0.isFinite && $0 > 0 ? min($0, 180) : nil
+            },
+            text: String(vocal.text.prefix(2_000)),
+            syllables: sanitizedSyllables(vocal.syllables),
+            translation: vocal.translation.map { String($0.prefix(2_000)) },
+            position: vocal.position)
     }
 
     static func parseYRC(_ source: String) -> [TimedLyricLine] {
@@ -205,7 +230,7 @@ enum TimedLyricParser {
                 text: line.text,
                 syllables: line.syllables,
                 romanization: line.romanization,
-                romanizationSyllables: line.romanizationSyllables,
+                romanizationSyllables: sanitizedSyllables(line.romanizationSyllables),
                 translation: line.translation,
                 agent: line.agent,
                 backgroundVocal: line.backgroundVocal
@@ -241,32 +266,56 @@ enum TimedLyricParser {
         }
 
         let textStorage = content as NSString
-        let syllables = matches.enumerated().compactMap { index, match -> LyricSyllable? in
-            guard let startMilliseconds = integer(in: match.range(at: 1), from: textStorage),
-                  let durationMilliseconds = integer(in: match.range(at: 2), from: textStorage) else {
-                return nil
-            }
-
+        // Untimed text before the first syllable tag (a backing
+        // vocal "(和声)" run) used to be dropped entirely; attach
+        // it to the first timed syllable, as the QRC normalizer
+        // already does for its layout.
+        let leadingText = matches.first.map {
+            textStorage.substring(to: $0.range.location)
+        } ?? ""
+        var syllables: [LyricSyllable] = []
+        for (index, match) in matches.enumerated() {
             let textStart = NSMaxRange(match.range)
             let textEnd = index + 1 < matches.count
                 ? matches[index + 1].range.location
                 : textStorage.length
-            guard textEnd >= textStart else { return nil }
-
+            guard textEnd >= textStart else { continue }
             let text = textStorage.substring(
                 with: NSRange(location: textStart, length: textEnd - textStart)
             )
-            guard !text.isEmpty else { return nil }
-
+            guard !text.isEmpty else { continue }
+            guard let startMilliseconds = integer(in: match.range(at: 1), from: textStorage),
+                  let durationMilliseconds = integer(in: match.range(at: 2), from: textStorage) else {
+                // Corrupt timing (e.g. digits overflowing Int) must
+                // not delete the sung text with the syllable: fold
+                // it into the previous syllable, or keep it at the
+                // line start when it is the first.
+                if let last = syllables.last {
+                    syllables[syllables.count - 1] = LyricSyllable(
+                        text: last.text + text,
+                        startTime: last.startTime, endTime: last.endTime)
+                } else {
+                    let start = seconds(fromMilliseconds: lineStartMS)
+                    syllables.append(LyricSyllable(
+                        text: text, startTime: start, endTime: start))
+                }
+                continue
+            }
             let startTime = seconds(fromMilliseconds: startMilliseconds)
-            return LyricSyllable(
+            syllables.append(LyricSyllable(
                 text: text,
                 startTime: startTime,
                 endTime: startTime + seconds(fromMilliseconds: durationMilliseconds)
-            )
+            ))
         }
 
         guard !syllables.isEmpty else { return nil }
+        if !leadingText.isEmpty {
+            let first = syllables[0]
+            syllables[0] = LyricSyllable(
+                text: leadingText + first.text,
+                startTime: first.startTime, endTime: first.endTime)
+        }
         return TimedLyricLine(
             time: seconds(fromMilliseconds: lineStartMS),
             duration: seconds(fromMilliseconds: lineDurationMS),
@@ -335,6 +384,7 @@ enum TimedLyricParser {
 
         var lineIndex = 0
         var secondaryTextByLineIndex: [Int: String] = [:]
+        var secondaryDistanceByLineIndex: [Int: TimeInterval] = [:]
         for secondaryLine in secondaryLines {
             while lineIndex + 1 < lines.count {
                 let currentDistance = abs(
@@ -354,16 +404,21 @@ enum TimedLyricParser {
             let line = lines[lineIndex]
             let normalizedSecondaryText = secondaryLine.text
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard abs(line.time - secondaryLine.time) <= annotationTolerance,
+            // Closest wins, not first: a stray secondary line
+            // 0.6 s early used to claim the slot and the exact
+            // timestamp match after it was dropped.
+            let distance = abs(line.time - secondaryLine.time)
+            guard distance <= annotationTolerance,
                   !normalizedSecondaryText.isEmpty,
                   normalizedSecondaryText
                     != line.text.trimmingCharacters(
                         in: .whitespacesAndNewlines
                     ),
-                  secondaryTextByLineIndex[lineIndex] == nil else {
+                  distance < (secondaryDistanceByLineIndex[lineIndex] ?? .infinity) else {
                 continue
             }
             secondaryTextByLineIndex[lineIndex] = normalizedSecondaryText
+            secondaryDistanceByLineIndex[lineIndex] = distance
         }
 
         return lines.enumerated().map { index, line in
@@ -431,7 +486,19 @@ enum TimedLyricParser {
             guard let secondaryText = kind.text(in: sourceLine),
                   minimumTargetIndex < targetLines.count else { continue }
 
-            let candidateRange = minimumTargetIndex..<targetLines.count
+            // Targets are time-sorted; only the ±textMatchWindow
+            // slice can match either rule. Scanning the whole tail
+            // per source line was quadratic on long lyric sheets.
+            while minimumTargetIndex < targetLines.count,
+                  targetLines[minimumTargetIndex].time < sourceLine.time - textMatchWindow {
+                minimumTargetIndex += 1
+            }
+            var candidateEnd = minimumTargetIndex
+            while candidateEnd < targetLines.count,
+                  targetLines[candidateEnd].time <= sourceLine.time + textMatchWindow {
+                candidateEnd += 1
+            }
+            let candidateRange = minimumTargetIndex..<candidateEnd
             let normalizedSource = normalizedLyricText(sourceLine.text)
             let textMatchedIndex = candidateRange
                 .filter { index in

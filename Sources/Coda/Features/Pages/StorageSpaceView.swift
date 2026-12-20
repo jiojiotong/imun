@@ -125,7 +125,7 @@ struct StorageSpaceSections: View {
     #if os(iOS)
     /// Tag 0 is the automatic limit; the rest are megabytes.
     private var cacheLimitSelection: Binding<Int> {
-        Binding(get: { settings.audioCacheAutomatic ? 0 : settings.audioCacheSizeMB },
+        Binding(get: { settings.audioCacheAutomatic || settings.audioCacheSizeMB <= 0 ? 0 : settings.audioCacheSizeMB },
                 set: { value in
                     if value == 0 { settings.audioCacheAutomatic = true }
                     else { settings.audioCacheAutomatic = false; settings.audioCacheSizeMB = value }
@@ -134,7 +134,8 @@ struct StorageSpaceSections: View {
     private var manualCacheLimitsMB: [Int] {
         var sizes = [500, 1_000, 2_000, 5_000, 10_000]
         // A size chosen on the old slider stays selectable until it is changed.
-        if !settings.audioCacheAutomatic, !sizes.contains(settings.audioCacheSizeMB) {
+        if !settings.audioCacheAutomatic, settings.audioCacheSizeMB > 0,
+           !sizes.contains(settings.audioCacheSizeMB) {
             sizes.append(settings.audioCacheSizeMB)
             sizes.sort()
         }
@@ -199,7 +200,9 @@ struct StorageSpaceSections: View {
                 } else {
                     Button("删除", role: .destructive) { pendingDeletion = item }
                         .buttonStyle(.borderless)
-                        .disabled(busy || (size ?? 0) == 0)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        .disabled(busy || size == 0)
                         .accessibilityLabel(Text("删除\(item.title)"))
                 }
             }
@@ -245,7 +248,13 @@ private struct StorageSpaceHost: ViewModifier {
                 }
             }
             #else
-            .task(id: [settings.enableAudioCache ? (settings.audioCacheAutomatic ? -1 : settings.audioCacheSizeMB) : 0]) {
+            // scenePhase in the id: returning to the foreground
+            // recomputes the automatic limit (free space may have
+            // changed while away) instead of showing the stale
+            // value from when settings first opened.
+            .task(id: [settings.enableAudioCache ? (settings.audioCacheAutomatic ? -1 : settings.audioCacheSizeMB) : 0,
+                       scenePhase == .active ? 1 : 0]) {
+                guard scenePhase == .active else { return }
                 guard settings.enableAudioCache else { await DownloadManager.shared.refreshCachedTracks(); return }
                 let limit = await settings.effectiveAudioCacheSizeMB(refresh: true)
                 automaticLimitMB = settings.audioCacheAutomatic ? limit : nil

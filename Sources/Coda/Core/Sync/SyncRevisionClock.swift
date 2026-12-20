@@ -20,7 +20,13 @@ final class SyncRevisionClock {
     }
 
     func observe(_ incomingCounter: UInt64) {
-        counter = max(counter, incomingCounter)
+        // A corrupt peer record carrying a near-max counter used
+        // to poison the clock permanently: it was observed,
+        // persisted, and every nextRevision() then overflowed, so
+        // no domain could ever publish again. Legit counters grow
+        // by one per sync; cap observation far above any real use
+        // while still never rewinding.
+        counter = max(counter, min(incomingCounter, 1 << 62))
     }
 
     func nextRevision() throws -> SyncRevision {

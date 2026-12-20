@@ -3310,7 +3310,7 @@ extension KugouMusicAPI {
             params: ["keyword": keyword, "AlbumTipCount": "0", "CorrectTipCount": "10", "MVTipCount": "0",
                      "MusicTipCount": "10", "radiotip": "1"],
             headers: ["x-router": "searchtip.kugou.com"], anonymous: true)
-        return Array(Self.searchTips(in: response.json, excluding: keyword).prefix(limit))
+        return Array(Self.searchTips(in: response.json, excluding: keyword).prefix(max(limit, 0)))
     }
 
     static func searchTips(in json: [String: Any], excluding keyword: String) -> [String] {

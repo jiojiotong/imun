@@ -86,6 +86,10 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// manual download.
     func installViaTrollStore(_ release: ReleaseChecker.Release) {
         guard !installInFlight, !downloadInFlight else { return }
+        // A check still in flight must not overwrite the install
+        // phase when it lands.
+        checkGeneration += 1
+        checkTask?.cancel()
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
             return
@@ -115,6 +119,8 @@ final class IOSUpdater: NSObject, ObservableObject {
     /// user can Save to Files or hand it straight to a signing app.
     func download(_ release: ReleaseChecker.Release) {
         guard !downloadInFlight, !installInFlight else { return }
+        checkGeneration += 1
+        checkTask?.cancel()
         guard let ipaURL = release.ipaURL else {
             openReleasePage(release)
             return

@@ -105,6 +105,10 @@ final class QueueOrderSelector {
     /// competes with the audio that is playing.
     private var fetching = false
     private var scanning = false
+    /// Bumped by reset(); in-flight scan/fetch completions from
+    /// before the reset must not repopulate refused/analyses or
+    /// fire onCandidateReady into the new queue.
+    private var generation = 0
 
     /// The last pick's full candidate table, best first — what the debug panel
     /// prints and the only reason the scores are kept after the choice.
@@ -204,9 +208,13 @@ final class QueueOrderSelector {
         if !unscanned.isEmpty {
             scanning = true
             let ids = Set(unscanned.map(\.id))
+            let scanGeneration = generation
             Task { [weak self] in
                 let found = await AnalysisStore.shared.analyses(forTrackIDs: ids)
-                guard let self else { return }
+                guard let self, self.generation == scanGeneration else {
+                    self?.scanning = false
+                    return
+                }
                 self.scanned.formUnion(ids)
                 self.scanning = false
                 var landed = false
@@ -250,9 +258,15 @@ final class QueueOrderSelector {
     /// analyzed is in the pool for free and admitting it would spend a round on
     /// nothing.
     private func escalate(remaining: [Track]) -> Bool {
+        // Saturating: a swept factor multiplied past Int.max and
+        // trapped; a round never needs to exceed the queue.
         let size = lastRoundSize == 0
-            ? max(1, config.escalationFirstRound)
-            : lastRoundSize * max(1, config.escalationFactor)
+            ? min(max(1, config.escalationFirstRound), max(remaining.count, 1))
+            : min(lastRoundSize.multipliedReportingOverflow(
+                    by: max(1, config.escalationFactor)).overflow
+                    ? Int.max
+                    : lastRoundSize * max(1, config.escalationFactor),
+                  max(remaining.count, 1))
         let opened = remaining
             .filter { isUnresolved($0) && !admitted.contains($0.id) }
             .prefix(size)
@@ -273,9 +287,13 @@ final class QueueOrderSelector {
     private func startFetch(_ track: Track) {
         fetching = true
         downloadsThisPick += 1
+        let fetchGeneration = generation
         Task { [weak self] in
             let fetched = await Self.scoringAnalysis(for: track)
-            guard let self else { return }
+            guard let self, self.generation == fetchGeneration else {
+                self?.fetching = false
+                return
+            }
             self.fetching = false
             switch fetched {
             case .analyzed(let analysis):
@@ -425,7 +443,8 @@ final class QueueOrderSelector {
         var out: [ChainResult] = []
         var aging = input.lostRounds
         var outgoingID = input.headID
-        var pool = input.poolIDs.filter { $0 != input.headID }
+        var seenIDs = Set<Int>()
+        var pool = input.poolIDs.filter { $0 != input.headID && seenIDs.insert($0).inserted }
         while out.count < depth, !pool.isEmpty {
             let outgoing = input.analyses[outgoingID]
             let outgoingArtists = input.artistIDs[outgoingID] ?? []
@@ -459,7 +478,7 @@ final class QueueOrderSelector {
                 config: input.config, plannerConfig: input.plannerConfig)
             guard let winner = ranked.first else { break }
             out.append(ChainResult(id: winner.key, score: winner.score))
-            for id in pool where id != winner.key { aging[id, default: 0] += 1 }
+            for id in Set(pool) where id != winner.key { aging[id, default: 0] += 1 }
             aging[winner.key] = nil
             pool.removeAll { $0 == winner.key }
             outgoingID = winner.key
@@ -528,8 +547,9 @@ final class QueueOrderSelector {
     /// never offered a seat has not lost anything, and pre-aging the tail of a
     /// long list would let it outrank the head before it was ever considered.
     func noteRound(chosen: Track, pool: [Track]) {
-        for track in pool where track.id != chosen.id {
-            lostRounds[track.id, default: 0] += 1
+        // Duplicate copies aged once per copy per round.
+        for id in Set(pool.map(\.id)) where id != chosen.id {
+            lostRounds[id, default: 0] += 1
         }
         lostRounds[chosen.id] = nil
     }
@@ -539,6 +559,7 @@ final class QueueOrderSelector {
     /// every aging counter and the refusal list go, because they described a
     /// queue that no longer exists.
     func reset() {
+        generation &+= 1
         lostRounds.removeAll()
         refused.removeAll()
         lastPick = []
@@ -589,9 +610,9 @@ final class QueueOrderSelector {
     /// matches anything.
     nonisolated static func sharesArtist(_ a: Track?, _ b: Track) -> Bool {
         guard let a else { return false }
-        let left = Set(a.artists.map(\.id).filter { $0 != 0 })
+        let left = Set(a.artists.map(\.id).filter { $0 > 0 })
         guard !left.isEmpty else { return false }
-        return b.artists.contains { $0.id != 0 && left.contains($0.id) }
+        return b.artists.contains { $0.id > 0 && left.contains($0.id) }
     }
 
     /// Resolve, download and analyze one candidate at the scoring level.

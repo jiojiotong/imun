@@ -53,13 +53,24 @@ esac
 # identifier and hides versions the device cannot run — so read both from the
 # file that defines them for the build rather than from a copy that can drift.
 XCCONFIG="$ROOT/Sources/iOS&iPadOS/Config/Shared.xcconfig"
-setting() { awk -F'[[:space:]=]+' -v key="$1" '$1 == key { print $2; exit }' "$XCCONFIG"; }
+# Split on the FIRST '=' only: the old field-split truncated
+# a value containing '=' or spaces at the first separator.
+setting() { awk -v key="$1" '$1 == key && $2 == "=" { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' "$XCCONFIG"; }
 source "$ROOT/Scripts/app-identity.sh"
 MIN_OS="$(setting IPHONEOS_DEPLOYMENT_TARGET)"
 [ -n "$BUNDLE_ID" ] || { echo "ERROR: no PRODUCT_BUNDLE_IDENTIFIER in $XCCONFIG" >&2; exit 1; }
 [ -n "$MIN_OS" ] || { echo "ERROR: no IPHONEOS_DEPLOYMENT_TARGET in $XCCONFIG" >&2; exit 1; }
 
 REPO="${GITHUB_REPOSITORY:-$REPO}"
+# An override that is not owner/name minted download/icon
+# URLs AltStore could never fetch, published as a valid
+# source; same for a non-dotted MIN_OS from the xcconfig.
+if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  echo "ERROR: repository '$REPO' is not owner/name" >&2; exit 1
+fi
+if ! printf '%s' "$MIN_OS" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+  echo "ERROR: IPHONEOS_DEPLOYMENT_TARGET '$MIN_OS' is not a dotted version" >&2; exit 1
+fi
 RELEASE_BASE="https://github.com/$REPO/releases/download/v$VERSION"
 ICON_URL="https://raw.githubusercontent.com/$REPO/main/docs/assets/icon.png"
 TINT="#EC4949" # Theme.accent — Sources/Coda/DesignSystem/Theme.swift
@@ -69,20 +80,46 @@ DATE="$(date -u +%Y-%m-%d)"
 # backslash in the IPA filename / developer name / repo
 # produced invalid source JSON AltStore refused wholesale.
 json_escape() {
+  # Walk bytes like the notes escaper below: the old gsub
+  # version let other control characters (\x01 in a repo or
+  # developer name) through into invalid JSON.
   printf '%s' "$1" | LC_ALL=C awk '
+    function esc(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if      (c == "\\") out = out "\\\\"
+        else if (c == "\"") out = out "\\\""
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (c < " ") { code = index("\001\002\003\004\005\006\007\010\011\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037", c); out = out sprintf("\\u%04x", code >= 10 ? code + 1 : code) }
+        else                out = out c
+      }
+      return out
+    }
     BEGIN { ORS = "" }
-    {
-      if (NR > 1) printf "\\n"
-      gsub(/\\/, "\\\\"); gsub(/"/, "\\\"")
-      gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
-      print
-    }'
+    { if (NR > 1) printf "\\n"; print esc($0) }'
+}
+# The IPA filename rides in a URL: a space or + in it made
+# downloadURL unusable as written (JSON escaping is not
+# URL encoding).
+url_encode() {
+  local text="$1" out="" i c
+  local LC_ALL=C
+  for ((i = 0; i < ${#text}; i++)); do
+    c="${text:i:1}"
+    case "$c" in
+      [A-Za-z0-9._~-]) out+="$c" ;;
+      *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 REPO_JSON="$(json_escape "$REPO")"
 BUNDLE_ID_JSON="$(json_escape "$BUNDLE_ID")"
 DEVELOPER_NAME_JSON="$(json_escape "$DEVELOPER_NAME")"
 MIN_OS_JSON="$(json_escape "$MIN_OS")"
-IPA_NAME_JSON="$(json_escape "$(basename "$IPA")")"
+IPA_NAME_JSON="$(json_escape "$(url_encode "$(basename "$IPA")")")"
 ICON_URL_JSON="$(json_escape "$ICON_URL")"
 RELEASE_BASE_JSON="$(json_escape "$RELEASE_BASE")"
 

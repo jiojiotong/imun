@@ -90,7 +90,16 @@ enum LyricsParser {
     static func isCreditRole(_ label: String) -> Bool {
         let head = label.lowercased().filter { !$0.isWhitespace }
         guard !head.isEmpty, head.count <= 24 else { return false }
-        return exactCreditRoles.contains(head) || creditRoles.contains { head.contains($0) }
+        if exactCreditRoles.contains(head) { return true }
+        // CJK roles match as substrings ("音乐制作人" contains 制作);
+        // ASCII roles must be a whole token: substring matching
+        // called sung labels "Bassline:", "Mixed feelings:" and
+        // "Record shop:" credits and deleted the lines.
+        if creditRoles.contains(where: { head.contains($0) }) { return true }
+        let tokens = label.lowercased()
+            .split(whereSeparator: { !$0.isLetter })
+            .map(String.init)
+        return tokens.contains { englishCreditRoles.contains($0) }
     }
 
     private static let creditNotices = ["未经许可", "未经授权", "未经著作权人", "著作权", "版权所有"]
@@ -99,8 +108,17 @@ enum LyricsParser {
         "作词", "作曲", "填词", "词曲", "编曲", "编配", "编写", "制作", "监制", "出品", "混音", "缩混",
         "母带", "录音", "吉他", "贝斯", "键盘", "弦乐", "钢琴", "演奏", "发行", "宣传", "策划", "统筹",
         "经纪", "文案", "助理", "厂牌", "设计", "版权", "企划", "出版", "工程", "演唱", "歌手", "原唱",
-        "配唱", "作者", "lyric", "compos", "writer", "arrang", "produc", "mix", "master", "record",
-        "engineer", "publish", "label", "guitar", "bass", "drum", "keyboard", "piano", "string", "vocal", "artist",
+        "配唱", "作者",
+    ]
+    private static let englishCreditRoles: Set<String> = [
+        "lyric", "lyrics", "composer", "composed", "writer", "written",
+        "arranger", "arranged", "producer", "produced", "mixer", "mixed",
+        "mixing", "mastering", "mastered", "recording", "recorded",
+        "engineer", "publisher", "published", "label", "guitar",
+        "guitarist", "bass", "bassist", "drum", "drums", "drummer",
+        "keyboard", "keyboardist", "piano", "pianist", "string",
+        "strings", "vocal", "vocals", "vocalist", "artist", "music",
+        "words",
     ]
 
     /// QQ Music and Kugou open with a "歌名 - 歌手" line. Only an opening line
@@ -113,8 +131,11 @@ enum LyricsParser {
         let artists = track.artists.map { LyricsMatching.normalized($0.name) }.filter { !$0.isEmpty }
         guard !title.isEmpty, let primary = artists.first,
               key.count <= title.count + artists.reduce(0, { $0 + $1.count }) + 12 else { return false }
-        return (key.hasPrefix(title) && key.dropFirst(title.count).contains(primary))
-            || (key.hasPrefix(primary) && key.hasSuffix(title))
+        // Exact title+artist / artist+title concatenation (extra
+        // artists may follow): substring matching dropped a sung
+        // "Lovely - A" as the header of Love by A.
+        return key.hasPrefix(title + primary)
+            || key.hasPrefix(primary + title)
     }
 
     /// Indices of credit lines. Besides lines `isCredit` recognises, a credit
@@ -136,8 +157,16 @@ enum LyricsParser {
         for seed in drop.sorted() {
             for step in [-1, 1] {
                 var previous = seed, next = seed + step
+                // Bound the chain: sung dialogue ("他说：…") sits a
+                // few seconds apart just like a credit block, and an
+                // unbounded walk deleted every colon line in the
+                // song once one credit seeded it. A real credit
+                // block is a handful of lines inside a minute.
+                var chained = 0
                 while lines.indices.contains(next), abs(lines[next].time - lines[previous].time) <= maximumGap,
-                      drop.contains(next) || isLabelled(lines[next].text) {
+                      abs(lines[next].time - lines[seed].time) <= 60,
+                      drop.contains(next) || (chained < 16 && isLabelled(lines[next].text)) {
+                    if !drop.contains(next) { chained += 1 }
                     drop.insert(next)
                     previous = next
                     next += step

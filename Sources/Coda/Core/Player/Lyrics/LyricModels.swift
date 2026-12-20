@@ -187,7 +187,8 @@ struct TimedLyricLine: Identifiable, Hashable, Sendable {
     func makePseudoSyllables() -> [LyricSyllable] {
         guard syllables.isEmpty,
               let duration,
-              duration > 0 else { return [] }
+              duration.isFinite, duration > 0,
+              time.isFinite else { return [] }
 
         let characters = Array(text)
         guard !characters.isEmpty else { return [] }

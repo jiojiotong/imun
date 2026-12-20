@@ -173,7 +173,8 @@ final class AudioOutputController: ObservableObject {
 
     private func scheduleSettle(at date: Date) {
         settleTask?.cancel()
-        let delay = max(0, date.timeIntervalSinceNow)
+        let rawDelay = date.timeIntervalSinceNow
+        let delay = rawDelay.isFinite ? min(max(rawDelay, 0), 600) : 0
         settleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }

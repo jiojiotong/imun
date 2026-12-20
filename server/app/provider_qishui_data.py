@@ -39,36 +39,16 @@ def _status_failed_value(value) -> bool:
     text = str(value).strip()
     if not text:
         return False
-    if re.fullmatch(r'[+-]?[0-9]+([.]0+)?', text):
-        return int(text.split('.')[0]) != 0
+    if re.fullmatch(r'[+-]?[0-9]+([.]0+)?([eE][+-]?[0-9]+)?', text):
+        return int(re.split('[.eE]', text)[0]) != 0
     return True
 
 
 def status_failed(body: dict[str, Any]) -> bool:
+    if not isinstance(body, dict):
+        return False
     return any(_status_failed_value(body.get(key))
                for key in ('status_code', 'error_code'))
-
-
-def cursor_text(value) -> str:
-    """Upstream cursor as a bounded string, or '' if unusable.
-
-    Shared by the provider and the account search/feed pages:
-    the account copies stringified only str/int, so a float
-    cursor (123.0, re-serialized body) read as exhausted and
-    paging stopped at page 1. An integral float is the same
-    cursor; an overlong one is discarded rather than truncated
-    into a different cursor."""
-    if isinstance(value, bool) or value is None \
-            or isinstance(value, (dict, list)):
-        return ''
-    if isinstance(value, float):
-        return (str(int(value))
-                if value.is_integer() and 0 <= value < 10 ** 20
-                else '')
-    text = first_text(value)
-    if re.fullmatch('[0-9]+[.]0+', text):
-        text = text.split('.')[0]
-    return text if len(text) <= 512 else ''
 
 
 def id_text(value) -> str:
@@ -93,8 +73,12 @@ def id_text(value) -> str:
     text = first_text(value)
     if re.fullmatch('[0-9]+[.]0+', text):
         text = text.split('.')[0]
-    if text.isdigit() and len(text) > 20:
-        return ''
+    if text.isascii() and text.isdigit():
+        if len(text) > 20:
+            return ''
+        # "00123" is the same luna id; the [1-9] regexes
+        # downstream dropped it (netease _id canonicalizes too).
+        return text.lstrip('0') or '0'
     return text
 
 
@@ -114,11 +98,15 @@ def cursor_text(value) -> str:
         return ''
     if isinstance(value, float):
         return (str(int(value))
-                if value.is_integer() and 0 <= value < 10 ** 20
+                if value.is_integer() and abs(value) < 10 ** 20
                 else '')
     text = first_text(value)
     if re.fullmatch('[0-9]+[.]0+', text):
         text = text.split('.')[0]
+    # A cursor carrying spaces/controls is not a cursor the
+    # upstream issued; sending it back drew an error page.
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in text):
+        return ''
     return text if len(text) <= 512 else ''
 
 
@@ -135,21 +123,31 @@ def first_positive(*values) -> int:
     return 0
 
 
-def _cover_text(value) -> str:
+def _cover_text(value, _depth: int = 0) -> str:
     """Normalize one cover candidate before image_url judges it:
     protocol-relative //host/path and an upper-case scheme are the
     same https cover, not a missing one (both used to blank the
     artwork and suppress every later candidate). Whitespace /
     control / backslash anywhere makes it unusable, matching the
     schema's clean_url bar."""
-    if isinstance(value, dict):
-        value = (value.get('url') or value.get('picUrl')
-                 or value.get('uri'))
-    if isinstance(value, list):
-        for entry in value:
-            if text := _cover_text(entry):
-                return text
+    if _depth > 8:
         return ''
+    if isinstance(value, dict):
+        # First *usable* field, not first truthy: {url: http://…,
+        # picUrl: https://…} picked the http form, image_url
+        # rejected it, and the https cover beside it was lost
+        # (image_url's own dict handling never saw it).
+        for key in ('url', 'picUrl', 'uri'):
+            if text := _cover_text(value.get(key), _depth + 1):
+                if image_url(text):
+                    return text
+        return ''
+    if isinstance(value, list):
+        for entry in value[:256]:
+            if text := _cover_text(entry, _depth + 1):
+                if image_url(text):
+                    return text
+        return '' 
     if not isinstance(value, str):
         return ''
     text = value.strip()
@@ -171,17 +169,26 @@ def _cover(raw):
     cover = as_dict(raw)
     uri = first_text(cover.get('uri'))
     template = first_text(cover.get('template_prefix'))
-    if re.fullmatch(r'[\w/.-]+', uri) and '..' not in uri and re.fullmatch(r'[\w-]+', template):
-        return f'https://p3-luna.douyinpic.com/img/{uri}~{template}-resize:480:480.png'
+    # Bounds: a 4096-char template built a >4096 cover URL the
+    # schema then blanked (suppressing every later candidate),
+    # and a leading-slash uri built img//… double-slash paths.
+    if re.fullmatch(r'[\w][\w/.-]*', uri) and '..' not in uri \
+            and len(uri) <= 512 \
+            and re.fullmatch(r'[\w-]{1,64}', template):
+        return image_url(
+            f'https://p3-luna.douyinpic.com/img/{uri}'
+            f'~{template}-resize:480:480.png')
     raw_urls = cover.get('urls')
     if isinstance(raw_urls, (str, dict)):
         # urls as one bare string / one {url} dict, not a list.
         raw_urls = [raw_urls]
     urls = []
-    for u in as_list(raw_urls):
+    for u in as_list(raw_urls)[:256]:
+        # Keep dict entries whole: extracting url-or-picUrl here
+        # let a plain-http url shadow the https picUrl beside it.
         if isinstance(u, dict):
-            u = u.get('url') or u.get('uri') or u.get('picUrl')
-        if isinstance(u, str) and not u.rstrip('/').endswith('/img'):
+            urls.append(u)
+        elif isinstance(u, str) and not u.rstrip('/').endswith('/img'):
             urls.append(u)
     # Try every candidate: the first url being plain-http/garbage
     # used to end the chain even when a later https url was fine.
@@ -203,10 +210,39 @@ def _first_cover(*candidates) -> str:
     return ''
 
 
+def _owner_name(owner) -> str:
+    # Owner as a one-entry list is the same spelling variant as
+    # the bare dict/string forms, not a missing subtitle.
+    if isinstance(owner, list):
+        owner = next((o for o in owner[:32]
+                      if (isinstance(o, str) and first_text(o))
+                      or (isinstance(o, dict) and first_text(
+                          o.get('nickname'), o.get('name'),
+                          o.get('user_name')))), {})
+    if isinstance(owner, str):
+        return owner
+    owner = as_dict(owner)
+    return first_text(owner.get('nickname'), owner.get('name'),
+                      owner.get('user_name'))
+
+
+def _first_valid_id(raw: dict, keys, pattern: str) -> str:
+    """First id spelling that is actually an id.
+
+    id_text returns garbage text verbatim, so id="!!!" shadowed
+    a valid playlist_id/track_id beside it via `or` and the
+    row dropped (netease _id returns '' for garbage)."""
+    for key in keys:
+        text = id_text(raw.get(key))
+        if re.fullmatch(pattern, text):
+            return text
+    return ''
+
+
 def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
-    remote_id = (id_text(raw.get('id'))
-                 or id_text(raw.get('playlist_id'))
-                 or id_text(raw.get('playlistId')))
+    remote_id = _first_valid_id(
+        raw, ('id', 'playlist_id', 'playlistId'),
+        '[1-9][0-9]{0,19}')
     title = first_text(raw.get('public_title'), raw.get('title'), raw.get('name'))
     if not re.fullmatch('[1-9][0-9]{0,19}', remote_id) or not title:
         return None
@@ -215,9 +251,7 @@ def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
     return CatalogItem(id=remote_id, provider='qishui', kind='playlist', title=title,
         subtitle=first_text(
             raw.get('owner') if isinstance(raw.get('owner'), str)
-            else (as_dict(raw.get('owner')).get('nickname')
-                  or as_dict(raw.get('owner')).get('name')
-                  or as_dict(raw.get('owner')).get('user_name')),
+            else _owner_name(raw.get('owner')),
             raw.get('desc'), raw.get('description'))[:256],
         cover_url=_first_cover(raw.get('url_cover'),
                                raw.get('cover_url'),
@@ -259,10 +293,18 @@ def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
         for resource in as_list(resources)[:256]:
             resource = as_dict(resource)
             entity = as_dict(resource.get('entity'))
+            # A private entity.playlist must not fall through to
+            # a public-looking resource.playlist for the same
+            # playlist: qishui_playlist returns None for both
+            # shell and private, and the fallback served the
+            # private row (measured).
+            entity_playlist = as_dict(entity.get('playlist'))
+            if entity_playlist and is_private_row(entity_playlist):
+                continue
             # Shell entity.playlist must not shadow a full
             # resource.playlist beside it (same nesting variant
             # class as track_entity).
-            item = (qishui_playlist(as_dict(entity.get('playlist')))
+            item = (qishui_playlist(entity_playlist)
                     or qishui_playlist(as_dict(resource.get('playlist')))
                     # Entity itself is the playlist row (no
                     # wrapper key) on some discover pages.
@@ -309,7 +351,8 @@ def track_entity(resource: dict[str, Any]) -> dict[str, Any]:
 
 def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
     raw = as_dict(raw)
-    sid = id_text(raw.get('id')) or id_text(raw.get('track_id'))
+    sid = _first_valid_id(raw, ('id', 'track_id'),
+                          '[A-Za-z0-9_-]{1,64}')
     title = first_text(raw.get('name'), raw.get('title'))
     # A 100k-char or punctuation id is not a track the client can
     # resolve, favorite or queue (real luna ids are short numerics).
@@ -335,7 +378,12 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
         raw_artists = raw.get(spelling)
         if isinstance(raw_artists, (dict, str)):
             raw_artists = [raw_artists]
-        for a in as_list(raw_artists)[:32]:
+        # Scan past shell entries (cap is on named credits);
+        # dedupe on id when present so an alias spelling of
+        # the same singer is not a second credit.
+        for a in as_list(raw_artists)[:256]:
+            if len(artists) >= 32:
+                break
             if isinstance(a, str):
                 a = {'name': a}
             if not isinstance(a, dict):
@@ -344,25 +392,37 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
                 a.get('name'), a.get('simple_display_name'),
                 a.get('nickname'),
                 as_dict(a.get('user_info')).get('nickname'))
-            if name and (id_text(a.get('id')),
-                         name.casefold()) not in {
-                    (id_text(x.get('id')), n.casefold())
-                    for x, n in zip(artists, names)}:
+            if not name:
+                continue
+            artist_id = id_text(a.get('id'))
+            seen_keys = {
+                (('id', id_text(x.get('id')))
+                 if id_text(x.get('id'))
+                 else ('name', n.casefold()))
+                for x, n in zip(artists, names)}
+            key = (('id', artist_id) if artist_id
+                   else ('name', name.casefold()))
+            if key not in seen_keys:
                 artists.append(a)
                 names.append(name)
         if names:
             break
     album = as_dict(raw.get('album'))
+    album_covers = []
     if isinstance(raw.get('album'), list):
-        # First *usable* album, not first dict: a shell {} at
-        # the head shadowed the named/covered album beside it.
-        album = next((a for a in raw['album']
-                      if isinstance(a, dict)
-                      and (first_text(a.get('name'),
-                                      a.get('title'))
-                           or a.get('url_cover')
-                           or a.get('cover_url')
-                           or a.get('cover'))), album)
+        # Merge across entries: a cover-only shell at the head
+        # used to win over the named album beside it, losing
+        # album name/id for identity matching; a named-but-
+        # coverless head likewise hid a later entry's cover.
+        entries = [a for a in raw['album'][:64]
+                   if isinstance(a, dict)]
+        album = next((a for a in entries
+                      if first_text(a.get('name'), a.get('title'))
+                      or id_text(a.get('id'))
+                      or id_text(a.get('album_id'))),
+                     entries[0] if entries else album)
+        album_covers = [a.get(key) for a in entries
+                        for key in ('url_cover', 'cover_url', 'cover')]
     meta = {'artist': names[0] if names else '', 'artist_id': id_text(artists[0].get('id')) if artists else '',
             # Joined credits like NetEase: without metadata.artists
             # the client fell back to metadata.artist (first singer
@@ -376,16 +436,22 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
                                 raw.get('album')
                                 if isinstance(raw.get('album'), str)
                                 else ''),
-            'album_id': id_text(album.get('id'))
-            or id_text(album.get('album_id'))}
+            'album_id': _first_valid_id(
+                album, ('id', 'album_id'), '[A-Za-z0-9_-]{1,64}')}
     return CatalogItem(id=sid, provider='qishui', kind='song', title=title,
         subtitle=' / '.join(n for n in names if n),
         cover_url=_first_cover(album.get('url_cover'),
                                album.get('cover_url'),
                                album.get('cover'),
+                               *album_covers,
                                raw.get('url_cover'),
                                raw.get('cover_url'),
-                               raw.get('cover')),
-        duration_ms=first_positive(raw.get('duration'),
-                                   raw.get('duration_ms')) or None,
+                               raw.get('cover'),
+                               raw.get('pic_url'),
+                               raw.get('coverImgUrl')),
+        # duration_ms is the explicit spelling: duration=213
+        # (seconds on some surfaces) beside duration_ms=213000
+        # read as a 213ms song and broke played_media/progress.
+        duration_ms=first_positive(raw.get('duration_ms'),
+                                   raw.get('duration')) or None,
         metadata={k: v for k, v in meta.items() if v})

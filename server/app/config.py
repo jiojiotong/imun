@@ -79,6 +79,12 @@ class Settings(BaseSettings):
                 or base.query or base.fragment or port == -1
                 or base.username or base.password
                 or '\\' in self.public_base_url
+                # Dot segments normalize away in the client,
+                # so signed cache URLs minted under
+                # /a/../b landed on /b and 404ed on the phone
+                # while healthz stayed green.
+                or any(seg in ('.', '..')
+                       for seg in base.path.split('/'))
                 or any(ch.isspace() or ord(ch) < 0x20
                        or ord(ch) == 0x7f
                        for ch in self.public_base_url)):

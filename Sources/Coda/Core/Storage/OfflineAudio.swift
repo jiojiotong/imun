@@ -19,8 +19,11 @@ enum OfflineAudioFormat: String, Codable, CaseIterable {
         // No Content-Type is not evidence against the file: byte
         // count, MD5 and a full decode still gate publishing.
         guard let mimeType else { return true }
-        switch mimeType.lowercased().split(separator: ";").first
-            .map({ $0.trimmingCharacters(in: .whitespaces) }) {
+        let essence = mimeType.lowercased().split(separator: ";").first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        // An empty/blank Content-Type is no evidence either.
+        guard !essence.isEmpty else { return true }
+        switch essence {
         case "application/octet-stream", "binary/octet-stream": return true
         // NetEase's CDN also labels full FLAC responses as audio/mpeg.
         // This is only a transport hint: size, MD5 and decoding still have
@@ -56,7 +59,7 @@ struct OfflineAudioIdentity: Codable, Hashable {
         self.source = source
         self.quality = quality
         self.format = format
-        self.contentMD5 = contentMD5.lowercased()
+        self.contentMD5 = contentMD5.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -112,11 +115,13 @@ struct OfflineAudioDescriptor: Codable, Equatable {
         let validTrack = provider == .netease
             ? identity.trackID > 0
             : identity.trackID < 0 && identity.accountScope.hasPrefix("\(identity.source):")
-        guard !identity.accountScope.isEmpty, validTrack, !identity.quality.isEmpty,
+        guard !identity.accountScope.isEmpty, identity.accountScope.count <= 512,
+              validTrack, !identity.quality.isEmpty, identity.quality.count <= 64,
               identity.contentMD5.count == 32,
               identity.contentMD5.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               byteCount > 0, byteCount <= 2_000_000_000,
-              duration.isFinite, duration > 0 else { throw OfflineAudioError.invalidResource }
+              duration.isFinite, duration > 0, duration <= 24 * 3_600
+        else { throw OfflineAudioError.invalidResource }
     }
 }
 

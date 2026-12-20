@@ -443,7 +443,7 @@ final class QQMusicAPI {
     func hotKeys(limit: Int = 10) async throws -> [String] {
         let data = try await operation("music.musicsearch.HotkeyService", "GetHotkeyForQQMusicMobile", [:])
         let rows = data["vec_hotkey"] as? [[String: Any]] ?? []
-        return Array(rows.compactMap { $0["query"] as? String }.prefix(limit))
+        return Array(rows.compactMap { $0["query"] as? String }.prefix(max(limit, 0)))
     }
 
     // MARK: - 歌单管理（创建 / 删除 / 我喜欢）

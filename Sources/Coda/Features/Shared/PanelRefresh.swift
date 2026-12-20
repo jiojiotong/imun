@@ -83,10 +83,10 @@ private struct PanelRefreshModifier: ViewModifier {
         var task: Task<Void, Never>?
     }
 
-    private func run() async {
+    private func run(force: Bool = false) async {
         if let previous = inflight.task { await previous.value }
         guard !Task.isCancelled else { return }
-        let work = Task { await action(false) }
+        let work = Task { await action(force) }
         inflight.task = work
         await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
@@ -98,7 +98,7 @@ private struct PanelRefreshModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .refreshable { await action(true) }
+            .refreshable { await run(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
             .task(id: context) {
                 guard phase == .active else { return }
@@ -159,7 +159,8 @@ final class PanelResource<Value>: ObservableObject {
                   accountScope == AccountStore.shared.offlineScope else { return }
             value = fresh; error = nil; succeeded = true
         } catch {
-            guard gate.accepts(ticket), authentication == MusicProviderContext.shared.authenticationKey else { return }
+            guard gate.accepts(ticket), authentication == MusicProviderContext.shared.authenticationKey,
+                  accountScope == AccountStore.shared.offlineScope else { return }
             self.error = error.localizedDescription
         }
     }
@@ -203,9 +204,11 @@ struct PanelRefreshFailure: View {
             HStack(spacing: 12) {
                 Label(message, systemImage: "exclamationmark.arrow.triangle.2.circlepath")
                     .font(.caption)
-                    .lineLimit(2)
+                    .lineLimit(3)
                 Spacer()
                 Button("重试", action: retry)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .padding(12)
             .background(.regularMaterial)

@@ -32,7 +32,9 @@ final class Retrier {
     ///
     /// - Parameter callback: The method to be executed when timer is fired.
     func retry(callback: @escaping () -> Void) {
-        guard !timeoutTimer.isRunning else { return }
+        // After the timer fired its state stayed .activated, so a
+        // second retry() was a no-op and the backoff chain died.
+        // internalRetry re-arms from scratch either way.
         self.callback = callback
         internalRetry()
     }
@@ -40,6 +42,7 @@ final class Retrier {
     /// Cancels retrying
     func cancel() {
         interval = .seconds(1)
+        callback = nil
         timeoutTimer.removeHandler()
         timeoutTimer.suspend()
     }
@@ -58,7 +61,7 @@ final class Retrier {
         timeoutTimer.activate()
         switch interval {
         case let .seconds(value):
-            interval = .seconds(min(value + 1, maxInterval))
+            interval = .seconds(min(value + 1, max(maxInterval, 1)))
         default:
             interval = .seconds(1)
         }

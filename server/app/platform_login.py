@@ -63,6 +63,7 @@ def _drop_personalized(p):
         from .ops import runtime
         runtime.version += 1
         catalog._cache.clear()
+        catalog.reset_search_state(p)
         music_index.delete_snapshot(p, 'shelf')
     except Exception:
         log.warning('platform_login provider=%s catalog cache drop failed', p,

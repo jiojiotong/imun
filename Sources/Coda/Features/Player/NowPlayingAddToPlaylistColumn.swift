@@ -22,16 +22,22 @@ struct AddToPlaylistContent: View {
     @State private var newName = ""
     @State private var showsCreate = false
     @FocusState private var isNameFocused: Bool
+    @FocusState private var isSearchFocused: Bool
     @State private var isSaving = false
     @State private var included: Set<Int> = []
+    /// Playlist created by a save whose add step failed; retrying
+    /// reuses it instead of creating another empty playlist.
+    @State private var createdPlaylistID: Int?
+    @State private var createdPlaylistName: String?
 
     private var foreground: Color { isPlayerPanel ? .white : .primary }
     private var secondaryForeground: Color { isPlayerPanel ? .white.opacity(0.6) : .secondary }
     private var separator: Color { isPlayerPanel ? .white.opacity(0.08) : .primary.opacity(0.08) }
 
     private var playlists: [PlaylistSummary] {
-        account.createdPlaylists.filter {
-            query.isEmpty || $0.name.localizedStandardContains(query)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return account.createdPlaylists.filter {
+            needle.isEmpty || $0.name.localizedStandardContains(needle)
         }
     }
 
@@ -54,19 +60,24 @@ struct AddToPlaylistContent: View {
                 }
                 .buttonStyle(PlaylistCreationButtonStyle())
                 .accessibilityLabel("关闭添加歌单")
-                .disabled(isSaving)
             }
 
             HStack(spacing: Theme.Spacing.control) {
                 Image(systemName: "magnifyingglass")
                 TextField("搜索歌单", text: $query)
                     .textFieldStyle(.plain)
+                    .focused($isSearchFocused)
                     #if os(iOS)
                     .submitLabel(.search)
                     #endif
+                    .onSubmit { isSearchFocused = false }
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .accessibilityLabel("清除搜索")
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("清除搜索")
                 }
             }
             .foregroundStyle(secondaryForeground)
@@ -83,7 +94,7 @@ struct AddToPlaylistContent: View {
                         Divider().overlay(separator)
                     }
                     if playlists.isEmpty {
-                        Text(query.isEmpty ? "还没有创建歌单" : "没有找到匹配的歌单")
+                        Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "还没有创建歌单" : "没有找到匹配的歌单")
                             .foregroundStyle(secondaryForeground)
                             .frame(maxWidth: .infinity, minHeight: 100)
                     }
@@ -98,7 +109,6 @@ struct AddToPlaylistContent: View {
         .padding(.horizontal, isPlayerPanel && flushPanelEdges ? 0 : Theme.Layout.contentInset)
         .padding(.top, isPlayerPanel && flushPanelEdges ? 0 : Theme.Spacing.component)
         .padding(.bottom, isPlayerPanel && flushPanelEdges ? 0 : Theme.Spacing.small)
-        .disabled(isSaving)
         .overlay { if isSaving { ProgressView().tint(foreground) } }
         .task(id: account.authenticatedAccountID) { await loadMembership() }
         .onDisappear { isNameFocused = false }
@@ -250,23 +260,34 @@ struct AddToPlaylistContent: View {
         }
         isNameFocused = false
         isSaving = true
+        let scope = account.offlineScope
         Task { @MainActor in
             defer { isSaving = false }
             do {
                 let id: Int
                 if let playlist { id = playlist.id }
-                else {
+                else if let createdPlaylistID, createdPlaylistName == name {
+                    id = createdPlaylistID
+                } else {
                     guard let created = try await NeteaseAPI.createPlaylist(name: name, isPrivate: false) else {
-                        ToastCenter.shared.show("收藏失败：未能创建歌单")
+                        if account.offlineScope == scope {
+                            ToastCenter.shared.show("收藏失败：未能创建歌单")
+                        }
                         return
                     }
+                    createdPlaylistID = created
+                    createdPlaylistName = name
                     id = created
                 }
                 try await NeteaseAPI.playlistTracks(op: "add", playlistID: id, trackIDs: [track.id])
+                createdPlaylistID = nil
+                createdPlaylistName = nil
+                guard account.offlineScope == scope else { return }
                 ToastCenter.shared.show("已收藏到「\(name)」")
                 onClose()
                 await account.refreshLibrary()
             } catch {
+                guard account.offlineScope == scope else { return }
                 ToastCenter.shared.show("收藏失败：\(error.localizedDescription)")
                 await account.refreshLibrary()
             }

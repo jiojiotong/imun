@@ -46,6 +46,13 @@ def parse_header(script):
     # decoded); it is not whitespace, so it used to hide the header
     # and the name fell back to "please fill in a name".
     script = script.lstrip("\ufeff")
+    # A shebang or // banner lines before the header block hid
+    # it entirely (the prefix was not whitespace).
+    lines = script.split("\n")
+    while lines and (lines[0].startswith("#!")
+                     or lines[0].strip().startswith("//")):
+        lines.pop(0)
+    script = "\n".join(lines)
     start = script.find("/*")
     if start < 0 or script[:start].strip():
         return {}
@@ -54,18 +61,34 @@ def parse_header(script):
         return {}
     fields = {}
     for line in script[start + 2:end].splitlines():
-        trimmed = line.strip("* \t!")
+        # Strip the comment frame from the LEFT only: stripping
+        # "*!" from both ends ate a trailing "!" or "*" that
+        # belonged to the value (@name Foo! read as "Foo", a
+        # homepage ending in * lost it). A one-line header's
+        # closing frame is already excluded by `end` above.
+        trimmed = line.lstrip("* \t!").rstrip()
         if not trimmed.startswith("@"):
             continue
         parts = trimmed[1:].split(None, 1)
-        if not parts or parts[0] in fields:
+        if not parts:
             continue
-        fields[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
+        # "@name: Foo" and "@Name Foo" are the same declaration
+        # spelled the way other LX hosts accept; keying them
+        # literally hid the name and demanded a manual one.
+        key = parts[0].rstrip(":").lower()
+        if not key or key in fields:
+            continue
+        value = parts[1].strip() if len(parts) > 1 else ""
+        if value.startswith(":"):
+            value = value[1:].strip()
+        fields[key] = value
     return fields
 
 
 def clean_name(value):
     # Single line, no control characters: names land in audit targets and UI.
+    if not isinstance(value, str):
+        return ""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()[:200]
 
 
@@ -125,7 +148,8 @@ def validate_import_url(url):
     except ValueError:
         raise ScriptError("导入地址无效")
     if (parts.scheme != "https" or parts.hostname != IMPORT_HOST
-            or parts.netloc != IMPORT_HOST or parts.username or parts.password
+            or parts.netloc.lower() != IMPORT_HOST
+            or parts.username or parts.password
             or port is not None or parts.query or parts.fragment):
         raise ScriptError("只允许导入 GitHub 仓库的 Raw 地址")
     # Decode repeatedly so %2e%2e / double-encoding cannot hide traversal,
@@ -137,8 +161,8 @@ def validate_import_url(url):
             break
         path = decoded
     segments = path.split("/")[1:]
-    if (len(segments) < 4 or not path.endswith(".js")
-            or segments[-1] == ".js"
+    if (len(segments) < 4 or not path.lower().endswith(".js")
+            or segments[-1].lower() == ".js"
             or not _valid_repo_segment(segments[0])
             or not _valid_repo_segment(segments[1],
                                        allow_dot_start=True)
@@ -185,14 +209,28 @@ def fetch_import_script(url):
                             "请稍后重试", status=502)
                     raise ScriptError(
                         f"下载音源失败（HTTP {code}）", status=502)
-                for chunk in response.iter_bytes(64 * 1024):
-                    if time.monotonic() > deadline:
+                _watchdog, _fired = _arm_deadline_watchdog(
+                    response, deadline)
+                try:
+                    for chunk in response.iter_bytes(64 * 1024):
+                        if _fired["hit"] or \
+                                time.monotonic() > deadline:
+                            raise ScriptError(
+                                "下载音源超时，请稍后重试",
+                                status=502)
+                        total += len(chunk)
+                        if total > MAX_SCRIPT_BYTES:
+                            raise ScriptError("脚本超过 5 MB")
+                        chunks.append(chunk)
+                except httpx.HTTPError:
+                    if _fired["hit"]:
                         raise ScriptError(
-                            "下载音源超时，请稍后重试", status=502)
-                    total += len(chunk)
-                    if total > MAX_SCRIPT_BYTES:
-                        raise ScriptError("脚本超过 5 MB")
-                    chunks.append(chunk)
+                            "下载音源超时，请稍后重试",
+                            status=502)
+                    raise
+                finally:
+                    if _watchdog is not None:
+                        _watchdog.cancel()
     except ScriptError:
         raise
     except httpx.HTTPError:
@@ -324,6 +362,11 @@ def parse_repo_address(value):
     else:
         path = "/" + text
     segments = [seg for seg in path.split("/") if seg]
+    # The address bar on a repo page often reads
+    # github.com/owner/repo/tree/<branch>/... -- that is the
+    # same repository, not an invalid address.
+    if len(segments) >= 4 and segments[2] == "tree":
+        segments = segments[:2]
     if len(segments) == 2 and segments[1].endswith(".git"):
         segments[1] = segments[1][:-4]
     if (len(segments) != 2
@@ -368,14 +411,30 @@ def _github_json(url, deadline=None):
                 if response.status_code != 200:
                     raise ScriptError(
                         f"读取仓库列表失败（HTTP {response.status_code}）", status=502)
-                for chunk in response.iter_bytes(64 * 1024):
-                    if time.monotonic() > deadline:
+                _watchdog, _fired = _arm_deadline_watchdog(
+                    response, deadline)
+                try:
+                    for chunk in response.iter_bytes(64 * 1024):
+                        if _fired["hit"] or \
+                                time.monotonic() > deadline:
+                            raise ScriptError(
+                                "读取仓库列表超时，请稍后重试",
+                                status=502)
+                        total += len(chunk)
+                        if total > REPO_API_MAX_BYTES:
+                            raise ScriptError(
+                                "仓库列表过大，已拒绝",
+                                status=502)
+                        chunks.append(chunk)
+                except httpx.HTTPError:
+                    if _fired["hit"]:
                         raise ScriptError(
-                            "读取仓库列表超时，请稍后重试", status=502)
-                    total += len(chunk)
-                    if total > REPO_API_MAX_BYTES:
-                        raise ScriptError("仓库列表过大，已拒绝", status=502)
-                    chunks.append(chunk)
+                            "读取仓库列表超时，请稍后重试",
+                            status=502)
+                    raise
+                finally:
+                    if _watchdog is not None:
+                        _watchdog.cancel()
     except ScriptError:
         raise
     except httpx.HTTPError:
@@ -427,7 +486,7 @@ def repo_items_from_tree(tree, repo, branch):
         if not isinstance(entry, dict) or entry.get("type") != "blob":
             continue
         path = entry.get("path")
-        if not isinstance(path, str) or not path.endswith(".js"):
+        if not isinstance(path, str) or not path.lower().endswith(".js"):
             continue
         segments = path.split("/")
         if ((len(segments) > 1 and segments[0] in REPO_SKIP_DIRS)
@@ -436,7 +495,7 @@ def repo_items_from_tree(tree, repo, branch):
                 or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path)):
             continue
         filename = segments[-1]
-        if filename == ".js":
+        if filename.lower() == ".js":
             continue
         size = entry.get("size")
         if isinstance(size, int) and size > MAX_SCRIPT_BYTES:
@@ -695,6 +754,8 @@ def create_pending_probe(script, name, version, source_url, source_id=None):
 
 
 def peek_pending_probe(token):
+    if not isinstance(token, str):
+        return None
     with _pending_probes_lock:
         pending = _pending_probes.get(token)
     if pending is None or pending["expires"] < time.monotonic():
@@ -703,6 +764,8 @@ def peek_pending_probe(token):
 
 
 def take_pending_probe(token):
+    if not isinstance(token, str):
+        return None
     with _pending_probes_lock:
         pending = _pending_probes.pop(token, None)
     if pending is None or pending["expires"] < time.monotonic():
@@ -794,7 +857,14 @@ def _resolve_host(host):
 
     worker = threading.Thread(target=lookup, daemon=True,
                               name="imun-dns")
-    worker.start()
+    try:
+        worker.start()
+    except RuntimeError as exc:
+        # The slot is released in lookup()'s finally, which
+        # never runs when the thread cannot start: eight such
+        # failures wedged DNS for the process lifetime.
+        _dns_slots.release()
+        raise OSError("DNS resolver unavailable") from exc
     worker.join(_DNS_TIMEOUT_SECONDS)
     if worker.is_alive() or "error" in outcome:
         error = outcome.get("error")
@@ -885,10 +955,21 @@ _NAT64_NETWORKS = (ipaddress.ip_network("64:ff9b::/96"),
 # through (round 6 probe). Refuse both prefixes outright.
 _EMBEDDED_V4_NETWORKS = (ipaddress.ip_network("::/96"),
                          ipaddress.ip_network("::ffff:0:0:0/96"))
+# ipaddress calls these global: deprecated site-local
+# fec0::/10, documentation 3fff::/20 and SRv6 SIDs
+# 5f00::/16 are none of them a public audio/script host.
+_SPECIAL_V6_NETWORKS = (ipaddress.ip_network("fec0::/10"),
+                        ipaddress.ip_network("3fff::/20"),
+                        ipaddress.ip_network("5f00::/16"))
 
 
 def _is_public_ip(ip):
+    if ip.is_multicast:
+        # ff02::1 reads is_global=True in ipaddress.
+        return False
     if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in network for network in _SPECIAL_V6_NETWORKS):
+            return False
         if any(ip in network for network in _NAT64_NETWORKS):
             return False
         if any(ip in network for network in _EMBEDDED_V4_NETWORKS):
@@ -909,7 +990,17 @@ def _probe_headers(headers, extra=None):
     cleaned = {}
     seen = {}  # lower-case name -> key currently in cleaned
     if isinstance(headers, dict):
-        for name, value in list(headers.items())[:32]:
+        # First 32 VALID headers, not first 32 keys: 32 junk
+        # entries (bad names, dropped hop-by-hop headers) used
+        # to consume the whole budget and the script's real
+        # User-Agent/Cookie behind them never rode upstream.
+        # The scan itself is bounded by the request-body cap
+        # that carried the dict here.
+        for name, value in headers.items():
+            if len(seen) >= 32 and not (
+                    isinstance(name, str)
+                    and name.lower() in seen):
+                continue
             if (isinstance(name, str) and _PROBE_HEADER.match(name)
                     and name.lower() not in _PROBE_DROP_HEADERS
                     and isinstance(value, (str, int, float))):
@@ -929,8 +1020,15 @@ def _probe_headers(headers, extra=None):
                         else repr(value)
                 else:
                     text = value[:2048]
-                if any(ord(ch) < 0x20 or ord(ch) == 0x7f
-                       for ch in text):
+                # HTAB is legal inside a field value (RFC 9110)
+                # and httpx sends it; dropping the whole header
+                # for one tab lost e.g. a tab-joined cookie.
+                if any((ord(ch) < 0x20 and ch != "\t")
+                       or ord(ch) == 0x7f
+                       or ord(ch) > 0x7e for ch in text):
+                    # httpx encodes header values as ASCII and
+                    # raised UnicodeEncodeError (a 500, not a
+                    # script error) on a Chinese header value.
                     continue
                 # Case variants of one header ("user-agent" from
                 # the script plus the default "User-Agent"
@@ -1073,10 +1171,21 @@ def _pinned_transport(**kwargs):
     """httpx transport whose connects dial validated addresses only."""
     kwargs.setdefault("trust_env", False)
     transport = httpx.HTTPTransport(**kwargs)
-    if _httpcore is not None:
-        pool = getattr(transport, "_pool", None)
-        if pool is not None and hasattr(pool, "_network_backend"):
-            pool._network_backend = _PinnedBackend()
+    if _httpcore is None:
+        # No httpcore means no pin: dialing unvalidated
+        # addresses behind a guard that believes it pinned
+        # them is worse than refusing the fetch outright.
+        raise RuntimeError(
+            "httpcore unavailable; refusing unpinned fetch")
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        # An httpx upgrade reshaping its private pool used to
+        # silently drop the DNS-rebinding pin while every
+        # caller still believed connects were validated.
+        raise RuntimeError(
+            "httpx transport shape changed; refusing "
+            "unpinned fetch")
+    pool._network_backend = _PinnedBackend()
     return transport
 
 
@@ -1110,6 +1219,41 @@ def _probe_http_client(timeout=None):
     return _shared_probe_client
 
 
+def _arm_deadline_watchdog(response, deadline):
+    """Timer that shuts the socket down at the deadline.
+
+    httpx read timeouts are per-read inactivity allowances:
+    a chunk arriving just inside the total budget restarted
+    a full budget of waiting for the next one, so a slow
+    drip held the fetch thread up to 2x its budget (the
+    deadline check only runs after a chunk lands). Closing
+    the response from another thread does not interrupt a
+    blocked recv; shutdown() on the underlying socket does.
+    Returns (timer, fired_flag); cancel the timer when the
+    body is done. Best-effort: a response without a network
+    stream (test doubles) simply gets no watchdog."""
+    import threading as _threading
+    fired = {"hit": False}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        fired["hit"] = True
+        return None, fired
+    def _shutdown():
+        fired["hit"] = True
+        try:
+            stream = response.extensions.get("network_stream")
+            sock = getattr(stream, "_sock", None)
+            if sock is not None:
+                import socket as _socket
+                sock.shutdown(_socket.SHUT_RDWR)
+        except Exception:
+            pass
+    timer = _threading.Timer(remaining, _shutdown)
+    timer.daemon = True
+    timer.start()
+    return timer, fired
+
+
 def fetch_public(url, method="GET", headers=None, body=None,
                  max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None,
                  https_only=False):
@@ -1125,7 +1269,10 @@ def fetch_public(url, method="GET", headers=None, body=None,
     drip) long after the race that asked for it was abandoned."""
     budget = timeout.read if isinstance(timeout, httpx.Timeout) \
         else timeout
-    deadline = time.monotonic() + (budget or PROBE_TIMEOUT.read)
+    if budget is None:
+        budget = PROBE_TIMEOUT.read
+    # An explicit 0 budget is already spent, not the default.
+    deadline = time.monotonic() + budget
     current = validate_public_url(url)
     if https_only and urlsplit(current).scheme != "https":
         raise ScriptError("只允许访问 https 地址")
@@ -1146,7 +1293,13 @@ def fetch_public(url, method="GET", headers=None, body=None,
                 with client.stream(method, current, headers=headers,
                                    content=payload,
                                    timeout=hop_timeout) as response:
-                    if 300 <= response.status_code < 400:
+                    # Only real redirect statuses are followed:
+                    # 304 (not modified) / 300 / 305 carrying a
+                    # Location header used to be chased as a
+                    # redirect, and a 304 answer to a script
+                    # request never reached the script.
+                    if response.status_code in (301, 302, 303,
+                                                307, 308):
                         location = response.headers.get("location")
                         if not location:
                             raise ScriptError("上游重定向无效", status=502,
@@ -1188,20 +1341,39 @@ def fetch_public(url, method="GET", headers=None, body=None,
                                     "content-type", "content-length")}
                         continue
                     truncated = False
-                    for chunk in response.iter_bytes(64 * 1024):
-                        if time.monotonic() > deadline:
-                            raise ScriptError("上游请求超时", status=502,
-                                              kind="timeout")
-                        total += len(chunk)
-                        if total > max_bytes:
-                            # Keep the head and stop reading: scripts that
-                            # ask lx.request for a media/redirect URL only
-                            # need status + final URL, and the client host
-                            # would hand them the whole body anyway.
-                            chunks.append(chunk[:max_bytes - (total - len(chunk))])
-                            truncated = True
-                            break
-                        chunks.append(chunk)
+                    _watchdog, _fired = _arm_deadline_watchdog(
+                        response, deadline)
+                    try:
+                        for chunk in response.iter_bytes(64 * 1024):
+                            if _fired["hit"] or \
+                                    time.monotonic() > deadline:
+                                raise ScriptError(
+                                    "上游请求超时", status=502,
+                                    kind="timeout")
+                            total += len(chunk)
+                            if total > max_bytes:
+                                # Keep the head and stop reading: scripts that
+                                # ask lx.request for a media/redirect URL only
+                                # need status + final URL, and the client host
+                                # would hand them the whole body anyway.
+                                chunks.append(chunk[:max_bytes - (total - len(chunk))])
+                                truncated = True
+                                break
+                            chunks.append(chunk)
+                    except httpx.HTTPError:
+                        # The watchdog's shutdown surfaces as a
+                        # protocol/read error; at/past the
+                        # deadline it is a timeout, not a
+                        # network failure the race may fallback on.
+                        if _fired["hit"] or \
+                                time.monotonic() > deadline:
+                            raise ScriptError(
+                                "上游请求超时", status=502,
+                                kind="timeout")
+                        raise
+                    finally:
+                        if _watchdog is not None:
+                            _watchdog.cancel()
                     return {
                         "status": response.status_code,
                         "headers": {k.lower(): v for k, v in response.headers.items()},
@@ -1258,9 +1430,13 @@ def _json_body_size(value, cap=PROBE_BODY_MAX_BYTES):
     """Upper-bound JSON byte size without serializing (UTF-8
     bytes plus escape headroom), stopping past the cap."""
     total = 0
-    stack = [value]
+    stack = [(value, 0)]
     while stack:
-        item = stack.pop()
+        item, depth = stack.pop()
+        if depth > 200:
+            # json.dumps raised RecursionError on a
+            # 20000-deep body that measured under the cap.
+            return cap + 1
         if isinstance(item, str):
             total += len(item.encode("utf-8", "surrogatepass")) + 2
             total += sum(1 for ch in item
@@ -1270,19 +1446,59 @@ def _json_body_size(value, cap=PROBE_BODY_MAX_BYTES):
             for key, sub in item.items():
                 total += len(str(key).encode(
                     "utf-8", "surrogatepass")) + 3
-                stack.append(sub)
+                stack.append((sub, depth + 1))
         elif isinstance(item, (list, tuple)):
             total += 2
-            stack.extend(item)
+            stack.extend((sub, depth + 1) for sub in item)
         elif isinstance(item, bool) or item is None:
             total += 5
-        elif isinstance(item, (int, float)):
-            total += len(repr(item))
+        elif isinstance(item, int):
+            # repr() of a >4300-digit int raises ValueError;
+            # estimate the digit count from the bit length.
+            total += int(item.bit_length() * 0.30103) + 2
+        elif isinstance(item, float):
+            # json.dumps spells these Infinity/-Infinity/NaN
+            # (8/9/3 chars); repr's inf/nan under-measured a
+            # list of them 2.6x past the cap it guards.
+            total += 9 if item in (float('inf'), float('-inf')) \
+                else len(repr(item))
         else:
             total += 8
         if total > cap:
             return total
     return total
+
+
+def _js_number_str(value):
+    """JS String(number) for a finite float.
+
+    Python repr switches to exponent form at 1e16 / 1e-5 and
+    zero-pads the exponent (1e-07); JS stays decimal until
+    1e21 / 1e-7 and never pads (1e-7). A form field signed
+    over its string form missed upstream when the two
+    spellings diverged."""
+    if value == 0:
+        return "0"
+    from decimal import Decimal
+    sign, digits, exp = Decimal(repr(abs(value))).as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exp += 1
+    text = "".join(str(d) for d in digits)
+    k = len(text)
+    n = k + exp  # value == text * 10^(n-k), JS spec terms
+    if k <= n <= 21:
+        out = text + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = text[:n] + "." + text[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * (-n) + text
+    else:
+        mantissa = text[0] + ("." + text[1:] if k > 1 else "")
+        out = mantissa + "e" + ("+" if n - 1 >= 0 else "-") \
+            + str(abs(n - 1))
+    return ("-" if value < 0 else "") + out
 
 
 def probe_request(url, method, headers, body, form, form_data=None,
@@ -1325,44 +1541,86 @@ def probe_request(url, method, headers, body, form, form_data=None,
             if isinstance(v, float):
                 # JS String(1.0) is "1", not Python's "1.0";
                 # backends comparing the field verbatim missed.
-                return str(int(v)) if v.is_integer() \
-                    and abs(v) < 1e15 else repr(v)
-            return str(v)
-        items = [(str(k), _form_scalar(v))
-                 for k, v in list(form_values.items())[:64]
-                 if isinstance(v, (str, int, float, bool))
-                 and not (isinstance(v, int)
-                          and not isinstance(v, bool)
-                          and abs(v) >= 10 ** 15)]
-        if sum(len(k) + len(v) for k, v in items) > PROBE_BODY_MAX_BYTES:
-            raise ScriptError("请求体过大")
-        payload = urlencode(dict(items)).encode()
+                # JS String(Infinity) is "Infinity", not repr's
+                # "inf" (same for NaN), and the exponent
+                # thresholds/spelling differ (see _js_number_str).
+                if v != v:
+                    return "NaN"
+                if v in (float("inf"), float("-inf")):
+                    return "Infinity" if v > 0 else "-Infinity"
+                return _js_number_str(v)
+            if isinstance(v, int):
+                # A JS number past 1e21 spells exponentially;
+                # str() of an admin-JSON int with thousands of
+                # digits raised ValueError (digit cap) as a 500,
+                # and silently dropping >=1e15 fields (the old
+                # filter) POSTed a form missing its timestamp.
+                if abs(v) < 10 ** 21:
+                    return str(v)
+                if v.bit_length() > 1024:
+                    raise ScriptError("请求体无效")
+                return _js_number_str(float(v))
+            return v
+        # Non-scalar fields drop (dig100 behaviour), but a
+        # form whose EVERY field is nested must not POST an
+        # empty form and swallow a real body behind it. And
+        # every scalar field rides: the old [:64] slice
+        # silently dropped field 65+ of a wide form; the byte
+        # cap below is the bound, not a field count.
+        items = []
+        size = 0
+        for key, value in form_values.items():
+            if not isinstance(value, (str, int, float, bool)):
+                continue
+            pair = (str(key), _form_scalar(value))
+            size += len(pair[0]) + len(pair[1])
+            if size > PROBE_BODY_MAX_BYTES:
+                raise ScriptError("请求体过大")
+            items.append(pair)
+        if not items:
+            raise ScriptError("请求体无效")
+        try:
+            payload = urlencode(dict(items)).encode()
+        except UnicodeEncodeError:
+            raise ScriptError("请求体无效")
         if not any(k.lower() == "content-type" for k in cleaned):
             cleaned["Content-Type"] = \
                 "application/x-www-form-urlencoded"
     elif isinstance(form_data, str) and form_data:
-        payload = form_data.encode("utf-8")
+        try:
+            payload = form_data.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ScriptError("请求体无效")
         if not any(k.lower() == "content-type" for k in cleaned):
             cleaned["Content-Type"] = \
                 "application/x-www-form-urlencoded"
     elif isinstance(body, (bytes, bytearray)) and body:
         payload = bytes(body)
     elif isinstance(body, str) and body:
-        payload = body.encode("utf-8")
+        try:
+            payload = body.encode("utf-8")
+        except UnicodeEncodeError:
+            # Lone surrogate from a JSON \ud800 escape: a
+            # script error, not a 500.
+            raise ScriptError("请求体无效")
     elif isinstance(body, (dict, list)):
         # Measure before serializing: json.dumps of an
         # over-cap body built the whole string (and its UTF-8
         # copy) only for the length check below to refuse it.
         if _json_body_size(body) > PROBE_BODY_MAX_BYTES:
             raise ScriptError("请求体过大")
-        payload = json.dumps(body).encode("utf-8")
+        try:
+            payload = json.dumps(body).encode("utf-8")
+        except (UnicodeEncodeError, RecursionError, ValueError):
+            raise ScriptError("请求体无效")
         if not any(k.lower() == "content-type" for k in cleaned):
             cleaned["Content-Type"] = "application/json"
     if payload is not None and len(payload) > PROBE_BODY_MAX_BYTES:
         raise ScriptError("请求体过大")
     timeout = None
     capped = False
-    if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+    if isinstance(timeout_ms, (int, float)) \
+            and not isinstance(timeout_ms, bool) and timeout_ms > 0:
         # The 30s cap is stated in the result, not silent: a
         # script asking for 120s used to be cut at 30 with no
         # signal anywhere (admin probe console included).
@@ -1417,6 +1675,20 @@ _PROBE_GENERIC_MIMES = {
 _ASF_GUID = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
 
 
+def _is_mp4_box(head):
+    if len(head) < 8 or head[4:8] not in (
+            b"ftyp", b"free", b"skip", b"wide", b"mdat",
+            b"moov", b"styp"):
+        return False
+    box_size = int.from_bytes(head[:4], "big")
+    # 0 = extends to EOF, 1 = 64-bit largesize follows;
+    # otherwise the box holds at least its own header and
+    # no real first box is gigabytes of header. Any text
+    # whose bytes 4-8 spell "ftyp" (size = ASCII, billions)
+    # used to pass as an MP4 container.
+    return box_size in (0, 1) or 8 <= box_size <= 64 * 1024 * 1024
+
+
 def _audio_magic(body):
     """True when the head bytes are a container iOS can play.
 
@@ -1436,10 +1708,9 @@ def _audio_magic(body):
         return True
     if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
         return True
-    # MP4 family (m4a): a box header first, usually ftyp, sometimes
-    # a free/skip/wide box ahead of it.
-    if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
-                     b"moov", b"styp"):
+    # MP4 family (m4a): a box header first, usually ftyp,
+    # sometimes a free/skip/wide box ahead of it.
+    if _is_mp4_box(head):
         return True
     # MP3 frame sync (no ID3 tag) or ADTS AAC: 11 sync bits, then
     # layer/bitrate/sample-rate fields that must be sane -- a bare
@@ -1449,7 +1720,11 @@ def _audio_magic(body):
         bitrate = (head[2] >> 4) & 0x0F
         sample_rate = (head[2] >> 2) & 0x03
         if layer == 0:  # ADTS
-            return head[1] & 0x06 == 0
+            # Profile bits 3 is reserved and sampling index
+            # 15 is forbidden; both passed as AAC before.
+            profile = (head[2] >> 6) & 0x03
+            return (head[1] & 0x06 == 0 and profile != 3
+                    and ((head[2] >> 2) & 0x0F) != 15)
         return bitrate not in (0, 15) and sample_rate != 3
     return False
 
@@ -1541,10 +1816,12 @@ def probe_actual_quality(body, total, duration_ms):
         # chunk decides 24-bit like FLAC STREAMINFO does.
         return "flac24bit" if _pcm_bits_per_sample(head) > 16 \
             else "flac"
-    if head.startswith(b"MAC "):
-        return "flac"  # APE is lossless, like the download landing
-    if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
-                     b"moov", b"styp"):
+    if head.startswith((b"MAC ", b"wvpk")):
+        # APE/WavPack are lossless, like the download landing;
+        # wvpk used to claim no tier, so a flac request
+        # re-raced its own lossless win looking for better.
+        return "flac"
+    if _is_mp4_box(head):
         if bitrate is None:
             return None  # AAC or ALAC: the head cannot say
         if bitrate >= 500_000:

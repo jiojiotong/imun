@@ -153,13 +153,18 @@ struct PlaylistDetailView: View {
             return
         }
         isRenaming = true
+        let binding = MusicProviderContext.shared.authenticationKey
         Task {
             defer { isRenaming = false }
             do {
                 let verified = try await PlatformMusicAPI.shared.renamePlaylist(id: playlistID, name: name)
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 model.detail?.name = verified
                 ToastCenter.shared.show("歌单已重命名")
-            } catch { ToastCenter.shared.show(error.localizedDescription) }
+            } catch {
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                ToastCenter.shared.show(error.localizedDescription)
+            }
         }
     }
 
@@ -169,14 +174,19 @@ struct PlaylistDetailView: View {
         // page replaced it.
         guard !isDeleting, !isRenaming, isOwnPlaylist, !isLikedPlaylist else { return }
         isDeleting = true
+        let binding = MusicProviderContext.shared.authenticationKey
         Task {
             defer { isDeleting = false }
             do {
                 try await NeteaseAPI.deletePlaylist(id: playlistID)
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
                 await account.refreshLibrary()
                 ToastCenter.shared.show("歌单已删除")
                 if let onDeleted { onDeleted() } else { dismiss() }
-            } catch { ToastCenter.shared.show("删除失败：\(error.localizedDescription)") }
+            } catch {
+                guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                ToastCenter.shared.show("删除失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -403,10 +413,22 @@ struct PlaylistDetailView: View {
             PlaylistMoreLabel()
         }
         .sheet(isPresented: $showFullDescription) {
-            ScenePreservingScrollView {
-                Text(detail.description ?? "")
-                    .padding(Theme.Spacing.page)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            NavigationStack {
+                ScenePreservingScrollView {
+                    Text(detail.description ?? "")
+                        .textSelection(.enabled)
+                        .padding(Theme.Spacing.page)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .navigationTitle("歌单简介")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showFullDescription = false }
+                    }
+                }
             }
             #if os(iOS)
             .presentationDetents([.medium, .large])

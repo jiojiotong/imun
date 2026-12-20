@@ -37,7 +37,7 @@ enum Atoms {
 
     static var cmov: Int { fourCcToInt("cmov") }
     static var stco: Int { fourCcToInt("stco") }
-    static var co64: Int { fourCcToInt("c064") }
+    static var co64: Int { fourCcToInt("co64") }
 
     static var atomPreampleSize: Int = 8
 
@@ -94,13 +94,15 @@ final class Mp4Restructure {
         ftyp = nil
         foundMdat = false
         foundMoov = false
+        moovAtomSize = 0
+        dataOptimized = false
     }
 
     /// Adjust the seekOffset of subtracting the moovAtomSize
     /// - Parameter offset: A byte offset
     /// - Returns: An adjusted byte offset
     func seekAdjusted(offset: Int) -> Int {
-        offset - moovAtomSize
+        max(0, offset - moovAtomSize)
     }
 
     func restructureMoov(data: Data) throws -> (initialData: Data, mdatOffset: Int) {
@@ -132,12 +134,22 @@ final class Mp4Restructure {
 
     /// Returns `nil` if the data is optimized otherwise `Mp4OptimizeInfo`
     func checkIsOptimized(data: Data) throws -> Mp4OptimizeInfo? {
-        while atomOffset < UInt64(data.count) {
+        while atomOffset + 8 <= data.count {
             var atomSize = try Int(getInteger(data: data, offset: atomOffset) as UInt32)
             let atomType = try Int(getInteger(data: data, offset: atomOffset + 4) as UInt32)
+            // Size 0 (to-EOF) / <8 / past the buffer used to spin
+            // forever (atomOffset += 0) or slice out of bounds.
+            guard atomSize >= 8 else {
+                throw Mp4RestructureError.invalidAtomSize
+            }
+            // A partial atom at the end of a streamed chunk: stop
+            // here rather than slicing past the buffer.
+            if atomType != Atoms.mdat, atomOffset + atomSize > data.count {
+                break
+            }
             switch atomType {
             case Atoms.ftyp:
-                let ftypData = data[Int(atomOffset) ..< atomSize]
+                let ftypData = data[atomOffset ..< atomOffset + atomSize]
                 let ftyp = MP4Atom(type: atomType, size: atomSize, offset: atomOffset, data: ftypData)
                 self.ftyp = ftyp
                 atoms.append(ftyp)
@@ -146,7 +158,11 @@ final class Mp4Restructure {
                 // This atom can be quite large, and may exceed 2^32 bytes, in which case the size field will be set to 1, 
                 // and the header will contain a 64-bit extended size field.
                 if atomSize == 1 {
-                    atomSize = Int(try getInteger(data: data, offset: atomOffset + 8) as UInt64)
+                    let extended = try getInteger(data: data, offset: atomOffset + 8) as UInt64
+                    guard extended <= UInt64(Int.max) else {
+                        throw Mp4RestructureError.invalidAtomSize
+                    }
+                    atomSize = Int(extended)
                 }
                 let mdat = MP4Atom(type: atomType, size: atomSize, offset: atomOffset)
                 atoms.append(mdat)
@@ -182,10 +198,16 @@ final class Mp4Restructure {
         var originalData = ByteBuffer(data: data)
         var offset: Int = 0
         // do search for moov within the new data
-        while offset < originalData.length {
+        while offset + 8 <= originalData.length {
+            // The buffer cursor must follow `offset`; without this
+            // the search read successive 8-byte chunks of payload
+            // as atom headers and never found a moov past atom one.
+            originalData.offset = offset
             moovAtomSize = Int(try originalData.getInteger() as UInt32)
             moovAtomType = Int(try originalData.getInteger() as UInt32)
-
+            guard moovAtomSize >= 8, offset + moovAtomSize <= originalData.length else {
+                throw Mp4RestructureError.invalidAtomSize
+            }
             if moovAtomType == Atoms.moov {
                 break
             }
@@ -249,10 +271,10 @@ final class Mp4Restructure {
                     // adjust the offset by adding the size of moov atom
                     let adjustOffset = currentOffset + moovAtomSize
 
-                    if currentOffset < 0, adjustOffset >= 0 {
+                    guard adjustOffset <= Int(UInt32.max) else {
                         throw Mp4RestructureError.unableToRestructureData
                     }
-                    moovAtom.put(UInt32(adjustOffset).bigEndian)
+                    moovAtom.put(UInt32(adjustOffset))
                 }
             } else if atomType == Atoms.co64 {
                 StreamingLogger.debug("🏗️ patching co64 atom...", category: .generic)
@@ -261,9 +283,16 @@ final class Mp4Restructure {
                     throw Mp4RestructureError.unableToRestructureData
                 }
                 for _ in 0 ..< numberOfOffsetEntries {
-                    let currentOffset: Int = try moovAtom.getInteger(moovAtom.offset)
-                    // adjust the offset by adding the size of moov atom
-                    moovAtom.put(currentOffset + moovAtomSize)
+                    let currentOffset: UInt64 = try moovAtom.getInteger(moovAtom.offset)
+                    // co64 entries are big-endian like stco; the
+                    // old code put() a native-order Int and wrote
+                    // them little-endian, corrupting every offset.
+                    let (adjusted, overflow) = currentOffset
+                        .addingReportingOverflow(UInt64(moovAtomSize))
+                    guard !overflow else {
+                        throw Mp4RestructureError.unableToRestructureData
+                    }
+                    moovAtom.put(adjusted)
                 }
             }
         }
@@ -272,11 +301,10 @@ final class Mp4Restructure {
 
     func getInteger<T: FixedWidthInteger>(data: Data, offset: Int) throws -> T {
         let sizeOfInteger = MemoryLayout<T>.size
-        guard sizeOfInteger <= data.count else {
+        guard offset >= 0, sizeOfInteger <= data.count - offset else {
             throw ByteBuffer.Error.eof
         }
-        let _offset = offset + sizeOfInteger
-        return T(data: data[_offset - sizeOfInteger ..< _offset]).bigEndian
+        return T(data: data[offset ..< offset + sizeOfInteger]).bigEndian
     }
 }
 #endif

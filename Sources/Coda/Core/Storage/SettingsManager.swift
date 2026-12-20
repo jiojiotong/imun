@@ -146,6 +146,49 @@ final class SettingsManager: ObservableObject {
         alwaysHighestAudioQuality ? .jymaster : audioQuality
     }
 
+    /// Stored settings written by another build (or hand-edited)
+    /// may carry the wrong plist type: a string "2000" read with
+    /// `as? Int` was nil, so a manual cache size silently became
+    /// automatic-plus-default and was written back over the
+    /// choice. Accept numbers and their string spellings.
+    nonisolated static func storedBool(_ value: Any?) -> Bool? {
+        if let string = value as? String {
+            switch string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "yes", "1": return true
+            case "false", "no", "0": return false
+            default: return nil
+            }
+        }
+        return (value as? NSNumber)?.boolValue
+    }
+
+    nonisolated static func storedInt(_ value: Any?) -> Int? {
+        if let string = value as? String {
+            let string = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let int = Int(string) { return int }
+            // Int(Double) traps past Int.max; a hand-edited
+            // "1e20" must read as absent, not crash launch.
+            guard let double = Double(string), double.isFinite,
+                  abs(double) < 9.0e18 else { return nil }
+            return Int(double)
+        }
+        guard let number = value as? NSNumber,
+              abs(number.doubleValue) < 9.0e18 else { return nil }
+        return number.intValue
+    }
+
+    nonisolated static func storedDouble(_ value: Any?) -> Double? {
+        // "nan"/"inf" spellings and non-finite numbers are not a
+        // stored preference; read them as absent like other junk.
+        if let string = value as? String {
+            guard let double = Double(string.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  double.isFinite else { return nil }
+            return double
+        }
+        guard let double = (value as? NSNumber)?.doubleValue, double.isFinite else { return nil }
+        return double
+    }
+
     nonisolated static let audioCacheSizeRangeMB = 100...10_000
     nonisolated static let audioCacheSizeStepMB = 100
 
@@ -323,14 +366,14 @@ final class SettingsManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
-        alwaysHighestAudioQuality = defaults.bool(forKey: Keys.highestQuality)
-        enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        alwaysHighestAudioQuality = Self.storedBool(defaults.object(forKey: Keys.highestQuality)) ?? false
+        enableAudioCache = Self.storedBool(defaults.object(forKey: Keys.enableAudioCache)) ?? true
         // A size somebody chose stays chosen. An absent setting, the current
         // default, and the old released default (500 MB) all mean the user has
         // not opted out of the bounded automatic playback cache. The explicit
         // mode key wins so a deliberate legacy 500 MB choice is preserved.
-        let storedAudioCacheSizeMB = defaults.object(forKey: Keys.audioCacheSizeMB) as? Int
-        let storedAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
+        let storedAudioCacheSizeMB = Self.storedInt(defaults.object(forKey: Keys.audioCacheSizeMB))
+        let storedAutomatic = Self.storedBool(defaults.object(forKey: Keys.audioCacheAutomatic))
         let inferredAutomatic = storedAutomatic ?? {
             guard let storedAudioCacheSizeMB else { return true }
             return storedAudioCacheSizeMB == AudioCache.defaultMaximumSizeMB
@@ -344,26 +387,34 @@ final class SettingsManager: ObservableObject {
         defaults.set(inferredAutomatic, forKey: Keys.audioCacheAutomatic)
         defaults.set(AppAppearance.auto.rawValue, forKey: Keys.appearance)
         defaults.removeObject(forKey: "settings.nowPlayingMode")
-        showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
+        showLyricsTranslation = Self.storedBool(defaults.object(forKey: Keys.showTranslation)) ?? true
         // Carry over the old on/off romaji toggle for anyone who had it on.
-        let storedAnnotation = defaults.string(forKey: Keys.annotation).flatMap(LyricsAnnotation.init)
-            ?? (defaults.bool(forKey: Keys.showRomaji) ? .romaji : .off)
+        let storedAnnotationRaw = defaults.string(forKey: Keys.annotation)
+        let knownAnnotation = storedAnnotationRaw.flatMap(LyricsAnnotation.init)
+        let storedAnnotation = knownAnnotation
+            ?? ((Self.storedBool(defaults.object(forKey: Keys.showRomaji)) ?? false) ? .romaji : .off)
         // Furigana no longer has a settings entry; keep only the romaji toggle.
         let annotation = storedAnnotation == .furigana ? LyricsAnnotation.off : storedAnnotation
         lyricsAnnotation = annotation
-        defaults.set(annotation.rawValue, forKey: Keys.annotation)
+        // An annotation this build does not know (written by a
+        // newer build) stays stored for that build, like the
+        // unknown audio quality above; only known/absent values
+        // are rewritten with the folded/migrated spelling.
+        if knownAnnotation != nil || storedAnnotationRaw == nil {
+            defaults.set(annotation.rawValue, forKey: Keys.annotation)
+        }
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacyUnblock.forEach(defaults.removeObject(forKey:))
         Keys.legacySessionState.forEach(defaults.removeObject(forKey:))
-        autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
-        showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
+        autoCheckUpdates = Self.storedBool(defaults.object(forKey: Keys.autoCheckUpdates)) ?? true
+        showDesktopLyrics = Self.storedBool(defaults.object(forKey: Keys.desktopLyrics)) ?? false
         #if os(macOS)
-        automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        automixEnabled = Self.storedBool(defaults.object(forKey: Keys.automix)) ?? false
         automixTransitionsEnabled =
-            defaults.object(forKey: Keys.automixTransitions) as? Bool ?? true
-        automixOrderEnabled = defaults.object(forKey: Keys.automixOrder) as? Bool ?? false
+            Self.storedBool(defaults.object(forKey: Keys.automixTransitions)) ?? true
+        automixOrderEnabled = Self.storedBool(defaults.object(forKey: Keys.automixOrder)) ?? false
         loudnessCompensationEnabled =
-            defaults.object(forKey: Keys.loudnessCompensation) as? Bool ?? true
+            Self.storedBool(defaults.object(forKey: Keys.loudnessCompensation)) ?? true
         // Read the same way EngineAudioCache does (integer(forKey:)):
         // a non-numeric stored value used to read as the 2 GB default
         // here but as 0 = unlimited in the engine. Write the
@@ -374,12 +425,17 @@ final class SettingsManager: ObservableObject {
         defaults.set(audioCacheLimit, forKey: Keys.audioCacheLimit)
         outputDeviceUID = defaults.string(forKey: Keys.outputDevice) ?? ""
         #endif
-        desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+        desktopLyricsCentered = Self.storedBool(defaults.object(forKey: Keys.desktopLyricsCentered)) ?? false
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
-        let storedAmbientBackgroundIntensity = defaults.object(
+        let storedAmbientBackgroundIntensity = Self.storedDouble(defaults.object(
             forKey: Keys.mainWindowAmbientBackgroundIntensity
-        ) as? Double ?? 1
+        )) ?? 1
         mainWindowAmbientBackgroundIntensity =
             Self.normalizedAmbientBackgroundIntensity(storedAmbientBackgroundIntensity)
+        // Write the normalized value back like the cache size above,
+        // so a hand-edited out-of-range/non-numeric stored value does
+        // not disagree with the in-memory setting on every launch.
+        defaults.set(mainWindowAmbientBackgroundIntensity,
+                     forKey: Keys.mainWindowAmbientBackgroundIntensity)
     }
 }

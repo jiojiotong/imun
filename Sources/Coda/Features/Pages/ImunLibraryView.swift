@@ -4,7 +4,7 @@ import SwiftUI
 /// like the server's length check. Every rename field enforces
 /// it while typing instead of truncating silently on save.
 func limitedPlaylistTitle(_ value: String) -> String {
-    String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(512))))
+    ImunServerAPI.cappedScalars(value, 512)
 }
 
 /// The library ("我的") page in the monochrome design: warm paper
@@ -143,16 +143,15 @@ struct ImunLibraryView: View {
                 if let list = renamingList { renameList(list, to: renameTitle) }
                 renamingList = nil
             }
-            .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(renameBusy || renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { renamingList = nil }
         }
     }
 
     private func renameList(_ list: ImunPersonalList, to rawTitle: String) {
         guard !renameBusy else { return }
-        let name = String(String.UnicodeScalarView(Array(
-            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                .unicodeScalars.prefix(512))))
+        let name = limitedPlaylistTitle(
+            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !name.isEmpty else {
             ToastCenter.shared.show("歌单名称不能为空")
             return
@@ -565,7 +564,7 @@ struct ImunPersonalLists: View {
     /// (PlaylistCreate/PlaylistWithSongCreate); count unicode
     /// scalars like the server's length check, not graphemes.
     private static func limitedTitle(_ value: String) -> String {
-        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(512))))
+        ImunServerAPI.cappedScalars(value, 512)
     }
 
     private var trimmedTitle: String {
@@ -1059,7 +1058,7 @@ struct ImunPersonalListDetail: View {
                     }
                 }
             Button("保存") { rename(to: renameTitle) }
-                .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(renameBusy || renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
         }
         .task { await load() }
@@ -1298,9 +1297,8 @@ struct ImunPersonalListDetail: View {
 
     private func rename(to rawTitle: String) {
         guard !renameBusy else { return }
-        let name = String(String.UnicodeScalarView(Array(
-            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                .unicodeScalars.prefix(512))))
+        let name = limitedPlaylistTitle(
+            rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !name.isEmpty else {
             ToastCenter.shared.show("歌单名称不能为空")
             return

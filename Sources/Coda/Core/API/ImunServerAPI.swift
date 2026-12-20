@@ -359,12 +359,17 @@ private struct ImunFavoriteCreate: Encodable {
     init?(_ item: ImunCatalogItem) {
         let providers = ["netease", "qishui", "qq", "kugou", "bodian"]
         let kinds = ["song", "playlist", "radio", "album", "artist"]
-        let remoteID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The id the server will store: internal whitespace /
+        // format characters stripped and numeric variants
+        // normalized there, so sending the raw spelling made
+        // the response check report a stored favorite as a
+        // failure (and a format-only id passed here, then 422'd).
+        let remoteID = ImunServerAPI.normalizedRemoteID(
+            provider: item.provider, id: item.id)
         let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard providers.contains(item.provider), kinds.contains(item.kind),
-              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256,
-              remoteID.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
-              !title.isEmpty else { return nil }
+              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256
+        else { return nil }
         // Only songs favorite from QQ/KuGou/Bodian: playlist, radio,
         // album and artist favorites only open for NetEase/Qishui
         // (the detail route), and the server rejects the rest.
@@ -376,7 +381,10 @@ private struct ImunFavoriteCreate: Encodable {
         provider = item.provider
         kind = item.kind
         self.remoteID = remoteID
-        self.title = Self.capped(title, 512)
+        // An empty title stores as the server's own fallback,
+        // like playlist songs; refusing here made such a song
+        // unfavoritable while it saved into a playlist fine.
+        self.title = Self.capped(title.isEmpty ? "未知标题" : title, 512)
         subtitle = Self.capped(item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines), 1024)
         let cover = item.coverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         coverURL = (cover.hasPrefix("https://") || cover.hasPrefix("http://"))
@@ -454,9 +462,13 @@ private struct ImunSession: Codable {
 /// A logout revocation that has not reached the server yet. The
 /// fire-and-forget revoke used to die with the app (kill, crash,
 /// tunnel): the local session was gone but the copied token stayed
-/// valid server-side for its whole lifetime. The pending record
-/// rides in the Keychain next to the session and is re-sent on the
-/// next launch until the server acknowledges it.
+/// valid server-side for its whole lifetime. Pending records
+/// ride in the Keychain next to the session and are re-sent on
+/// the next launch until the server acknowledges each one. A
+/// queue, not a single record: logging out account A offline,
+/// signing in as B and logging out again used to overwrite A's
+/// undelivered revocation, leaving A's token valid server-side
+/// for its whole lifetime.
 private struct ImunPendingRevocation: Codable {
     let token: String
     let expiry: Date
@@ -630,7 +642,16 @@ final class ImunServerAPI: ObservableObject {
     /// passed here and 422'd there (registration then silently
     /// retried nameless).
     nonisolated static func cappedScalars(_ value: String, _ limit: Int) -> String {
-        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(limit))))
+        guard limit > 0 else { return "" }
+        var result = ""
+        var used = 0
+        for character in value {
+            let width = character.unicodeScalars.count
+            guard used + width <= limit else { break }
+            result.append(character)
+            used += width
+        }
+        return result
     }
 
     func authenticate(email: String, password: String, register: Bool,
@@ -651,8 +672,15 @@ final class ImunServerAPI: ObservableObject {
             // An older server rejects the unknown display_name field
             // (422) and would fail every registration; retry once
             // without it. The name can be set later from 我的.
+            // Only the unknown-field answer means an older
+            // server: any other 422 (invisible-only name, short
+            // password) retried nameless used to register the
+            // account anyway, without the required name, and
+            // spent a second auth-bucket attempt doing it.
             guard register, payload["display_name"] != nil,
-                  case .serverStatus(422, _) = error else { throw error }
+                  case .serverStatus(422, let message) = error,
+                  Self.isUnknownDisplayNameField(message)
+            else { throw error }
             payload.removeValue(forKey: "display_name")
             (data, _) = try await send(path, method: "POST",
                                        body: try JSONEncoder().encode(payload))
@@ -673,6 +701,14 @@ final class ImunServerAPI: ObservableObject {
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
         Task { await ImunFavoritesStore.shared.refresh() }
+    }
+
+    /// Whether a 422 detail is the older-server unknown-field
+    /// answer for display_name, the one registration failure a
+    /// nameless retry can actually fix.
+    nonisolated static func isUnknownDisplayNameField(
+        _ message: String) -> Bool {
+        message.contains("display_name")
     }
 
     /// Invalidates a pending authenticate call without changing the current
@@ -880,12 +916,13 @@ final class ImunServerAPI: ObservableObject {
         // session: if the app is killed before the request lands,
         // the next launch re-sends it instead of leaving the token
         // valid server-side for its whole lifetime.
-        if let session, session.expiry > Date(),
-           let data = try? JSONEncoder().encode(ImunPendingRevocation(
-               token: session.token, expiry: session.expiry,
-               origin: session.origin)) {
-            _ = ProviderCredentialDefaults.shared.set(
-                data, forKey: Self.pendingRevocationKey)
+        if let session, session.expiry > Date() {
+            var pending = Self.loadPendingRevocations()
+            pending.removeAll { $0.token == session.token }
+            pending.append(ImunPendingRevocation(
+                token: session.token, expiry: session.expiry,
+                origin: session.origin))
+            Self.savePendingRevocations(pending)
         }
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
         loginState = nil
@@ -903,6 +940,35 @@ final class ImunServerAPI: ObservableObject {
         }
     }
 
+    /// Stored pending revocations, oldest first. The previous
+    /// build stored a single record object; decode that shape
+    /// too so an undelivered revocation survives the upgrade.
+    private static func loadPendingRevocations()
+        -> [ImunPendingRevocation] {
+        guard let data = ProviderCredentialDefaults.shared.data(
+            forKey: pendingRevocationKey) else { return [] }
+        if let queue = try? JSONDecoder().decode(
+            [ImunPendingRevocation].self, from: data) {
+            return queue
+        }
+        if let single = try? JSONDecoder().decode(
+            ImunPendingRevocation.self, from: data) {
+            return [single]
+        }
+        return []
+    }
+
+    private static func savePendingRevocations(
+        _ pending: [ImunPendingRevocation]) {
+        if pending.isEmpty {
+            ProviderCredentialDefaults.shared.removeObject(
+                forKey: pendingRevocationKey)
+        } else if let data = try? JSONEncoder().encode(pending) {
+            _ = ProviderCredentialDefaults.shared.set(
+                data, forKey: pendingRevocationKey)
+        }
+    }
+
     /// Deliver a stored logout revocation, if any. Cleared only on
     /// a definitive answer: success, or 401 (the server rejects the
     /// token as forged/garbled, so re-sending can never help).
@@ -911,45 +977,49 @@ final class ImunServerAPI: ObservableObject {
     /// two sends (the endpoint is idempotent, but the clear below
     /// must not drop a newer pending record).
     private func retryPendingRevocation() async {
-        guard !revocationInFlight, let baseURL,
-              let data = ProviderCredentialDefaults.shared.data(
-                  forKey: Self.pendingRevocationKey),
-              let pending = try? JSONDecoder().decode(
-                  ImunPendingRevocation.self, from: data) else { return }
-        guard pending.origin == baseURL.absoluteString,
-              !pending.token.isEmpty else {
-            // Written against another server build/origin: this
-            // build can never deliver it, and keeping it would
-            // block every future pending record.
-            ProviderCredentialDefaults.shared.removeObject(
-                forKey: Self.pendingRevocationKey)
-            return
-        }
+        guard !revocationInFlight, let baseURL else { return }
+        let pending = Self.loadPendingRevocations()
+        guard !pending.isEmpty else { return }
         revocationInFlight = true
         defer { revocationInFlight = false }
-        do {
-            // authenticated: false -- the bearer rides explicitly,
-            // and a 401 here must not log out a newer session.
-            _ = try await send("v1/auth/logout", method: "POST",
-                               body: Data("{}".utf8),
-                               timeout: 8, bearerOverride: pending.token)
-        } catch ImunAPIError.serverStatus(let status, _) where status != 401 {
-            return
-        } catch ImunAPIError.unauthorized {
-            // Definitive, same as 401 below.
-        } catch {
-            return
+        var settled: Set<String> = []
+        for record in pending {
+            guard record.origin == baseURL.absoluteString,
+                  !record.token.isEmpty else {
+                // Written against another server build/origin:
+                // this build can never deliver it, and keeping
+                // it would block every later record behind it.
+                settled.insert(record.token)
+                continue
+            }
+            do {
+                // authenticated: false -- the bearer rides
+                // explicitly, and a 401 here must not log out a
+                // newer session.
+                _ = try await send("v1/auth/logout", method: "POST",
+                                   body: Data("{}".utf8),
+                                   timeout: 8,
+                                   bearerOverride: record.token)
+                settled.insert(record.token)
+            } catch ImunAPIError.serverStatus(let status, _)
+                        where status != 401 {
+                continue
+            } catch ImunAPIError.unauthorized {
+                // Definitive: the server rejects the token as
+                // forged/garbled, so re-sending can never help.
+                settled.insert(record.token)
+            } catch {
+                continue
+            }
         }
-        // Clear only if the stored record is still this token: a
-        // logout that landed during the send wrote a newer one.
-        if let current = ProviderCredentialDefaults.shared.data(
-               forKey: Self.pendingRevocationKey),
-           let stored = try? JSONDecoder().decode(
-               ImunPendingRevocation.self, from: current),
-           stored.token == pending.token {
-            ProviderCredentialDefaults.shared.removeObject(
-                forKey: Self.pendingRevocationKey)
-        }
+        guard !settled.isEmpty else { return }
+        // Remove only what settled, re-reading first: a logout
+        // that landed during the sends appended a newer record
+        // that must survive this cleanup.
+        Self.savePendingRevocations(
+            Self.loadPendingRevocations().filter {
+                !settled.contains($0.token)
+            })
     }
 
     struct Mode: Decodable, Identifiable, Sendable {
@@ -1034,8 +1104,7 @@ final class ImunServerAPI: ObservableObject {
         // replayed the same 422 instead of searching.
         let limit = min(max(limit, 1), 100)
         let offset = min(max(offset, 0), 100000)
-        if query.trimmingCharacters(
-            in: .whitespacesAndNewlines).isEmpty {
+        if SearchKeywords.cleaned(query).isEmpty {
             return ImunSongPage(items: [], hasMore: false,
                                 unavailable: [])
         }
@@ -1121,10 +1190,43 @@ final class ImunServerAPI: ObservableObject {
     /// Response checks must compare normalized ids, or a stored
     /// favorite/playlist song is reported to the user as a failure.
     nonisolated static func normalizedRemoteID(provider: String, id: String) -> String {
+        // Mirror the server's clean_remote_id +
+        // _normalize_remote_id exactly: whitespace, control and
+        // invisible format characters vanish for every provider
+        // ("1 2\u{200B}3" stores as "123"), and a numeric
+        // provider's unicode digit spellings (fullwidth,
+        // Arabic-Indic) fold to ASCII before leading zeros
+        // strip. Comparing the raw spelling against the stored
+        // echo reported successful adds as failures and lit no
+        // heart for the stored copy.
+        let formatScalars: Set<Unicode.Scalar> = [
+            "\u{00AD}", "\u{061C}", "\u{180E}", "\u{200B}",
+            "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}",
+            "\u{202C}", "\u{202D}", "\u{202E}", "\u{2060}",
+            "\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}",
+            "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}",
+            "\u{FEFF}",
+        ]
+        let cleaned = String(String.UnicodeScalarView(
+            id.unicodeScalars.filter {
+                !CharacterSet.whitespacesAndNewlines.contains($0)
+                    && !CharacterSet.controlCharacters.contains($0)
+                    && !formatScalars.contains($0)
+            }))
         guard ["netease", "qishui", "bodian"].contains(provider),
-              !id.isEmpty, id.allSatisfy({ $0.isNumber && $0.isASCII })
-        else { return id }
-        let stripped = id.drop(while: { $0 == "0" })
+              !cleaned.isEmpty else { return cleaned }
+        var digits = ""
+        for scalar in cleaned.unicodeScalars {
+            let properties = scalar.properties
+            guard properties.numericType == .decimal
+                    || properties.numericType == .digit,
+                  let value = properties.numericValue,
+                  value >= 0, value <= 9,
+                  value == value.rounded()
+            else { return cleaned }
+            digits += String(Int(value))
+        }
+        let stripped = digits.drop(while: { $0 == "0" })
         return stripped.isEmpty ? "0" : String(stripped)
     }
 
@@ -1460,12 +1562,15 @@ extension ImunServerAPI {
     /// server could drop the unknown keys it never stores.
     nonisolated static func playlistSong(_ item: ImunCatalogItem) -> ImunCatalogItem? {
         let providers = ["netease", "qishui", "qq", "kugou", "bodian"]
-        let remoteID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Send the identity the server stores (see
+        // normalizedRemoteID): the raw spelling of a
+        // whitespace/format/unicode-digit variant failed the
+        // stored-echo check after a successful add.
+        let remoteID = normalizedRemoteID(provider: item.provider,
+                                          id: item.id)
         guard providers.contains(item.provider), item.kind == "song",
-              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256,
-              remoteID.unicodeScalars.allSatisfy({
-                  !CharacterSet.controlCharacters.contains($0)
-              }) else { return nil }
+              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256
+        else { return nil }
         let allowed: Set<String> = [
             "album", "artist", "artists", "album_id", "artist_id",
             "qq_mid", "qq_media_mid", "kugou_hash",

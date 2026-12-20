@@ -148,6 +148,8 @@ struct EqualizerPanel: View {
                 .font(.subheadline.weight(selected ? .semibold : .regular))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
                 .background(Capsule().fill(selected ? Theme.accentDeep : Color(uiColor: .tertiarySystemFill)))
                 .foregroundStyle(selected ? Color.white : Color.primary)
         }
@@ -184,7 +186,7 @@ struct EqualizerPanel: View {
     }
 
     private func bandBinding(_ index: Int) -> Binding<Float> {
-        Binding(get: { equalizer.configuration.gains[index] },
+        Binding(get: { equalizer.configuration.gains.indices.contains(index) ? equalizer.configuration.gains[index] : 0 },
                 set: { equalizer.setGain($0, band: index) })
     }
 
@@ -215,7 +217,7 @@ struct EqualizerPanel: View {
     }
 
     private var preampText: String {
-        let value = Int(equalizer.configuration.preamp)
+        let value = Int(min(24, max(-24, equalizer.configuration.preamp.isFinite ? equalizer.configuration.preamp : 0)))
         if value > 0 { return "+\(value) dB" }
         return "\(value) dB"
     }
@@ -298,7 +300,7 @@ private struct EqualizerBandSlider: View {
     }
 
     private var gainText: String {
-        let value = Int(gain)
+        let value = Int(min(24, max(-24, gain.isFinite ? gain : 0)))
         if value > 0 { return "+\(value)" }
         return "\(value)"
     }

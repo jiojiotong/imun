@@ -225,8 +225,17 @@ def sanitize_failures(value):
             # "500 /v1/x · 0 次", sorted ahead of real failures
             # by their timestamp.
             continue
-        cleaned[key[:200]] = [min(count, 10 ** 9),
+        # Keys truncate to 200 chars; two stored keys sharing
+        # that prefix used to overwrite instead of merging, so
+        # failure counts silently vanished from the overview.
+        short = key[:200]
+        prev = cleaned.get(short)
+        if prev is None:
+            cleaned[short] = [min(count, 10 ** 9),
                               min(last, 253402300799)]
+        else:
+            prev[0] = min(prev[0] + count, 10 ** 9)
+            prev[1] = max(prev[1], min(last, 253402300799))
     return cleaned
 
 

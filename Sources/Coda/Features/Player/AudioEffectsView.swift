@@ -131,6 +131,8 @@ struct AudioEffectsView: View {
                 }
             }
             .font(.caption.weight(.semibold))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
             .disabled(recommendationApplied)
         }
         .padding(12)
@@ -302,7 +304,9 @@ struct SoundEffectPanel: View {
     }
 
     private var intensityText: String {
-        "\(Int((soundEffects.configuration.intensity * 100).rounded()))%"
+        let value = soundEffects.configuration.intensity
+        let percent = value.isFinite ? Int((min(1, max(0, value)) * 100).rounded()) : 0
+        return "\(percent)%"
     }
 }
 #endif

@@ -27,6 +27,7 @@ and the tap itself -- merge into one race (inflight dedupe); every
 caller that is a play still writes its own playback log.
 """
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -617,7 +618,7 @@ _last_winner_platform = None  # winner boost is same-platform only: a
                               # wy win says nothing about that source's
                               # tx upstream
 _resolved_cache = {}
-_resolved_probe_inflight = {}  # id(entry) -> Task[verdict]
+_resolved_probe_inflight = {}  # id(entry) -> (Task[verdict], leader timeout)
 _retired_sources = {}   # (source_id, script_hash) -> monotonic expiry
 _search_unsupported_until = {}  # (source_id, script_hash, platform,
                                # action) -> monotonic expiry: the
@@ -693,6 +694,14 @@ _identity_retry_logged = {}  # cache_key -> cooldown expiry already
                              # window, not once per prefetch
                              # batch that finds the song cooling
 _prefetch_inflight = set()
+_prefetch_inflight_owners = {}  # key -> owner token of the queued
+                                # _prefetch_one: a stale-drop frees
+                                # the key for an immediate re-queue,
+                                # and the dropped item's finally
+                                # must not discard the NEW item's
+                                # marker (it did: the re-queued song
+                                # read as not-inflight and queued
+                                # twice, bypassing the queue limit)
 _prefetch_generation = {}   # user_id -> latest next-track batch number
 _prefetch_latest_keys = {}  # user_id -> keys of the latest next batch
 # Playlist-head preheat keeps its own generation table: opening a
@@ -755,7 +764,7 @@ class _PrefetchGate:
         self.capacity = capacity
         self.running = 0
         self.running_head = 0
-        self._running_priorities = {}  # key -> priority at grant:
+        self._running_priorities = {}  # key -> [priority at grant]:
                             # a head item promoted while queued is
                             # granted (and released) as next-track,
                             # whatever priority its caller queued at
@@ -826,8 +835,13 @@ class _PrefetchGate:
             self.waiters.remove(waiter)
             self.running += 1
             if waiter["key"]:
-                self._running_priorities[waiter["key"]] = \
-                    waiter["priority"]
+                # A list: the same key granted twice (duplicate
+                # queueing under one key) used to overwrite the
+                # first grant's record, so its release popped
+                # the second's and the second release then
+                # double-counted / leaked a slot.
+                self._running_priorities.setdefault(
+                    waiter["key"], []).append(waiter["priority"])
             if waiter["priority"] > PREFETCH_PRIORITY_NEXT:
                 self.running_head += 1
             waiter["granted"] = True
@@ -848,13 +862,23 @@ class _PrefetchGate:
             if waiter in self.waiters:
                 self.waiters.remove(waiter)
             elif waiter["granted"]:
-                self.release(waiter["priority"])
+                # Release WITH the key: keyless release left the
+                # _running_priorities entry behind forever, and a
+                # later release of a re-queued same-key item then
+                # popped the stale priority and miscounted the
+                # reserved head slot.
+                self.release(waiter["priority"], waiter["key"])
             raise
         return waiter["granted"]
 
     def release(self, priority=PREFETCH_PRIORITY_NEXT, key=None):
         if key:
-            priority = self._running_priorities.pop(key, priority)
+            granted = self._running_priorities.get(key)
+            if not granted:
+                return  # already released; never double-count a slot
+            priority = granted.pop(0)
+            if not granted:
+                self._running_priorities.pop(key, None)
         self.running = max(0, self.running - 1)
         if priority > PREFETCH_PRIORITY_NEXT:
             self.running_head = max(0, self.running_head - 1)
@@ -867,12 +891,39 @@ _prefetch_gate = None
 _prefetch_semaphore = None
 
 
+def _prefetch_stale_drop(key):
+    _prefetch_inflight.discard(key)
+    _prefetch_inflight_owners.pop(key, None)
+
+
+_prefetch_owner_var = contextvars.ContextVar(
+    "imun_prefetch_owner", default=None)
+
+
+def _queue_prefetch(req, user_id, generation, priority):
+    """Register + spawn one prefetch item under an owner token.
+
+    The token rides a ContextVar (copied into the spawned task)
+    rather than a _prefetch_one parameter, so test doubles with
+    the historical signature keep working."""
+    key = _prefetch_key(req, user_id)
+    owner = object()
+    _prefetch_inflight.add(key)
+    _prefetch_inflight_owners[key] = owner
+    token = _prefetch_owner_var.set(owner)
+    try:
+        _spawn(_prefetch_one(req, user_id, generation,
+                             priority=priority))
+    finally:
+        _prefetch_owner_var.reset(token)
+
+
 def _get_prefetch_gate():
     global _prefetch_gate
     if _prefetch_gate is None:
         _prefetch_gate = _PrefetchGate(
             PREFETCH_CONCURRENCY,
-            on_stale_drop=_prefetch_inflight.discard)
+            on_stale_drop=_prefetch_stale_drop)
     return _prefetch_gate
 # digest -> monotonic of the last foreground (tap) finish. The
 # server has no now-playing concept; this is the closest proxy,
@@ -1762,13 +1813,33 @@ def _note_fake_tier(source, platform, claimed, actual, title):
     if key is None:
         return
     now = time.monotonic()
+    # Distinct-song identity, hashed and bounded: comparing only
+    # the LAST title counted A,B,A as three distinct songs (two
+    # songs benched the source), and title alone merged two
+    # same-title recordings by different artists into one
+    # strike. Callers pass the no-duration identity key.
+    song = hashlib.sha256(str(title).encode("utf-8")).hexdigest()
     with _dead_lock:
         entry = _fake_tier.setdefault(key, {
             "strikes": 0, "last_title": None, "cap": actual,
-            "until": 0.0})
-        if entry["last_title"] != title:
+            "until": 0.0, "songs": {}, "last_at": now})
+        if entry["until"] <= now and now - entry.get(
+                "last_at", now) > FAKE_TIER_BENCH_SECONDS:
+            # A lone strike from long ago is not a pattern with
+            # today's fake: the bench spell is also the strike
+            # memory. (A repeat fake right after a bench expires
+            # still re-benches at once -- last_at is fresh then.)
+            entry["strikes"] = 0
+            entry["songs"] = {}
+            entry["cap"] = actual
+        songs = entry.setdefault("songs", {})
+        if song not in songs:
             entry["strikes"] += 1
-            entry["last_title"] = title
+            songs[song] = now
+            while len(songs) > 32:
+                songs.pop(next(iter(songs)), None)
+        entry["last_title"] = title
+        entry["last_at"] = now
         # The cap only ever tightens on a fresh verdict: a
         # later 320k proof must not raise a cap a 128k proof
         # already set, and vice versa the lowest proven tier
@@ -1920,8 +1991,8 @@ def _load_health():
                     return finite(entry.get(field), now_wall)
                 try:
                     loaded[int(key)] = {
-                        "s": int(finite(entry.get("s"), HEALTH_CAP)),
-                        "f": int(finite(entry.get("f"), HEALTH_CAP)),
+                        "s": finite(entry.get("s"), float(HEALTH_CAP)),
+                        "f": finite(entry.get("f"), float(HEALTH_CAP)),
                         "streak": int(finite(entry.get("streak"), 1000)),
                         "last_fail": stamp("last_fail"),
                         "last_ok": stamp("last_ok"),
@@ -2195,14 +2266,28 @@ def _record_health(source_id, success, kind="music", script_hash=None):
             key = "ss" if success else "sf"
             entry[key] = min(entry.get(key, 0) + 1, HEALTH_CAP)
             entry["last_search"] = time.time()
-        elif success:
-            entry["s"] = min(entry["s"] + 1, HEALTH_CAP)
-            entry["streak"] = 0
-            entry["last_ok"] = time.time()
         else:
-            entry["f"] = min(entry["f"] + 1, HEALTH_CAP)
-            entry["streak"] += 1
-            entry["last_fail"] = time.time()
+            # Decay the stored counts themselves (the search
+            # side already does): _health_score decays by age,
+            # but recording re-stamped last_ok/last_fail, so one
+            # success after 60 idle days resurrected a capped
+            # s=20 history whole (score 10 -> 40) and buried
+            # every currently-healthy source again.
+            last = max(entry.get("last_ok") or 0,
+                       entry.get("last_fail") or 0)
+            if last:
+                age = max(0.0, time.time() - last)
+                factor = 0.5 ** (age / HEALTH_HALF_LIFE_SECONDS)
+                entry["s"] = entry.get("s", 0) * factor
+                entry["f"] = entry.get("f", 0) * factor
+            if success:
+                entry["s"] = min(entry["s"] + 1, HEALTH_CAP)
+                entry["streak"] = 0
+                entry["last_ok"] = time.time()
+            else:
+                entry["f"] = min(entry["f"] + 1, HEALTH_CAP)
+                entry["streak"] += 1
+                entry["last_fail"] = time.time()
     _schedule_health_flush()
 
 
@@ -2248,12 +2333,25 @@ def _music_info(req, platform, song_id, extra=None, token=None):
                           if req.platform == "tx" else ""} - {""}
         info["strMediaMid"] = str(extra.get("strMediaMid") or "") \
             or (req.qq_media_mid if own else "") or song_id
-        extra_song_id = str(extra.get("songId") or "")
-        info["songId"] = int(extra_song_id) \
-            if extra_song_id.isdigit() \
-            else int(req.platform_id) if (
-                own and req.platform == "tx"
-                and req.platform_id.isdigit()) else 0
+        def _song_id_number(text):
+            # isdigit() accepts superscripts ("\u00b2") that int()
+            # then rejects -- one such carried handle crashed
+            # _build_buckets and lost the whole carried phase.
+            # Cap the length too: a 256-digit id is not a platform
+            # id and loses precision crossing into the worker.
+            text = str(text or "").strip()
+            if not text.isdigit() or len(text) > 19:
+                return None
+            try:
+                return int(text)
+            except ValueError:
+                return None
+
+        extra_song_id = _song_id_number(extra.get("songId"))
+        carried_song_id = _song_id_number(req.platform_id) \
+            if own and req.platform == "tx" else None
+        info["songId"] = extra_song_id if extra_song_id is not None \
+            else carried_song_id if carried_song_id is not None else 0
     elif platform == "kg":
         song_hash = str(extra.get("hash") or song_id).upper()
         own = song_hash in {
@@ -2643,7 +2741,7 @@ def _identity_key(req, include_duration=True, legacy=False):
 class _Candidate:
     __slots__ = ("source", "platform", "token", "info", "delay",
                  "started", "called", "called_at", "rank", "seq",
-                 "undeclared", "claimed_token")
+                 "undeclared", "claimed_token", "delivered")
 
     def __init__(self, source, platform, token, info, rank=0):
         self.source = source
@@ -2662,6 +2760,10 @@ class _Candidate:
         # asked and must not record a health failure.
         self.called = False
         self.called_at = None
+        # The source returned an address; unwrap/probe (our
+        # network) is what is still running. A budget-end cut
+        # of such a candidate is not the source failing.
+        self.delivered = False
         self.rank = rank
         self.seq = 0   # health order within the race (tie-break)
         # Asked at 128k despite declaring no tier (see _tokens):
@@ -2819,11 +2921,25 @@ async def _probe(url, duration_ms, timeout):
     """probe_media verdict, bounded; thread keeps running if abandoned."""
     loop = asyncio.get_running_loop()
     try:
-        return await asyncio.wait_for(
+        verdict = await asyncio.wait_for(
             loop.run_in_executor(EXECUTOR, audio_sources.probe_media, url, duration_ms),
             timeout)
     except asyncio.TimeoutError:
         return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # A probe-side bug/transport surprise is inconclusive,
+        # exactly as _probe_resolved_entry and _confirm_unconfirmed
+        # already treat it: the race used to read it as a dead
+        # address, discard a playable fallback, and record a
+        # health failure against the source for our own error.
+        _warn_throttled(f"probe-exception:{type(exc).__name__}",
+                        "probe failed: %s", type(exc).__name__)
+        return {"ok": False, "kind": "network", "message": "网络错误"}
+    if not isinstance(verdict, dict):
+        return {"ok": False, "kind": "network", "message": "网络错误"}
+    return verdict
 
 
 async def _unwrap_endpoint(url, timeout, source_name="",
@@ -2893,9 +3009,18 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                 if "audio/" in content_type or \
                         "application/octet-stream" in content_type:
                     return result["url"]
+                landed_path = urlsplit(result["url"]).path.lower()
                 if result["url"] != url and \
-                        "json" not in content_type:
+                        "json" not in content_type and landed_path.endswith(
+                            (".flac", ".mp3", ".m4a", ".aac", ".wav",
+                             ".ogg", ".opus", ".ape", ".wma")):
                     return result["url"]
+                # A redirect landing on an HTML/JSON envelope page
+                # (text/html, no audio suffix) is not the address:
+                # returning it sent the probe at the envelope and
+                # killed a playable candidate. The GET below reads
+                # the envelope body; if that fails the probe still
+                # follows the redirect from the original URL itself.
                 # JSON (or unlabelled) envelope: GET below reads it.
             elif status in (404, 410):
                 # Definitive: a GET to the same endpoint will not
@@ -2973,25 +3098,46 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                             queue.append(child)
                         elif isinstance(child, str) and child.strip():
                             containers.append({"url": child})
-            values = []
-            for node in containers:
-                for key in ("url", "audio_url", "play_url",
-                            "music_url", "download_url", "link",
-                            "src"):
-                    values.append(node.get(key))
-            if containers:
-                for value in values:
-                    if not isinstance(value, str) or not value.strip():
+            # Key priority across containers, audio suffix first,
+            # image suffix last: {"url": cover.jpg,
+            # "audio_url": song.flac} used to return the cover
+            # (generic "url" was scanned first) and the probe
+            # killed a playable candidate as not_audio.
+            ranked = []
+            for order, node in enumerate(containers):
+                for key_rank, key in enumerate((
+                        "audio_url", "play_url", "music_url",
+                        "download_url", "url", "link", "src")):
+                    value = node.get(key)
+                    if not isinstance(value, str) \
+                            or not value.strip():
                         continue
                     value = value.strip()
-                    if value.startswith(("http://", "https://")):
-                        return value
-                    # Relative / protocol-relative envelope URLs
-                    # are still the real address; returning the
-                    # endpoint instead sent the probe at a JSON
-                    # page and killed a playable candidate.
-                    if value.startswith(("/", "./", "../")):
-                        return urljoin(result["url"], value)
+                    if not value.lower().startswith((
+                            "http://", "https://")) and \
+                            not value.startswith(("/", "./", "../")):
+                        continue
+                    path = urlsplit(value).path.lower()
+                    if path.endswith((".flac", ".mp3", ".m4a",
+                                      ".aac", ".wav", ".ogg",
+                                      ".opus", ".ape", ".wma")):
+                        kind_rank = 0
+                    elif path.endswith((".jpg", ".jpeg", ".png",
+                                        ".gif", ".webp", ".svg",
+                                        ".bmp", ".ico")):
+                        kind_rank = 2
+                    else:
+                        kind_rank = 1
+                    ranked.append((kind_rank, key_rank, order, value))
+            if ranked:
+                value = min(ranked)[3]
+                if value.lower().startswith(("http://", "https://")):
+                    return value
+                # Relative / protocol-relative envelope URLs
+                # are still the real address; returning the
+                # endpoint instead sent the probe at a JSON
+                # page and killed a playable candidate.
+                return urljoin(result["url"], value)
         return url
 
     try:
@@ -3036,7 +3182,8 @@ def _demote_to_actual(candidate, verdict, req):
              candidate.source.get("name"), candidate.platform)
     if not candidate.undeclared:
         _note_fake_tier(candidate.source, candidate.platform,
-                        claimed, actual, req.title)
+                        claimed, actual,
+                        _identity_key(req, include_duration=False))
     candidate.token = actual
     candidate.rank = _rank(req.quality, actual, [actual])
     return True
@@ -3053,7 +3200,13 @@ def _normalize_music_url(url):
     path/query are case-sensitive signed material."""
     if not isinstance(url, str):
         return ""
-    value = url.strip()
+    # Embedded tab/newline/control (copy-paste and script string
+    # joins produce them) and literal spaces: validate_public_url
+    # refuses any of them, so the candidate died as invalid even
+    # though the address is playable once canonicalised the way
+    # browsers do (strip tab/newline, percent-encode spaces).
+    value = re.sub(r"[\x00-\x1f\x7f]+", "", url).strip()
+    value = value.replace(" ", "%20")
     if value.startswith("//"):
         value = "https:" + value
     match = re.match(r"(?i)(https?)://", value)
@@ -3064,6 +3217,12 @@ def _normalize_music_url(url):
 
 async def _run_candidate(candidate, req, deadline_at, background=False):
     """(kind, url, reason, duration_ms); kind live|unreachable|dead."""
+    # Initialised before the try: a failure in the launch-delay
+    # sleep itself used to reach the generic handler with
+    # `started` unbound, and the NameError replaced the real
+    # verdict (the race then rowed a handler bug, not the source).
+    started = time.monotonic()
+    call_timeout = 0.0
     try:
         if candidate.delay:
             await asyncio.sleep(candidate.delay)
@@ -3109,6 +3268,7 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
                                 url_host)
             return ("dead", "", "地址域名不存在",
                     int((time.monotonic() - started) * 1000))
+        candidate.delivered = True
         remaining = max(0.1, deadline_at - time.monotonic())
         url = await _unwrap_endpoint(
             url, min(1.0, remaining),
@@ -3308,6 +3468,24 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             max(starts[id(c)] + _candidate_exposure(
                 c, min_higher_exposure) for c in higher))
 
+    def record_completed_health():
+        # Candidates that already completed really did fail (or
+        # deliver) even when the race itself is torn down.
+        live_sources = {(item[3][0].source["id"],
+                         item[3][0].source.get("script_hash"))
+                        for item in live
+                        if not item[3][0].undeclared
+                        and item[3][0].claimed_token
+                        == item[3][0].token}
+        for source_id, script_hash in live_sources:
+            _record_health(source_id, True, script_hash=script_hash)
+        delivered_ids = {item[3][0].source["id"] for item in live
+                         if not item[3][0].undeclared}
+        for source_id, script_hash in failed_sources:
+            if source_id not in delivered_ids:
+                _record_health(source_id, False,
+                               script_hash=script_hash)
+
     try:
         while pending:
             now = time.monotonic()
@@ -3390,6 +3568,31 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                 candidate = pending.pop(task)
                 if task.cancelled():
                     continue
+                if task.exception() is not None:
+                    # _run_candidate catches its own failures, so
+                    # an exception here is a handler bug: it used
+                    # to propagate out of the race, orphan every
+                    # still-pending candidate (they kept calling
+                    # sources with no health/attempt accounting),
+                    # and 500 the phase. Row it as a dead
+                    # candidate and keep racing the field.
+                    log.warning(
+                        "candidate task failed source=%s "
+                        "platform=%s quality=%s: %s",
+                        candidate.source.get("name"),
+                        candidate.platform, candidate.token,
+                        type(task.exception()).__name__)
+                    attempts.append(candidate.attempt(
+                        "fail", "音源没有返回有效地址",
+                        int((time.monotonic() - (
+                            candidate.called_at
+                            or race_started)) * 1000)))
+                    if candidate.called and not candidate.undeclared \
+                            and not candidate.delivered:
+                        failed_sources.add(
+                            (candidate.source["id"],
+                             candidate.source.get("script_hash")))
+                    continue
                 kind, url, reason, ms = task.result()
                 if kind == "live":
                     _note_tier_latency(candidate, ms)
@@ -3442,24 +3645,16 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         # candidates that already completed really did fail (or
         # deliver): their health used to vanish with the
         # cancellation, so a dead source racing only as the
-        # identity/carried loser was never demoted.
-        live_sources = {(item[3][0].source["id"],
-                         item[3][0].source.get("script_hash"))
-                        for item in live
-                        if not item[3][0].undeclared
-                        and item[3][0].claimed_token
-                        == item[3][0].token}
-        for source_id, script_hash in live_sources:
-            _record_health(source_id, True, script_hash=script_hash)
-        # A demoted delivery earns no credit above, but it did
-        # deliver a playable address: a sibling candidate's
-        # failure must not count against the source either.
-        delivered_ids = {item[3][0].source["id"] for item in live
-                         if not item[3][0].undeclared}
-        for source_id, script_hash in failed_sources:
-            if source_id not in delivered_ids:
-                _record_health(source_id, False,
-                               script_hash=script_hash)
+        # identity/carried loser was never demoted. A demoted
+        # delivery earns no credit, but a sibling candidate's
+        # failure must not count against its source either
+        # (record_completed_health excludes delivered sources).
+        record_completed_health()
+        _cancel_background(pending)
+        raise
+    except Exception:
+        # Never orphan pending candidates on a race bug.
+        record_completed_health()
         _cancel_background(pending)
         raise
     outcome = best_live()
@@ -3472,15 +3667,21 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     for task, candidate in list(pending.items()):
         if candidate.called and not won and not grace_cut:
             timed_out.add(id(candidate))
+            # A candidate that already delivered an address was
+            # cut in unwrap/probe -- our network, not the source
+            # failing (the fallback-winner rule). Row it as
+            # unconfirmed (a non-verdict for pick eviction and
+            # the upgrade spell) and record no health failure.
             attempts.append(candidate.attempt(
-                "fail", "超时未响应",
+                "fail",
+                "验活未确认" if candidate.delivered else "超时未响应",
                 int((time.monotonic()
                      - (candidate.called_at or race_started)) * 1000)))
             # A candidate called only a sliver before the budget
             # ended (late identity race, second wave near the
             # deadline) never had a fair exposure: log the
             # timeout, do not count it toward demotion.
-            if not candidate.undeclared and (
+            if not candidate.undeclared and not candidate.delivered and (
                     candidate.called_at is None or
                     budget_end - candidate.called_at >= 1.0):
                 failed_sources.add((candidate.source["id"],
@@ -3593,7 +3794,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     # address; the probe timeout is the server's network, not the
     # source's failure. Recording it as a health failure demoted
     # exactly the sources that were winning slow-CDN songs.
-    if fallback is not None:
+    if fallback is not None and not fallback[0].undeclared:
+        # An undeclared-tier fallback earns no health accounting
+        # (see _tokens), so it must not suppress a genuine
+        # declared-tier failure of the same source either -- the
+        # live path already excludes undeclared deliveries from
+        # delivered_ids for exactly this reason.
         failed_sources = {item for item in failed_sources
                           if item[0] != fallback[0].source["id"]}
     for source_id, script_hash in failed_sources:
@@ -5292,9 +5498,20 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                             counts["error"] += 1
                             excluded.add(task_meta[task])
                         else:
-                            status = task.result()[1]
+                            task_hits, status = task.result()
                             counts[status] += 1
+                            # A task that completed after the wait
+                            # batch was taken (its completion raced
+                            # the confident break) already answered:
+                            # its hits and its platform's answer
+                            # count exactly like a batch member's,
+                            # or a better-platform pick in hand was
+                            # dropped for the first confident one
+                            # and the absence proof lost a platform
+                            # that did answer.
+                            hits.extend(task_hits)
                             if status == "answered":
+                                answered_platforms.add(pending[task])
                                 platform_answered_ever.add(
                                     pending[task])
                             if status in ("error", "abandoned"):
@@ -5338,6 +5555,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                                               platform)
                 _cancel_background(list(pending))
                 pending.clear()
+        exact = [h for h in hits if is_exact(h)]
         answered_by_keyword.append(set(answered_platforms))
         for h in exact:
             if h["duration_ms"] and req.duration_ms and abs(
@@ -5792,6 +6010,20 @@ def _upgrade_inconclusive(req, body):
                for a in higher)
 
 
+def _note_upgrade_attempt(digest, spell):
+    """Record an upgrade attempt as most-recently-used.
+
+    Plain assignment keeps the ORIGINAL insertion position, so
+    a digest re-attempted after its spell expired still sat at
+    the eviction head: the next new digest at the cap evicted
+    it and forgot the spell it had just earned, re-racing the
+    same song at once."""
+    _upgrade_attempts.pop(digest, None)
+    while len(_upgrade_attempts) >= CACHE_LIMIT:
+        _upgrade_attempts.pop(next(iter(_upgrade_attempts)), None)
+    _upgrade_attempts[digest] = (time.monotonic(), spell)
+
+
 def _schedule_upgrade(req, user_id, digest,
                       retry_seconds=UPGRADE_RETRY_SECONDS,
                       delay_seconds=UPGRADE_SCHEDULE_DELAY_SECONDS):
@@ -5821,9 +6053,7 @@ def _schedule_upgrade(req, user_id, digest,
     if len(_upgrade_inflight) + len(_prefetch_inflight) \
             >= PREFETCH_QUEUE_LIMIT:
         return False
-    if len(_upgrade_attempts) >= CACHE_LIMIT:
-        _upgrade_attempts.pop(next(iter(_upgrade_attempts)), None)
-    _upgrade_attempts[digest] = (now, retry_seconds)
+    _note_upgrade_attempt(digest, retry_seconds)
     _upgrade_inflight.add(digest)
 
     async def run():
@@ -5838,7 +6068,7 @@ def _schedule_upgrade(req, user_id, digest,
                 # to burn the full 30-minute throttle, so every
                 # re-prefetch in that spell reported the song warm
                 # at 128k and never re-raced. Retry in 5 minutes.
-                _upgrade_attempts[digest] = (time.monotonic(), 300)
+                _note_upgrade_attempt(digest, 300)
                 log.info("upgrade race failed title=%s status=%d",
                          req.title[:64], status)
             elif _below_desired(req, body.get("quality")):
@@ -5849,9 +6079,8 @@ def _schedule_upgrade(req, user_id, digest,
                 # platform declares no flac) -- prove nothing about
                 # flac existing, yet used to burn 6h at 320k.
                 if _upgrade_inconclusive(req, body):
-                    _upgrade_attempts[digest] = (
-                        time.monotonic(),
-                        UPGRADE_INCONCLUSIVE_RETRY_SECONDS)
+                    _note_upgrade_attempt(
+                        digest, UPGRADE_INCONCLUSIVE_RETRY_SECONDS)
                     log.info("upgrade landed %s inconclusive, "
                              "retry in %ds title=%s",
                              body.get("quality"),
@@ -5865,7 +6094,7 @@ def _schedule_upgrade(req, user_id, digest,
             # Same as a failed status: an exception proved
             # nothing about the higher tier, so it must not burn
             # the caller's full spell (up to 6h at 320k).
-            _upgrade_attempts[digest] = (time.monotonic(), 300)
+            _note_upgrade_attempt(digest, 300)
             log.warning("upgrade race failed title=%s",
                         req.title[:64], exc_info=True)
         finally:
@@ -5922,7 +6151,49 @@ async def _resolve_track(req, user_id, log=True, background=False,
     leader_duration = _inflight_durations.get(key, 0)
     own_task = None
     own_raced = False  # this caller already ran its own race
+    leader_failed = False  # leader raised / was cancelled
     status, body = None, None
+
+    async def await_leader(timeout):
+        """Leader result, None on timeout, 404 on leader failure.
+
+        A leader exception used to propagate into every follower
+        (and the leader's own caller) as a 500, and a cancelled
+        leader cancelled its followers through the shield even
+        though they never asked to stop. The follower instead
+        falls into the fresh-race path below; the leader caller
+        gets a graceful 404. Caller cancellation still raises.
+        """
+        nonlocal leader_failed
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(task), timeout)
+        except asyncio.TimeoutError:
+            return None
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            leader_failed = True
+            return 404, {"detail": "全部音源都没有返回可播地址",
+                         "attempts": []}
+        except Exception:
+            leader_failed = True
+            logger.warning("resolve leader failed title=%s",
+                           req.title[:64], exc_info=True)
+            return 404, {"detail": "全部音源都没有返回可播地址",
+                         "attempts": []}
+
+    async def own_inner(**kwargs):
+        try:
+            return await _resolve_track_inner(
+                req, user_id, background, upgrade, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("resolve own race failed title=%s",
+                           req.title[:64], exc_info=True)
+            return 404, {"detail": "全部音源都没有返回可播地址",
+                         "attempts": []}
     if not leader and leader_duration and req.duration_ms \
             and abs(leader_duration - req.duration_ms) > 15000:
         # Same title/artist/version, far-off duration: a
@@ -5933,8 +6204,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
         # caches inside still gate on duration.
         leader_background = background
         own_raced = True
-        status, body = await _resolve_track_inner(
-            req, user_id, background, upgrade)
+        status, body = await own_inner()
     elif leader_background and not background and not task.done():
         # A tap joining a prefetch leader: give the leader a
         # grace measured from ITS start, then race our own
@@ -5946,15 +6216,12 @@ async def _resolve_track(req, user_id, log=True, background=False,
         grace = leader_started + LEADER_GRACE_SECONDS \
             - time.monotonic()
         if grace > 0:
-            try:
-                status, body = await asyncio.wait_for(
-                    asyncio.shield(task), grace)
-            except asyncio.TimeoutError:
-                status, body = None, None
+            result = await await_leader(grace)
+            if result is not None:
+                status, body = result
         if status is None and not task.done():
             remaining = started + TOTAL_BUDGET - time.monotonic()
-            own_task = asyncio.create_task(_resolve_track_inner(
-                req, user_id, background, upgrade,
+            own_task = asyncio.create_task(own_inner(
                 budget_seconds=max(0.5, remaining)))
             pending = {task, own_task}
             deadline = started + TOTAL_BUDGET
@@ -5994,13 +6261,13 @@ async def _resolve_track(req, user_id, log=True, background=False,
             if leader_background else TOTAL_BUDGET
         wait = leader_started + leader_budget \
             + LEADER_WAIT_SLACK_SECONDS - time.monotonic()
-        try:
-            status, body = await asyncio.wait_for(
-                asyncio.shield(task), max(0.0, wait))
-        except asyncio.TimeoutError:
+        result = await await_leader(max(0.0, wait))
+        if result is None:
             status, body = 404, {
                 "detail": "全部音源都没有返回可播地址",
                 "attempts": []}
+        else:
+            status, body = result
     if status != 200 and not background and own_task is None \
             and not own_raced:
         # A tap that joined a losing leader (background leader
@@ -6019,23 +6286,33 @@ async def _resolve_track(req, user_id, log=True, background=False,
         carried_unraced = any(
             leader_carried.get(platform) != song_id
             for platform, song_id in _carried_ids(req).items())
-        if remaining > 1.0 and (leader_background
+        if remaining > 1.0 and ((leader_failed and not leader)
+                                or leader_background
                                 or started - leader_started > 1.0
                                 or (not leader and not own_raced
                                     and carried_unraced)):
             if _inflight.get(key) is entry:
                 _inflight.pop(key, None)
                 _inflight_durations.pop(key, None)
-            status, body = await _resolve_track_inner(
-                req, user_id, background, upgrade,
+            status, body = await own_inner(
                 budget_seconds=remaining)
+    if status is None:
+        # Leader finished in the gap between the grace check and
+        # the own-race branch without a result being collected.
+        status, body = 404, {
+            "detail": "全部音源都没有返回可播地址", "attempts": []}
     if not background and status == 200:
         # Closest proxy for "now playing": keep this song's
         # queued whole-song download alive when the next
         # prefetch batch cancels stale queued downloads.
-        _foreground_digests[_song_digest(req)] = time.monotonic()
-        _foreground_digests[_song_digest(
-            req, include_duration=False)] = time.monotonic()
+        # Move-to-end on refresh: plain assignment kept the
+        # first-play position, so the song playing NOW could be
+        # the cap eviction victim and lose its stale-download
+        # protection to the next prefetch batch.
+        for digest in (_song_digest(req),
+                       _song_digest(req, include_duration=False)):
+            _foreground_digests.pop(digest, None)
+            _foreground_digests[digest] = time.monotonic()
         while len(_foreground_digests) > CACHE_LIMIT:
             _foreground_digests.pop(
                 next(iter(_foreground_digests)), None)
@@ -6121,6 +6398,21 @@ async def _resolve_track_inner(req, user_id, background=False,
 
     async def finish(outcome, cached=False, entry=None):
         candidate, url, confirmed, ms = outcome
+
+        def guard(label, fn, default=None):
+            # Every side effect below (download queue, upgrade
+            # schedule, winner boost, address store, confirm
+            # spawn) is cache/bookkeeping work for a FUTURE play:
+            # an exception in any of them used to propagate out
+            # of finish and turn an address already in hand into
+            # a 404 for this play. Log and serve the address;
+            # the next hit re-ensures whatever was skipped.
+            try:
+                return fn()
+            except Exception:
+                log.warning("finish %s failed title=%s", label,
+                            req.title[:64], exc_info=True)
+                return default
         # Whole-song file cache in the background (local disk, then
         # NAS sync); this play keeps the upstream address. Also on a
         # resolved-address hit: that used to skip the download, so a
@@ -6164,17 +6456,21 @@ async def _resolve_track_inner(req, user_id, background=False,
             # next hit schedules the upgrade.
             and (not cached or confirmed)
             and _below_desired(req, candidate.token))
-        upgrade_scheduled = below_desired and _schedule_upgrade(
-            req, user_id, _song_digest(req),
-            retry_seconds=UPGRADE_RETRY_SECONDS
-            if candidate.token == "128k"
-            else UPGRADE_RETRY_SECONDS_320K)
+        upgrade_scheduled = below_desired and guard(
+            "upgrade-schedule",
+            lambda: _schedule_upgrade(
+                req, user_id, _song_digest(req),
+                retry_seconds=UPGRADE_RETRY_SECONDS
+                if candidate.token == "128k"
+                else UPGRADE_RETRY_SECONDS_320K),
+            default=False)
         if upgrade_scheduled and not cached:
             log.info("low-tier win %s: upgrade race scheduled, "
                      "low download skipped title=%s",
                      candidate.token, req.title[:64])
         else:
-            song_cache.schedule_download(
+            guard("schedule-download", lambda:
+                  song_cache.schedule_download(
                 url, _song_digest(req), candidate.platform,
                 str(candidate.info.get("songmid") or
                     candidate.info.get("id") or "song"),
@@ -6185,7 +6481,7 @@ async def _resolve_track_inner(req, user_id, background=False,
                 # behind tap/prefetch downloads for the next
                 # switch.
                 priority=song_cache.DOWNLOAD_PRIORITY_UPGRADE
-                if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL)
+                if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL))
         if confirmed and candidate.source["id"] is not None \
                 and not candidate.undeclared \
                 and candidate.claimed_token == candidate.token:
@@ -6194,8 +6490,8 @@ async def _resolve_track_inner(req, user_id, background=False,
             # is not health-accounted (see _tokens), and neither
             # is a demoted fake-tier win: the boost would jump
             # it back into the first wave of the tier it fakes.
-            _set_last_winner(candidate.source["id"],
-                             candidate.platform)
+            guard("last-winner", lambda: _set_last_winner(
+                candidate.source["id"], candidate.platform))
         if not cached and confirmed \
                 and candidate.source["id"] is not None:
             # Store ONLY under the won tier. The old dual-key store
@@ -6207,7 +6503,8 @@ async def _resolve_track_inner(req, user_id, background=False,
             # and an explicit tier reuses a won tier at or below it.
             # _store_resolved also files the no-duration-bucket alias
             # key (same won tier), never the requested quality.
-            _store_resolved(req, candidate, url, confirmed=True)
+            guard("store-resolved", lambda: _store_resolved(
+                req, candidate, url, confirmed=True))
         if not confirmed and not cached \
                 and candidate.source["id"] is not None:
             # The probe timed out, so this address used to go
@@ -6218,18 +6515,21 @@ async def _resolve_track_inner(req, user_id, background=False,
             # background with a longer budget: confirmation
             # upgrades it to the full TTL, failure evicts it.
             # Playback never waits for either.
-            stored = _store_resolved(req, candidate, url,
-                                     confirmed=False)
+            stored = guard("store-unconfirmed", lambda:
+                           _store_resolved(req, candidate, url,
+                                           confirmed=False))
             if stored is not None:
-                _spawn(_confirm_unconfirmed(req, candidate, url,
-                                            stored))
+                guard("confirm-spawn", lambda: _spawn(
+                    _confirm_unconfirmed(req, candidate, url,
+                                         stored)))
         if not confirmed and cached and entry is not None \
                 and candidate.source["id"] is not None:
             # Prefetch/tap hit on an unconfirmed entry: continue
             # the confirmation (deduped on the entry) instead of
             # treating the hit as settled. The download above is
             # likewise re-ensured on every such hit.
-            _spawn(_confirm_unconfirmed(req, candidate, url, entry))
+            guard("confirm-spawn", lambda: _spawn(
+                _confirm_unconfirmed(req, candidate, url, entry)))
         winner_attempt = candidate.attempt(
             "success",
             "验活未确认" if not confirmed
@@ -7224,7 +7524,7 @@ def _resolved_probe_keys(req):
     return list(dict.fromkeys(keys))
 
 
-async def _probe_resolved_entry(cached, req, timeout):
+async def _probe_resolved_entry(cached, req, timeout, _retried=False):
     """Re-probe one stale resolved entry, deduped across
     concurrent callers. The per-call probed set only deduped
     within one _resolved_cache_hit: a tap and a prefetch (or an
@@ -7235,7 +7535,9 @@ async def _probe_resolved_entry(cached, req, timeout):
     gets a timeout verdict while the probe finishes in the
     background and still refreshes the entry for the next tap."""
     key = id(cached)
-    task = _resolved_probe_inflight.get(key)
+    existing = _resolved_probe_inflight.get(key)
+    task = existing[0] if existing else None
+    leader_timeout = existing[1] if existing else None
     if task is None or task.done():
         async def run():
             try:
@@ -7276,7 +7578,8 @@ async def _probe_resolved_entry(cached, req, timeout):
                                 cached.get("source") or {},
                                 cached.get("platform"),
                                 cached["quality"], actual,
-                                req.title)
+                                _identity_key(
+                                    req, include_duration=False))
                         cached["quality"] = actual
                     now = time.monotonic()
                     cached["verified_at"] = now
@@ -7291,15 +7594,32 @@ async def _probe_resolved_entry(cached, req, timeout):
                     _evict_resolved(cached)
                 return verdict
             finally:
-                if _resolved_probe_inflight.get(key) is task:
+                current = _resolved_probe_inflight.get(key)
+                if current is not None and current[0] is task:
                     _resolved_probe_inflight.pop(key, None)
         task = asyncio.create_task(run())
-        _resolved_probe_inflight[key] = task
+        leader_timeout = timeout
+        _resolved_probe_inflight[key] = (task, timeout)
+    started = time.monotonic()
     try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout)
+        verdict = await asyncio.wait_for(
+            asyncio.shield(task), timeout)
     except asyncio.TimeoutError:
         return {"ok": False, "kind": "timeout",
                 "message": "后端无响应（超时）"}
+    if verdict.get("kind") == "timeout" and not _retried \
+            and leader_timeout is not None \
+            and leader_timeout < timeout - 0.05:
+        # The shared probe was capped by a short-budget leader
+        # (a tap's 1s beside a prefetch's 2s): its timeout is
+        # the leader's cap, not this waiter's verdict. One fresh
+        # probe inside the waiter's remaining budget, mirroring
+        # _lookup_file's leader-deadline retry.
+        remaining = timeout - (time.monotonic() - started)
+        if remaining > 0.05:
+            return await _probe_resolved_entry(
+                cached, req, remaining, _retried=True)
+    return verdict
 
 
 async def _resolved_cache_hit(req, background=False):
@@ -7485,10 +7805,14 @@ def _note_prefetch_satisfied(req):
     for key in [k for k, until in _prefetch_satisfied.items()
                 if until <= now]:
         del _prefetch_satisfied[key]
+    key = _prefetch_satisfied_key(req)
+    # Refreshing an existing key must not evict another song
+    # (the cap check ran before the assignment either way) and
+    # moves it to the recent end.
+    _prefetch_satisfied.pop(key, None)
     while len(_prefetch_satisfied) >= CACHE_LIMIT:
         _prefetch_satisfied.pop(next(iter(_prefetch_satisfied)), None)
-    _prefetch_satisfied[_prefetch_satisfied_key(req)] = (
-        now + PREFETCH_SATISFIED_SECONDS)
+    _prefetch_satisfied[key] = now + PREFETCH_SATISFIED_SECONDS
 
 
 async def _already_cached(req):
@@ -7555,6 +7879,7 @@ def _prefetch_key(req, user_id=None):
 async def _prefetch_one(req, user_id, generation=0,
                         priority=PREFETCH_PRIORITY_NEXT):
     key = _prefetch_key(req, user_id)
+    _owner = _prefetch_owner_var.get()
     started = time.monotonic()
     if priority == PREFETCH_PRIORITY_HEAD:
         generations = _prefetch_head_generation
@@ -7722,7 +8047,13 @@ async def _prefetch_one(req, user_id, generation=0,
         log.warning("prefetch failed title=%s", req.title[:64],
                     exc_info=True)
     finally:
-        _prefetch_inflight.discard(key)
+        # Only the owner frees the marker: after a stale-drop the
+        # same key may already belong to a re-queued item.
+        # Direct callers (no owner) keep the historical discard
+        # when no queued owner is registered.
+        if _prefetch_inflight_owners.get(key) is _owner:
+            _prefetch_inflight_owners.pop(key, None)
+            _prefetch_inflight.discard(key)
 
 
 def warm_catalog_songs(items, limit=6):
@@ -7773,11 +8104,10 @@ def warm_catalog_songs(items, limit=6):
             continue
         if _prefetch_satisfied_warm(req):
             continue  # just warmed and still warm; see registry
-        _prefetch_inflight.add(key)
         # Head priority: nobody pressed play on these yet, so a
         # real next-track window always takes slots ahead of them.
-        _spawn(_prefetch_one(req, 0, generation,
-                             priority=PREFETCH_PRIORITY_HEAD))
+        _queue_prefetch(req, 0, generation,
+                        PREFETCH_PRIORITY_HEAD)
         queued += 1
     if queued:
         log.info("mode feed warm queued=%d titles=%s", queued,
@@ -7912,9 +8242,7 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
                 >= PREFETCH_QUEUE_LIMIT:
             dropped += 1
         else:
-            _prefetch_inflight.add(key)
-            _spawn(_prefetch_one(req, user.id, generation,
-                                 priority=priority))
+            _queue_prefetch(req, user.id, generation, priority)
             queued += 1
     # One line per warm request: whether the client's prefetch
     # reached the server at all, and why items were not queued,

@@ -131,14 +131,21 @@ enum NeteaseCDNHost {
             let state = table[host], twinState = table[twinHost]
             guard isFresh(state, now: now) else { return false }
             guard isFresh(twinState, now: now) else { return true }
-            return (twinState?.answeredAt ?? -.infinity) > (state?.answeredAt ?? -.infinity)
+            func answered(_ s: HostState?) -> TimeInterval {
+                guard let at = s?.answeredAt, at.isFinite else { return -.infinity }
+                return at
+            }
+            return answered(twinState) > answered(state)
         }
         return useTwin ? twin : url
     }
 
     private static func isFresh(_ state: HostState?, now: TimeInterval) -> Bool {
-        guard let failedAt = state?.failedAt else { return false }
-        return now - failedAt < unreachableTTL
+        guard let failedAt = state?.failedAt, failedAt.isFinite, now.isFinite else {
+            return false
+        }
+        let age = now - failedAt
+        return age >= 0 && age < unreachableTTL
     }
 
     /// Forgets every host, for tests.

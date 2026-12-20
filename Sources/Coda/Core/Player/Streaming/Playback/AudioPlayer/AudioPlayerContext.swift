@@ -43,12 +43,14 @@ final class AudioPlayerContext {
                           when inState: ((AudioPlayer.InternalState) -> Bool)? = nil)
     {
         let newValues = playerStateAndStopReason(for: state)
-        if let stopReason = newValues.stopReason {
-            self.stopReason.write { $0 = stopReason }
-        }
         guard state != internalState else { return }
         if let inState = inState, !inState(internalState) {
             return
+        }
+        // Written only for an accepted transition: a rejected one
+        // used to overwrite the stop reason anyway.
+        if let stopReason = newValues.stopReason {
+            self.stopReason.write { $0 = stopReason }
         }
         playerInternalState.write { $0 = state }
         let previousPlayerState = self.state.value

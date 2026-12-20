@@ -35,7 +35,10 @@ class AudioEntry {
 
     var progress: Double {
         lock.lock(); defer { lock.unlock() }
-        return seekTime + (Double(framesState.played) / outputAudioFormat.sampleRate)
+        let rate = outputAudioFormat.sampleRate
+        guard rate.isFinite, rate > 0, seekTime.isFinite else { return 0 }
+        let value = seekTime + Double(framesState.played) / rate
+        return value.isFinite ? max(value, 0) : 0
     }
 
     var framesPlayed: Int {
@@ -58,7 +61,7 @@ class AudioEntry {
     private var averagePacketByteSize: Double {
         let packets = processedPacketsState
         guard !packets.isEmpty else { return 0 }
-        return Double(packets.sizeTotal / packets.count)
+        return Double(packets.sizeTotal) / Double(packets.count)
     }
 
     private let source: CoreAudioStreamSource
@@ -131,7 +134,7 @@ class AudioEntry {
     func calculatedBitrate() -> Double {
         lock.lock(); defer { lock.unlock() }
         let packets = processedPacketsState
-        if packetDuration > 0 {
+        if packetDuration.isFinite, packetDuration > 0 {
             let packetsCount = packets.count
             if packetsCount > estimationMinPacketsPreferred ||
                 (audioStreamFormat.mBytesPerFrame == 0 && packetsCount > estimationMinPackets)
@@ -139,17 +142,28 @@ class AudioEntry {
                 return averagePacketByteSize / packetDuration * 8
             }
         }
-        return (Double(audioStreamFormat.mBytesPerFrame) * audioStreamFormat.mSampleRate) * 8
+        let fallback = Double(audioStreamFormat.mBytesPerFrame)
+            * audioStreamFormat.mSampleRate * 8
+        return fallback.isFinite && fallback > 0 ? fallback : 0
     }
 
     func progressInFrames() -> Float {
         lock.lock(); defer { lock.unlock() }
-        return (Float(seekTime) * Float(audioStreamFormat.mSampleRate)) + Float(framesState.played)
+        guard seekTime.isFinite, audioStreamFormat.mSampleRate.isFinite,
+              audioStreamFormat.mSampleRate > 0 else {
+            return Float(max(framesState.played, 0))
+        }
+        let frames = seekTime * audioStreamFormat.mSampleRate
+            + Double(framesState.played)
+        return frames.isFinite ? Float(max(frames, 0)) : 0
     }
 
     func duration(allowEstimate: Bool = true) -> Double {
         lock.lock()
-        guard sampleRate > 0 else {
+        // sampleRate and the format's rate are separate fields; a
+        // zero/NaN format rate divided into inf/NaN durations.
+        guard sampleRate > 0, audioStreamFormat.mSampleRate.isFinite,
+              audioStreamFormat.mSampleRate > 0 else {
             lock.unlock()
             return 0
         }
@@ -162,7 +176,10 @@ class AudioEntry {
         if let audioDataPacketOffset = audioStreamState.dataPacketOffset {
             let framesPerPacket = UInt64(audioStreamFormat.mFramesPerPacket)
             if audioDataPacketOffset > 0, framesPerPacket > 0 {
-                let duration = Double(audioDataPacketOffset * framesPerPacket) / audioStreamFormat.mSampleRate
+                let (frames, overflow) = audioDataPacketOffset
+                    .multipliedReportingOverflow(by: framesPerPacket)
+                guard !overflow else { lock.unlock(); return 0 }
+                let duration = Double(frames) / audioStreamFormat.mSampleRate
                 lock.unlock()
                 return duration
             }
@@ -170,18 +187,22 @@ class AudioEntry {
         lock.unlock()
         guard allowEstimate else { return 0 }
         let calculatedBitrate = self.calculatedBitrate()
-        if calculatedBitrate < 1.0 || source.length == 0 {
+        if !calculatedBitrate.isFinite || calculatedBitrate < 1.0 || source.length <= 0 {
             return 0
         }
-        return Double(audioDataLengthBytes()) / (calculatedBitrate / 8)
+        let estimate = Double(audioDataLengthBytes()) / (calculatedBitrate / 8)
+        return estimate.isFinite && estimate > 0 ? estimate : 0
     }
 
     func audioDataLengthBytes() -> UInt {
         if let byteCount = audioStreamState.dataByteCount {
-            return UInt(byteCount)
+            return byteCount > 0 ? UInt(byteCount) : 0
         }
-        guard source.length > 0 else { return 0 }
-        return UInt(source.length) - UInt(audioStreamState.dataOffset)
+        // Negative/oversized offsets trapped the UInt conversions
+        // and subtraction.
+        guard source.length > 0,
+              audioStreamState.dataOffset < UInt64(source.length) else { return 0 }
+        return UInt(UInt64(source.length) - audioStreamState.dataOffset)
     }
 }
 

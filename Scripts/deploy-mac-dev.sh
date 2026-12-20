@@ -2,6 +2,9 @@
 # Build and replace the local development app with a stable Keychain identity.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ $# -gt 1 ]; then
+  echo "usage: $(basename "$0") [debug|release]" >&2; exit 2
+fi
 IDENTITY="${CODA_DEV_SIGN_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
   IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development:.*\)"/\1/p')"

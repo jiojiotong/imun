@@ -318,11 +318,11 @@ struct TrackRow: View {
     @ViewBuilder
     private var artwork: some View {
         #if os(iOS)
-        Button(action: onPlay) {
+        Button(action: playSelectedTrack) {
             artworkImage
         }
         .buttonStyle(.plain)
-        .disabled(!isPlayable)
+        .disabled(!isPlayable && !needsNetwork)
         .accessibilityLabel("播放：\(track.name)")
         #else
         if track.album.id != 0, !track.album.name.isEmpty {
@@ -406,12 +406,15 @@ struct TrackRow: View {
             if isCurrent && !highlightsTopRanks {
                 PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
             } else if isHovering, isPlayable, !highlightsTopRanks {
-                Button(action: onPlay) {
+                Button(action: playSelectedTrack) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
+                .accessibilityLabel("播放：\(track.name)")
             } else {
                 Text(String(index))
                     .font(.system(size: 12).monospacedDigit())
@@ -531,7 +534,7 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var contextMenuItems: some View {
-        Button("播放") { onPlay() }
+        Button("播放") { playSelectedTrack() }
         TrackDownloadActions(track: track)
         Button("下一首播放") {
             player.addToPlayNext(track)
@@ -609,9 +612,11 @@ struct TrackRow: View {
             }
         }
         Divider()
-        Button("复制链接") {
-            Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
-            ToastCenter.shared.show(String(localized: "链接已复制"))
+        if let shareURL = track.musicShareURL {
+            Button("复制链接") {
+                Platform.copyToPasteboard(string: shareURL.absoluteString)
+                ToastCenter.shared.show(String(localized: "链接已复制"))
+            }
         }
         if let url = track.musicShareURL {
             ShareLink(item: url) {

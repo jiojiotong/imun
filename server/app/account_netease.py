@@ -19,7 +19,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
-from .provider_base import string
+from .provider_base import clamp_int, string
 from .provider_netease import _song as _catalog_song
 from .provider_netease import _summary as _catalog_summary
 from .schemas import CatalogItem
@@ -64,8 +64,12 @@ _COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 
 
 def _cookie_pair_ok(name, value) -> bool:
-    return (isinstance(name, str) and bool(_COOKIE_NAME.match(name))
+    # Size caps too: a 100k-char MUSIC_U / 5k-char name in the
+    # saved file rode into every catalog Cookie header verbatim.
+    return (isinstance(name, str) and len(name) <= 128
+            and bool(_COOKIE_NAME.match(name))
             and isinstance(value, str) and bool(value)
+            and len(value) <= 8192
             and not any(c == ';' or c.isspace()
                         or ord(c) < 32 or ord(c) == 127
                         for c in value))
@@ -191,10 +195,8 @@ def absorb_cookies(cookies) -> bool:
         merged = dict(cred.get('cookies') or {})
         changed = False
         for name, value in dict(cookies).items():
-            if name in _ROTATING_COOKIES and isinstance(value, str) \
-                    and value and not any(
-                        c == ';' or c.isspace() or ord(c) < 32
-                        or ord(c) == 127 for c in value) \
+            if name in _ROTATING_COOKIES \
+                    and _cookie_pair_ok(name, value) \
                     and merged.get(name) != value:
                 merged[name] = value
                 changed = True
@@ -256,12 +258,17 @@ def _code(raw):
     if isinstance(raw, float) and raw.is_integer():
         return int(raw)
     text = str(raw).strip()
-    # "+200" / "200.0" are the same code re-serialized; raising
-    # here failed the whole login check on a healthy answer.
+    # "+200" / "200.0" / "2e2" are the same code re-serialized;
+    # raising here failed the whole login check on a healthy
+    # answer.
     import re as _re
-    if not _re.fullmatch(r'[+-]?[0-9]{1,9}([.]0+)?', text):
+    if not _re.fullmatch(
+            r'[+-]?[0-9]{1,9}([.]0+)?([eE][+-]?[0-9]{1,3})?', text):
         raise ValueError('invalid response code')
-    return int(text.split('.')[0])
+    number = float(text)
+    if not number.is_integer() or abs(number) >= 10 ** 10:
+        raise ValueError('invalid response code')
+    return int(number)
 
 
 def _code_is(raw, expected):
@@ -346,8 +353,20 @@ async def _profile(client):
         last_error_code = code
         return None
     person = data.get('profile')
-    if not isinstance(person, dict):
-        return None
+    if not isinstance(person, dict) or not _uid_text(
+            person.get('userId')):
+        # account={id, userName} spelling of the same profile:
+        # a shell profile beside it failed verification of a
+        # live session.
+        account = data.get('account')
+        if isinstance(account, dict) and _uid_text(
+                account.get('id') or account.get('userId')):
+            person = {'userId': account.get('id')
+                      or account.get('userId'),
+                      'nickname': account.get('userName')
+                      or account.get('nickname') or ''}
+        elif not isinstance(person, dict):
+            return None
     uid = _uid_text(person.get('userId'))
     if not uid:
         return None
@@ -366,7 +385,11 @@ async def start() -> dict:
             last_stage = 'qrcode_response'
             last_error_code = _code(data.get('code'))
             key = data.get("unikey")
-            if last_error_code != 200 or not isinstance(key, str) or not key: raise RuntimeError("NetEase QR key unavailable")
+            if last_error_code != 200 or not isinstance(key, str) \
+                    or not key.strip() or len(key) > 512 \
+                    or any(c.isspace() or ord(c) < 32
+                           or ord(c) == 127 for c in key):
+                raise RuntimeError("NetEase QR key unavailable")
             url = (_BASE + "/login?codekey=" + quote(key, safe="")
                    + "&chainId=" + quote(_eapi_mod.chain_id(), safe=""))
             import io
@@ -557,22 +580,25 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     # A malformed body (data as a list) used to raise AttributeError
     # out of the fallback contract: callers expect None, not a crash.
     body = data.get("data")
-    songs = None
+    # Try each spelling until one yields parseable rows: a
+    # shell dailySongs=[{garbage}] shadowed the real songs
+    # beside it via `or` and the daily list came back None.
+    found = {}
     if isinstance(body, dict):
-        songs = (body.get("dailySongs")
-                 or body.get("recommendSongs")
-                 or body.get("songs"))
-    if isinstance(songs, dict):
-        songs = list(songs.values())
-    if not isinstance(songs, list):
-        songs = []
+        for spelling in ("dailySongs", "recommendSongs", "songs"):
+            songs = body.get(spelling)
+            if isinstance(songs, dict):
+                songs = list(songs.values())
+            if not isinstance(songs, list):
+                continue
+            for row in songs[:1000]:
+                if (item := _song(row)):
+                    found.setdefault(item.id, item)
+            if found:
+                break
     # Parse/dedupe before slicing: slicing first let invalid or
     # duplicate rows eat slots from the daily list.
-    found = {}
-    for row in songs[:1000]:
-        if (item := _song(row)):
-            found.setdefault(item.id, item)
-    rows = list(found.values())[:max(0, min(int(count), 100))]
+    rows = list(found.values())[:clamp_int(count, 0, 100, 0)]
     return rows or None
 
 
@@ -598,7 +624,7 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
     try:
         try:
             data = await _post(client, "/personalized/playlist",
-                               {"limit": max(1, min(int(count), 100)),
+                               {"limit": clamp_int(count, 1, 100, 30),
                                 "total": True, "n": 1000})
         except (httpx.HTTPError, ValueError):
             log.warning("netease personalized playlists request failed",
@@ -611,19 +637,27 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
     if not _code_is(data.get("code"), 200):
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None
+    # Empty/shell result=[] shadowed data.playlists beside it
+    # (only None fell through); try each spelling until rows
+    # parse, like recommendations().
     found = {}
-    rows = data.get("result")
-    if rows is None and isinstance(data.get("data"), dict):
-        rows = (data["data"].get("playlists")
-                or data["data"].get("result"))
-    if isinstance(rows, dict):
-        rows = list(rows.values())
-    for row in (rows[:1000] if isinstance(rows, list) else []):
-        if (item := _playlist(row)) and item.title:
-            found.setdefault(item.id, item)
+    candidates = [data.get("result")]
+    if isinstance(data.get("data"), dict):
+        candidates += [data["data"].get("playlists"),
+                       data["data"].get("result")]
+    for rows in candidates:
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+        if not isinstance(rows, list):
+            continue
+        for row in rows[:1000]:
+            if (item := _playlist(row)) and item.title:
+                found.setdefault(item.id, item)
+        if found:
+            break
     # Clamp like recommendations(): a negative count sliced
     # [:-1] and returned nearly the whole shelf.
-    return list(found.values())[:max(0, min(int(count), 100))] or None
+    return list(found.values())[:clamp_int(count, 0, 100, 0)] or None
 
 
 async def cancel_pending():

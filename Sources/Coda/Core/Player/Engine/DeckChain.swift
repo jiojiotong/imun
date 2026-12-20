@@ -174,8 +174,10 @@ enum DeckChain {
     @discardableResult
     static func setRate(_ rate: Float, pitch: Float? = nil,
                         on timePitch: AVAudioUnitTimePitch) -> Bool {
-        timePitch.rate = rate
-        if let pitch { timePitch.pitch = pitch }
+        // NaN/inf rate or pitch reached the AU verbatim and
+        // engaged a unit that then rendered silence/garbage.
+        timePitch.rate = rate.isFinite ? min(max(rate, 1.0 / 32.0), 32) : 1
+        if let pitch { timePitch.pitch = pitch.isFinite ? min(max(pitch, -2400), 2400) : 0 }
         return syncBypass(timePitch)
     }
 
@@ -242,16 +244,21 @@ enum DeckChain {
                       timePitch: AVAudioUnitTimePitch, eq: AVAudioUnitEQ,
                       delay: AVAudioUnitDelay) -> Bool {
         let toggled = setRate(p.rate, on: timePitch)
-        eq.globalGain = p.eqGlobalGain
-        eq.bands[Band.low.rawValue].gain = p.lowGain
-        eq.bands[Band.mid.rawValue].gain = p.midGain
-        eq.bands[Band.high.rawValue].gain = p.highGain
+        func finite(_ v: Float, _ range: ClosedRange<Float>) -> Float {
+            v.isFinite ? max(range.lowerBound, min(range.upperBound, v)) : 0
+        }
+        eq.globalGain = finite(p.eqGlobalGain, -24...24)
+        eq.bands[Band.low.rawValue].gain = finite(p.lowGain, -24...24)
+        eq.bands[Band.mid.rawValue].gain = finite(p.midGain, -24...24)
+        eq.bands[Band.high.rawValue].gain = finite(p.highGain, -24...24)
         let highPass = eq.bands[Band.highPass.rawValue]
         highPass.bypass = p.highPassBypassed
-        highPass.frequency = p.highPassFrequency
-        delay.wetDryMix = p.delayWetDryMix
-        delay.feedback = p.delayFeedback
-        delay.delayTime = p.delayTime
+        highPass.frequency = p.highPassFrequency.isFinite
+            ? min(max(p.highPassFrequency, 20), 20_000)
+            : TransitionAutomation.sweepStartHz
+        delay.wetDryMix = finite(p.delayWetDryMix, 0...100)
+        delay.feedback = finite(p.delayFeedback, -100...100)
+        delay.delayTime = Double(finite(Float(p.delayTime), 0...2))
         return toggled
     }
 

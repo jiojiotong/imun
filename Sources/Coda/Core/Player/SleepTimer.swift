@@ -38,7 +38,7 @@ final class SleepTimer: ObservableObject {
         // minutes * 60); clamp to a sane sleep window.
         let minutes = min(max(minutes, 1), 24 * 60)
 
-        generation += 1
+        generation &+= 1
         let scheduledGeneration = generation
         deadlineTask?.cancel()
 
@@ -67,14 +67,14 @@ final class SleepTimer: ObservableObject {
     }
 
     func scheduleAtEndOfCurrentTrack() {
-        generation += 1
+        generation &+= 1
         deadlineTask?.cancel()
         deadlineTask = nil
         state = .endOfCurrentTrack
     }
 
     func cancel() {
-        generation += 1
+        generation &+= 1
         deadlineTask?.cancel()
         deadlineTask = nil
         state = .inactive

@@ -170,7 +170,12 @@ struct ArtistDetailView: View {
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
                 albumPages.replace(result.hotAlbums, hasMore: result.more ?? (result.hotAlbums.count == 60))
             }
-            catch { errorMessage = error.localizedDescription }
+            catch {
+                guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
+                // Albums are a shelf, not the page: only surface the
+                // failure when nothing else loaded.
+                if hotSongs.isEmpty { errorMessage = error.localizedDescription }
+            }
             if account.isLoggedIn && account.provider.supports(.similarArtists) {
                 if let result = try? await NeteaseAPI.similarArtists(id: artistID) {
                     guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
@@ -356,6 +361,8 @@ struct ArtistSectionView: View {
     @MainActor
     private func loadMore() async {
         guard !isLoading else { return }
+        let binding = MusicProviderContext.shared.authenticationKey
+        let provider = MusicProviderContext.shared.current
         isLoading = true
         error = nil
         defer { isLoading = false }
@@ -368,8 +375,10 @@ struct ArtistSectionView: View {
                     artistName = page.name
                     // Overlapping pages (list shifted under the
                     // offset) duplicated rows and their ids.
-                    let existing = Set(songs.map(\.id))
-                    songs += page.tracks.filter { !existing.contains($0.id) }
+                    guard binding == MusicProviderContext.shared.authenticationKey,
+                          provider == MusicProviderContext.shared.current else { return }
+                    var seen = Set(songs.map(\.id))
+                    songs += page.tracks.filter { seen.insert($0.id).inserted }
                     offset += page.tracks.count
                     hasMore = page.hasMore && !page.tracks.isEmpty
                 } else {
@@ -395,9 +404,11 @@ struct ArtistSectionView: View {
                 repeat {
                     let result = try await NeteaseAPI.artistAlbums(id: artistID, limit: 60, offset: offset)
                     try Task.checkCancellation()
-                    let existing = Set(albums.map(\.id))
+                    guard binding == MusicProviderContext.shared.authenticationKey,
+                          provider == MusicProviderContext.shared.current else { return }
+                    var seen = Set(albums.map(\.id))
                     let fresh = result.hotAlbums.filter {
-                        !existing.contains($0.id) && (section == .albums ? !$0.isEPOrSingle : $0.isEPOrSingle)
+                        seen.insert($0.id).inserted && (section == .albums ? !$0.isEPOrSingle : $0.isEPOrSingle)
                     }
                     albums += fresh
                     added += fresh.count
@@ -408,7 +419,11 @@ struct ArtistSectionView: View {
             }
             didLoad = true
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled,
+               binding == MusicProviderContext.shared.authenticationKey,
+               provider == MusicProviderContext.shared.current {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

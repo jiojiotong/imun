@@ -127,6 +127,12 @@ private func song(hash: String, mix: String? = nil, albumAudio: String? = nil) -
         #expect(SearchKeywords.unique([" 晴天 ", "晴天", "", "周杰伦", "稻香", "七里香"], excluding: "周杰伦", limit: 2) == ["晴天", "稻香"])
     }
 
+    @Test func uniqueClampsNegativeLimitAndCleanedBlanksInvisible() {
+        #expect(SearchKeywords.unique(["晴天"], excluding: "", limit: -1) == [])
+        #expect(SearchKeywords.cleaned("\u{200B}\u{E0061}") == "")
+        #expect(SearchKeywords.cleaned(" 晴\u{200B}天 ") == "晴天")
+    }
+
     @Test func newlyWiredFeaturesAreInTheCatalog() {
         #expect(MusicProvider.kugou.supports(.favoriteChanges))
         #expect(MusicProvider.kugou.supports(.collectionArtists))

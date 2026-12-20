@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 import json
 import logging
-import unicodedata
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from .provider_base import search_norm, search_tokens
 from .schemas import CatalogDetail, CatalogItem
 from .ops import runtime, PROVIDERS
 from .providers import PROVIDERS as PUBLIC
@@ -58,6 +58,8 @@ class LicensedCatalog:
                 # in search results.
                 self.songs.setdefault(song.id,song)
 
+        self._build_search_index()
+
     async def playlists(self,limit):
         # Clamp + copies + play_count: limit=-1 sliced from the
         # wrong end, the summary dropped play_count the detail
@@ -77,6 +79,32 @@ class LicensedCatalog:
         rows,_degraded,_more=await self.search_page(query,limit,offset)
         return rows
 
+    def _build_search_index(self):
+        # Precompute the normalized haystack/title/segments
+        # once per export: search used to re-norm every song
+        # for every token (20k songs x 4 tokens measured
+        # 0.84-1.43s for one miss, dig500-i), inside the
+        # catalog search leg's 12s budget.
+        self._search_index=[
+            (song,
+             search_norm(' '.join([
+                 song.title,song.subtitle,
+                 song.metadata.get('album',''),
+                 song.metadata.get('artist',''),
+                 song.metadata.get('artists','')])),
+             search_norm(song.title),
+             {search_norm(part)
+              for part in song.subtitle.split('/')})
+            for song in self.songs.values()]
+        self._search_index_source=id(self.songs)
+        self._search_index_size=len(self.songs)
+
+    def _ensure_search_index(self):
+        if getattr(self,'_search_index_source',None)!=id(self.songs) \
+                or getattr(self,'_search_index_size',None)!=len(self.songs):
+            self._build_search_index()
+        return self._search_index
+
     async def search_page(self,query,limit,offset):
         """(rows, degraded, has_more) with relevance order:
         insertion order buried the exact title under earlier
@@ -89,41 +117,27 @@ class LicensedCatalog:
         # and "周杰伦-晴天" missed a song titled 晴天 by 周杰伦
         # under a single substring test, fullwidth queries
         # missed, and an empty term matched the whole export
-        # (measured).
-        import re as _re
-        def norm(text):
-            return ''.join(
-                ch for ch in unicodedata.normalize(
-                    'NFKC', text or '').casefold()
-                if not unicodedata.category(ch).startswith(
-                    ('P', 'Z', 'C')))
-        tokens=list(dict.fromkeys(
-            norm(t) for t in _re.split(
-                r'[\s\-·・/\\|]+', query or '')
-            if norm(t)))[:16]
+        # (measured). Shared tokenization (provider_base) so
+        # CJK punctuation separators and >16-token queries
+        # behave the same on every search leg (dig500-i).
+        tokens=search_tokens(query)
         if not tokens:
             return [],False,False
-        def haystack(song):
-            return norm(' '.join([
-                song.title,song.subtitle,
-                song.metadata.get('album',''),
-                song.metadata.get('artist',''),
-                song.metadata.get('artists','')]))
         needle=''.join(tokens)
-        hits=[song for song in self.songs.values()
-              if all(token in haystack(song) for token in tokens)]
-        def rank(song):
-            title=norm(song.title)
-            segments={norm(part) for part in song.subtitle.split('/')}
-            return (title!=needle and title not in tokens,
+        token_set=set(tokens)
+        hits=[entry for entry in self._ensure_search_index()
+              if all(token in entry[1] for token in tokens)]
+        def rank(entry):
+            song,_haystack,title,segments=entry
+            return (title!=needle and title not in token_set,
                     needle not in segments
-                    and not segments & set(tokens),
+                    and not segments & token_set,
                     not title.startswith(needle)
                     and not any(title.startswith(t) for t in tokens),
                     song.id)
         hits.sort(key=rank)
-        return ([song.model_copy(deep=True)
-                 for song in hits[offset:offset+limit]],
+        return ([entry[0].model_copy(deep=True)
+                 for entry in hits[offset:offset+limit]],
                 False, offset+limit < len(hits))
 
 

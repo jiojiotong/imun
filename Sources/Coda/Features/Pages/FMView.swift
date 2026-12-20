@@ -6,6 +6,7 @@ struct FMView: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var phoneLayout = PhonePageLayout()
     private var isPhone: Bool { phoneLayout.isEnabled }
@@ -35,6 +36,8 @@ struct FMView: View {
             if let cover = track?.album.picUrl?.resizedImageURL(384) {
                 CachedAsyncImage(url: cover)
                     .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     .blur(radius: 80)
                     .opacity(colorScheme == .dark ? 0.35 : 0.22)
                     .saturation(0.7)
@@ -45,7 +48,7 @@ struct FMView: View {
             )
         }
         .ignoresSafeArea()
-        .animation(AppAnimation.smooth, value: track?.id)
+        .animation(reduceMotion ? nil : AppAnimation.smooth, value: track?.id)
     }
 
     // MARK: - Content
@@ -56,8 +59,9 @@ struct FMView: View {
             let coverDimension = max(110, min(maxDim, min(geo.size.width - 48, geo.size.height * 0.38)))
             let spacing: CGFloat = isPhone && geo.size.height < 520 ? Theme.Spacing.control : Theme.Spacing.section
 
+            ScrollView(showsIndicators: false) {
             VStack(spacing: spacing) {
-                Spacer()
+                Spacer(minLength: 12)
 
                 ZStack {
                     if let cover = track?.album.picUrl?.resizedImageURL(768) {
@@ -82,13 +86,14 @@ struct FMView: View {
                     }
                 }
                 .scaleEffect(player.isPlaying && player.isFMMode ? 1 : 0.94)
-                .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
+                .animation(reduceMotion ? nil : AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
 
                 VStack(spacing: Theme.Spacing.small) {
                     HStack(spacing: Theme.Spacing.small) {
                         Text(track?.name ?? String(localized: "私人漫游"))
                             .font(isPhone && geo.size.height < 520 ? Theme.Typography.cardTitle : Theme.Typography.detailTitle)
-                            .lineLimit(1)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
                         if track?.fee == 1 {
                             VIPBadge()
                         }
@@ -117,11 +122,11 @@ struct FMView: View {
                     .buttonStyle(.pressable)
                 }
 
-                Spacer()
-                Spacer()
+                Spacer(minLength: 12)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: geo.size.height)
             .padding(.horizontal, Theme.Layout.contentInset)
+            }
         }
     }
 
@@ -137,6 +142,7 @@ struct FMView: View {
                     .background(.primary.opacity(0.06), in: Circle())
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("不喜欢，换一首")
             .help("不喜欢，换一首")
 
             Button {
@@ -158,6 +164,7 @@ struct FMView: View {
                 }
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button {
                 player.fmNext()
@@ -169,10 +176,11 @@ struct FMView: View {
                     .background(.primary.opacity(0.06), in: Circle())
             }
             .buttonStyle(.pressable)
+            .accessibilityLabel("下一首")
             .help("下一首")
 
             if let track {
-                LikeButton(trackID: track.id, size: 16)
+                LikeButton(trackID: track.id, size: 16, side: 48)
                     .frame(width: 48, height: 48)
                     .background(.primary.opacity(0.06), in: Circle())
             }
@@ -192,6 +200,7 @@ struct FMView: View {
             Button("登录") { openLogin() }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accentDeep)
+                .frame(minWidth: 88, minHeight: 44)
         }
     }
 }

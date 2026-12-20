@@ -70,10 +70,13 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
             let destination = inbox.appendingPathComponent(fileName)
             if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
             try FileManager.default.moveItem(at: location, to: destination)
-            try DownloadFileProtection.protect(destination)
+            // Protection/backup-exclusion is best-effort: failing
+            // it after the move used to report the download failed
+            // and orphan the landed file with no receipt.
+            try? DownloadFileProtection.protect(destination)
             let receipt = CompletedDownload(token: token, statusCode: response.statusCode, mimeType: response.mimeType, fileName: fileName)
             try JSONEncoder().encode(receipt).write(to: inbox.appendingPathComponent("\(token).json"), options: .atomic)
-            try DownloadFileProtection.protect(inbox.appendingPathComponent("\(token).json"))
+            try? DownloadFileProtection.protect(inbox.appendingPathComponent("\(token).json"))
             continuation.yield(.finished(receipt))
         } catch {
             let error = error as NSError
@@ -150,8 +153,12 @@ final class BackgroundDownloadTransport: DownloadTransport {
             guard let download = task as? URLSessionDownloadTask, let token = task.taskDescription,
                   DownloadSessionDelegate.validToken(token) else { task.cancel(); continue }
             // Two live tasks sharing a token raced writing the same
-            // inbox file; only the first stays tracked.
-            guard tasks[token] == nil else { task.cancel(); continue }
+            // inbox file; only the first stays tracked. The same
+            // task object re-restored is not a duplicate: a second
+            // restoreTasks() used to cancel its own live transfer.
+            if let tracked = tasks[token], tracked !== download {
+                task.cancel(); continue
+            }
             tasks[token] = download
             received[token] = max(0, download.countOfBytesReceived)
         }

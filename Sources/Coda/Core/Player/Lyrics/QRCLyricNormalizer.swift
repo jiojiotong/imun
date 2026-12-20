@@ -13,7 +13,9 @@ enum QRCLyricNormalizer {
         }.joined(separator: "\n")
     }
 
-    private static func normalizeLine(_ line: String) -> String? {
+    private static func normalizeLine(_ rawLine: String) -> String? {
+        // A leading space/BOM-ish indent dropped the whole line.
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
         let range = NSRange(line.startIndex..., in: line)
         guard let lineMatch = lineExpression.firstMatch(in: line, range: range),
               let startRange = Range(lineMatch.range(at: 1), in: line),

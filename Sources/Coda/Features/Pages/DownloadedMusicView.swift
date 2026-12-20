@@ -56,9 +56,18 @@ struct DownloadedMusicView: View {
                     EmptyStateView(icon: "exclamationmark.triangle", title: "无法读取下载", subtitle: LocalizedStringKey(error))
                         .frame(minHeight: 300)
                 } else if displayed.isEmpty {
-                    EmptyStateView(icon: "arrow.down.circle", title: "还没有下载歌曲",
-                                   subtitle: "在歌曲菜单或歌单页面选择下载，即可离线收听")
-                        .frame(minHeight: 300)
+                    // A filter with no matches is not an empty
+                    // library: it used to claim nothing was
+                    // downloaded while the header still counted them.
+                    if tracks.isEmpty {
+                        EmptyStateView(icon: "arrow.down.circle", title: "还没有下载歌曲",
+                                       subtitle: "在歌曲菜单或歌单页面选择下载，即可离线收听")
+                            .frame(minHeight: 300)
+                    } else {
+                        EmptyStateView(icon: "magnifyingglass", title: "没有匹配的已下载歌曲",
+                                       subtitle: "换个关键词试试")
+                            .frame(minHeight: 300)
+                    }
                 }
             }
         } rows: { layout in
@@ -238,40 +247,7 @@ struct DownloadTasksView: View {
     var body: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-                HStack(spacing: Theme.Spacing.small) {
-                    Text("任务：\(downloads.pendingJobs.count)")
-                        .font(Theme.Typography.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    taskButton("全部暂停", icon: "pause.fill", enabled: downloads.pendingJobs.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
-                        Task { await downloads.pauseAll() }
-                    }
-                    taskButton("继续全部", icon: "play.fill", enabled: downloads.pendingJobs.contains { $0.status.canResume }) {
-                        let count = downloads.pendingJobs.filter { $0.status.canResume }.count
-                        MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
-                            Task { await downloads.resumeAll(allowsMetered: metered) }
-                        }
-                    }
-                    Menu {
-                        Button("重试失败任务") {
-                            let count = downloads.pendingJobs.filter { [.failed, .unavailable].contains($0.status) }.count
-                            MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
-                                Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
-                            }
-                        }
-                        Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(Theme.Typography.body.weight(.semibold))
-                            .frame(width: 30, height: 30)
-                            .background(.primary.opacity(0.06), in: Circle())
-                    }
-                    #if os(macOS)
-                    .menuStyle(.borderlessButton)
-                    #endif
-                    .fixedSize()
-                    .accessibilityLabel("更多下载操作")
-                    .disabled(downloads.pendingJobs.isEmpty)
-                }
+                tasksHeader
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .pageHeaderTopPadding(Theme.Spacing.control)
 
@@ -299,12 +275,91 @@ struct DownloadTasksView: View {
         } message: { Text("已完成的下载会保留。") }
     }
 
+
+    /// Count + bulk actions overflowed narrow widths / large text:
+    /// fall back to a stacked header instead of squeezing labels.
+    private var tasksHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Spacing.small) {
+                taskCount
+                Spacer()
+                pauseAllButton
+                resumeAllButton
+                tasksMoreMenu
+            }
+            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                HStack(spacing: Theme.Spacing.small) {
+                    taskCount
+                    Spacer()
+                    tasksMoreMenu
+                }
+                HStack(spacing: Theme.Spacing.small) {
+                    pauseAllButton
+                    resumeAllButton
+                }
+            }
+        }
+    }
+
+    private var taskCount: some View {
+        Text("任务：\(downloads.pendingJobs.count)")
+            .font(Theme.Typography.caption).foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    private var pauseAllButton: some View {
+        taskButton("全部暂停", icon: "pause.fill", enabled: downloads.pendingJobs.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
+            Task { await downloads.pauseAll() }
+        }
+    }
+
+    private var resumeAllButton: some View {
+        taskButton("继续全部", icon: "play.fill", enabled: downloads.pendingJobs.contains { $0.status.canResume }) {
+            let count = downloads.pendingJobs.filter { $0.status.canResume }.count
+            MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
+                Task { await downloads.resumeAll(allowsMetered: metered) }
+            }
+        }
+    }
+
+    private var tasksMoreMenu: some View {
+        Menu {
+            Button("重试失败任务") {
+                let count = downloads.pendingJobs.filter { [.failed, .unavailable].contains($0.status) }.count
+                guard count > 0 else { return }
+                MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
+                    Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
+                }
+            }
+            .disabled(!downloads.pendingJobs.contains { [.failed, .unavailable].contains($0.status) })
+            Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
+                .disabled(downloads.pendingJobs.isEmpty)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(Theme.Typography.body.weight(.semibold))
+                .frame(width: 30, height: 30)
+                .background(.primary.opacity(0.06), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        #endif
+        .fixedSize()
+        .accessibilityLabel("更多下载操作")
+        .disabled(downloads.pendingJobs.isEmpty)
+    }
+
     private func taskButton(_ title: LocalizedStringKey, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(Theme.Typography.body.weight(.medium))
-                .padding(.horizontal, Theme.Spacing.component).padding(.vertical, Theme.Spacing.small)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(minHeight: 44)
+                .padding(.horizontal, Theme.Spacing.component)
                 .background(.primary.opacity(0.06), in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.pressable)
         .disabled(!enabled)
@@ -345,8 +400,8 @@ private struct DownloadTaskRow: View {
                     control("xmark", title: "取消下载") { Task { await manager.cancel(job.id) } }
                 }
                 let value = progress.values[job.id]
-                let received = value?.received ?? job.receivedBytes
-                let expected = value?.expected ?? job.expectedBytes
+                let received = max(0, value?.received ?? job.receivedBytes)
+                let expected = max(0, value?.expected ?? job.expectedBytes)
                 if [.downloading, .waitingNetwork, .paused].contains(job.status), expected > 0 {
                     ProgressView(value: min(1, Double(received) / Double(expected)))
                         .tint(Theme.accent).controlSize(.small)
@@ -362,6 +417,7 @@ private struct DownloadTaskRow: View {
                 if waitsForWiFi {
                     Button("使用当前网络下载") { Task { await manager.resume(job.id, allowsMetered: true) } }
                         .font(Theme.Typography.caption).buttonStyle(.plain).foregroundStyle(Theme.accent)
+                        .frame(minHeight: 44).contentShape(Rectangle())
                 }
             }
         }

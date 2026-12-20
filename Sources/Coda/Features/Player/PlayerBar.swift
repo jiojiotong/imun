@@ -76,7 +76,8 @@ private struct DockedPlayerBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("打开完整播放器")
+        .disabled(!player.hasCurrentTrack)
+        .accessibilityHint(player.hasCurrentTrack ? "打开完整播放器" : "暂无正在播放的歌曲")
         .accessibilityIdentifier("iPadOpenNowPlaying")
     }
 
@@ -282,7 +283,7 @@ private struct PlayerFavoriteButtonBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .disabled(trackID == nil || (!ImunServerAPI.isConfigured && !account.provider.supportsFavoriteChanges))
+        .disabled(isUpdating || trackID == nil || (!ImunServerAPI.isConfigured && !account.provider.supportsFavoriteChanges))
         .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
         .accessibilityValue(liked ? "已喜欢" : "未喜欢")
         .help(liked ? String(localized: "取消喜欢") : String(localized: "喜欢"))
@@ -294,9 +295,10 @@ private struct PlayerFavoriteButtonBody: View {
 struct LikeButton: View {
     let trackID: Int
     var size: CGFloat = 13
+    var side: CGFloat = 26
 
     var body: some View {
-        PlayerFavoriteButton(trackID: trackID, size: size, side: 26)
+        PlayerFavoriteButton(trackID: trackID, size: size, side: side)
     }
 }
 
@@ -377,7 +379,9 @@ struct VolumeSlider: View {
             fraction: Double(player.volume), axis: .vertical, fillColor: .primary,
             trackColor: .primary.opacity(NowPlayingSliderStyle.trackOpacity),
             onChanged: { player.volume = Float($0) },
-            onEnded: { player.volume = Float($0) }
+            onEnded: { player.volume = Float($0) },
+            accessibilityLabelText: String(localized: "音量"),
+            accessibilityStep: 0.1
         )
         .frame(width: 22, height: 110)
     }
@@ -442,7 +446,7 @@ struct PlayerTransportControls: View {
     /// The split player lets glyphs grow with its cover.
     var maxGlyphScale: CGFloat = 1
 
-    private var glyphScale: CGFloat { min(maxGlyphScale, width / 280) }
+    private var glyphScale: CGFloat { min(max(0.5, maxGlyphScale), max(0.5, width / 280)) }
 
     private var orderIcon: String {
         #if os(macOS)
@@ -553,7 +557,7 @@ struct PlayerTransportButton: View {
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .accessibilityLabel(Text(label))
-        .accessibilityValue(active ? "已开启" : "")
+        .accessibilityValue(active ? "已开启" : "已关闭")
     }
 }
 

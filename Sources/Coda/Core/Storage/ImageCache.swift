@@ -452,15 +452,23 @@ actor ImageCache {
     /// before the clear cannot refill either disk or memory caches afterwards.
     func clear() throws {
         generation += 1
-        diskBytes = 0
         failures = [:]
         memory.removeAllObjects()
-        if FileManager.default.fileExists(atPath: directory.path) {
-            let info = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard info.isDirectory == true, info.isSymbolicLink != true else { throw OfflineAudioError.invalidResource }
-            try FileManager.default.removeItem(at: directory)
+        do {
+            if FileManager.default.fileExists(atPath: directory.path) {
+                let info = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard info.isDirectory == true, info.isSymbolicLink != true else { throw OfflineAudioError.invalidResource }
+                try FileManager.default.removeItem(at: directory)
+            }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            // The disk still holds (some of) the cache: claiming
+            // 0 bytes made write() accounting go negative and
+            // skip the trim that would have enforced the limit.
+            diskBytes = nil
+            throw error
         }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        diskBytes = 0
     }
 
     /// Synchronous in-memory lookup — safe off the actor (`NSCache` is

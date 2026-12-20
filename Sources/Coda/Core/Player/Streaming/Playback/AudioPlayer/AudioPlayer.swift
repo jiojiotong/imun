@@ -59,8 +59,9 @@ open class AudioPlayer {
         guard let entry = playingEntry else { return 0 }
 
         let entryDuration = entry.duration()
+        guard entryDuration.isFinite, entryDuration > 0 else { return 0 }
         let progress = self.progress
-        if entryDuration < progress, entryDuration > 0 {
+        if entryDuration < progress {
             return progress
         }
         return entryDuration
@@ -73,7 +74,8 @@ open class AudioPlayer {
         playerContext.entriesLock.lock()
         let entry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
-        return entry?.duration(allowEstimate: false) ?? 0
+        let exact = entry?.duration(allowEstimate: false) ?? 0
+        return exact.isFinite && exact > 0 ? exact : 0
     }
 
     /// The progress of the audio playback, in seconds.
@@ -87,10 +89,8 @@ open class AudioPlayer {
         let seekRequested = entry.seekRequest.requested
         let seekTime = entry.seekRequest.time
         entry.seekRequest.lock.unlock()
-        if seekRequested {
-            return seekTime
-        }
-        return entry.progress
+        let raw = seekRequested ? seekTime : entry.progress
+        return raw.isFinite ? max(raw, 0) : 0
     }
 
     /// The number of audio frames that have been played
@@ -296,29 +296,34 @@ open class AudioPlayer {
     func applySoundEffect(_ configuration: SoundEffectConfiguration) {
         let profile = configuration.preset.profile
         let level = SoundEffectConfiguration.clampedIntensity(configuration.intensity)
+        // Profile fields are mutable; min/max pass NaN through to
+        // the AU parameters, which silences the chain.
+        func finite(_ v: Float, _ range: ClosedRange<Float>) -> Float {
+            v.isFinite ? max(range.lowerBound, min(range.upperBound, v)) : 0
+        }
         for (index, band) in effectEqualizer.bands.enumerated() {
             guard index < profile.toneGains.count else { break }
-            band.gain = profile.toneGains[index] * level
+            band.gain = finite(profile.toneGains[index], -12...12) * level
         }
-        effectEqualizer.globalGain = profile.tonePreamp * level
+        effectEqualizer.globalGain = finite(profile.tonePreamp, -12...6) * level
         let hasTone = profile.toneGains.contains { abs($0) > 0.001 } || abs(profile.tonePreamp) > 0.001
         effectEqualizer.bypass = !hasTone || level <= 0.001
         if profile.reverb != .none, loadedReverbPreset != profile.reverb {
             reverb.loadFactoryPreset(profile.reverb.avPreset)
             loadedReverbPreset = profile.reverb
         }
-        reverb.wetDryMix = profile.reverbWetDryMix * level
+        reverb.wetDryMix = finite(profile.reverbWetDryMix, 0...100) * level
         reverb.bypass = profile.reverb == .none || profile.reverbWetDryMix <= 0.001 || level <= 0.001
-        delay.delayTime = Double(max(0, min(2, profile.delayTime)))
-        delay.feedback = profile.delayFeedback * level
-        delay.wetDryMix = profile.delayWetDryMix * level
+        delay.delayTime = Double(finite(profile.delayTime, 0...2))
+        delay.feedback = finite(profile.delayFeedback, -100...100) * level
+        delay.wetDryMix = finite(profile.delayWetDryMix, 0...100) * level
         delay.bypass = profile.delayWetDryMix <= 0.001 || profile.delayTime <= 0.001 || level <= 0.001
-        configurePan(depth: profile.panDepth * level, rateHz: profile.panRateHz)
+        configurePan(depth: finite(profile.panDepth, 0...1) * level, rateHz: finite(profile.panRateHz, 0...0.2))
     }
 
     private func configurePan(depth: Float, rateHz: Float) {
         panTask?.cancel()
-        guard depth > 0.001, rateHz > 0, rateHz.isFinite else {
+        guard depth.isFinite, depth > 0.001, rateHz > 0, rateHz.isFinite else {
             panElapsed = 0
             effectMixer.pan = 0
             return
@@ -336,6 +341,13 @@ open class AudioPlayer {
                 if self?.state == .playing {
                     elapsed += Double(components.seconds)
                         + Double(components.attoseconds) / 1_000_000_000_000_000_000
+                    // Wrap by period: unbounded elapsed lost sin()
+                    // precision over days and jumped phase when the
+                    // rate changed.
+                    let period = 1.0 / Double(rateHz)
+                    if period.isFinite, period > 0 {
+                        elapsed = elapsed.truncatingRemainder(dividingBy: period)
+                    }
                     self?.panElapsed = elapsed
                 }
                 // Paused/stopped: hold position and wake rarely
@@ -345,7 +357,7 @@ open class AudioPlayer {
                     try? await Task.sleep(for: .seconds(1))
                     continue
                 }
-                let pan = Double(sin(elapsed * Double(rateHz) * 2 * .pi)) * Double(depth)
+                let pan = Double(sin(elapsed * Double(rateHz) * 2 * .pi)) * Double(min(depth, 1))
                 self.effectMixer.pan = Float(max(-1, min(1, pan)))
                 try? await Task.sleep(nanoseconds: interval)
             }
@@ -486,15 +498,17 @@ open class AudioPlayer {
     }
 
     public func removeFromQueue(url: URL) {
+        var shouldStop = false
         serializationQueue.sync {
             if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
                 entriesQueue.remove(item: item, type: .upcoming)
-
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
-                }
+                shouldStop = playerContext.audioPlayingEntry?.id.id == item.id.id
             }
         }
+        // stop() re-enters serializationQueue.sync; calling it
+        // inside the sync above deadlocked on a queued duplicate
+        // of the playing entry.
+        if shouldStop { stop(clearQueue: false) }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             self?.processSource()
@@ -534,6 +548,10 @@ open class AudioPlayer {
             if let afterUrl = afterUrl {
                 if let afterUrlEntry = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == afterUrl.absoluteString }) {
                     entriesQueue.insert(item: audioEntry, type: .upcoming, after: afterUrlEntry)
+                } else {
+                    // Anchor already left the queue: dropping the
+                    // entry silently lost the queued song.
+                    entriesQueue.enqueue(item: audioEntry, type: .upcoming)
                 }
             } else {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
@@ -618,6 +636,9 @@ open class AudioPlayer {
     /// Seeks the audio to the specified time.
     /// - Parameter time: A `Double` value specifying the time of the requested seek in seconds
     public func seek(to time: Double) {
+        // NaN/inf/negative seek times were stored verbatim and
+        // reported as progress; non-finite means the start.
+        let time = time.isFinite ? max(time, 0) : 0
         guard let playingEntry = playerContext.audioPlayingEntry else {
             return
         }
@@ -648,10 +669,9 @@ open class AudioPlayer {
     /// - Note: The nodes will be added after the default rate node
     /// - Parameter node: An array of `AVAudioNode` instances
     public func attach(nodes: [AVAudioNode]) {
-        for node in nodes {
-            customAttachedNodes.append(node)
-        }
-        nodes.forEach(audioEngine.attach)
+        let fresh = nodes.filter { !customAttachedNodes.contains($0) }
+        customAttachedNodes.append(contentsOf: fresh)
+        fresh.forEach(audioEngine.attach)
 
         reattachCustomNodes()
     }
@@ -673,6 +693,9 @@ open class AudioPlayer {
         for node in customAttachedNodes {
             audioEngine.detach(node)
         }
+        // The array was left populated, so the next reattach
+        // reconnected nodes that had been detached.
+        customAttachedNodes.removeAll()
         attachAndConnectDefaultNodes()
     }
 
@@ -1098,6 +1121,18 @@ extension AudioPlayer: AudioStreamSourceDelegate {
                 if let playingEntry = playerContext.audioPlayingEntry, playingEntry.has(same: source) {
                     let streamBytesError = AudioFileStreamError(status: streamBytesStatus)
                     raiseUnexpected(error: .streamParseBytesFailure(streamBytesError))
+                } else {
+                    // A buffering (next) entry that fails to parse
+                    // was left as the reading entry forever, so no
+                    // later entry ever started buffering.
+                    readingEntry.delegate = nil
+                    readingEntry.close()
+                    playerContext.entriesLock.lock()
+                    if playerContext.audioReadingEntry === readingEntry {
+                        playerContext.audioReadingEntry = nil
+                    }
+                    playerContext.entriesLock.unlock()
+                    sourceQueue.async { [weak self] in self?.processSource() }
                 }
                 return
             }

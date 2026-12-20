@@ -5,7 +5,7 @@ from urllib.parse import urlencode, quote
 from pathlib import Path
 from typing import Any
 from .schemas import CatalogItem
-from .provider_base import as_list, is_true
+from .provider_base import as_list, clamp_int, is_true, string
 from .provider_qishui_data import cursor_text, discover_playlists, qishui_song, status_failed, track_entity, unwrap
 try:
     from playwright.async_api import async_playwright
@@ -111,7 +111,10 @@ def _expiry(raw, now):
     if not math.isfinite(ttl) or ttl <= 0:
         ttl = QR_TTL
     if ttl > 1_000_000_000:
-        return min(ttl, now + 600)
+        # Epoch-seconds expiry: already-past epochs (stale
+        # field, wrong unit) expired the QR instantly instead
+        # of falling back to the default TTL.
+        return min(ttl, now + 600) if ttl > now else now + QR_TTL
     return now + min(ttl, 600)
 
 
@@ -129,10 +132,15 @@ def _business_code(obj, data):
         if isinstance(raw, bool):
             raise ValueError('invalid platform code')
         text = str(raw).strip()
-        if not re.fullmatch(r'[+-]?[0-9]{1,9}([.]0+)?', text):
+        if not re.fullmatch(
+                r'[+-]?[0-9]{1,9}([.]0+)?([eE][+-]?[0-9]{1,3})?',
+                text):
             raise ValueError('invalid platform code')
-        if int(text.split('.')[0]):
-            return int(text.split('.')[0])
+        number = float(text)
+        if not number.is_integer() or abs(number) >= 10 ** 10:
+            raise ValueError('invalid platform code')
+        if int(number):
+            return int(number)
     return 0
 
 
@@ -237,12 +245,23 @@ class QishuiAccount:
         return device, install, portrait
 
     def _unpack(self, response):
-        self.last_http = response.get('status')
+        if not isinstance(response, dict):
+            raise ValueError('invalid platform response')
+        status = response.get('status')
+        # "200" (string) crashed the range comparison with
+        # TypeError out of the login check.
+        self.last_http = (status if isinstance(status, int)
+                          and not isinstance(status, bool)
+                          else clamp_int(status, 0, 999, 0)
+                          if status is not None else None)
         if self.last_http is not None and not 200 <= self.last_http < 300:
             if self.last_http in (408, 502, 503, 504):
                 raise TimeoutError('upstream temporarily unavailable')
             raise RuntimeError('upstream HTTP error')
-        obj = json.loads(response['text'])
+        text = response.get('text')
+        if not isinstance(text, str) or len(text) > 64 * 1024 * 1024:
+            raise ValueError('invalid platform response')
+        obj = json.loads(text)
         if not isinstance(obj, dict):
             raise ValueError('invalid JSON object')
         data = obj.get('data') if isinstance(obj.get('data'), dict) else obj
@@ -436,11 +455,32 @@ class QishuiAccount:
                 is self.context:
             return '; '.join(f'{name}={value}'
                              for name, value in pairs.items())
-        pairs = {}
+        # Domain-aware, validated pairs: a same-name cookie
+        # from another domain (douyin) overwrote the qishui
+        # session depending on jar order, and a value carrying
+        # ';' injected extra cookies into the joined header.
+        ranked = {}
         for entry in await self.context.cookies():
+            if not isinstance(entry, dict):
+                continue
             name, value = entry.get('name'), entry.get('value')
-            if name and value is not None:
-                pairs[str(name)] = str(value)
+            domain = str(entry.get('domain') or '').lower()
+            if not (isinstance(name, str) and len(name) <= 128
+                    and re.fullmatch(
+                        r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name)
+                    and isinstance(value, str) and value
+                    and len(value) <= 8192
+                    and not any(c == ';' or c.isspace()
+                                or ord(c) < 32 or ord(c) == 127
+                                for c in value)):
+                continue
+            score = (2 if domain.endswith('qishui.com')
+                     else 1 if domain.endswith('douyin.com')
+                     else 0)
+            if name not in ranked or score >= ranked[name][0]:
+                ranked[name] = (score, value)
+        pairs = {name: value for name, (_s, value)
+                 in ranked.items()}
         header = '; '.join(f'{name}={value}'
                            for name, value in pairs.items())
         if header:
@@ -453,8 +493,17 @@ class QishuiAccount:
         its Set-Cookie rotation never reached the saved state."""
         try:
             jar = response.cookies
+            # Empty rotation values overwrote the cached good
+            # sessionid with '' (add_cookies filtered them,
+            # the cache update did not).
             pairs = {name: jar[name] for name in jar
-                     if name in self.SESSION_COOKIES}
+                     if name in self.SESSION_COOKIES
+                     and isinstance(jar[name], str)
+                     and jar[name] and len(jar[name]) <= 8192
+                     and not any(c == ';' or c.isspace()
+                                 or ord(c) < 32
+                                 or ord(c) == 127
+                                 for c in jar[name])}
         except Exception:
             pairs = {}
         if not pairs:
@@ -1068,7 +1117,7 @@ class QishuiAccount:
                 or not uid_text.isdigit() or len(uid_text) > 20 \
                 or int(uid_text) <= 0:
             self._logged_in = False
-            self._account_id = None
+            self._set_account_id(None)
             if restoring:
                 return _result('unverified', message='未能验证已保存的汽水账号。')
             if soft:
@@ -1077,7 +1126,7 @@ class QishuiAccount:
             if self.profile_attempts >= 4:
                 return _result('failed', message='手机已确认，但汽水账号资料校验未通过。')
             return _result('processing', message='手机已确认，正在核实汽水账号。')
-        self._account_id = uid_text
+        self._set_account_id(uid_text)
         self.last_stage = 'persist'
         # Persist on restore too: /luna/pc/me rotates session cookies
         # into the browser jar, and only saving at QR login left the
@@ -1092,7 +1141,7 @@ class QishuiAccount:
                 # Logout raced this verify: do not fall through
                 # to _logged_in=True over a deleted STATE.
                 self._logged_in = False
-                self._account_id = None
+                self._set_account_id(None)
                 raise
             if not restoring and not soft:
                 raise
@@ -1105,6 +1154,18 @@ class QishuiAccount:
             nickname.strip()[:128]
             if isinstance(nickname, str) and nickname.strip()
             else '汽水音乐用户'))
+
+    def _set_account_id(self, uid):
+        # Search snapshots are one account's ranking (rows +
+        # cursor + search_id): an A->B switch without an
+        # intervening logout (session expired, re-scanned as B)
+        # served A's snapshot to B for its whole 300s TTL and
+        # resumed paging from A's cursor (measured dig500-i).
+        # Logout already cleared the cache; identity change
+        # is the other door.
+        if uid != self._account_id:
+            self._search_cache.clear()
+        self._account_id = uid
 
     async def restore(self) -> dict[str, Any]:
         self.restoring = True
@@ -1135,6 +1196,7 @@ class QishuiAccount:
         return {"configured": True, "connected": False}
 
     async def recommendations(self, count) -> list[CatalogItem] | None:
+        count = clamp_int(count, 0, 100, 0)
         if not self._logged_in: return None
         if not self.context: await self._open()
         # Same endpoint/shape as the Swift client (QishuiMusicAPI
@@ -1148,7 +1210,7 @@ class QishuiAccount:
             r = await self.context.request.post(
                 ORIGIN + "/luna/discover/mix", params={"aid": "386088"},
                 headers={"Content-Type": "application/json; charset=utf-8"},
-                data=json.dumps({"count": min(50, max(1, int(count)))}),
+                data=json.dumps({"count": min(50, max(1, count))}),
                 timeout=7000)
             if r.status != 200:
                 log.warning("qishui recommendations upstream http=%s", r.status)
@@ -1181,7 +1243,7 @@ class QishuiAccount:
                     found.setdefault(item.id, item)
             if len(found) >= count or len(found) == before:
                 break
-        rows = list(found.values())[:max(0, min(int(count), 100))]
+        rows = list(found.values())[:count]
         if not rows:
             # e.g. status_code 1000006 with no inner_block: the account
             # cookie on the beta-luna.douyin.com host answers exactly
@@ -1323,20 +1385,40 @@ class QishuiAccount:
         except Exception:
             self._sign_failed_at = time.monotonic()
             raise
-        reply = r.json()
+        try:
+            reply = r.json()
+        except Exception:
+            # Incomplete/unparseable signer replies re-paid the
+            # signer on every page: only transport failures
+            # started the cooldown.
+            self._sign_failed_at = time.monotonic()
+            raise RuntimeError("qishui signer incomplete") from None
         if not isinstance(reply, dict):
+            self._sign_failed_at = time.monotonic()
             raise RuntimeError("qishui signer incomplete")
         signed = reply.get("headers") or {}
         if not isinstance(signed, dict):
+            self._sign_failed_at = time.monotonic()
             raise RuntimeError("qishui signer incomplete")
-        signed = {str(k).lower(): str(v)[:8192] for k, v in signed.items()
-                  if isinstance(v, (str, int))}
+        # Bool is not a signature (True rode through as the
+        # literal header "True"); dict/list ms_token stringified
+        # into the query the same way.
+        signed = {str(k).lower(): str(v)[:8192]
+                  for k, v in signed.items()
+                  if isinstance(v, str)
+                  or (isinstance(v, int)
+                      and not isinstance(v, bool))}
         if not signed.get("x-helios") or not signed.get("x-medusa"):
+            self._sign_failed_at = time.monotonic()
             raise RuntimeError("qishui signer incomplete")
         result = {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
         for field, key in (("ms_token", "_ms_token"), ("a_bogus", "_a_bogus")):
-            if reply.get(field):
-                result[key] = str(reply[field])
+            value = reply.get(field)
+            if isinstance(value, str) and value:
+                result[key] = value[:8192]
+            elif isinstance(value, int) \
+                    and not isinstance(value, bool):
+                result[key] = str(value)
         return result
 
     async def search_songs(self, query, limit, offset=0) -> list[CatalogItem] | None:
@@ -1352,6 +1434,12 @@ class QishuiAccount:
             while len(self._search_cache) >= 64:
                 self._search_cache.pop(
                     next(iter(self._search_cache)))
+        else:
+            # Refreshing a snapshot must refresh its eviction
+            # position: plain assignment kept the original
+            # slot, so the just-resumed query was the first
+            # evicted by the next distinct search (dig500-i).
+            self._search_cache.pop(cache_key, None)
         self._search_cache[cache_key] = snapshot
 
     async def search_page(self, query, limit, offset=0):
@@ -1372,8 +1460,13 @@ class QishuiAccount:
             return None
         # Clamp like the catalog provider: negative limit/
         # offset sliced the cache from the wrong end.
-        limit = max(1, min(int(limit), 100))
-        offset = max(0, min(int(offset), 100000))
+        limit = clamp_int(limit, 1, 100, 50)
+        offset = clamp_int(offset, 0, 100000, 0)
+        query = string(query)[:512]
+        if not query:
+            # Blank query paid a signer draw for a generic page
+            # and cached it as a healthy search answer.
+            return [], True
         # NFKC like catalog's normalized key: "ＡＢＣ" and "abc"
         # are one search, not two signer draws (measured).
         cache_key = " ".join(unicodedata.normalize(
@@ -1464,7 +1557,7 @@ class QishuiAccount:
                                 r.status)
                     return fail()
                 text = await r.text()
-                if not text:
+                if not text or len(text) > 64 * 1024 * 1024:
                     log.warning("qishui search upstream empty body")
                     return fail()
                 body = unwrap(json.loads(text))
@@ -1637,7 +1730,8 @@ class QishuiAccount:
             return None
         upstream_ms = int((time.monotonic() - upstream_started)
                           * 1000)
-        if r.status_code != 200 or not r.content:
+        if r.status_code != 200 or not r.content \
+                or len(r.content) > 64 * 1024 * 1024:
             log.warning("qishui feed %s upstream http=%s len=%s",
                         path, r.status_code, len(r.content))
             return None

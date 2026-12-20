@@ -3608,7 +3608,9 @@ final class PlayerService: ObservableObject {
         servedQishuiQualityOption = nil
         servedQuality = AudioQualityCheck.localLevel(url: lease.url, reported: lease.descriptor.identity.quality)
         let result = await installResolvedAsset(AVURLAsset(url: lease.url), for: track, generation: generation,
-                                       durationMS: Int(lease.descriptor.duration * 1000),
+                                       durationMS: lease.descriptor.duration.isFinite
+                                           ? Int(min(max(lease.descriptor.duration, 0), 86_400) * 1000)
+                                           : 0,
                                        offlineLease: lease, resumeAt: resumeAt)
         // A downloaded notice/corrupt file used to return silently
         // with isPlaying stuck true. Re-resolve online skipping the

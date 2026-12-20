@@ -125,7 +125,7 @@ struct NowPlayingQualityControl: View {
                 Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .frame(maxWidth: .infinity, minHeight: 24)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

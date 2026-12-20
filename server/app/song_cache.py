@@ -904,6 +904,10 @@ def _index_add(directory, filename):
     entry = {**info, "path": directory / filename}
     with _lock:
         pending = _index_pending.setdefault(key, {})
+        # Re-adding a parked name refreshes its slot; it must not
+        # trigger the cap eviction below, which dropped the
+        # oldest half of the backlog for a name already in it.
+        pending.pop(filename, None)
         if len(pending) >= 512:
             # Drop the oldest half, not everything: a refresh
             # whose listdir snapshot missed just-added files
@@ -1049,9 +1053,16 @@ def _nas_better_pick(digest, quality, local_hit):
     # flac over a local flac24bit on that same request.
     if quality == "auto":
         local_rank = QUALITY_RANK.get(local_hit["quality"], 9)
+        # QUALITY_RANK prefers flac over flac24bit only as a
+        # download-size preference: a local flac24bit file is
+        # already on disk, so displacing it with a NAS flac copy
+        # traded instant local playback for a relay stream (and a
+        # pull-back copy) for no quality gain.
         better = [info for info in list(cached[1].get(digest, []))
                   if QUALITY_RANK.get(info["quality"], 9)
-                  < local_rank]
+                  < local_rank
+                  and not (local_hit["quality"] == "flac24bit"
+                           and info["quality"] == "flac")]
     else:
         want = TOKEN_RANK.get(quality, 0)
         local_token = TOKEN_RANK.get(local_hit["quality"], -1)
@@ -1642,6 +1653,15 @@ def _deferred_sync_worker():
                 # Lost the race for the last slot and re-deferred;
                 # wait for the queue to drain a little.
                 time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
+            elif not _nas_ready():
+                # The mount dropped between the ready check above
+                # and schedule_sync's own check: that refusal is
+                # the NAS-down spell this feeder parks through,
+                # not a real refusal -- re-park instead of
+                # dropping the name from the backlog.
+                with _lock:
+                    _sync_deferred.add(filename)
+                time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
             # else: refused for a real reason, done with it.
     finally:
         with _lock:
@@ -1920,9 +1940,25 @@ def _magic_ext(head):
         return "flac"
     if head.startswith(b"ID3"):
         return "mp3"
-    if len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
-        # Frame sync: layer bits 00 is ADTS AAC, else MP3.
-        return "aac" if (head[1] >> 1) & 0x03 == 0 else "mp3"
+    if len(head) >= 4 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        # Frame sync: layer bits 00 is ADTS AAC, else MP3. The
+        # bitrate/sample-rate fields must be sane too (the same
+        # check probe_media's _audio_magic runs): a bare sync
+        # labelled random binary / an error page "mp3", and the
+        # landing then trusted that over the URL label.
+        layer = (head[1] >> 1) & 0x03
+        if layer == 0:
+            # ADTS sync is 12 bits; an 11-bit sync with layer 00
+            # is a reserved MP3 header, not AAC.
+            return "aac" if head[1] & 0xF0 == 0xF0 else ""
+        version = (head[1] >> 3) & 0x03
+        bitrate = (head[2] >> 4) & 0x0F
+        sample_rate = (head[2] >> 2) & 0x03
+        # Bitrate index 0 is free-format MP3, still playable;
+        # 15 and reserved version/sample-rate are not.
+        if version == 1 or bitrate == 15 or sample_rate == 3:
+            return ""
+        return "mp3"
     if len(head) >= 8 and head[4:8] in (
             b"ftyp", b"free", b"skip", b"wide", b"mdat", b"moov",
             b"styp"):
@@ -2007,7 +2043,7 @@ def _actual_quality(claimed, ext, head, total, duration_ms):
     # also carries ALAC: a measured bitrate far above AAC's
     # ceiling is lossless bytes landing as 320k (and then
     # re-raced for a flac that was already on disk).
-    if duration_ms:
+    if duration_ms and duration_ms > 0:
         bitrate = total * 8 / (duration_ms / 1000)
         if ext == "m4a" and bitrate >= 500_000:
             return "flac"
@@ -2035,9 +2071,14 @@ def _duration_compatible(path, duration_ms):
     happens to share an ID/title, not metadata jitter."""
     if not duration_ms:
         return True
+    raw = _sidecar_data(path).get("duration_ms")
+    if isinstance(raw, bool):
+        return True
     try:
-        known = int(_sidecar_data(path).get("duration_ms") or 0)
+        known = float(raw or 0)
     except (TypeError, ValueError):
+        return True
+    if known != known or known in (float("inf"), float("-inf")):
         return True
     return not known or abs(known - duration_ms) <= 15000
 
@@ -2748,7 +2789,8 @@ def _download(meta):
             return fail("unplayable-container")
         if total < audio_sources.PROBE_PLACEHOLDER_FLOOR:
             return fail("placeholder-floor")
-        if meta["duration_ms"] and total * 8 / (meta["duration_ms"] / 1000) \
+        if meta["duration_ms"] and meta["duration_ms"] > 0 \
+                and total * 8 / (meta["duration_ms"] / 1000) \
                 < audio_sources.PROBE_MIN_BITRATE:
             return fail("bitrate-floor")
         # Land under the tier the bytes actually are (see
@@ -3005,7 +3047,8 @@ def _target_is_newer(source, target):
     if not source_at or target_at <= source_at:
         return False
     source_sha, target_sha = _sidecar_sha(source), _sidecar_sha(target)
-    return bool(source_sha and target_sha and source_sha != target_sha)
+    return bool(source_sha and target_sha
+                and source_sha.lower() != target_sha.lower())
 
 
 def _same_file_verified(source, target):
@@ -3031,7 +3074,7 @@ def _same_file_verified(source, target):
     source_sha = _sidecar_sha(source)
     target_sha = _sidecar_sha(target)
     if source_sha and target_sha:
-        if source_sha != target_sha:
+        if source_sha.lower() != target_sha.lower():
             log.warning("song cache same-size sha mismatch file=%s "
                         "recopying", target.name)
             return False
@@ -3393,6 +3436,16 @@ def _prune_local(keep="", force=True):
                     log.info("song cache prune spared unsynced "
                              "file=%s", name)
                     continue
+            # The scan/verify above can take a NAS round trip: a
+            # pull-back or download landing may have replaced this
+            # name with fresh bytes meanwhile, and unlinking by
+            # name deleted the new file the scan never judged.
+            current = _regular_file_stat(local / name)
+            if current is None or (current.st_dev, current.st_ino,
+                                    current.st_size,
+                                    current.st_mtime) != (
+                    dev, ino, size, mtime):
+                continue
             try:
                 (local / name).unlink()
                 # Same-stem files in another container share one
@@ -3488,6 +3541,14 @@ def _alias_locked(meta, filename):
                 _index_add(directory, filename)
                 _ensure_sidecar(source, target)
                 continue
+            if _target_is_newer(source, target):
+                # The alias name already holds a newer take:
+                # replacing it with this older source (the
+                # link-fails-then-copy path below) clobbered the
+                # newer bytes, the exact divergence sync/pull-back
+                # already guard against.
+                _index_add(directory, filename)
+                continue
             # Target missing, wrong size, or same size with a
             # different sidecar sha: replace it. A stale alias
             # file used to shadow the real one forever.
@@ -3575,6 +3636,14 @@ def _sync_missing_worker(names):
             if schedule_sync(name):
                 queued += 1
                 remaining.pop(0)
+            elif not _nas_ready():
+                log.warning("song cache startup sync deferring "
+                            "%d files: NAS not ready",
+                            len(remaining))
+                for name in remaining:
+                    _defer_sync(name)
+                remaining = []
+                break
             elif _pending_count("_sync_to_nas") \
                     >= _MAX_PENDING_SYNCS - 8:
                 # Possibly lost the race for the last slot

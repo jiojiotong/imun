@@ -72,6 +72,11 @@ struct CollectionsView: View {
                     MusicLibraryCardLoadingView(circularCover: tab == .artists)
                 } else if let error = account.sublistsError, account.likedAlbums.isEmpty, account.likedArtists.isEmpty {
                     ErrorStateView(message: error) { Task { await account.refreshSublists() } }
+                } else if !account.provider.supports(.collectionAlbums),
+                          !account.provider.supports(.collectionArtists) {
+                    EmptyStateView(icon: "heart.slash", title: "当前平台暂不支持收藏",
+                                   subtitle: "切换到其他音乐平台后可查看收藏")
+                        .frame(minHeight: 300)
                 } else {
                     switch tab {
                     case .albums:
@@ -129,6 +134,7 @@ struct CollectionsView: View {
             let scope = account.offlineScope ?? "pending"
             if loadedScope != scope { isLoading = true }
             await account.refreshSublists(force: force)
+            guard (account.offlineScope ?? "pending") == scope else { return }
             loadedScope = scope
             isLoading = false
         }

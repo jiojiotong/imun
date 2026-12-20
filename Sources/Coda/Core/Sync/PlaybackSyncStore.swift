@@ -30,10 +30,22 @@ struct PlaybackSyncStore {
         let latest = Dictionary(grouping: checkpoints, by: \.id).values.compactMap {
             $0.max { $0.revision < $1.revision }
         }
-        for record in latest { try record.payload?.validate() }
+        // One device's invalid latest checkpoint must not throw
+        // the whole playback domain (blocking this device's own
+        // publication and every other handoff), mirroring login's
+        // per-device isolation. The invalid record is excluded,
+        // not resurrected from an older revision; its counter is
+        // still observed below so the logical clock cannot rewind.
+        let valid = latest.filter { record in
+            do { try record.payload?.validate(); return true }
+            catch {
+                log.error("Rejected playback record for device \(record.id.uuidString, privacy: .public)")
+                return false
+            }
+        }
         // Discovery never opens a queue, including this device's old queue.
         // Observe every revision so reinstall cannot reset the logical clock.
-        return ReadResult(records: latest, counter: checkpoints.reduce(0) { max($0, $1.revision.counter) })
+        return ReadResult(records: valid, counter: checkpoints.reduce(0) { max($0, $1.revision.counter) })
     }
 
     mutating func load(_ record: SyncRecord<PlaybackCheckpoint>, from repository: isolated SyncRepository,

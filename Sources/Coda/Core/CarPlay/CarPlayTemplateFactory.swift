@@ -8,6 +8,30 @@ import UIKit
 /// Stateless factory that builds CarPlay templates.
 enum CarPlayTemplateFactory {
 
+    /// CarPlay silently drops rows past `maximumItemCount` across
+    /// the whole template, not per section: a recommend tab built
+    /// from feature + playlist + radar + toplist + album + artist
+    /// sections lost its tail with no sign. Trim in order so the
+    /// template the driver gets is the template that was built.
+    static func limitSections(_ sections: [CPListSection]) -> [CPListSection] {
+        var remaining = CPListTemplate.maximumItemCount
+        var limited: [CPListSection] = []
+        for section in sections {
+            guard remaining > 0 else { break }
+            if section.items.count <= remaining {
+                limited.append(section)
+                remaining -= section.items.count
+            } else {
+                limited.append(CPListSection(
+                    items: Array(section.items.prefix(remaining)),
+                    header: section.header,
+                    sectionIndexTitle: section.sectionIndexTitle))
+                remaining = 0
+            }
+        }
+        return limited
+    }
+
     // MARK: - Playlist row → CPListSection
 
     /// Converts Recommend/Curated playlists into a CPListSection; tapping a row pushes the playlist detail.
@@ -17,8 +41,13 @@ enum CarPlayTemplateFactory {
         onPlaylistTap: @escaping (PlaylistSummary) -> Void,
         header: String? = nil
     ) -> [CPListSection] {
+        // An empty section still counts as a section, so a tab
+        // built from it never shows its empty view -- just a
+        // blank list. Callers guard today; the factory must not
+        // rely on every future caller remembering.
+        guard !playlists.isEmpty else { return [] }
         let items = playlists.map { playlist -> CPListItem in
-            let item = CPListItem(text: playlist.name, detailText: playlist.playCount > 0 ? "\(formattedCount(playlist.playCount))次播放" : nil)
+            let item = CPListItem(text: displayName(playlist.name, fallback: "未命名歌单"), detailText: playlist.playCount > 0 ? "\(formattedCount(playlist.playCount))次播放" : nil)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onPlaylistTap(playlist)
@@ -63,7 +92,7 @@ enum CarPlayTemplateFactory {
 
         let cappedTracks = Array(tracks.prefix(visibleLimit))
         let trackItems = cappedTracks.map { track -> CPListItem in
-            let item = CPListItem(text: track.name, detailText: track.artistNames)
+            let item = CPListItem(text: displayName(track.name, fallback: "未知歌曲"), detailText: track.artistNames)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onTrackTap(track, tracks)
@@ -111,7 +140,7 @@ enum CarPlayTemplateFactory {
         var sections: [CPListSection] = []
 
         if let current {
-            let item = CPListItem(text: current.name, detailText: current.artistNames)
+            let item = CPListItem(text: displayName(current.name, fallback: "未知歌曲"), detailText: current.artistNames)
             item.accessoryType = .none
             item.isPlaying = true
             item.handler = { _, completion in
@@ -129,7 +158,7 @@ enum CarPlayTemplateFactory {
             // total so the driver can tell the list is partial.
             let limit = max(0, CPListTemplate.maximumItemCount - (current == nil ? 0 : 1))
             let items = upcoming.prefix(limit).enumerated().map { index, track -> CPListItem in
-                let item = CPListItem(text: track.name, detailText: track.artistNames)
+                let item = CPListItem(text: displayName(track.name, fallback: "未知歌曲"), detailText: track.artistNames)
                 item.accessoryType = .none
                 item.handler = { _, completion in
                     onTrackTap(index, track)
@@ -140,7 +169,10 @@ enum CarPlayTemplateFactory {
             // `upcoming` is capped at 200 rows by the player; the
             // header reports the true total, not the cap.
             sections.append(
-                CPListSection(items: items, header: "即将播放 · \(upcomingTotal ?? upcoming.count) 首", sectionIndexTitle: nil)
+                // A stale total below the rows actually shown
+                // underreported the queue ("即将播放 · 10 首"
+                // above 50 rows).
+                CPListSection(items: items, header: "即将播放 · \(max(upcomingTotal ?? upcoming.count, upcoming.count)) 首", sectionIndexTitle: nil)
             )
         }
 
@@ -158,6 +190,14 @@ enum CarPlayTemplateFactory {
             guard let image = await ImageCache.shared.image(for: url, onCachedImage: { item.setImage($0) }) else { return }
             item.setImage(image)
         }
+    }
+
+    /// CarPlay renders an empty row title as a blank, untappable-
+    /// looking row; metadata with a missing name still needs a
+    /// label the driver can aim at.
+    static func displayName(_ name: String, fallback: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : name
     }
 
     // MARK: - Formatting
@@ -210,7 +250,7 @@ extension CarPlayTemplateFactory {
         // the song with full transport controls.
         if isFMMode {
             if let track = currentTrack {
-                let trackItem = CPListItem(text: track.name, detailText: track.artistNames)
+                let trackItem = CPListItem(text: displayName(track.name, fallback: "未知歌曲"), detailText: track.artistNames)
                 trackItem.accessoryType = .none
                 trackItem.setImage(UIImage(systemName: "dot.radiowaves.left.and.right"))
                 trackItem.handler = { _, completion in
@@ -238,7 +278,9 @@ extension CarPlayTemplateFactory {
         let actionItem: CPListItem
         if isFMMode {
             actionItem = CPListItem(
-                text: isPlaying ? "换一首" : "继续漫游",
+                // Paused with nothing loaded is preparing, not a
+                // resumable session.
+                text: isPlaying ? "换一首" : (currentTrack == nil ? "正在准备漫游…" : "继续漫游"),
                 detailText: nil
             )
             actionItem.setImage(UIImage(systemName: isPlaying ? "forward.fill" : "play.fill"))
@@ -422,8 +464,9 @@ extension CarPlayTemplateFactory {
         _ radars: [CarPlayRadarPlaylist],
         onTap: @escaping (CarPlayRadarPlaylist) -> Void
     ) -> [CPListSection] {
+        guard !radars.isEmpty else { return [] }
         let items = radars.map { radar -> CPListItem in
-            let item = CPListItem(text: radar.title, detailText: radar.subtitle)
+            let item = CPListItem(text: displayName(radar.title, fallback: "未命名歌单"), detailText: radar.subtitle)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onTap(radar)
@@ -440,8 +483,9 @@ extension CarPlayTemplateFactory {
         _ albums: [AlbumSummary],
         onTap: @escaping (AlbumSummary) -> Void
     ) -> [CPListSection] {
+        guard !albums.isEmpty else { return [] }
         let items = albums.map { album -> CPListItem in
-            let item = CPListItem(text: album.name, detailText: album.artistName)
+            let item = CPListItem(text: displayName(album.name, fallback: "未知专辑"), detailText: album.artistName)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onTap(album)
@@ -458,8 +502,9 @@ extension CarPlayTemplateFactory {
         _ artists: [ArtistSummary],
         onTap: @escaping (ArtistSummary) -> Void
     ) -> [CPListSection] {
+        guard !artists.isEmpty else { return [] }
         let items = artists.map { artist -> CPListItem in
-            let item = CPListItem(text: artist.name, detailText: nil)
+            let item = CPListItem(text: displayName(artist.name, fallback: "未知歌手"), detailText: nil)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onTap(artist)

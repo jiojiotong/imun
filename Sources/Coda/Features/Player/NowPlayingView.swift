@@ -505,8 +505,8 @@ struct NowPlayingView: View {
                     let dragDistance = -value.translation.height
                     if player.hasUpNextPage,
                        dragDistance > abs(value.translation.width) * 1.25,
-                       dragDistance > pageHeight * 0.16
-                        || (dragDistance > 48 && predictedUp > pageHeight * 0.3) {
+                       (dragDistance > pageHeight * 0.16
+                        || (dragDistance > 48 && predictedUp > pageHeight * 0.3)) {
                         pendingPageSwipeCount += 1
                     }
                     return
@@ -1542,9 +1542,9 @@ struct NowPlayingView: View {
         }
         .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
-        .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
+        .animation(reducePlayerMotion ? nil : .easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        .animation(reducePlayerMotion ? nil : AppAnimation.bouncy, value: player.isPlaying)
     }
 
     // MARK: - Lyrics column
@@ -1799,15 +1799,20 @@ private struct NowPlayingTrackInfoRow: View {
     }
 
     private func artistCapsules(for track: Track) -> some View {
-        HStack(spacing: 8) {
-            ForEach(track.artists) { artist in
-                if artist.id != 0 {
-                    Button { onOpenDestination(.artist(artist.id)) } label: {
+        // Many-artist tracks overflowed the metadata column and
+        // clipped the trailing capsules with no way to reach them.
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(track.artists) { artist in
+                    if artist.id != 0 {
+                        Button { onOpenDestination(.artist(artist.id)) } label: {
+                            artistCapsuleLabel(artist.name)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("打开歌手：\(artist.name)")
+                    } else {
                         artistCapsuleLabel(artist.name)
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    artistCapsuleLabel(artist.name)
                 }
             }
         }
@@ -1820,6 +1825,9 @@ private struct NowPlayingTrackInfoRow: View {
             .padding(.horizontal, 14).padding(.vertical, 7)
             .background(Capsule().fill(.white.opacity(contrast == .increased ? 0.30 : 0.22)))
             .overlay(Capsule().stroke(.white.opacity(contrast == .increased ? 0.5 : 0.3), lineWidth: 0.5))
+            // 44pt hit height without growing the visible capsule.
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var addToPlaylistButton: some View {
@@ -1967,14 +1975,21 @@ struct NowPlayingTrackMoreMenu: View {
         if track.album.id != 0 {
             let album = track.album
             Button { onOpenDestination?(.album(album.id)) } label: {
-                Label("前往专辑：" + album.name, systemImage: "music.note.list")
+                Label(album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      ? "前往专辑" : "前往专辑：" + album.name,
+                      systemImage: "music.note.list")
             }
         }
-        Menu {
-            ForEach(track.artists.filter { $0.id != 0 }) { artist in
-                Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
-            }
-        } label: { Label("前往歌手", systemImage: "music.mic") }
+        let navigableArtists = track.artists.filter {
+            $0.id != 0 && !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !navigableArtists.isEmpty {
+            Menu {
+                ForEach(navigableArtists) { artist in
+                    Button(artist.name) { onOpenDestination?(.artist(artist.id)) }
+                }
+            } label: { Label("前往歌手", systemImage: "music.mic") }
+        }
         Divider()
         if let url = track.musicShareURL {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
@@ -2013,14 +2028,16 @@ struct NowPlayingTrackMoreMenu: View {
             playbackControls
             Divider()
         }
-        Button {
-            Platform.copyToPasteboard(string: track.musicShareURL?.absoluteString ?? "")
-            ToastCenter.shared.show(String(localized: "链接已复制"))
-            #if os(macOS)
-            showsMorePopover = false
-            #endif
-        } label: {
-            Label("复制链接", systemImage: "link")
+        if let shareURL = track.musicShareURL {
+            Button {
+                Platform.copyToPasteboard(string: shareURL.absoluteString)
+                ToastCenter.shared.show(String(localized: "链接已复制"))
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
         }
 
 
@@ -2254,7 +2271,12 @@ struct NowPlayingScrubber: View {
             VStack(spacing: 5) {
                 PlayerSlider(fraction: fraction, fillColor: tint,
                              trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
-                             trackHeight: trackHeight, onChanged: { value in
+                             trackHeight: trackHeight,
+                             accessibilityLabelText: String(localized: "播放进度"),
+                             accessibilityValueText: "\(Formatters.duration(elapsed)) / \(Formatters.duration(max(0, (isDragging ? dragDuration : player.duration).isFinite ? (isDragging ? dragDuration : player.duration) : 0)))",
+                             accessibilityStep: player.duration.isFinite && player.duration > 0
+                                 ? min(0.25, 10 / player.duration) : 0.05,
+                             onChanged: { value in
                     guard !cancelledDuringGesture else { return }
                     if !isDragging {
                         guard player.duration.isFinite, player.duration > 0 else { return }

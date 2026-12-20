@@ -19,7 +19,9 @@ struct ImunSearchPage: View {
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var colorScheme
     private let limit = 24
-    private var keyword: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    // Invisible-only input is blank (recommendations), not a
+    // search that 422s on the server and replays on retry.
+    private var keyword: String { SearchKeywords.cleaned(query) }
 
     init(query: String = "", focusRequested: Binding<Bool> = .constant(false)) {
         _query = State(initialValue: query)
@@ -91,9 +93,12 @@ struct ImunSearchPage: View {
                         }
                             .frame(maxWidth: .infinity, minHeight: 44)
                     } else if queue.songs.isEmpty {
-                        Text("没有找到相关歌曲").frame(maxWidth: .infinity).foregroundStyle(.secondary).padding()
-                        Button("重新搜索") { Task { await load(reset: true, force: true) } }
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                        Text(partial.isEmpty ? "没有找到相关歌曲" : "其他来源暂时没有结果")
+                            .frame(maxWidth: .infinity).foregroundStyle(.secondary).padding()
+                        if partial.isEmpty {
+                            Button("重新搜索") { Task { await load(reset: true, force: true) } }
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
                     } else if hasMore {
                         Button("加载更多") { Task { await load(reset: false) } }
                             .frame(maxWidth: .infinity, minHeight: 44).padding()
@@ -115,8 +120,20 @@ struct ImunSearchPage: View {
                 await load(reset: true, force: true)
             }
         }
-        .onChange(of: focusRequested) { value in
-            if value { focused = true; focusRequested = false }
+        .task(id: focusRequested) {
+            // onChange never fires for a request already true when
+            // this page is created (sidebar sets it before the
+            // selection change builds the page), so the Mac field
+            // never focused and the flag stayed set. Mirror the
+            // platform search page: consume once visible, and on
+            // iPad opening Explore must not raise the keyboard.
+            guard focusRequested else { return }
+            await Task.yield()
+            guard !Task.isCancelled, focusRequested else { return }
+            focusRequested = false
+            #if os(macOS)
+            focused = true
+            #endif
         }
         .task(id: keyword) {
             request = UUID()

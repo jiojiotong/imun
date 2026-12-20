@@ -2498,7 +2498,9 @@ final class PlayerService: ObservableObject {
                                 outPoint: TimeInterval?,
                                 reason: String) -> ScoreRefusalKey {
         ScoreRefusalKey(outgoing: outgoing, incoming: incoming,
-                        outPoint: outPoint.map { Int($0.rounded()) }, reason: reason)
+                        outPoint: outPoint.flatMap {
+                            $0.isFinite ? Int(min(max($0.rounded(), -86_400), 86_400)) : nil
+                        }, reason: reason)
     }
 
     /// The decision itself, without the reporting: the plan that will be armed,

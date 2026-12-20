@@ -202,4 +202,51 @@ struct CarPlayQueueTemplateTests {
         #expect(template.emptyViewTitleVariants == ["当前没有播放队列"])
     }
 }
+
+/// Dig passes 95-97: empty sections, blank names, queue totals.
+@Suite("CarPlay template edges")
+@MainActor struct CarPlayTemplateEdgeTests {
+    @Test func emptyInputsProduceNoSections() {
+        #expect(CarPlayTemplateFactory.playlistSections([], onPlaylistTap: { _ in }).isEmpty)
+        #expect(CarPlayTemplateFactory.radarPlaylistSections([], onTap: { _ in }).isEmpty)
+        #expect(CarPlayTemplateFactory.newAlbumSections([], onTap: { _ in }).isEmpty)
+        #expect(CarPlayTemplateFactory.topArtistSections([], onTap: { _ in }).isEmpty)
+    }
+
+    @Test func blankNamesGetFallbackLabels() {
+        #expect(CarPlayTemplateFactory.displayName("", fallback: "未知歌曲") == "未知歌曲")
+        #expect(CarPlayTemplateFactory.displayName("  \n", fallback: "未知歌曲") == "未知歌曲")
+        #expect(CarPlayTemplateFactory.displayName("夜曲", fallback: "未知歌曲") == "夜曲")
+    }
+
+    @Test func queueHeaderNeverUnderreportsRowsShown() throws {
+        let track = try JSONDecoder().decode(
+            Track.self, from: Data("{\"id\":1,\"name\":\"Local\"}".utf8))
+        let template = CarPlayTemplateFactory.queueTemplate(
+            current: nil, upcoming: [track, track], upcomingTotal: 1,
+            onCurrentTap: {}, onTrackTap: { _, _ in })
+        #expect(template.sections[0].header == "即将播放 · 2 首")
+    }
+}
 #endif
+
+@Suite("CarPlay dig500")
+@MainActor struct CarPlayDig500Tests {
+    // 479: sections are trimmed to the template-wide item limit.
+    @Test func limitSectionsCapsTotalItems() {
+        let item = { CPListItem(text: "x", detailText: nil) }
+        let sections = (0..<4).map { _ in
+            CPListSection(items: (0..<CPListTemplate.maximumItemCount).map { _ in item() })
+        }
+        let limited = CarPlayTemplateFactory.limitSections(sections)
+        #expect(limited.reduce(0) { $0 + $1.items.count } == CPListTemplate.maximumItemCount)
+    }
+
+    // 478: FM on, paused, nothing loaded reads as preparing.
+    @Test func fmPreparingStateIsNotResume() {
+        let sections = CarPlayTemplateFactory.fmSection(
+            isFMMode: true, isPlaying: false, currentTrack: nil, onActionTap: {})
+        let action = sections.last?.items.first as? CPListItem
+        #expect(action?.text == "正在准备漫游…")
+    }
+}

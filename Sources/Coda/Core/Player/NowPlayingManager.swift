@@ -216,7 +216,7 @@ final class NowPlayingManager {
         // A bogus measured duration (0/NaN from a broken stream)
         // published verbatim left the lock screen with no scrubber
         // or a NaN elapsed the system extrapolates forever.
-        let safeDuration = duration.isFinite && duration > 0 ? duration : 0
+        let safeDuration = duration.isFinite && duration > 0 ? min(duration, 86_400) : 0
         let rawElapsed = player?.progress ?? 0
         // Unknown duration is not unbounded elapsed: a corrupt
         // 1e308 progress was published for the system to extrapolate.

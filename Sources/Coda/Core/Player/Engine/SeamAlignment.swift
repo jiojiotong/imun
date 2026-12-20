@@ -82,10 +82,15 @@ enum SeamAlignment {
     /// whose peak is many samples wide, so the interpolation's error costs
     /// confidence, not position.
     static func resampled(_ x: [Float], from source: Double, to target: Double) -> [Float] {
-        guard source > 0, target > 0, x.count > 1 else { return x }
+        guard source.isFinite, target.isFinite, source > 0, target > 0,
+              x.count > 1 else { return x }
         if abs(source - target) < 1e-9 { return x }
         let step = source / target
-        let count = Int((Double(x.count - 1) / step).rounded(.down)) + 1
+        // A tiny step (corrupt rates) allocated an unbounded
+        // output or trapped the Int conversion.
+        let rawCount = (Double(x.count - 1) / step).rounded(.down) + 1
+        guard rawCount.isFinite, rawCount <= Double(x.count * 16) else { return [] }
+        let count = Int(rawCount)
         guard count > 1 else { return [] }
         var out = [Float](repeating: 0, count: count)
         for i in 0..<count {
@@ -123,15 +128,21 @@ enum SeamAlignment {
                       expectedIndex: Int, radiusSamples: Int,
                       sampleRate: Double) -> Match? {
         let n = probe.count
-        guard n > 8, sampleRate > 0, radiusSamples >= 0, reference.count >= n else {
+        guard n > 8, sampleRate.isFinite, sampleRate > 0,
+              radiusSamples >= 0, reference.count >= n else {
             return nil
         }
         var probeEnergy: Float = 0
         vDSP_svesq(probe, 1, &probeEnergy, vDSP_Length(n))
         guard probeEnergy > 0 else { return nil }
 
-        let lowest = max(-radiusSamples, -expectedIndex)
-        let highest = min(radiusSamples, reference.count - n - expectedIndex)
+        // Clamp the search window to the reference first: a huge
+        // radius/expectedIndex overflowed the negation and the
+        // values array allocation.
+        let radius = min(radiusSamples, reference.count)
+        let expected = min(max(expectedIndex, -reference.count), reference.count)
+        let lowest = max(-radius, -expected)
+        let highest = min(radius, reference.count - n - expected)
         guard lowest <= highest else { return nil }
 
         var values = [Double](repeating: -1, count: highest - lowest + 1)
@@ -140,7 +151,7 @@ enum SeamAlignment {
         reference.withUnsafeBufferPointer { ref in
             guard let base = ref.baseAddress else { return }
             for lag in lowest...highest {
-                let window = base + (expectedIndex + lag)
+                let window = base + (expected + lag)
                 var dot: Float = 0
                 var energy: Float = 0
                 vDSP_dotpr(probe, 1, window, 1, &dot, vDSP_Length(n))

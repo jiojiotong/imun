@@ -13,7 +13,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .db import db_session
 from .ops import AdminSession, Operator, event
-from .security import hash_password, verify_password
+from .security import (hash_password, password_has_invisible_edge,
+                       same_password, verify_password)
 
 log = logging.getLogger('imun.admin_auth')
 router = APIRouter(prefix='/admin')
@@ -46,9 +47,42 @@ def write_request(request: Request):
     # Scheme from the request itself (proxy headers make it
     # https in production): hardcoding https refused every
     # write from a plain-http local deployment, whose Origin
-    # is honestly http://localhost.
-    if origin and origin != request.url.scheme + '://' + request.headers.get('host',''):
-        raise HTTPException(403, '请求来源不匹配')
+    # is honestly http://localhost. Compare parsed origins:
+    # an explicit default port (https://host:443) is the
+    # same origin the browser sent, not a mismatch.
+    if origin:
+        from urllib.parse import urlsplit
+        try:
+            parsed = urlsplit(origin)
+            origin_port = parsed.port
+        except ValueError:
+            raise HTTPException(403, '请求来源不匹配')
+        host = request.headers.get('host', '')
+        if host.startswith('[') and ']' in host:
+            host_name = host[1:host.index(']')]
+            rest = host[host.index(']') + 1:]
+            # "[::1]:abc" crashed int() into a 500 and
+            # "[::1]junk" sailed through as host ::1; anything
+            # after the bracket that is not :digits is a
+            # malformed Host, not a same-origin write.
+            if rest and not (rest.startswith(':')
+                             and rest[1:].isdigit()):
+                raise HTTPException(403, '请求来源不匹配')
+            host_port = rest[1:] if rest.startswith(':') else ''
+        else:
+            host_name, _, host_port = host.rpartition(':')
+            if not host_port.isdigit():
+                host_name, host_port = host, ''
+        scheme = request.url.scheme
+        default_port = 443 if scheme == 'https' else 80
+        if (parsed.scheme != scheme
+                or (parsed.hostname or '') != host_name.lower()
+                or (origin_port or default_port)
+                != (int(host_port) if host_port else default_port)
+                or parsed.path not in ('', '/')
+                or parsed.query or parsed.fragment
+                or parsed.username or parsed.password):
+            raise HTTPException(403, '请求来源不匹配')
 
 
 def admin_only(request: Request, response: Response, db: Session = Depends(db_session)):
@@ -64,7 +98,14 @@ def admin_only(request: Request, response: Response, db: Session = Depends(db_se
     record = db.get(AdminSession, digest(token)) if token else None
     if not record or record.expires <= time.time():
         raise HTTPException(401, '请登录管理员账号')
-    if record.expires - time.time() < TTL // 2:
+    # The password-change route replaces this session outright;
+    # renewing first emitted two Set-Cookie headers for the same
+    # cookie (the doomed old token, then the new one) and left
+    # which session the browser kept to header order. A failed
+    # change simply renews on the next request instead.
+    if record.expires - time.time() < TTL // 2 \
+            and not request.scope.get('path', '').endswith(
+                '/admin/api/password'):
         # Sliding renewal: an admin mid-probe at the 8h mark used
         # to be bounced to login and lose the run. Extend the row
         # and re-issue the cookie (its max-age would otherwise
@@ -93,8 +134,29 @@ def admin_only(request: Request, response: Response, db: Session = Depends(db_se
         else:
             record.expires = now + TTL
         response.set_cookie(COOKIE, token, max_age=TTL, path=cookie_path(request),
-                            httponly=True, secure=True, samesite='strict')
+                            httponly=True, secure=cookie_secure(request),
+                            samesite='strict')
     return record
+
+
+def cookie_secure(request):
+    # Secure cookies are accepted on http://localhost (a
+    # secure context) but silently dropped on a plain-http
+    # LAN address, where write_request otherwise supports
+    # the deployment: login there could never stick.
+    if request.url.scheme == 'https':
+        return True
+    host = request.headers.get('host', '').strip().lower()
+    if host.startswith('[') and ']' in host:
+        # [::1] with or without a port: rsplit(':', 1) left a
+        # bare '[' / '[::', so the cookie lost Secure on exactly
+        # the loopback address that could have kept it.
+        host = host[1:host.index(']')]
+    else:
+        name, _, port = host.rpartition(':')
+        if port.isdigit():
+            host = name
+    return host in ('localhost', '127.0.0.1', '::1')
 
 
 def cookie_path(request):
@@ -112,7 +174,7 @@ def sign_in(request, response, db, action):
     event(db,action)
     db.commit()
     response.set_cookie(COOKIE, token, max_age=TTL, path=cookie_path(request),
-                        httponly=True, secure=True, samesite='strict')
+                        httponly=True, secure=cookie_secure(request), samesite='strict')
     return {'ok':True}
 
 
@@ -128,8 +190,11 @@ class AdminCredentials(BaseModel):
 
 class Login(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    # Existing installations may have longer passwords.
-    password: SecretStr = Field(min_length=6, max_length=128)
+    # Existing installations may have longer (or shorter, from
+    # before the minimum) passwords: login must accept whatever
+    # is stored, up to the user-password cap, or the operator is
+    # locked out by validation before verification even runs.
+    password: SecretStr = Field(min_length=1, max_length=256)
 
 
 class Activation(AdminCredentials):
@@ -137,7 +202,7 @@ class Activation(AdminCredentials):
 
 
 class Change(AdminCredentials):
-    current: SecretStr = Field(min_length=6,max_length=128)
+    current: SecretStr = Field(min_length=1,max_length=256)
 
 
 @router.get('/')
@@ -189,8 +254,8 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
                     request.client.host if request.client else 'unknown')
         raise HTTPException(403,'激活码无效或已过期')
     password = values.password.get_secret_value()
-    if password != password.strip() or not 10 <= len(password) <= 128 or password == values.code.get_secret_value().strip():
-        raise HTTPException(422,'管理员密码须为 10 到 128 位、不要带首尾空格，且不能与激活码相同')
+    if password != password.strip() or password_has_invisible_edge(password) or not 10 <= len(password) <= 128 or same_password(password, values.code.get_secret_value().strip()):
+        raise HTTPException(422,'管理员密码须为 10 到 128 位、不要带首尾空格或不可见字符，且不能与激活码相同')
     saved = hash_password(password)
     count = db.execute(update(Operator).where(Operator.id==1,Operator.password_hash=='',
                        Operator.activation_digest==code, Operator.valid_until>=int(time.time()))
@@ -233,8 +298,8 @@ def change(values: Change,request: Request,response: Response,db: Session=Depend
         log.warning('admin password change rejected: bad current client=%s',
                     request.client.host if request.client else 'unknown')
         raise HTTPException(403,'原密码不正确')
-    if values.password.get_secret_value() != values.password.get_secret_value().strip() or not 10 <= len(values.password.get_secret_value()) <= 128 or values.password == values.current:
-        raise HTTPException(422,'新密码须为 10 到 128 位、不要带首尾空格且须与原密码不同')
+    if values.password.get_secret_value() != values.password.get_secret_value().strip() or password_has_invisible_edge(values.password.get_secret_value()) or not 10 <= len(values.password.get_secret_value()) <= 128 or same_password(values.password.get_secret_value(), values.current.get_secret_value()):
+        raise HTTPException(422,'新密码须为 10 到 128 位、不要带首尾空格或不可见字符且须与原密码不同')
     new_hash = hash_password(values.password.get_secret_value())
     with _ADMIN_WRITE_LOCK:
         fresh = db.get(Operator,1,populate_existing=True)
@@ -261,5 +326,5 @@ def logout(request: Request,response: Response,db:Session=Depends(db_session)):
         db.delete(record)
         event(db,'管理员退出')
         db.commit()
-    response.delete_cookie(COOKIE,path=cookie_path(request),secure=True,httponly=True,samesite='strict')
+    response.delete_cookie(COOKIE,path=cookie_path(request),secure=cookie_secure(request),httponly=True,samesite='strict')
     return {'ok':True}

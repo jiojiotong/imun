@@ -59,6 +59,10 @@ def _note_search_missing(provider, query, count, offset):
     now = time.monotonic()
     _prune_search_missing(now)
     offsets = _search_missing.setdefault((provider, query, count), {})
+    # Re-noting an offset refreshes its eviction position too:
+    # plain assignment kept the original insertion slot, so the
+    # most recently failed page was the first evicted at the cap.
+    offsets.pop(offset, None)
     offsets[offset] = now
     while len(offsets) > 64:
         offsets.pop(next(iter(offsets)))
@@ -84,6 +88,26 @@ def _clear_search_missing(provider, query, count, offset=None):
         offsets.pop(offset, None)
         if not offsets:
             _search_missing.pop(key, None)
+
+
+def reset_search_state(provider=None):
+    """Drop paging/cooldown state keyed to the previous account
+    or provider mode. The catalog cache is cleared (and the
+    runtime version bumped) on an account switch / settings
+    save / cache clear, but the missing-offset walk and the
+    qishui account-search cooldown survived: a fresh login
+    stayed on the corpus fallback for up to 60s, and its first
+    load-more re-asked a missing offset from the previous
+    account's ranking, deferring the page actually requested
+    (measured dig500-i)."""
+    global _qishui_search_failed_at
+    if provider is None:
+        _search_missing.clear()
+    else:
+        for key in [k for k in _search_missing if k[0] == provider]:
+            _search_missing.pop(key, None)
+    if provider is None or provider == 'qishui':
+        _qishui_search_failed_at = -3600.0
 
 
 async def _acquire_permit(deadline):
@@ -157,6 +181,47 @@ def _degraded_header(response, names):
         # client prompt re-login instead of silently showing the
         # generic/anonymous draw as personalized.
         response.headers['X-Imun-Platform-Degraded'] = ','.join(names)
+
+
+def _clean_catalog_rows(rows, provider, kind, cap=None,
+                        dedupe=True):
+    """Rows the client can actually render, first sighting wins.
+
+    A wrong-kind/wrong-provider/blank-title/blank-id row counted
+    toward a full page/shelf, then the client dropped it and
+    paging/shelf ended short; a duplicate id's poorer later copy
+    overwrote the richer first one in the old dict dedupe; an
+    adapter returning more rows than the page size overflowed
+    the client's offset arithmetic; and a leading-zero numeric
+    id ("0123") sat beside its normalized twin ("123") as a
+    second copy of one song (all measured dig500-i). Numeric
+    ids normalize like favorites do; "0" is a placeholder, not
+    a song/playlist/radio."""
+    if not isinstance(rows, (list, tuple)):
+        return []
+    seen = set()
+    clean = []
+    for row in rows:
+        if getattr(row, 'kind', None) != kind \
+                or getattr(row, 'provider', None) != provider \
+                or not str(getattr(row, 'title', '') or '').strip():
+            continue
+        remote_id = str(getattr(row, 'id', '') or '').strip()
+        if not remote_id:
+            continue
+        if remote_id.isascii() and remote_id.isdigit():
+            remote_id = remote_id.lstrip('0')
+            if not remote_id:
+                continue
+        if dedupe and remote_id in seen:
+            continue
+        seen.add(remote_id)
+        if remote_id != row.id:
+            row = row.model_copy(update={'id': remote_id})
+        clean.append(row)
+        if cap is not None and len(clean) >= cap:
+            break
+    return clean
 
 
 def _upstream_http_error(exc):
@@ -419,7 +484,22 @@ async def playlists(response: Response, provider: str,
     provider = provider.strip().lower()
     adapter = _adapter(provider)
     provider = adapter.name
-    count = min(limit, settings.catalog_max_limit)
+    # Clamp like search/radios: a direct caller's bool/negative
+    # limit rode into the cache key and the adapter verbatim.
+    count = min(limit, settings.catalog_max_limit) \
+        if isinstance(limit, int) and not isinstance(limit, bool) \
+        else 30
+    count = max(1, min(count, 100))
+
+    async def fetch_shelf():
+        rows, degraded = await _fetch_status(
+            adapter, 'playlists', count)
+        # Clean before indexed() judges emptiness/stores the
+        # snapshot: a shelf of only wrong-kind/blank rows is an
+        # empty draw, not a healthy shelf to pin for the TTL.
+        return _clean_catalog_rows(
+            rows, provider, 'playlist', cap=count), degraded
+
     # No fresh-local shelf snapshot: it is valid for 24h in the index,
     # which hid the refresh button and would keep serving the old
     # anonymous shelf after the account shelf landed. The snapshot
@@ -427,8 +507,7 @@ async def playlists(response: Response, provider: str,
     rows, degraded = await _cached(
         (provider, 'list', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
-        lambda: indexed(adapter, 'list',
-                        lambda: _fetch_status(adapter, 'playlists', count),
+        lambda: indexed(adapter, 'list', fetch_shelf,
                         limit=count, fresh_local=False),
         refresh=refresh)
     if degraded:
@@ -444,6 +523,30 @@ async def playlist(response: Response, provider: str, remote_id: str,
     provider = adapter.name
     if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
         raise HTTPException(422, '歌单编号格式无效')
+    async def fetch_detail():
+        detail, degraded = await _fetch_status(
+            adapter, 'playlist', remote_id)
+        # A detail naming another playlist/provider/kind must
+        # not be cached or snapshotted under this route's key;
+        # wrong-kind/blank items are dropped before indexed()
+        # judges emptiness (a shell of garbage rows is empty).
+        # Duplicate tracks stay: a playlist may list one song
+        # twice, and the client queue dedupes for playback.
+        if detail.provider != provider or detail.id != remote_id \
+                or detail.kind != 'playlist':
+            raise UpstreamProviderError(
+                provider, 'Playlist detail identity mismatch')
+        items = _clean_catalog_rows(
+            detail.items, provider, 'song', dedupe=False)
+        if len(items) != len(detail.items):
+            # Keep a nonzero track_count on an all-garbage shell
+            # so indexed() still treats it as empty-with-a-count
+            # and serves the previous snapshot instead.
+            detail = detail.model_copy(update={
+                'items': items,
+                'track_count': len(items) or detail.track_count})
+        return detail, degraded
+
     # No fresh-local detail snapshot either: it is valid for 7 days
     # in the index, so songs added to / removed from a platform
     # playlist stayed invisible for a week even after the
@@ -453,9 +556,7 @@ async def playlist(response: Response, provider: str, remote_id: str,
     detail, degraded = await _cached(
         (provider, 'detail', remote_id),
         lambda pair: 60 if pair[1] else runtime.controls.detail_seconds,
-        lambda: indexed(adapter, 'detail',
-                        lambda: _fetch_status(adapter, 'playlist',
-                                              remote_id),
+        lambda: indexed(adapter, 'detail', fetch_detail,
                         remote_id, fresh_local=False),
         refresh=refresh)
     if degraded:
@@ -463,10 +564,15 @@ async def playlist(response: Response, provider: str, remote_id: str,
     return detail
 
 
-_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]+')
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f-\u009f\u2028\u2029]+')
 _FORMAT_CHARS = re.compile(
     r'[\u00ad\u061c\u180e\u200b-\u200f'
-    r'\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+')
+    r'\u202a-\u202e\u2060-\u2064\u2066-\u206f'
+    r'\ufe00-\ufe0f\ufeff\ufff9-\ufffb'
+    r'\U000e0001\U000e0020-\U000e007f'
+    r'\U000e0100-\U000e01ef]+')
+_SPACE_CHARS = re.compile(
+    r'[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+')
 
 
 def _clean_search_text(q: str) -> str:
@@ -483,11 +589,27 @@ def _clean_search_text(q: str) -> str:
     # corpus term stripper drops them, so a pasted "晴‍天"
     # matched the corpus but never the local index or cache.
     # NBSP/ideographic space fold to a plain space for the
-    # upstream query instead of riding in as a distinct token.
-    return _CONTROL_CHARS.sub(
-        ' ', _FORMAT_CHARS.sub(
-            '', q.replace('\u00a0', ' ').replace(
-                '\u3000', ' '))).strip()[:200].strip()
+    # upstream query instead of riding in as a distinct token;
+    # the other Zs spaces, NEL/LS/PS and C1 controls likewise
+    # rode in verbatim (measured dig500-i), splitting the cache
+    # key from the plain-space spelling. Tag characters,
+    # variation selectors, deprecated format controls and
+    # interlinear annotation marks are invisible too: a query
+    # made only of them searched upstream instead of 422ing.
+    text = _CONTROL_CHARS.sub(
+        ' ', _SPACE_CHARS.sub(
+            ' ', _FORMAT_CHARS.sub('', q))).strip()[:200].strip()
+    # The 200-char cut can land inside a flag emoji, leaving a
+    # lone regional indicator that renders as a boxed letter
+    # and tokenizes as a distinct term.
+    trailing = 0
+    for ch in reversed(text):
+        if not '\U0001f1e6' <= ch <= '\U0001f1ff':
+            break
+        trailing += 1
+    if trailing % 2:
+        text = text[:-1].strip()
+    return text
 
 
 @router.get('/search/songs', response_model=list[CatalogItem])
@@ -531,6 +653,11 @@ async def search(response: Response, q: str = Query(min_length=1),
         # for offset; the route always resolves it to an int.
         requested_offset = offset if isinstance(offset, int) \
             and not isinstance(offset, bool) else 0
+        # Clamp like limit: a direct caller's negative/huge
+        # offset rode into the adapter and the missing-offset
+        # walk verbatim (the route's Query bounds it, tests and
+        # internal callers may not).
+        requested_offset = max(0, min(requested_offset, 100000))
         page_offset = requested_offset
         if requested_offset > 0 and not refresh:
             missing = _search_missing_offset(
@@ -550,14 +677,15 @@ async def search(response: Response, q: str = Query(min_length=1),
             # page up to `count` used to report hasMore forever, and
             # the next page then repeated fill rows the client had
             # already deduped away.
-            def songs_only(rows):
+            def songs_only(rows, cap=None):
                 # A wrong-kind/wrong-provider row (malformed
                 # upstream group, licensed export drift) counted
                 # toward a full page, then the client dropped it
-                # and paging ended on a short page.
-                return [x for x in rows
-                        if x.kind == 'song'
-                        and x.provider == adapter.name and x.title]
+                # and paging ended on a short page. Blank/zero
+                # ids, duplicate-poorer overwrites, leading-zero
+                # twins and page overflow likewise (dig500-i).
+                return _clean_catalog_rows(
+                    rows, adapter.name, 'song', cap=cap)
             if adapter.name == 'qishui' and (
                     time.monotonic() - _qishui_search_failed_at >= 60):
                 # Logged-in account search (official /luna/pc/search/track
@@ -592,8 +720,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                                 exc_info=True)
                     rows = None
                 if rows is not None:
-                    rows = list({x.id: x
-                                 for x in songs_only(rows)}.values())
+                    rows = songs_only(rows, cap=count)
                     # [] is a legitimate zero-result / past-the-end
                     # page, not a failure: corpus substring matches
                     # must not resurrect songs upstream ruled out.
@@ -620,10 +747,16 @@ async def search(response: Response, q: str = Query(min_length=1),
             if adapter is not PROVIDERS[adapter.name]:
                 rows, _deg, has_more = await _fetch_search(
                     adapter, text, count, page_offset)
-                rows = list({x.id: x
-                             for x in songs_only(rows)}.values())
-                return rows, (len(rows) >= count
-                              if has_more is None else has_more), False
+                rows = songs_only(rows)
+                # Overflow past the page size is itself a
+                # has-more witness: capping it away while
+                # reporting the adapter's "no more" would drop
+                # those rows with no next page to reach them.
+                overflow = len(rows) > count
+                rows = rows[:count]
+                return rows, (overflow or len(rows) >= count
+                              if has_more is None
+                              else has_more or overflow), False
 
             async def local_rows(want):
                 return songs_only(await library.run(
@@ -661,14 +794,16 @@ async def search(response: Response, q: str = Query(min_length=1),
                 raise
             result = songs_only(result)
             _store_later(adapter.name, 'songs', result)
-            deduped = list({x.id: x for x in result}.values())
+            deduped = result[:count]
             # More from the provider's own witness (songCount /
             # corpus size) when it has one: deduped length
             # ended paging on a full page with deleted/
             # duplicate rows filtered out (measured 20 of 24
-            # served, songCount=100, More=0).
-            upstream_full = (len(deduped) >= count
-                             if has_more is None else has_more)
+            # served, songCount=100, More=0). Overflow past
+            # the page size is a witness too (see above).
+            upstream_full = (len(result) >= count
+                             if has_more is None
+                             else has_more or len(result) > count)
             degraded = bool(degraded or adapter.name == 'qishui')
             # Fill only the first page, and only top up a nonempty
             # healthy page (or any degraded page): fill rows repeat
@@ -702,8 +837,19 @@ async def search(response: Response, q: str = Query(min_length=1),
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
     if len(failed) == len(adapters):
         raise HTTPException(502, '搜索暂不可用，请稍后重试')
-    if failed or disabled:
-        response.headers['X-Imun-Unavailable'] = ','.join(failed + disabled)
+    if failed:
+        response.headers['X-Imun-Unavailable'] = ','.join(failed)
+    if disabled:
+        # An admin-paused (or licensed-unavailable) provider is
+        # not a partial failure to retry: reporting it in
+        # X-Imun-Unavailable made the client hold its offset
+        # and retry the same page forever, so load-more could
+        # never advance the healthy provider's results while
+        # the pause lasted (measured dig500-i). The remaining
+        # providers are the complete answer; the console still
+        # shows the pause/misconfiguration.
+        log.info('search skipping unavailable providers=%s',
+                 ','.join(disabled))
     _degraded_header(response, [
         a.name for a, p in zip(adapters, results)
         if isinstance(p, tuple) and p[2]])
@@ -733,10 +879,17 @@ async def radios(response: Response,
     count = min(limit, settings.catalog_max_limit) \
         if isinstance(limit, int) and not isinstance(limit, bool) \
         else 100
+    count = max(1, min(count, 100))
+
+    async def fetch_radios():
+        rows, degraded = await _fetch_status(feeds, 'radios', count)
+        return _clean_catalog_rows(
+            rows, 'qishui', 'radio', cap=count), degraded
+
     rows, degraded = await _cached(
         ('qishui', 'radios', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
-        lambda: _fetch_status(feeds, 'radios', count),
+        fetch_radios,
         refresh=refresh)
     if degraded:
         _degraded_header(response, ['qishui'])
@@ -763,6 +916,7 @@ async def radio(response: Response, remote_id: str):
         _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
+    results = _clean_catalog_rows(results, 'qishui', 'song')
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
                          items=results, track_count=len(results))
 
@@ -802,7 +956,10 @@ async def modes(response: Response = None, refresh: bool = False):
     # to the built-ins instead of blanking the row.
     seen = set()
     clean = []
-    for row in rows:
+    # A non-list answer (None/dict/str from a malformed draw)
+    # is an all-invalid list, not a TypeError 500: it falls
+    # back to the built-ins below like every other bad shape.
+    for row in rows if isinstance(rows, (list, tuple)) else []:
         if not isinstance(row, dict):
             continue
         mode_id = str(row.get('id') or '')
@@ -844,6 +1001,12 @@ async def mode_feed(response: Response, mode_id: str):
     # gave up and the drawn batch was wasted. Built-in modes skip
     # the list entirely (they need no upstream validation).
     deadline = time.monotonic() + 25
+    # Mode ids are [a-zA-Z0-9_]{1,64} by construction (the
+    # modes list cleaning enforces it): an id outside that
+    # shape can 404 here instead of drawing the upstream
+    # mode list first to discover it is absent (measured).
+    if not re.fullmatch('[a-zA-Z0-9_]{1,64}', mode_id or ''):
+        raise HTTPException(404, '此模式已下线')
     mode = next((dict(m) for m in _BUILTIN_MODES
                  if m['id'] == mode_id), None)
     if mode is None:
@@ -878,6 +1041,7 @@ async def mode_feed(response: Response, mode_id: str):
         _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
+    rows = _clean_catalog_rows(rows, 'qishui', 'song', cap=100)
     # Warm the batch's resolves server-side in parallel with the
     # response trip + client queue setup: the first song's race
     # used to start only after the feed landed, serializing

@@ -63,7 +63,7 @@ final class PreferencesSync {
             for record in records {
                 if let incomingPreferences = record.payload { mergedPreferences.merge(incomingPreferences) }
             }
-            try settingsManager.applySyncPreferences(mergedPreferences)
+            settingsManager.applySyncPreferences(mergedPreferences)
             localPreferences.mergedPreferences = mergedPreferences
             localPreferences.lastObservedValues = settingsManager.syncPreferences
             lastPublishedPreferences = records.lazy.filter { $0.id == clock.deviceID }.max { $0.revision < $1.revision }?.payload
