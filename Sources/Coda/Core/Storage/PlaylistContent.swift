@@ -24,7 +24,7 @@ final class PlaylistContent: ObservableObject {
     /// whole playlist on every body pass (header, rows, status
     /// and play-all each asked separately).
     private(set) var filteredTracks: [Track] = []
-    static let sortOrderDefaultsKey = "playlist.trackSortOrder"
+    nonisolated static let sortOrderDefaultsKey = "playlist.trackSortOrder"
 
     private func recomputeOrdered() {
         orderedTracks = sortOrder.sorted(tracks)

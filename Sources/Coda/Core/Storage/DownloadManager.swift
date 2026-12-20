@@ -342,7 +342,7 @@ final class DownloadManager: ObservableObject {
 
     /// Whether this track can be downloaded at all. LX-platform
     /// and Kugou-cloud tracks have no download resource.
-    static func supportsDownload(_ track: Track) -> Bool {
+    nonisolated static func supportsDownload(_ track: Track) -> Bool {
         track.platformSong?.lxPlatform == nil && track.platformSong?.kugouCloud == nil
     }
 
