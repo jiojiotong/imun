@@ -2272,10 +2272,6 @@ struct NowPlayingScrubber: View {
                 PlayerSlider(fraction: fraction, fillColor: tint,
                              trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
                              trackHeight: trackHeight,
-                             accessibilityLabelText: String(localized: "播放进度"),
-                             accessibilityValueText: "\(Formatters.duration(elapsed)) / \(Formatters.duration(max(0, (isDragging ? dragDuration : player.duration).isFinite ? (isDragging ? dragDuration : player.duration) : 0)))",
-                             accessibilityStep: player.duration.isFinite && player.duration > 0
-                                 ? min(0.25, 10 / player.duration) : 0.05,
                              onChanged: { value in
                     guard !cancelledDuringGesture else { return }
                     if !isDragging {
@@ -2300,7 +2296,11 @@ struct NowPlayingScrubber: View {
                 }, onCancelled: {
                     cancelScrubbing()
                     cancelledDuringGesture = false
-                })
+                },
+                             accessibilityLabelText: String(localized: "播放进度"),
+                             accessibilityValueText: "\(Formatters.duration(elapsed)) / \(Formatters.duration(max(0, (isDragging ? dragDuration : player.duration).isFinite ? (isDragging ? dragDuration : player.duration) : 0)))",
+                             accessibilityStep: player.duration.isFinite && player.duration > 0
+                                 ? min(0.25, 10 / player.duration) : 0.05)
                 .frame(height: 24)
                 // The dock title is centered 9.5pt above the summary's midpoint.
                 .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
