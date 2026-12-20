@@ -548,7 +548,7 @@ struct ImunAccountPanel: View {
               ] as CFDictionary) else { return nil }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
-                output, UTType.png.identifier as CFString, 1, nil) else { return nil }
+                output as CFMutableData, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, bitmap, nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data

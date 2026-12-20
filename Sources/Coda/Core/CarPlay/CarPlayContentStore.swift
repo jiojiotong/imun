@@ -143,8 +143,8 @@ final class CarPlayContentStore {
         if !force, Date().timeIntervalSince(curatedFetchedAt) < ttl,
            !highQualityPlaylists.isEmpty, !hotPlaylists.isEmpty { return }
 
-        async let hq = try? await NeteaseAPI.highQualityPlaylists(limit: 50)
-        async let hot = try? await NeteaseAPI.topPlaylists(category: "全部", limit: 50)
+        async let hq = try? NeteaseAPI.highQualityPlaylists(limit: 50)
+        async let hot = try? NeteaseAPI.topPlaylists(category: "全部", limit: 50)
         let freshHQ = await hq
         let freshHot = await hot
         if let freshHQ { highQualityPlaylists = freshHQ.playlists }

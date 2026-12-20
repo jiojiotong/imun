@@ -34,7 +34,7 @@ final class MainWindowVisibility: ObservableObject {
         // Launched into the background (CarPlay, a remote command):
         // starting "visible" ran per-frame animations nobody saw
         // until the first resign/become-active pair.
-        if UIApplication.shared.applicationState != .active {
+        if MainActor.assumeIsolated({ UIApplication.shared.applicationState }) != .active {
             isVisible = false
         }
         let center = NotificationCenter.default

@@ -43,7 +43,7 @@ enum StorageItem: Hashable {
         // the app-data total used to claim deletable too, so a delete
         // on them silently did nothing.
         case .cache(.musicCache), .cache(.imageCache): true
-        case .cache: false
+        case .cache(_): false
         case .appData(let kind): kind.isDeletable
         }
     }

@@ -20,7 +20,7 @@ enum CodaIdentity {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CodaReleaseRepository") as? String)?
             .trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n")) ?? ""
         let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && !$0.contains("$") }) else {
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && !$0.contains(where: { $0 == "$" }) }) else {
             return "jiojiotong/imun"
         }
         return raw

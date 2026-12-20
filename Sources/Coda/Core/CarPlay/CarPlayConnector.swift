@@ -537,7 +537,7 @@ public final class CarPlayConnector: NSObject {
         heartbeatInFlight = true
         let scope = account.offlineScope
         Task {
-            defer { heartbeatInFlight = false }
+            defer { self.heartbeatInFlight = false }
             guard let seed = account.likedTrackIDs.randomElement() else {
                 ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
                 return

@@ -25,10 +25,11 @@ struct EqualizerPanel: View {
         }
         .sheet(isPresented: $showsSavePreset) {
             EqualizerPresetNameSheet(title: "保存均衡器预设", initialName: "") { name in
-                let saved = if let saveBasePreset {
-                    equalizer.saveCustomPreset(named: name, basedOn: saveBasePreset)
+                let saved: Bool
+                if let saveBasePreset {
+                    saved = equalizer.saveCustomPreset(named: name, basedOn: saveBasePreset)
                 } else {
-                    equalizer.saveCustomPreset(named: name)
+                    saved = equalizer.saveCustomPreset(named: name)
                 }
                 // Keep the base preset (and the sheet) on failure so
                 // the name can be fixed and retried against the same

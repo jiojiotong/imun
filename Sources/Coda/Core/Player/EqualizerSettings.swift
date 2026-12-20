@@ -205,16 +205,18 @@ final class EqualizerSettings: ObservableObject {
         let storedGains: [Float] = (defaults.array(forKey: Keys.gains) ?? [])
             .map { ($0 as? NSNumber)?.floatValue ?? 0 }
         let storedPreamp = (defaults.object(forKey: Keys.preamp) as? NSNumber)?.floatValue ?? 0
-        self.configuration = EqualizerConfiguration(
+        var initialConfiguration = EqualizerConfiguration(
             enabled: defaults.bool(forKey: Keys.enabled),
             gains: storedGains,
             preamp: storedPreamp)
         // Migrate a persisted enabled-but-flat state (selecting
         // 原声 used to leave the switch on): flat means off.
         if (defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id) == EqualizerPreset.flat.id,
-           configuration.gains.allSatisfy({ $0 == 0 }), configuration.preamp == 0 {
-            configuration.enabled = false
+           initialConfiguration.gains.allSatisfy({ $0 == 0 }),
+           initialConfiguration.preamp == 0 {
+            initialConfiguration.enabled = false
         }
+        self.configuration = initialConfiguration
         let decodedCustomPresets: [EqualizerPreset]
         if let data = defaults.data(forKey: Keys.customPresets),
            let decoded = try? JSONDecoder().decode([EqualizerPreset].self, from: data) {
