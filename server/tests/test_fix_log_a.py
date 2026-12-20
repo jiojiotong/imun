@@ -228,21 +228,23 @@ class FamiliarFeedPathTests(unittest.IsolatedAsyncioTestCase):
         gate = asyncio.Event()
         persisted = []
 
-        async def slow_persist():
+        async def slow_persist(keep_cookie_cache=False):
             await gate.wait()
             persisted.append(True)
 
         account._persist_throttled = slow_persist
         response = SimpleNamespace(cookies={"sessionid": "rotated"})
-        # Returns while the storage_state dump is still blocked;
-        # the jar absorb itself stays synchronous so the next
-        # page presents the rotated cookie.
+        # Returns while the storage_state dump is still blocked.
+        # Since fix-feed1580 the jar absorb is background too;
+        # the next page presents the rotated cookie from the
+        # merged header cache instead of the jar.
         await asyncio.wait_for(
             account._absorb_response_cookies(response), 1)
-        self.assertEqual([c["name"] for c in added], ["sessionid"])
+        self.assertEqual(added, [])
         self.assertEqual(persisted, [])
         gate.set()
         await asyncio.gather(*account._persist_tasks)
+        self.assertEqual([c["name"] for c in added], ["sessionid"])
         self.assertEqual(persisted, [True])
 
 

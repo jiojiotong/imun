@@ -255,6 +255,90 @@ class TierGraceTest(unittest.TestCase):
         self.assertEqual(outcome[0].source["id"], 9103)
         self.assertEqual(outcome[0].token, "flac24bit")
 
+    def race_custom(self, spec, dead_ids=(), **kw):
+        # spec: (rank, token, delay, source_id, latency)
+        lat = {sid: latency for *_x, sid, latency in spec}
+
+        async def fake_call(source, platform, action, info,
+                            timeout=None, background=False, **_kw):
+            await asyncio.sleep(lat[source["id"]])
+            return {"url": "https://cdn.example/"
+                           f"{source['id']}.audio"}
+
+        async def fake_probe(url, duration_ms, timeout):
+            sid = int(url.rsplit("/", 1)[-1].split(".")[0])
+            if sid in dead_ids:
+                return {"ok": False, "kind": "dead",
+                        "message": "404"}
+            return {"ok": True}
+
+        R.pool = type("P", (), {"call": staticmethod(fake_call)})()
+        R._probe = fake_probe
+        req = R.ResolveRequest(title="floor-song", artists=["a"],
+                               duration_ms=240000, platform="kw",
+                               platform_id="1",
+                               quality="flac24bit")
+        buckets = {}
+        for rank, token, delay, sid, _latency in spec:
+            cand = R._Candidate({"id": sid, "name": f"s{sid}"},
+                                "kw", token, {}, rank)
+            cand.delay = delay
+            buckets.setdefault(rank, []).append(cand)
+        started = time.monotonic()
+        outcome = asyncio.run(R._race_buckets(
+            buckets, req, time.monotonic() + 9, [], **kw))
+        return outcome, time.monotonic() - started
+
+    def test_exposure_floor_is_tier_level_not_latest_wave(self):
+        # Production waited=4.9s shape, scaled: flac in hand
+        # at 0.1s, first-wave flac24bit called at 0, second
+        # wave at 0.3, neither lands. The tier has had its
+        # full 0.9s exposure from the first call; the latest
+        # wave must not extend the race to 0.3 + 0.9 = 1.2s
+        # (production: 0.35 wave + 4.5 floor = 4.85s holding
+        # a prefetch slot for a tier already exposed 4.5s).
+        outcome, elapsed = self.race_custom(
+            [(1, "flac", 0.0, 9201, 0.1),
+             (0, "flac24bit", 0.0, 9202, 5.0),
+             (0, "flac24bit", 0.3, 9203, 5.0)],
+            background=True, tier_grace=0.2,
+            min_higher_exposure=0.9)
+        self.assertEqual(outcome[0].token, "flac")
+        self.assertLess(elapsed, 1.05)
+
+    def test_exposure_floor_promoted_when_first_wave_fails(self):
+        # Tier-level floor must not short-change the genuine
+        # second-wave candidate once the first wave is gone:
+        # first-wave flac24bit proves dead at 0.2s, so the
+        # second wave (called 0.3s, lands 1.1s) is owed its
+        # own floor (0.3 + 0.9 = 1.2s) and wins.
+        outcome, _elapsed = self.race_custom(
+            [(1, "flac", 0.0, 9211, 0.1),
+             (0, "flac24bit", 0.0, 9212, 0.2),
+             (0, "flac24bit", 0.3, 9213, 0.8)],
+            dead_ids={9212},
+            background=True, tier_grace=0.2,
+            min_higher_exposure=0.9)
+        self.assertEqual(outcome[0].source["id"], 9213)
+        self.assertEqual(outcome[0].token, "flac24bit")
+
+    def test_grace_rearm_does_not_stack_beyond_floor(self):
+        # 320k wins at 0.05s arming grace 0.5 / floor 0.9
+        # (deadline 0.9s); flac landing at 0.75s used to
+        # re-arm a full grace on top (0.75 + 0.5 = 1.25s),
+        # stacking past the exposure the flac24bit candidate
+        # was already owed and had nearly had. Production:
+        # flac at ~3.7s + 1.2s grace = waited 4.9s despite
+        # the 4.5s floor; upgrade grace 4s stacked worse.
+        outcome, elapsed = self.race_custom(
+            [(2, "320k", 0.0, 9221, 0.05),
+             (1, "flac", 0.0, 9222, 0.75),
+             (0, "flac24bit", 0.0, 9223, 5.0)],
+            background=True, tier_grace=0.5,
+            min_higher_exposure=0.9)
+        self.assertEqual(outcome[0].token, "flac")
+        self.assertLess(elapsed, 1.07)
+
     def test_probe_actual_quality_classification(self):
         from app import audio_sources
         mp3 = b"ID3" + b"\x00" * 61

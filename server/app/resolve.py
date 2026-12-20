@@ -311,7 +311,21 @@ IDENTITY_RETRY_COOLDOWN_SECONDS = 45  # busy/error/abandoned miss (absence
                                    # NOT proven): prefetch still backs
                                    # off briefly instead of re-asking the
                                    # same saturated/dead searchers on
-                                   # every batch; a tap searches fresh
+                                   # every batch; a tap searches fresh.
+                                   # Consecutive unproven misses of the
+                                   # same song double it (45/90/180,
+                                   # capped below): a fixed 45s meant a
+                                   # song whose searchers stayed dead/
+                                   # benched was re-searched -- and
+                                   # re-logged as a miss -- every 45s
+                                   # for as long as it sat in the
+                                   # prefetch queue, forever
+IDENTITY_RETRY_COOLDOWN_MAX_SECONDS = 300  # cap on the doubling
+                                   # above, aligned with the proven-
+                                   # absence miss cache: an unproven
+                                   # miss still retries sooner than a
+                                   # proven one is re-checked, just
+                                   # not on a fixed 45s drumbeat
 SEARCH_LAUNCH_FLOOR_SECONDS = 0.25  # never launch a searcher (first,
                                    # hedge, or next keyword) with less
                                    # than this left: it cannot answer,
@@ -422,7 +436,22 @@ SEARCH_ERROR_BENCH_SECONDS = 180   # a searcher that times out, or
                                    # and its platform blocked every
                                    # absence proof. Short, because an
                                    # error may be transient; a tap
-                                   # still asks it
+                                   # still asks it. Repeat offences
+                                   # double it (360/720, capped below):
+                                   # the half-open probe interval also
+                                   # doubles (120/240/480), and a bench
+                                   # capped at 180s EXPIRED before the
+                                   # 240/480s probe was due, so a
+                                   # searcher timing out every time
+                                   # (production 溯音/非常刀 kw 3500ms)
+                                   # returned as fully healthy every
+                                   # 180s and paid another full call
+                                   # timeout -- the probe backoff was
+                                   # bypassed by bench expiry
+SEARCH_ERROR_BENCH_MAX_SECONDS = 720  # cap on the doubling above:
+                                   # still inside the 480s probe cap
+                                   # plus a recovery window, and a tap
+                                   # asks it regardless
 SEARCH_ERROR_REPEAT_THRESHOLD = 2  # consecutive generic errors before
                                    # the short bench above (a timeout
                                    # benches at once); one error may
@@ -436,7 +465,8 @@ SEARCH_TIMEOUT_FIRST_BENCH_SECONDS = 60  # a FIRST timeout benches
                                    # the pool was already at 1). A
                                    # repeat timeout, or generic errors
                                    # reaching the threshold, earns the
-                                   # full 180s above
+                                   # full 180s above, doubling on
+                                   # further repeats (see there)
 SEARCH_MIN_SEARCHERS = 2           # bench floor: benches may thin
                                    # the pool, never below this many
                                    # searchers while a probe-aged
@@ -603,6 +633,19 @@ _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
                                # written from unwrap fetch threads
 _identity_cache = {}
 _identity_miss_cache = {}    # cache_key -> monotonic expiry (background only)
+_identity_retry_streak = {}  # cache_key -> (streak, monotonic of
+                             # last cooldown write): consecutive
+                             # unproven misses doubling the retry
+                             # cooldown; a pick or a proven-absence
+                             # negative cache clears it, and a
+                             # stale entry (song long gone from
+                             # the queue) resets instead of
+                             # punishing its return
+_identity_retry_logged = {}  # cache_key -> cooldown expiry already
+                             # logged: the retry-cooldown miss
+                             # line fires once per cooldown
+                             # window, not once per prefetch
+                             # batch that finds the song cooling
 _prefetch_inflight = set()
 _prefetch_generation = {}   # user_id -> latest next-track batch number
 _prefetch_latest_keys = {}  # user_id -> keys of the latest next batch
@@ -1458,6 +1501,12 @@ def _note_search_unsupported(source, platform, action):
                 else SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
     _search_unsupported_until[key] = now + duration
     _search_bench_noted_at[key + ("unsupported",)] = now
+    # Verdict landed: release the half-open probe claim, as the
+    # error/slow notes do. Holding it to its TTL after a failed
+    # unsupported probe blocked the NEXT aged bench's probe
+    # bookkeeping for no reason (the fresh bench itself already
+    # prevents an immediate re-probe).
+    _release_search_probe(source, platform, "unsupported")
     log.info("identity searcher unsupported source=%s platform=%s "
              "action=%s streak=%d; benched %ds",
              source.get("name"), platform, action, streak, duration)
@@ -1508,10 +1557,18 @@ def _note_search_error(source, platform, category):
     fresh = _search_error_until.get(key, 0) <= now
     # First timeout is weak evidence (contention): short bench.
     # A repeat timeout, or generic errors that already reached
-    # the repeat threshold, earns the full bench.
+    # the repeat threshold, earns the full bench, doubling per
+    # further consecutive failure (180/360/720): the probe
+    # interval doubles too (120/240/480), and a bench that
+    # expires before its probe is due returns the searcher as
+    # fully healthy to pay another 3.5s timeout, bypassing the
+    # backoff entirely. Bench must outlast probe interval at
+    # every streak (360>240, 720>480).
     duration = (SEARCH_TIMEOUT_FIRST_BENCH_SECONDS
                 if category == "timeout" and streak == 1
-                else SEARCH_ERROR_BENCH_SECONDS)
+                else min(SEARCH_ERROR_BENCH_SECONDS
+                         * 2 ** max(streak - 2, 0),
+                         SEARCH_ERROR_BENCH_MAX_SECONDS))
     _search_error_until[key] = now + duration
     _search_bench_noted_at[key + ("error",)] = now
     _release_search_probe(source, platform, "error")
@@ -3029,7 +3086,8 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     winning (foreground HIGHER_TIER_GRACE, background the longer
     BACKGROUND_HIGHER_TIER_GRACE, tier-upgrade races pass
     UPGRADE_HIGHER_TIER_GRACE) -- but never less than
-    min_higher_exposure from the higher candidate's own call:
+    min_higher_exposure from the earliest pending higher
+    candidate's own call (promoted as earlier ones fail):
     the grace clock starts when the LOW tier wins, so a fast
     low win (a fake flac is just 320k bytes with a fast probe)
     used to leave the real flac24bit candidate less total time
@@ -3072,26 +3130,33 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         return min(live, key=lambda item: item[:3])[3] if live else None
 
     def exposure_floor(best_rank):
-        # Earliest moment a pending higher-tier candidate may be
-        # cut: its own call start + the exposure floor. A
-        # candidate still in its launch delay has not been
-        # called; its delay is our scheduling, so the floor
-        # runs from race start + delay. The LATEST-starting
-        # pending higher candidate sets the floor: the old
-        # earliest-start rule short-changed every second-wave
-        # candidate by its wave delay, and when the earliest
-        # candidate then failed or demoted as fake, the genuine
-        # candidate behind it was cut before its own floor --
-        # production tier grace cut winner=flac
-        # best_cut=flac24bit. Launch delays are bounded
-        # (tier stagger + wave delay), so the extension is
-        # bounded too; it cannot hold a race open.
+        # Earliest moment the pending higher TIER may be cut:
+        # the earliest-starting pending higher candidate's call
+        # start + the exposure floor. A candidate still in its
+        # launch delay has not been called; its delay is our
+        # scheduling, so its start is race start + delay.
+        # Tier-level, not latest-candidate: the max-start rule
+        # let every second-wave candidate extend the whole
+        # race by its wave delay (production tier grace cut
+        # winner=flac best_cut=flac24bit grace=1.2s
+        # exposure=4.5s waited=4.9s -- 0.35s wave + 4.5s floor,
+        # a prefetch slot held past the tier's full exposure
+        # for a backup source). The floor is recomputed as
+        # candidates complete, so when the earliest candidate
+        # fails or demotes as fake, the genuine candidate
+        # behind it is promoted and owed its own full floor
+        # from its own start -- the case max-start was added
+        # for. Starts are fixed at call time and delays are
+        # bounded (tier stagger + wave), so the floor cannot
+        # extend a race indefinitely: background explicit
+        # flac24bit caps at race start + 4.5s while a
+        # first-wave candidate is still pending.
         starts = [(c.called_at if c.called_at is not None
                    else race_started + c.delay)
                   for c in pending.values() if c.rank < best_rank]
         if not starts or not min_higher_exposure:
             return 0.0
-        return max(starts) + min_higher_exposure
+        return min(starts) + min_higher_exposure
 
     try:
         while pending:
@@ -3105,11 +3170,29 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     # grace re-arms it: the clock computed for
                     # the 320k win used to cut a flac24bit
                     # candidate a sliver after the flac win it
-                    # was racing, instead of a full grace (and
-                    # exposure floor) from that win.
+                    # was racing, instead of a full grace from
+                    # that win. But with an exposure floor the
+                    # higher candidate has already been exposed
+                    # since its own call, and the deadline in
+                    # force already covers that floor: stacking
+                    # a fresh full grace on the intermediate win
+                    # held the race past the floor for nothing
+                    # (flac at ~3.7s + 1.2s grace = waited 4.9s
+                    # on a 4.5s floor; the 4s upgrade grace
+                    # stacked proportionally worse). Keep the
+                    # existing deadline, extended only if the
+                    # promoted floor (earliest candidate gone)
+                    # now runs later. Foreground has no floor,
+                    # so its re-arm is unchanged.
                     grace_rank = best_rank
-                    grace_end = max(now + tier_grace,
-                                    exposure_floor(best_rank))
+                    if grace_end is not None \
+                            and min_higher_exposure:
+                        grace_end = max(
+                            grace_end, exposure_floor(best_rank))
+                    else:
+                        grace_end = max(
+                            now + tier_grace,
+                            exposure_floor(best_rank))
                 else:
                     # Recompute against the candidates still
                     # pending: if the higher candidate the
@@ -3670,6 +3753,19 @@ def _prune_identity_caches_locked():
         _identity_cache.pop(next(iter(_identity_cache)), None)
     while len(_identity_miss_cache) > CACHE_LIMIT:
         _identity_miss_cache.pop(next(iter(_identity_miss_cache)), None)
+    for key in [k for k, (_streak, written)
+                in _identity_retry_streak.items()
+                if now - written > 1800]:
+        _identity_retry_streak.pop(key, None)
+    while len(_identity_retry_streak) > CACHE_LIMIT:
+        _identity_retry_streak.pop(
+            next(iter(_identity_retry_streak)), None)
+    for key in [k for k, expires in _identity_retry_logged.items()
+                if expires <= now]:
+        _identity_retry_logged.pop(key, None)
+    while len(_identity_retry_logged) > CACHE_LIMIT:
+        _identity_retry_logged.pop(
+            next(iter(_identity_retry_logged)), None)
 
 
 def _write_identity_retry_cooldown(cache_key):
@@ -3678,14 +3774,42 @@ def _write_identity_retry_cooldown(cache_key):
     Written from foreground searches too: the cooldown is only
     consulted by background searches, and a tap that just proved
     every searcher benched/incapable should spare the next
-    prefetch batch the same empty round."""
+    prefetch batch the same empty round. Consecutive unproven
+    misses of the same song double the cooldown (45/90/180,
+    capped at IDENTITY_RETRY_COOLDOWN_MAX_SECONDS): at a fixed
+    45s a song whose searchers stayed dead was re-searched and
+    re-logged every 45s indefinitely. Returns the cooldown
+    seconds written, for the miss log line."""
     _prune_identity_caches_locked()
+    now = time.monotonic()
+    streak, written = _identity_retry_streak.get(cache_key, (0, 0))
+    # A streak from a long-finished queue stay does not carry
+    # over: the song returning much later starts at the base.
+    streak = streak + 1 if now - written <= 1800 else 1
+    _identity_retry_streak.pop(cache_key, None)
+    while len(_identity_retry_streak) >= CACHE_LIMIT:
+        _identity_retry_streak.pop(
+            next(iter(_identity_retry_streak)), None)
+    _identity_retry_streak[cache_key] = (streak, now)
+    duration = min(
+        IDENTITY_RETRY_COOLDOWN_SECONDS * 2 ** (streak - 1),
+        IDENTITY_RETRY_COOLDOWN_MAX_SECONDS)
     _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
     while len(_identity_miss_cache) >= CACHE_LIMIT:
         _identity_miss_cache.pop(
             next(iter(_identity_miss_cache)), None)
     _identity_miss_cache[_identity_retry_key(cache_key)] = (
-        time.monotonic() + IDENTITY_RETRY_COOLDOWN_SECONDS)
+        now + duration)
+    return duration
+
+
+def _clear_identity_retry(cache_key):
+    """A pick or a proven-absence negative cache ends the
+    unproven-miss streak: the next unproven miss of this song
+    starts again at the base cooldown."""
+    _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
+    _identity_retry_streak.pop(cache_key, None)
+    _identity_retry_logged.pop(cache_key, None)
 
 
 def _identity_key_prefix(req):
@@ -4099,16 +4223,25 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                  "ms=0 cached_miss=True", req.title[:64],
                  ",".join(platforms), background)
         return None
-    if background and _identity_miss_cache.get(
-            _identity_retry_key(cache_key), 0) > time.monotonic():
+    retry_until = _identity_miss_cache.get(
+        _identity_retry_key(cache_key), 0)
+    if background and retry_until > time.monotonic():
         # Last search was busy/error/abandoned without proving
         # absence: prefetch backs off briefly instead of
         # re-asking saturated/dead searchers on every batch
         # (five sequential busy prefetches paid twenty search
         # calls). A tap ignores the cooldown and searches fresh.
-        log.info("identity miss title=%s platforms=%s background=%s "
-                 "ms=0 reason=retry-cooldown", req.title[:64],
-                 ",".join(platforms), background)
+        # Log once per cooldown window: every batch that found
+        # the song cooling used to emit the same miss line, so
+        # the log showed a miss per batch for one backed-off
+        # song. The search that wrote the cooldown already
+        # logged its own miss with the duration.
+        if _identity_retry_logged.get(cache_key) != retry_until:
+            _identity_retry_logged[cache_key] = retry_until
+            log.info("identity miss title=%s platforms=%s "
+                     "background=%s ms=0 reason=retry-cooldown",
+                     req.title[:64], ",".join(platforms),
+                     background)
         return None
     searchers = []
     # Filter accounting for the log line: "no searchers" used to
@@ -4242,9 +4375,19 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         if candidates:
             restore(min(candidates, key=lambda item: item[0]))
     # Top the pool up to the floor, and give a platform with no
-    # healthy searcher its slow/error searcher back, probe-aged
+    # healthy searcher its benched searcher back, probe-aged
     # only. Uncovered platforms first (diversity over a second
     # hedge on a covered platform), earliest expiry breaks ties.
+    # Unsupported used to be excluded from the uncovered clause:
+    # with the pool at the floor (say 2 kw) an aged unsupported
+    # tx/kg/wy searcher (production 裤佬) was never probed and
+    # sat out its whole 300/1800s cooldown while still counting
+    # in declared= -- declared=5 searchers=2 forever, its
+    # platform never recovering. One aged unsupported probe per
+    # search beyond the floor is enough to test recovery
+    # without launching every incapable searcher at once; the
+    # single-flight claim still dedupes across searches.
+    unsupported_beyond_floor = 0
     for item in sorted(
             (item for item in restorable
              if item not in restored_items),
@@ -4254,8 +4397,12 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         if len(searchers) + len(restored_items) \
                 < SEARCH_MIN_SEARCHERS:
             restore(item)
-        elif item[1] != "unsupported" and item[3] not in covered:
+        elif item[3] not in covered and (
+                item[1] != "unsupported"
+                or not unsupported_beyond_floor):
             restore(item)
+            if item[1] == "unsupported":
+                unsupported_beyond_floor += 1
     restored = ",".join(
         f"{item[2].get('name')}/{item[3]}/{item[1]}"
         for item in restored_items) or None
@@ -4274,16 +4421,16 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         # Write the retry-cooldown so prefetch does not re-enter
         # this empty round on every batch (it wrote nothing
         # before); a tap ignores the cooldown and re-checks.
-        _write_identity_retry_cooldown(cache_key)
+        cooldown = _write_identity_retry_cooldown(cache_key)
         log.info("identity miss title=%s platforms=%s background=%s "
                  "ms=%d answered=0 busy=0 error=0 abandoned=0 "
                  "declared=%d slow_benched=%d "
                  "unsupported_benched=%d error_benched=%d "
-                 "reason=no-searchers retry_cooldown=True",
+                 "reason=no-searchers retry_cooldown=%ds",
                  req.title[:64], ",".join(platforms), background,
                  int((time.monotonic() - search_started) * 1000),
                  declared, slow_benched, unsupported_benched,
-                 error_benched)
+                 error_benched, cooldown)
         return None
     searchers.sort(key=lambda item: -_search_health_score(
         item[0]["id"], item[0].get("script_hash")))
@@ -4590,21 +4737,24 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                 remaining = deadline_at - time.monotonic()
                 if remaining <= 0:
                     counts["busy"] += 1
-                    _prune_identity_caches_locked()
-                    _identity_miss_cache[
-                        _identity_retry_key(cache_key)] = (
-                        time.monotonic()
-                        + IDENTITY_RETRY_COOLDOWN_SECONDS)
+                    # Through the shared writer: this busy miss
+                    # escalates the same per-song cooldown as
+                    # any other unproven miss instead of
+                    # resetting it to a fixed 45s.
+                    cooldown = _write_identity_retry_cooldown(
+                        cache_key)
                     log.info("identity miss title=%s platforms=%s "
                              "background=%s ms=%d answered=%d busy=%d "
                              "error=%d abandoned=%d "
-                             "reason=background-queue",
+                             "reason=background-queue "
+                             "retry_cooldown=%ds",
                              req.title[:64], ",".join(platforms),
                              background,
                              int((time.monotonic() - search_started)
                                  * 1000),
                              counts["answered"], counts["busy"],
-                             counts["error"], counts["abandoned"])
+                             counts["error"], counts["abandoned"],
+                             cooldown)
                     return None
                 await asyncio.sleep(min(0.05, remaining))
             if not (entry and entry.get("promoted")):
@@ -4998,7 +5148,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                 {**pick, "_short": True,
                  "_req_duration_ms": req.duration_ms})
         _identity_miss_cache.pop(cache_key, None)
-        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
+        _clear_identity_retry(cache_key)
         # Singer/name in the line: a wrong-version pick was
         # invisible when only the platform was logged.
         log.info("identity pick title=%s platform=%s name=%s "
@@ -5038,10 +5188,11 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         and proven_keywords == len(keywords) - skipped_keywords \
         and (not skipped_keywords or proven_keywords >= 2) \
         and not duration_gated_exact
+    cooldown = 0
     if negative_cached:
         _prune_identity_caches_locked()
         _identity_miss_cache.pop(cache_key, None)
-        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
+        _clear_identity_retry(cache_key)
         while len(_identity_miss_cache) >= CACHE_LIMIT:
             _identity_miss_cache.pop(
                 next(iter(_identity_miss_cache)), None)
@@ -5055,14 +5206,14 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         # never the negative cache, but prefetch still backs
         # off briefly instead of storming the same searchers
         # on every batch. A tap ignores the cooldown.
-        _write_identity_retry_cooldown(cache_key)
+        cooldown = _write_identity_retry_cooldown(cache_key)
     log.info("identity miss title=%s platforms=%s background=%s ms=%d "
              "answered=%d busy=%d error=%d abandoned=%d "
-             "negative_cached=%s",
+             "negative_cached=%s retry_cooldown=%ds",
              req.title[:64], ",".join(platforms), background,
              int((time.monotonic() - search_started) * 1000),
              counts["answered"], counts["busy"], counts["error"],
-             counts["abandoned"], negative_cached)
+             counts["abandoned"], negative_cached, cooldown)
     return None
 
 async def warm_sources():

@@ -163,6 +163,16 @@ class QishuiAccount:
         self._signer_client = None
         self._feed_client = None
         self._persist_tasks = set()
+        # Cached Cookie header (name -> value) for the signed
+        # feed/search pages: context.cookies() is a Playwright
+        # driver IPC round trip paid serially before the signer
+        # on every page. The cache is tied to the browser
+        # context object and invalidated wherever the jar can
+        # rotate outside _absorb_response_cookies (verify,
+        # context.request account pages via _persist_throttled,
+        # inject, logout, context replacement).
+        self._cookie_pairs = None
+        self._cookie_cache_context = None
         # query -> (expires, rows, exhausted): one upstream ranking
         # snapshot per query, so page 2 slices the same list page 1
         # came from instead of re-drawing (and possibly reordering)
@@ -244,6 +254,7 @@ class QishuiAccount:
         # A crashed launch leaves a half-open browser/driver behind; always
         # tear it down so the next attempt starts from a clean process tree.
         browser, pw, owned = self.browser, self._pw, self._owned
+        self._invalidate_cookie_cache()
         self.browser = self.context = self.page = None
         self._pw = None; self._owned = False
         if browser:
@@ -278,6 +289,7 @@ class QishuiAccount:
         if getattr(self,"restoring",False) and STATE.exists(): kwargs["storage_state"] = str(STATE)
         self.last_stage = 'browser_context'
         self.context = await self.browser.new_context(**kwargs)
+        self._invalidate_cookie_cache()
         if getattr(self, 'restoring', False):
             # Profile requests only require the API context, not the QR SDK.
             return
@@ -325,6 +337,7 @@ class QishuiAccount:
             c['name'] in ('sessionid', 'sessionid_ss') for c in cookies)
         if cookies and self.context:
             await self.context.add_cookies(cookies)
+            self._invalidate_cookie_cache()
         return self.has_session_cookie
 
     async def _save(self):
@@ -357,13 +370,21 @@ class QishuiAccount:
             try: tmp.unlink()
             except FileNotFoundError: pass
 
-    async def _persist_throttled(self):
+    async def _persist_throttled(self, keep_cookie_cache=False):
         """Save rotated session cookies after account API calls.
 
         context.request calls rotate cookies into the browser jar
         only; without a periodic storage_state dump a restart
         restored the pre-rotation state and the session died early.
         Throttled: shelf/feed draws are frequent, rotation is not."""
+        if not keep_cookie_cache:
+            # Callers reach here after a context.request account
+            # page, which may have rotated the jar: the cached
+            # header must not keep presenting the pre-rotation
+            # session. _absorb_response_cookies passes
+            # keep_cookie_cache because it merged the rotation
+            # into the cache itself.
+            self._invalidate_cookie_cache()
         if not self._logged_in or not self.context:
             return
         if not hasattr(self.context, 'storage_state'):
@@ -390,9 +411,42 @@ class QishuiAccount:
         client = getattr(self, slot)
         if client is None or client.is_closed:
             import httpx
+            # httpx's default keepalive_expiry is 5s; a familiar
+            # refill lands minutes after the previous draw (the
+            # client refills at remaining<=3, ~3 songs later), so
+            # the shared client still paid a fresh TCP+TLS
+            # handshake serially in front of nearly every page.
+            # 300s covers refill/tap cadence; httpcore discards a
+            # connection the server has already closed instead of
+            # reusing it.
+            kwargs.setdefault('limits', httpx.Limits(
+                max_keepalive_connections=4, keepalive_expiry=300))
             client = httpx.AsyncClient(**kwargs)
             setattr(self, slot, client)
         return client
+
+    def _invalidate_cookie_cache(self):
+        self._cookie_pairs = None
+        self._cookie_cache_context = None
+
+    async def _cookie_header(self):
+        pairs = getattr(self, '_cookie_pairs', None)
+        if pairs is not None \
+                and getattr(self, '_cookie_cache_context', None) \
+                is self.context:
+            return '; '.join(f'{name}={value}'
+                             for name, value in pairs.items())
+        pairs = {}
+        for entry in await self.context.cookies():
+            name, value = entry.get('name'), entry.get('value')
+            if name and value is not None:
+                pairs[str(name)] = str(value)
+        header = '; '.join(f'{name}={value}'
+                           for name, value in pairs.items())
+        if header:
+            self._cookie_pairs = pairs
+            self._cookie_cache_context = self.context
+        return header
 
     async def _absorb_response_cookies(self, response):
         """Signed feed goes through httpx, not the browser jar, so
@@ -403,10 +457,29 @@ class QishuiAccount:
                      if name in self.SESSION_COOKIES}
         except Exception:
             pairs = {}
-        if pairs and self.context \
-                and hasattr(self.context, 'add_cookies'):
+        if not pairs:
+            return
+        # Merge the rotation into the cached header now (a dict
+        # update): the next page presents the rotated cookie
+        # without waiting on the browser jar. The jar absorb
+        # (Playwright IPC) and the storage_state dump only guard
+        # a restart / the context.request pages, so both move
+        # off the response path -- they sat serially after the
+        # upstream page, in front of the first song, on every
+        # cookie rotation.
+        if getattr(self, '_cookie_pairs', None) is not None \
+                and getattr(self, '_cookie_cache_context', None) \
+                is self.context:
+            self._cookie_pairs.update(pairs)
+        if not (self.context
+                and hasattr(self.context, 'add_cookies')):
+            return
+        self._last_persist_at = -3600.0
+        context = self.context
+
+        async def absorb_and_persist():
             try:
-                await self.context.add_cookies([
+                await context.add_cookies([
                     {'name': name, 'value': value,
                      'domain': '.qishui.com', 'path': '/',
                      'secure': True}
@@ -415,17 +488,18 @@ class QishuiAccount:
                 log.warning('qishui feed cookie absorb failed',
                             exc_info=True)
                 return
-            self._last_persist_at = -3600.0
-            # Persist off the response path: the storage_state
-            # dump (browser IPC + file replace) sat serially
-            # after the upstream page, in front of the first
-            # song, on every cookie rotation. The jar already
-            # holds the rotated cookies for the next page; the
-            # dump only guards a restart, and _save_locked still
-            # refuses to write after logout.
-            task = asyncio.ensure_future(self._persist_throttled())
-            self._persist_tasks.add(task)
-            task.add_done_callback(self._persist_tasks.discard)
+            # A page that raced this absorb may have refilled
+            # the cache from the pre-rotation jar; merge again
+            # so the cache cannot stay stale behind the jar.
+            if getattr(self, '_cookie_pairs', None) is not None \
+                    and getattr(self, '_cookie_cache_context',
+                                None) is context:
+                self._cookie_pairs.update(pairs)
+            await self._persist_throttled(keep_cookie_cache=True)
+
+        task = asyncio.ensure_future(absorb_and_persist())
+        self._persist_tasks.add(task)
+        task.add_done_callback(self._persist_tasks.discard)
 
     async def _passport(self, address, method="POST", headers=None, body=None):
         # Let the real browser manage origin, cookies, UA and verification.
@@ -698,6 +772,7 @@ class QishuiAccount:
                 await route.fulfill(status=204, headers=cors)
                 return
             response = await self.context.request.fetch(request)
+            self._invalidate_cookie_cache()
             headers = {k: v for k, v in response.headers.items()
                        if k.lower() not in ('content-encoding', 'content-length',
                                             'transfer-encoding', 'set-cookie')}
@@ -967,7 +1042,11 @@ class QishuiAccount:
                 pass
         self.last_stage = 'profile_request'
         self.last_http = self.last_error_code = None
-        me = await self.context.request.get(ORIGIN + '/luna/pc/me?aid=386088', timeout=7000, max_redirects=0)
+        try:
+            me = await self.context.request.get(ORIGIN + '/luna/pc/me?aid=386088', timeout=7000, max_redirects=0)
+        finally:
+            # /luna/pc/me rotates session cookies into the jar.
+            self._invalidate_cookie_cache()
         self.last_http = me.status
         self.last_stage = 'profile_response'
         if me.status in (408, 502, 503, 504):
@@ -1041,6 +1120,7 @@ class QishuiAccount:
         # the unlink below waits out any save already writing.
         self._state_revoked = True
         self._search_cache.clear()
+        self._invalidate_cookie_cache()
         self._logged_in = False
         self._account_id = None
         try:
@@ -1232,7 +1312,11 @@ class QishuiAccount:
         payload = {"url": url, "method": method, "body": body, "headers": headers,
                    "ts_ms": int(time.time() * 1000)}
         try:
-            client = self._shared_client("_signer_client", timeout=10)
+            # The signer is a 127.0.0.1 service: trust_env would
+            # route it through any proxy in the environment,
+            # serially in front of every signed page.
+            client = self._shared_client(
+                "_signer_client", timeout=10, trust_env=False)
             r = await client.post(signer, json=payload, headers=(
                 {"Authorization": f"Bearer {token}"} if token else {}))
             r.raise_for_status()
@@ -1283,9 +1367,8 @@ class QishuiAccount:
                     for row in hit[1][offset:offset + limit]]
         if not self.context:
             await self._open()
-        cookie = "; ".join(f"{c['name']}={c['value']}"
-                            for c in await self.context.cookies())
-        if not cookie:
+        jar_header = await self._cookie_header()
+        if not jar_header:
             return None
         # Resume a shallower snapshot from its cursor instead of
         # re-drawing page 1: the ranking page 1 came from is the
@@ -1336,7 +1419,7 @@ class QishuiAccount:
                 'Accept': 'application/json', 'Accept-Encoding': 'identity',
                 'X-Luna-Background-Type': 'foreground',
                 'X-Luna-Is-Background-Req': '0', 'X-Luna-Is-Local-User': '0',
-                'Cookie': cookie,
+                'Cookie': jar_header,
             }
             try:
                 signed = await self._sign(url, headers)
@@ -1477,9 +1560,10 @@ class QishuiAccount:
             return None
         if not self.context:
             await self._open()
-        cookie = "; ".join(f"{c['name']}={c['value']}"
-                            for c in await self.context.cookies())
-        if not cookie:
+        page_started = time.monotonic()
+        jar_header = await self._cookie_header()
+        cookie_ms = int((time.monotonic() - page_started) * 1000)
+        if not jar_header:
             return None
         params = [
             ('aid', '386088'), ('app_name', 'luna_pc'), ('region', 'cn'),
@@ -1502,26 +1586,37 @@ class QishuiAccount:
             'x-luna-is-background-req': '0', 'x-luna-is-local-user': '1',
             'Content-Type': 'application/json; charset=utf-8',
             'X-SS-STUB': hashlib.md5(body.encode()).hexdigest().upper(),
-            'Cookie': cookie,
+            'Cookie': jar_header,
         }
+        sign_started = time.monotonic()
         try:
             signed = await self._sign(url, headers, method='POST', body=body)
         except Exception:
-            log.warning("qishui feed %s signer unavailable", path)
+            log.warning("qishui feed %s signer unavailable "
+                        "cookie_ms=%d sign_ms=%d", path, cookie_ms,
+                        int((time.monotonic() - sign_started) * 1000))
             return None
+        sign_ms = int((time.monotonic() - sign_started) * 1000)
         for key, name in (('_ms_token', 'msToken'), ('_a_bogus', 'a_bogus')):
             value = signed.pop(key, None)
             if value:
                 url += f"&{name}={quote(value, safe='')}"
         headers.update(signed)
+        upstream_started = time.monotonic()
         try:
             client = self._shared_client(
                 "_feed_client", timeout=12, trust_env=False)
             r = await client.post(url, content=body.encode(),
                                   headers=headers)
         except Exception:
-            log.warning("qishui feed %s upstream unavailable", path)
+            log.warning("qishui feed %s upstream unavailable "
+                        "cookie_ms=%d sign_ms=%d upstream_ms=%d",
+                        path, cookie_ms, sign_ms,
+                        int((time.monotonic() - upstream_started)
+                            * 1000))
             return None
+        upstream_ms = int((time.monotonic() - upstream_started)
+                          * 1000)
         if r.status_code != 200 or not r.content:
             log.warning("qishui feed %s upstream http=%s len=%s",
                         path, r.status_code, len(r.content))
@@ -1554,6 +1649,12 @@ class QishuiAccount:
         cursor = cursor_text(data.get('next_cursor')) \
             or cursor_text(data.get('cursor'))
         has_more = is_true(data.get('has_more'))
+        # Segment attribution for the soft-stop total in
+        # provider_qishui: cookie IPC vs signer vs upstream.
+        log.info("qishui feed page timing path=%s songs=%d "
+                 "cookie_ms=%d sign_ms=%d upstream_ms=%d total_ms=%d",
+                 path, len(songs), cookie_ms, sign_ms, upstream_ms,
+                 int((time.monotonic() - page_started) * 1000))
         return list(songs.values()), cursor, has_more
 
     async def signed_feed_page(self, path, payload) -> list[CatalogItem] | None:
@@ -1772,6 +1873,12 @@ async def _ensure_account():
     Serialized: mode feed pages and search can arrive together and must
     not both launch a restore browser."""
     global _default, _restore_failed_at
+    # Fast path: an already-restored account must not queue on
+    # the restore lock behind another caller's restore/reverify
+    # check before every feed page.
+    account = _default
+    if account is not None and account._logged_in:
+        return account
     async with _restore_lock:
         if not _default:
             if not STATE.exists():
