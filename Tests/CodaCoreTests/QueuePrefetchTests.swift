@@ -122,6 +122,24 @@ struct PlaybackQueuePlanTests {
             try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
     }
 
+    @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() {
+        // A 4-minute song: the fill opens 20s in, so the next song
+        // is a local file for any later skip. It used to open at
+        // 150s, leaving every earlier skip on the network path.
+        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 20)
+        #expect(!PrefetchWindowPlan.shouldOpen(position: 19.9, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpen(position: 20, duration: 240))
+        // The 90s-from-the-end point is still the latest opening:
+        // a 100s song opens at 10s, not 20s.
+        #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 10)
+        // Short and unknown durations open at once, as before.
+        #expect(PrefetchWindowPlan.openThreshold(duration: 90) == 0)
+        #expect(PrefetchWindowPlan.openThreshold(duration: 0) == 0)
+        #expect(PrefetchWindowPlan.shouldOpen(position: 0, duration: 60))
+        // A bogus position never opens the window.
+        #expect(!PrefetchWindowPlan.shouldOpen(position: .nan, duration: 240))
+    }
+
     @Test func countAndDurationLimitsStopAtFirstExcess() throws {
         let limits = PrefetchLimits()
         #expect(limits.window(try (1...8).map { try queueTrack($0) }).count == 5)
@@ -198,7 +216,13 @@ struct QueuePrefetchTests {
     }
 
     private func request(_ ids: [Int], scope: String? = "a", pending: Set<Int> = []) throws -> QueuePrefetchRequest {
-        .init(scope: scope, currentTrackID: 1, tracks: try ids.map { try queueTrack($0) }, quality: "exhigh",
+        // Production passes the upcoming tracks only (the current
+        // song, id 1 here, is not in the window unless a repeat
+        // wrap puts its next occurrence there). The helper takes
+        // the queue including the current song for readability and
+        // drops it, matching that contract.
+        .init(scope: scope, currentTrackID: 1,
+              tracks: try ids.filter { $0 != 1 }.map { try queueTrack($0) }, quality: "exhigh",
               pendingDownloadTrackIDs: pending)
     }
 
@@ -418,8 +442,68 @@ struct QueuePrefetchTests {
         try await waitForPrefetch { second.completedTrackIDs == [3] }
         #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") != nil)
     }
-}
 
+    @Test func nextSongDownloadsWhileALaterResolveIsStillRunning() async throws {
+        // Pipelining: collecting every resolve before downloading
+        // held the next song hostage to the slowest resolve in the
+        // window. Track 3's resolve is gated shut; track 2 must
+        // still land.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var opened = false
+            func wait() async {
+                await withCheckedContinuation { continuation in
+                    self.lock.lock()
+                    if self.opened { self.lock.unlock(); continuation.resume(); return }
+                    self.continuation = continuation
+                    self.lock.unlock()
+                }
+            }
+            func open() {
+                lock.lock()
+                opened = true
+                let continuation = self.continuation
+                self.continuation = nil
+                lock.unlock()
+                continuation?.resume()
+            }
+        }
+        let gate = Gate()
+        let prefetcher = QueuePrefetcher(
+            cache: cache, limits: PrefetchLimits(), cacheLimitMB: { 500 },
+            isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                if track.id == 3 { await gate.wait() }
+                return .init(url: URL(string: "https://example.invalid/\(track.id).mp3")!,
+                             servedQuality: "exhigh", byteCount: Int64(fixture.data.count),
+                             fileExtension: "mp3")
+            },
+            download: { request, _ in
+                let temporary = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("prefetch-pipeline-\(UUID().uuidString).mp3")
+                try fixture.data.write(to: temporary)
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "audio/mpeg",
+                                   "Content-Length": "\(fixture.data.count)"])!
+                return (temporary, response)
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) },
+            retryDelay: .milliseconds(10))
+        prefetcher.update(try request([1, 2, 3]))
+        // Track 2 lands while track 3 is still resolving.
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
+        #expect(log.resolved.sorted() == [2, 3])
+        #expect(try await cache.entry(for: 2, requestedQuality: "exhigh") != nil)
+        #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") == nil)
+        gate.open()
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
+    }
+}
 
 @Suite("Queue header count and duration formatting")
 struct QueueDisplayTotalTests {

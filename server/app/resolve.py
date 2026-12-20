@@ -37,6 +37,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
@@ -107,6 +108,27 @@ UPGRADE_MIN_HIGHER_EXPOSURE = 6.0
                                 # inconclusive 900s spell just
                                 # replayed the same cut. No
                                 # listener waits on an upgrade.
+TIER_LATENCY_MIN_SAMPLES = 3   # proven genuine deliveries at the
+                                # claimed tier before a source's
+                                # exposure floor may shrink (below)
+TIER_LATENCY_SAMPLES = 16      # ring of recent genuine latencies
+TIER_LATENCY_MARGIN = 2.0      # floor = slowest recent genuine
+TIER_LATENCY_SLACK_SECONDS = 0.5  # delivery x margin + slack,
+TIER_LATENCY_MIN_FLOOR = 2.0   # clamped to [this, full exposure]:
+                                # the 4.5s background floor exists
+                                # for a source answering at ~2.5s
+                                # plus probe; a source that has
+                                # proven three genuine flac24bit
+                                # deliveries all inside 0.8s total
+                                # (call+unwrap+probe) does not
+                                # need 4.5s of prefetch slot held
+                                # on the song where it hangs --
+                                # 2x its slowest proven delivery
+                                # + 0.5s (2.1s there) still covers
+                                # a genuine delivery far slower
+                                # than any it has made, and an
+                                # unknown/slow source keeps the
+                                # full floor untouched
 FAKE_TIER_STRIKES = 2       # proven claimed>actual verdicts on
                                 # DISTINCT songs before a source's
                                 # tiers above the proven actual are
@@ -207,6 +229,24 @@ FILE_LOOKUP_BUDGET_SECONDS = 1.2   # ALL digests of one tap together:
                             # never approach this; only a slow archive
                             # spends it, then the race starts.
 BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS = 2.0  # prefetch: no listener
+FILE_HIT_GRACE_DESIRED = 0.05  # foreground only: a CONFIRMED
+                            # desired-tier address in hand waits
+                            # only this long for the file lookup
+                            # to beat it. The full grace below
+                            # held warmed taps ~300ms behind a
+                            # slow NAS-relay lookup for a local
+                            # file of the same tier the verified
+                            # address already serves (production
+                            # cache-hit resolves at ~378ms); a
+                            # local lookup answers inside 50ms,
+                            # and finish() re-ensures the file
+                            # download either way. Below-desired
+                            # or unconfirmed addresses keep the
+                            # full grace: the file may be better
+                            # or confirmed where the address is
+                            # not. Background keeps it too: no
+                            # listener waits, and the file is
+                            # what the tap should stream.
 FILE_HIT_GRACE = 0.3        # resolved-address hit in hand: how long to
                             # still wait for a file hit to beat it.
                             # Production 2026-12-19: the file lookups
@@ -627,6 +667,12 @@ _fake_tier = {}            # (source_id, script_hash, platform) ->
                                # (see FAKE_TIER_STRIKES); cap is the
                                # proven actual tier, until the bench
                                # expiry (0 while only striking)
+_tier_latency = {}         # (source_id, script_hash, platform,
+                               # token) -> [seconds] recent genuine
+                               # (claimed == proven) live deliveries,
+                               # for the adaptive exposure floor;
+                               # in-memory only, a restart relearns
+                               # at the full floor
 _prefetch_satisfied = {}   # no-duration digest|quality -> monotonic
                                # expiry of the last 200 prefetch
 _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
@@ -1097,9 +1143,23 @@ _T2S = str.maketrans({**_T2S_BASE, **_T2S_R6})
 _T2S_LEGACY = str.maketrans(_T2S_BASE)
 
 
+@lru_cache(maxsize=4096)
+def _normalized_cached(text):
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return re.sub(r"[\s\W_]+", "", folded.translate(_T2S),
+                  flags=re.UNICODE)
+
+
 def _normalized(text, table=None):
     # NFKC folds full/half width and compatibility forms; t2s folds
     # traditional cataloguing; punctuation/space never distinguishes.
+    # The same title/artist strings are re-normalized on every
+    # cache key, digest, peek and hit comparison of a resolve
+    # (~0.6ms per identity key uncached); pure function, cached.
+    # Overlong source-supplied strings bypass the cache so a
+    # catalogue cannot pin megabytes in it.
+    if table is None and len(text or "") <= 256:
+        return _normalized_cached(text or "")
     folded = unicodedata.normalize("NFKC", text or "").casefold()
     return re.sub(r"[\s\W_]+", "",
                   folded.translate(_T2S if table is None else table),
@@ -1168,7 +1228,33 @@ _CN_VERSION_BARE_SUFFIXES = (
 )
 
 
+_CN_BAN_SUFFIX_RE = re.compile(
+    r"[\s\-\u2013\u2014]*(?:(?:"
+    + "|".join(re.escape(x) for x in _CN_VERSION_BAN_SUFFIXES)
+    + r")|(?:19|20)\d{2}版|"
+    + r"(?<![a-z0-9])(?:live|remix|acoustic|demo|"
+      r"instrumental|cover|piano|guitar|violin|karaoke|"
+      r"ktv|explicit|clean|intro|outro|interlude|extended|"
+      r"unplugged|nightcore|reverb|remaster(?:ed)?|"
+      r"radio edit|sped up|slowed)版)\s*$", re.I)
+_CN_BARE_SUFFIX_RE = re.compile(
+    r"[\s\-\u2013\u2014]+(?:"
+    + "|".join(re.escape(x) for x in _CN_VERSION_BARE_SUFFIXES)
+    + r")\s*$")
+
+
+@lru_cache(maxsize=4096)
+def _title_core_cached(raw, legacy):
+    return _title_core_compute(raw, legacy)
+
+
 def _title_core_raw(raw, legacy=False):
+    if len(raw or "") <= 256:
+        return _title_core_cached(raw or "", legacy)
+    return _title_core_compute(raw, legacy)
+
+
+def _title_core_compute(raw, legacy=False):
     text = raw or ""
     if not legacy:
         # Leading version prefix: "现场版 晴天" is the same live
@@ -1221,27 +1307,19 @@ def _title_core_raw(raw, legacy=False):
     # the core of "晴天（现场版）"; the tag keeps them apart
     # from the studio cut. Repeat: stacked suffixes occur
     # ("晴天 现场版 2024版").
-    ban = "|".join(re.escape(s) for s in _CN_VERSION_BAN_SUFFIXES)
-    bare = "|".join(re.escape(s) for s in _CN_VERSION_BARE_SUFFIXES)
     # English version word + 版 suffix ("晴天 Live版" /
-    # "晴天Live版" / "晴天 - Remix版"): the parenthetical form
-    # strips with its brackets and the bare English suffix
-    # strips above, but the 版 form stayed in the core, so it
-    # never exact-matched the "(Live)" hit in identity search
-    # and filed under a different cache identity. The ASCII
-    # lookbehind keeps "Alive版" whole.
-    en_ban = (r"(?<![a-z0-9])(?:live|remix|acoustic|demo|"
-              r"instrumental|cover|piano|guitar|violin|karaoke|"
-              r"ktv|explicit|clean|intro|outro|interlude|extended|"
-              r"unplugged|nightcore|reverb|remaster(?:ed)?|"
-              r"radio edit|sped up|slowed)版")
+    # "晴天Live版" / "晴天 - Remix版") is in _CN_BAN_SUFFIX_RE:
+    # the parenthetical form strips with its brackets and the
+    # bare English suffix strips above, but the 版 form stayed
+    # in the core, so it never exact-matched the "(Live)" hit
+    # in identity search and filed under a different cache
+    # identity. The ASCII lookbehind keeps "Alive版" whole.
+    # Both patterns are precompiled at module level: rebuilding
+    # the alternation strings per call was most of this
+    # function's cost on every cache key of every resolve.
     for _ in range(3):
-        stripped = re.sub(
-            r"[\s\-\u2013\u2014]*(?:(?:" + ban + r")|(?:19|20)\d{2}版|"
-            + en_ban + r")\s*$",
-            "", text, flags=re.I)
-        stripped = re.sub(
-            r"[\s\-\u2013\u2014]+(?:" + bare + r")\s*$", "", stripped)
+        stripped = _CN_BAN_SUFFIX_RE.sub("", text)
+        stripped = _CN_BARE_SUFFIX_RE.sub("", stripped)
         if stripped == text:
             break
         text = stripped
@@ -2331,7 +2409,18 @@ _VERSION_MARKERS_R6 = (
 )
 
 
+@lru_cache(maxsize=4096)
+def _version_tag_cached(title, legacy):
+    return _version_tag_compute(title, legacy)
+
+
 def _version_tag(title, legacy=False):
+    if len(title or "") <= 256:
+        return _version_tag_cached(title or "", legacy)
+    return _version_tag_compute(title, legacy)
+
+
+def _version_tag_compute(title, legacy=False):
     """Recording-version markers that must not share a cache entry
     with the studio cut (a Live take served for the album track is a
     wrong-song hit, worse than a miss)."""
@@ -2442,7 +2531,18 @@ _FEAT_TAIL = re.compile(
     r"piano|guitar|karaoke|version)版?|版)\s*$", re.I)
 
 
+@lru_cache(maxsize=4096)
+def _title_feat_artists_cached(title):
+    return tuple(_title_feat_artists_compute(title))
+
+
 def _title_feat_artists(title):
+    if len(title or "") <= 256:
+        return list(_title_feat_artists_cached(title or ""))
+    return _title_feat_artists_compute(title)
+
+
+def _title_feat_artists_compute(title):
     """Guest billing carried in the title: "晴天 (feat. 蔡依林)",
     "晴天 feat. 蔡依林 & 林俊杰". The parenthetical is stripped
     from the title core, so without this the feat take shared the
@@ -3074,6 +3174,43 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
                 int((time.monotonic() - started) * 1000))
 
 
+def _note_tier_latency(candidate, ms):
+    """Record one genuine live delivery for the adaptive floor.
+
+    Only claimed == proven token counts: a demoted fake-tier
+    delivery says nothing about how fast the source serves the
+    tier it claimed, and letting it shrink that tier's floor
+    would let the fake cut the genuine candidate sooner."""
+    if candidate.source.get("id") is None or candidate.undeclared \
+            or candidate.claimed_token != candidate.token or ms <= 0:
+        return
+    key = (candidate.source["id"],
+           candidate.source.get("script_hash"),
+           candidate.platform, candidate.token)
+    samples = _tier_latency.pop(key, [])
+    samples.append(ms / 1000.0)
+    del samples[:-TIER_LATENCY_SAMPLES]
+    while len(_tier_latency) >= 512:
+        _tier_latency.pop(next(iter(_tier_latency)), None)
+    _tier_latency[key] = samples
+
+
+def _candidate_exposure(candidate, full):
+    """This candidate's exposure floor: the full floor, shrunk
+    only for a source+platform+tier with enough proven genuine
+    deliveries, to a generous multiple of its slowest one."""
+    samples = _tier_latency.get((
+        candidate.source.get("id"),
+        candidate.source.get("script_hash"),
+        candidate.platform, candidate.token)) or []
+    if len(samples) < TIER_LATENCY_MIN_SAMPLES:
+        return full
+    return min(full, max(
+        TIER_LATENCY_MIN_FLOOR,
+        max(samples) * TIER_LATENCY_MARGIN
+        + TIER_LATENCY_SLACK_SECONDS))
+
+
 async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         background=False, tier_grace=None,
                         prefer_tier_over_confirmed=False,
@@ -3151,12 +3288,25 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         # extend a race indefinitely: background explicit
         # flac24bit caps at race start + 4.5s while a
         # first-wave candidate is still pending.
-        starts = [(c.called_at if c.called_at is not None
-                   else race_started + c.delay)
-                  for c in pending.values() if c.rank < best_rank]
-        if not starts or not min_higher_exposure:
+        higher = [c for c in pending.values() if c.rank < best_rank]
+        if not higher or not min_higher_exposure:
             return 0.0
-        return min(starts) + min_higher_exposure
+        starts = {id(c): (c.called_at if c.called_at is not None
+                          else race_started + c.delay)
+                  for c in higher}
+        # Adaptive per-candidate floors (see TIER_LATENCY_*):
+        # the race may cut only once EVERY pending higher
+        # candidate has had its own floor, so the deadline is
+        # the latest per-candidate floor -- capped at the
+        # tier-level full exposure from the earliest start, so
+        # an unknown second-wave candidate never extends the
+        # race past what it waited before, and a proven-fast
+        # field stops holding the prefetch slot for the full
+        # 4.5s on a hang.
+        return min(
+            min(starts.values()) + min_higher_exposure,
+            max(starts[id(c)] + _candidate_exposure(
+                c, min_higher_exposure) for c in higher))
 
     try:
         while pending:
@@ -3242,6 +3392,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     continue
                 kind, url, reason, ms = task.result()
                 if kind == "live":
+                    _note_tier_latency(candidate, ms)
                     live.append((candidate.rank, batch_at, candidate.seq,
                                  (candidate, url, True, ms)))
                 elif kind == "unreachable":
@@ -3901,6 +4052,36 @@ def _pick_usable(req, pick):
     return True
 
 
+def _identity_miss_until(req, platforms, retry=False):
+    """Latest background miss/cooldown expiry covering platforms.
+
+    A proven-absence miss filed under a SUPERSET of the
+    requested platforms proves absence for the subset too, but
+    the exact-key check re-searched it: prefetch carrying a qs
+    ID searched [tx,kg,kw] and negative-cached, the same song
+    queued without that ID (or with a tx ID, searching
+    [kg,kw]) paid the full search again on the same 1-2
+    searchers. A subset miss proves nothing about the
+    platforms it never searched, so only supersets count.
+    Same for the retry cooldown: the superset search already
+    found those searchers busy/dead."""
+    prefix = _identity_key_prefix(req)
+    marker = "\x00retry" if retry else ""
+    want = set(platforms)
+    now = time.monotonic()
+    best = 0.0
+    for key, until in _identity_miss_cache.items():
+        if until <= now or key.endswith("\x00retry") != retry:
+            continue
+        base = key[:-len(marker)] if marker else key
+        if not base.startswith(prefix):
+            continue
+        filed = base[len(prefix):]
+        if (want <= set(filed.split(","))) if filed else not want:
+            best = max(best, until)
+    return best
+
+
 def _identity_cache_peek(req, platforms):
     _load_identity_cache()
     key = _identity_cache_key(req, platforms)
@@ -4211,7 +4392,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     if background and _identity_miss_cache.get(cache_key, 0) \
             <= time.monotonic():
         _identity_miss_cache.pop(cache_key, None)
-    if background and _identity_miss_cache.get(cache_key, 0) \
+    if background and _identity_miss_until(req, platforms) \
             > time.monotonic():
         # Every platform answered and the catalog simply has no
         # acceptable exact hit (我把思念托付给雪 missed three times
@@ -4223,8 +4404,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                  "ms=0 cached_miss=True", req.title[:64],
                  ",".join(platforms), background)
         return None
-    retry_until = _identity_miss_cache.get(
-        _identity_retry_key(cache_key), 0)
+    retry_until = _identity_miss_until(req, platforms, retry=True)
     if background and retry_until > time.monotonic():
         # Last search was busy/error/abandoned without proving
         # absence: prefetch backs off briefly instead of
@@ -4931,7 +5111,24 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             the hedging window with a second searcher queued."""
             if has_acceptable_exact():
                 return []
-            if hedge_cap_end(now) - now < HEDGE_MIN_WINDOW_SECONDS:
+            if not keyword_answered and now >= soft_deadline:
+                # Zero answers at the soft cap: the keyword is
+                # exempt from the cap and would otherwise wait
+                # out the first searcher's whole call timeout
+                # (3.5s) before the hedge could launch -- and
+                # with production constants (hedge 1.8 + min
+                # window 1.6 > soft cap 2.5) the timed hedge
+                # could NEVER launch before the cap, so a hung
+                # first searcher meant no hedge at all and the
+                # next keyword was launch-floor-skipped: a
+                # foreground miss with the second searcher idle
+                # the whole time. Launching at the cap is free
+                # of the prospective-cut risk (the cap already
+                # passed unanswered); the hedge answers ~1.4s
+                # later instead of after the 3.5s timeout.
+                if deadline_at - now < HEDGE_MIN_WINDOW_SECONDS:
+                    return []
+            elif hedge_cap_end(now) - now < HEDGE_MIN_WINDOW_SECONDS:
                 # The hedge would be cancelled at the cap before
                 # it could answer; launching it only burns a
                 # worker slot and an abandoned count.
@@ -4940,12 +5137,47 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     if queues.get(platform)
                     and launched_at[task] + SEARCHER_HEDGE_SECONDS <= now]
 
+        def launch_hedges(now):
+            nonlocal soft_deadline
+            launched = 0
+            for platform in hedge_due(now):
+                if launch(platform):
+                    launched += 1
+            if launched and not keyword_answered \
+                    and now >= soft_deadline:
+                # An answer landing after the hedge (the first
+                # searcher finally answering empty) arms the
+                # soft cap, which is already in the past: the
+                # keyword would break at once and abandon the
+                # hedge it just launched. Extend the cap to
+                # give the hedge its minimum window.
+                soft_deadline = min(
+                    deadline_at,
+                    max(soft_deadline,
+                        now + HEDGE_MIN_WINDOW_SECONDS))
+            return launched
+
         for platform in list(queues):
             launch(platform)
         try:
             while pending:
                 now = time.monotonic()
                 wait_end = cap_end()
+                if not keyword_answered and now < soft_deadline \
+                        and deadline_at - soft_deadline \
+                        >= HEDGE_MIN_WINDOW_SECONDS \
+                        and not has_acceptable_exact() \
+                        and any(queues.get(platform)
+                                and launched_at[task]
+                                + SEARCHER_HEDGE_SECONDS
+                                <= soft_deadline
+                                for task, platform
+                                in pending.items()):
+                    # Wake at the soft cap to launch the
+                    # zero-answer hedge (see hedge_due): the
+                    # cap itself does not end a zero-answer
+                    # keyword, so nothing else wakes there.
+                    wait_end = min(wait_end, soft_deadline)
                 if not has_acceptable_exact():
                     for task, platform in pending.items():
                         if queues.get(platform):
@@ -4971,8 +5203,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                             not keyword_answered
                             or now < soft_deadline) and (
                             grace_end is None or now < grace_end):
-                        for platform in hedge_due(now):
-                            launch(platform)
+                        launch_hedges(now)
                         if now < cap_end():
                             continue
                     break
@@ -4985,8 +5216,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                             not keyword_answered
                             or now < soft_deadline) and (
                             grace_end is None or now < grace_end):
-                        for platform in hedge_due(now):
-                            launch(platform)
+                        launch_hedges(now)
                         if now < cap_end():
                             continue
                     break
@@ -6127,8 +6357,18 @@ async def _resolve_track_inner(req, user_id, background=False,
             if cached_outcome is None:
                 hit = await _await_cache_task(file_task, "file", req)
             else:
+                # Confirmed desired-tier address: only a short
+                # grace for the file to beat it (see
+                # FILE_HIT_GRACE_DESIRED).
+                token = cached_outcome[0].token
+                desired = (token in ("flac", "flac24bit")
+                           if req.quality == "auto"
+                           else token == req.quality)
+                grace = (FILE_HIT_GRACE_DESIRED
+                         if not background and cached_outcome[2]
+                         and desired else FILE_HIT_GRACE)
                 done, _pending = await asyncio.wait(
-                    {file_task}, timeout=FILE_HIT_GRACE)
+                    {file_task}, timeout=grace)
                 if file_task in done:
                     hit = _cache_task_result(file_task, "file", req)
                 else:

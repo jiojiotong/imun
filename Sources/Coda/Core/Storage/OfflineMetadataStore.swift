@@ -122,6 +122,19 @@ actor OfflineMetadataStore {
     /// record and artwork. Artwork is fetched once.
     func keepPlaybackData(track: Track, scope: String) async {
         try? save(track: track, scope: scope)
+        await fetchArtworkIfNeeded(track: track, scope: scope)
+    }
+
+    /// The record lands now; the artwork fetch (a network round
+    /// trip) runs behind it. The queue prefetcher awaited the
+    /// fetch between window downloads, so a slow cover delayed
+    /// the next song's transfer by its whole round trip.
+    func keepPlaybackDataInBackground(track: Track, scope: String) {
+        try? save(track: track, scope: scope)
+        Task { await fetchArtworkIfNeeded(track: track, scope: scope) }
+    }
+
+    private func fetchArtworkIfNeeded(track: Track, scope: String) async {
         guard let url = track.album.picUrl.flatMap(URL.init(string:)), artwork(url: url, scope: scope) == nil,
               let key = artworkFetchKey(track: track, scope: scope),
               artworkFetches.insert(key).inserted else { return }

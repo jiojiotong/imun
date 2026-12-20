@@ -141,15 +141,39 @@ final class QueuePrefetcher {
 
     private func run(_ request: QueuePrefetchRequest, ticket: Int) async {
         let tracks = limits.window(request.tracks)
-        // Resolve the whole window's addresses concurrently first:
-        // server resolves are seconds each and used to stack serially
-        // between downloads, so the third song did not even start
-        // resolving until the second had landed. Downloads below stay
-        // serial in queue order -- parallel transfers would split
-        // bandwidth and land the *next* song later, which is the one
-        // that matters most.
-        var prefetched = await preResolve(tracks, request: request, ticket: ticket)
-        guard isCurrent(ticket) else { return }
+        // Resolve the whole window's addresses concurrently, but
+        // pipeline the downloads behind them: the fill loop awaits
+        // only the resolve of the song it is about to download, so
+        // the next song starts transferring as soon as *its*
+        // address lands. Collecting every resolve first (the old
+        // shape) held the next song's download hostage to the
+        // slowest resolve in the window -- a cold third track
+        // delayed a cache-hit next track by seconds. Downloads
+        // stay serial in queue order -- parallel transfers would
+        // split bandwidth and land the *next* song later, which is
+        // the one that matters most.
+        let resolveTasks = await preResolve(tracks, request: request, ticket: ticket)
+        guard isCurrent(ticket) else {
+            resolveTasks.values.forEach { $0.cancel() }
+            return
+        }
+        // Cancellation propagates to every resolve still running:
+        // a replaced window's resolves must not run to completion
+        // and compete with the new window's.
+        await withTaskCancellationHandler {
+            await fill(tracks, request: request, ticket: ticket, resolveTasks: resolveTasks)
+        } onCancel: {
+            resolveTasks.values.forEach { $0.cancel() }
+        }
+    }
+
+    private func fill(_ tracks: [Track], request: QueuePrefetchRequest, ticket: Int,
+                      resolveTasks: [Int: Task<QueuePrefetchSource?, Error>]) async {
+        var prefetched = resolveTasks
+        // Resolves for songs the window never reaches (budget stop,
+        // second failure) are cancelled instead of finishing into
+        // the void; cancelling a completed task is a no-op.
+        defer { prefetched.values.forEach { $0.cancel() } }
         while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
             guard isCurrent(ticket) else { return }
             visitedTrackIDs.insert(track.id)
@@ -168,7 +192,12 @@ final class QueuePrefetcher {
                 guard isCurrent(ticket) else { return }
                 let source: QueuePrefetchSource?
                 if let early = prefetched.removeValue(forKey: track.id) {
-                    source = try early.get()
+                    // Await only this song's resolve; later songs
+                    // keep resolving behind its download. A failed
+                    // resolve is consumed here, so the one-retry
+                    // path below re-resolves inline exactly as a
+                    // serial resolve would.
+                    source = try await early.value
                 } else {
                     source = try await resolver(track, request.quality)
                 }
@@ -235,13 +264,14 @@ final class QueuePrefetcher {
         }
     }
 
-    /// Concurrent address resolution for every window track that is
-    /// not already downloaded, pending, visited or cached. Cached and
-    /// downloaded tracks are marked visited here (free, no budget),
-    /// mirroring the serial loop's accounting.
+    /// Starts concurrent address resolution for every window track
+    /// that is not already downloaded, pending, visited or cached,
+    /// returning the in-flight tasks for the fill loop to await one
+    /// by one. Cached and downloaded tracks are marked visited here
+    /// (free, no budget), mirroring the serial loop's accounting.
     private func preResolve(
         _ tracks: [Track], request: QueuePrefetchRequest, ticket: Int
-    ) async -> [Int: Result<QueuePrefetchSource?, Error>] {
+    ) async -> [Int: Task<QueuePrefetchSource?, Error>] {
         var candidates: [Track] = []
         for track in tracks
         where !visitedTrackIDs.contains(track.id)
@@ -264,25 +294,14 @@ final class QueuePrefetcher {
         }
         let resolver = self.resolver
         let quality = request.quality
-        let tasks = candidates.map { track in
-            (track.id, Task { try await resolver(track, quality) })
-        }
-        // Cancellation propagates to every resolve: awaiting results
-        // one by one used to let a replaced window's resolves run to
-        // completion (and compete with the new window's).
-        return await withTaskCancellationHandler {
-            var results: [Int: Result<QueuePrefetchSource?, Error>] = [:]
-            for (id, task) in tasks {
-                if Task.isCancelled || !isCurrent(ticket) {
-                    tasks.forEach { $0.1.cancel() }
-                    return [:]
-                }
-                results[id] = await task.result
-            }
-            return results
-        } onCancel: {
-            tasks.forEach { $0.1.cancel() }
-        }
+        // The same song can occupy two window slots; one resolve
+        // serves both (the second slot finds it cached or visited).
+        var seen: Set<Int> = []
+        return Dictionary(uniqueKeysWithValues: candidates
+            .filter { seen.insert($0.id).inserted }
+            .map { track in
+                (track.id, Task { try await resolver(track, quality) })
+            })
     }
 
     /// Downloads one song into the cache. Returns its byte count, or nil when
@@ -379,7 +398,13 @@ final class QueuePrefetcher {
                     delegate.cancelTransfer()
                     return
                 }
-                session.dataTask(with: request).resume()
+                let task = session.dataTask(with: request)
+                // The window now opens early in the current song;
+                // the fill yields bandwidth scheduling to the
+                // playing stream instead of competing at equal
+                // priority.
+                task.priority = URLSessionTask.lowPriority
+                task.resume()
             }
         } onCancel: {
             box.cancel()
@@ -414,21 +439,26 @@ final class QueuePrefetcher {
             source: .unblock(stream.id.displayName))
     }
 
-    /// Track metadata and artwork a cached song shows offline, like a download.
+    /// Track metadata and artwork a cached song shows offline, like
+    /// a download. Nothing here may delay the next window download:
+    /// the record is a local write, but the artwork fetch and the
+    /// lyrics resolve are network round trips, so both run in the
+    /// background (the artwork fetch used to be awaited in the
+    /// serial fill loop, between one song landing and the next
+    /// song's transfer starting).
     static func keepPlaybackData(track: Track, scope: String?) async {
         guard let scope else { return }
-        await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: scope)
-        // Lyrics too, in the background: an automatic resolve races
-        // six providers and must not delay the next window download,
-        // but a prefetched song that lands offline should show its
-        // words, not only its cover.
-        let source = await MainActor.run { LyricsSource.saved(for: track) }
-        let existingRequested = await OfflineMetadataStore.shared
-            .lyrics(trackID: track.id, scope: scope)?.requestedSource
-        if existingRequested == source {
-            return
-        }
+        await OfflineMetadataStore.shared.keepPlaybackDataInBackground(track: track, scope: scope)
         Task.detached(priority: .utility) {
+            // Lyrics too: an automatic resolve races six providers,
+            // but a prefetched song that lands offline should show
+            // its words, not only its cover.
+            let source = await MainActor.run { LyricsSource.saved(for: track) }
+            let existingRequested = await OfflineMetadataStore.shared
+                .lyrics(trackID: track.id, scope: scope)?.requestedSource
+            if existingRequested == source {
+                return
+            }
             guard let selection = try? await AlternativeLyricsAPI.resolve(track: track, source: source)
             else { return }
             // The resolve is slow and detached: by the time it

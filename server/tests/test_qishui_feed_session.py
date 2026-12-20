@@ -71,7 +71,10 @@ class ModeSessionTest(unittest.TestCase):
         self.assertEqual([x.id for x in first], [str(i) for i in range(1, 31)])
         # The repeat page is paged past, never replayed.
         self.assertEqual([x.id for x in second], [str(i) for i in range(31, 61)])
-        payloads = upstream.payloads
+        # First three draws serve the two batches; later draws
+        # are the background prefetch of the next batch
+        # (test_opt_familiar_prefetch covers its semantics).
+        payloads = upstream.payloads[:3]
         self.assertEqual(len(payloads), 3)
         self.assertTrue(payloads[0]['is_first_request'])
         self.assertEqual(payloads[0]['feed_counts'], {'mix_session_count': 1})
@@ -127,9 +130,16 @@ class ModeSessionTest(unittest.TestCase):
                          [str(i) for i in range(1, 16)])
         # 1 page first batch + 4 repeat pages + 1 recycle page
         # (the recycled page alone tops the batch past the
-        # 6-song soft target, so no further pages are drawn).
-        self.assertEqual(len(upstream.calls),
-                         2 + QishuiCatalog._FEED_MAX_PAGES)
+        # 6-song soft target, so no further pages are drawn for
+        # it; draws past that are the next batch's prefetch).
+        self.assertGreaterEqual(
+            len(upstream.calls),
+            2 + QishuiCatalog._FEED_MAX_PAGES)
+        self.assertEqual(
+            [p['feed_counts']['mix_session_count']
+             for p in upstream.payloads
+             [:2 + QishuiCatalog._FEED_MAX_PAGES]],
+            [1, 2, 3, 4, 5, 1])
         state = catalog._feed_sessions['familiar']
         # Count restarted at the recycle, then advanced 1 page.
         self.assertEqual(state['request_count'], 1)
@@ -238,7 +248,12 @@ class AccountModeFeedTest(unittest.TestCase):
         # FakeUpstream stubs account_feed_page to None (not logged in).
         served = asyncio.run(catalog.feed(mode=FAMILIAR))
         self.assertEqual(len(served), 30)
-        self.assertEqual(len(upstream.calls), 1)
+        # One anonymous page served the batch; further calls
+        # are the background prefetch of the next batch.
+        self.assertGreaterEqual(len(upstream.calls), 1)
+        self.assertEqual(
+            upstream.payloads[0]['feed_counts'],
+            {'mix_session_count': 1})
 
 
 class ModeFeedCacheTest(unittest.TestCase):

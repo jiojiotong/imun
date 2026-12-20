@@ -1475,9 +1475,14 @@ final class PlayerService: ObservableObject {
         } else {
             warmNextSourceIfNeeded()
         }
-        // The queue cache-fill window still opens 90s from the end.
-        if isPlaying, duration.isFinite, duration > 30,
-           seconds >= max(5, duration - 90),
+        // The queue cache-fill window opens early (see
+        // PrefetchWindowPlan): 20s into the song the next tracks
+        // start landing on the phone at low transfer priority, so
+        // an early skip is a local file instead of a resolve plus
+        // CDN buffering. The old 90s-from-the-end opening left
+        // every skip before that point on the network path.
+        if isPlaying, duration.isFinite, duration > 0,
+           PrefetchWindowPlan.shouldOpen(position: seconds, duration: duration),
            currentTrack?.id != queuePrefetchWindowTrackID {
             queuePrefetchWindowTrackID = currentTrack?.id
             scheduleUpdatePrefetch()
@@ -3515,11 +3520,15 @@ final class PlayerService: ObservableObject {
             if currentTrack == nil { queuePrefetcher.update(nil) }
             return
         }
-        // The local cache fill opens 90s from the end (the clock
-        // re-triggers then). Queue/track changes used to start it
-        // at once, competing with the current song's own stream;
-        // the server warm-up above is the early-skip cover.
-        if isPlaying, duration > 90, livePlaybackTime < duration - 90,
+        // The local cache fill opens early in the song (the clock
+        // re-triggers then; see PrefetchWindowPlan). Before that
+        // point it would compete with the current song's own
+        // start-up buffering; the server warm-up above covers a
+        // skip in the first seconds. Once opened for this track
+        // the window stays open (a seek back to the start does
+        // not cancel downloads already under way).
+        if isPlaying,
+           !PrefetchWindowPlan.shouldOpen(position: livePlaybackTime, duration: duration),
            queuePrefetchWindowTrackID != current.id {
             queuePrefetcher.update(nil)
             return

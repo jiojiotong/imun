@@ -189,6 +189,40 @@ struct PrefetchLimits: Equatable {
     }
 }
 
+/// When the local cache-fill window opens during the current song.
+///
+/// It used to open 90 seconds from the end, so an early manual skip
+/// always landed on a song that existed at best as a server-side
+/// address: the switch still paid a resolve plus CDN buffering even
+/// though the server warm-up had long finished. The fill only runs
+/// on a free, unmetered network (`QueuePrefetcher.permits`) and its
+/// transfers run at low task priority, so once the current stream
+/// has had a few seconds to establish itself the next tracks can
+/// land on the phone without starving it. Twenty seconds in, the
+/// next song is a local file for any later skip; the 90-seconds-
+/// from-the-end point remains the latest the window opens (a seek
+/// or resume landing deep in the song, a short song).
+enum PrefetchWindowPlan {
+    /// Seconds of playback before the window opens on a long song.
+    static let earlyOpenSeconds: TimeInterval = 20
+    /// The window opens no later than this long before the end.
+    static let latestOpenBeforeEnd: TimeInterval = 90
+
+    /// Playback position at which the window opens. Songs no longer
+    /// than the latest-open margin (and unknown durations, where
+    /// the old gate also let the fill start at once) open
+    /// immediately; the buffering gate in the player still holds
+    /// the first download until the current stream is sounding.
+    static func openThreshold(duration: TimeInterval) -> TimeInterval {
+        guard duration.isFinite, duration > latestOpenBeforeEnd else { return 0 }
+        return min(earlyOpenSeconds, max(5, duration - latestOpenBeforeEnd))
+    }
+
+    static func shouldOpen(position: TimeInterval, duration: TimeInterval) -> Bool {
+        position.isFinite && position >= openThreshold(duration: duration)
+    }
+}
+
 struct OfflineQueueSelection {
     let candidate: PlaybackQueueCandidate
     /// Nil when the song sits in the platform's song cache rather than a download.

@@ -64,6 +64,35 @@ class QishuiCatalog(CatalogProvider):
     _FEED_SEEN_LIMIT = 300   # seen-ring capacity per mode
     _FEED_PLAYED_LIMIT = 20  # played_media entries sent per page
 
+    # Familiar refill prefetch: one signed page is ~1.58s serial
+    # (signer + upstream), and the client only asks for the next
+    # batch when <=3 songs remain, so every refill paid that page
+    # in front of the queue. After serving a familiar batch the
+    # next batch is drawn in the background instead. The draw
+    # assembles against a copy of the session state (seen /
+    # fill_seen / request_count / started_at) and commits NOTHING:
+    # marking seen (or advancing the count) at draw time would
+    # burn songs the listener may never be served -- a discarded
+    # prefetch (TTL, account switch, session restart) must leave
+    # the session exactly as the last served batch left it, so
+    # the next live draw re-issues the same count/played_media
+    # and those songs stay eligible. Commit happens only when a
+    # request actually takes the prefetched batch, in the same
+    # order a live assembly would have marked it. Familiar only:
+    # it is the continuous-listening mode; scene browsing would
+    # waste a draw per tap-through.
+    _PREFETCH_MODES = frozenset({'familiar'})
+    # A 6-song batch refills after ~3 songs (roughly 9-12 min of
+    # playback, pauses included). Past this the batch's
+    # played_media/personalization snapshot is stale enough to
+    # redraw live instead of serving it.
+    _PREFETCH_TTL = 900.0
+    # A degraded (anonymous-fill) batch is only worth serving
+    # while the account path is still in its 60s failure
+    # cooldown; after that a live draw may get the real familiar
+    # stream back instead of minutes-old generic fill.
+    _PREFETCH_DEGRADED_TTL = 90.0
+
     # A feed assembly must finish inside catalog.py's 25s request
     # budget with room to spare: songs are marked seen as they are
     # collected, so an outer timeout cancelling mid-assembly burns
@@ -89,6 +118,11 @@ class QishuiCatalog(CatalogProvider):
         self._lock = asyncio.Lock()
         self._feed_sessions: OrderedDict[str, dict] = OrderedDict()
         self._feed_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        # mode id -> prefetch slot {'task', 'ready', 'state',
+        # 'account_flag', 'scene'}; 'ready' is None while the
+        # background draw runs, then (songs, degraded, work,
+        # ready_at) with the uncommitted session-state copy.
+        self._feed_prefetch: dict[str, dict] = {}
         self._radio_sessions: OrderedDict[str, dict] = OrderedDict()
         self._radio_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._radio_meta: OrderedDict[str, dict] = OrderedDict()
@@ -1227,9 +1261,126 @@ class QishuiCatalog(CatalogProvider):
                      mode['id'], len(page))
         return page
 
+    @staticmethod
+    def _mode_work(state) -> dict:
+        """Mutable copy of the session fields a feed assembly
+        advances. Assembly marks seen / bumps request_count in
+        the copy; _commit_mode_work is the only way back into
+        the session, so a discarded assembly (prefetch TTL /
+        account switch / failure) leaves no trace."""
+        return {'request_count': state['request_count'],
+                'started_at': state['started_at'],
+                'seen': OrderedDict(state['seen']),
+                'fill_seen': OrderedDict(
+                    state.get('fill_seen') or ())}
+
+    @staticmethod
+    def _commit_mode_work(state, work) -> None:
+        state['request_count'] = work['request_count']
+        state['started_at'] = work['started_at']
+        # In place: ring object identity is part of the session
+        # other code may already hold.
+        for key in ('seen', 'fill_seen'):
+            ring = state.setdefault(key, OrderedDict())
+            ring.clear()
+            ring.update(work[key])
+
+    def _schedule_mode_prefetch(self, mode, state) -> None:
+        """Draw the next familiar batch in the background.
+        Single-flight per mode: a pending/ready slot is the next
+        batch already, scheduling another would draw (and waste)
+        a second one. The task queues on the mode lock, so a
+        refill arriving mid-draw simply waits out the remainder
+        of the same page it would have drawn live."""
+        if mode['id'] not in self._PREFETCH_MODES:
+            return
+        if mode['id'] in self._feed_prefetch:
+            return
+        slot = {'task': None, 'ready': None, 'state': state,
+                'account_flag': state.get('account_flag'),
+                'scene': mode.get('scene', '')}
+        self._feed_prefetch[mode['id']] = slot
+        task = asyncio.create_task(
+            self._prefetch_mode_feed(dict(mode), slot))
+        slot['task'] = task
+        # _prefetch_mode_feed logs and swallows its own failures;
+        # retrieve anything unexpected so it is not lost.
+        task.add_done_callback(
+            lambda t: t.exception() if not t.cancelled() else None)
+
+    async def _prefetch_mode_feed(self, mode, slot) -> None:
+        lock = self._lock_for(self._feed_locks, mode['id'])
+        try:
+            async with lock:
+                if self._feed_prefetch.get(mode['id']) is not slot:
+                    return
+                self._check_account_flag()
+                state = self._feed_sessions.get(mode['id'])
+                now = time.monotonic()
+                if state is None or state is not slot['state'] \
+                        or self._session_expired(state, now) \
+                        or state.get('account_flag',
+                                     self._feed_account_flag) \
+                        != self._feed_account_flag \
+                        or slot['account_flag'] \
+                        != self._feed_account_flag \
+                        or state.get('scene', '') \
+                        != mode.get('scene', ''):
+                    # Session restarted / account switched since
+                    # scheduling: drawing now would prefetch a
+                    # batch for a session nobody is listening to.
+                    self._feed_prefetch.pop(mode['id'], None)
+                    return
+                work = self._mode_work(state)
+                try:
+                    # report_degraded=False: a degraded prefetch
+                    # must not advance the account reverify streak
+                    # for a batch nobody was served (live serve +
+                    # its prefetch would double-count one outage).
+                    # Delivery of a degraded batch notes it then.
+                    collected, degraded = \
+                        await self._assemble_mode_feed(
+                            mode, work, now, report_degraded=False)
+                except asyncio.CancelledError:
+                    self._feed_prefetch.pop(mode['id'], None)
+                    raise
+                except Exception:
+                    # A failed prefetch is not a failed request:
+                    # nothing was committed, the next refill
+                    # draws live with the same count/played_media
+                    # this draw used.
+                    log.warning('qishui mode feed prefetch failed '
+                                'mode=%s; next refill draws live',
+                                mode['id'], exc_info=True)
+                    self._feed_prefetch.pop(mode['id'], None)
+                    return
+                if not collected:
+                    # Empty/deadline/exhausted: do not pin the
+                    # empty answer (or its recycle eviction, held
+                    # only in the discarded work copy); the next
+                    # refill re-attempts live.
+                    log.info('qishui mode feed prefetch empty '
+                             'mode=%s degraded=%s',
+                             mode['id'], degraded)
+                    self._feed_prefetch.pop(mode['id'], None)
+                    return
+                slot['ready'] = (collected, degraded, work,
+                                 time.monotonic())
+                log.info('qishui mode feed prefetch ready mode=%s '
+                         'songs=%d degraded=%s ms=%d',
+                         mode['id'], len(collected), degraded,
+                         int((time.monotonic() - now) * 1000))
+        except asyncio.CancelledError:
+            if self._feed_prefetch.get(mode['id']) is slot:
+                self._feed_prefetch.pop(mode['id'], None)
+            raise
+
     async def _mode_feed(self, mode) -> tuple[list[CatalogItem], bool]:
         # Serialize per mode: two overlapping requests filtering against
         # the same seen ring would both serve the same fresh batch.
+        # A prefetch draw holds the same lock, so a refill arriving
+        # mid-prefetch waits for that draw and then takes it ready
+        # instead of starting a duplicate page.
         lock = self._lock_for(self._feed_locks, mode['id'])
         async with lock:
             self._check_account_flag()
@@ -1258,186 +1409,248 @@ class QishuiCatalog(CatalogProvider):
             else:
                 self._feed_sessions.move_to_end(mode['id'])
             state['last_used'] = now
-            seen: OrderedDict[str, int] = state['seen']
-            # Anonymous-fill ring, as in _radio_feed: fill songs do
-            # not filter the account stream, but must not repeat
-            # verbatim on every refill while the account is empty.
-            fill_seen: OrderedDict[str, int] = state.setdefault(
-                'fill_seen', OrderedDict())
-            had_seen = bool(seen or fill_seen)
-            collected: list[CatalogItem] = []
-            collected_ids: set[str] = set()
-            degraded = False
-            deadline = now + self._FEED_DEADLINE
-            # request_count/is_first_request are session state the
-            # upstream keys personalization off: a request where
-            # both the account and anonymous pages fail must not
-            # burn them, or the retry presents as a later request
-            # in a session that never served anything.
-            base_count = state['request_count']
-            # Two rounds: the second only when the first assembled
-            # nothing against a non-empty seen ring (pool exhausted
-            # / all repeats). Evict the oldest half and restart the
-            # session count so those songs are eligible again
-            # instead of [] on every refill forever. Deadline
-            # expiry is not exhaustion: slow repeat pages used to
-            # halve the seen ring and zero the request count for
-            # a recycle round with no time left, then return the
-            # empty page as healthy (degraded=False).
-            deadline_hit = False
+            slot = self._feed_prefetch.get(mode['id'])
+            if slot is not None and slot['ready'] is not None:
+                collected, degraded, work, ready_at = slot['ready']
+                ttl = (self._PREFETCH_DEGRADED_TTL if degraded
+                       else self._PREFETCH_TTL)
+                # Take the slot either way: a stale/foreign batch
+                # is discarded uncommitted (its songs were never
+                # marked seen, its count never landed), and the
+                # live draw below re-issues the same session
+                # position it was drawn from.
+                self._feed_prefetch.pop(mode['id'], None)
+                if slot['state'] is state \
+                        and slot['account_flag'] \
+                        == self._feed_account_flag \
+                        and slot['scene'] == mode.get('scene', '') \
+                        and now - ready_at <= ttl:
+                    self._commit_mode_work(state, work)
+                    if degraded:
+                        # Deferred from the prefetch draw: the
+                        # reverify streak counts served degraded
+                        # batches, once each, as a live draw did.
+                        from . import account_qishui
+                        account_qishui.note_degraded()
+                    log.info('qishui mode feed prefetch hit '
+                             'mode=%s songs=%d degraded=%s '
+                             'age_ms=%d', mode['id'],
+                             len(collected), degraded,
+                             int((now - ready_at) * 1000))
+                    self._schedule_mode_prefetch(mode, state)
+                    return collected, degraded
+                log.info('qishui mode feed prefetch discarded '
+                         'mode=%s age_ms=%d degraded=%s',
+                         mode['id'],
+                         int((now - ready_at) * 1000), degraded)
+            elif slot is not None and slot['state'] is not state:
+                # Pending draw for a replaced session: it will
+                # discard itself on the slot-identity check;
+                # freeing the slot lets this serve schedule a
+                # prefetch for the current session.
+                self._feed_prefetch.pop(mode['id'], None)
+            work = self._mode_work(state)
             try:
-                for recycle_round in range(2):
-                    for _ in range(self._FEED_MAX_PAGES):
-                        remaining = deadline - time.monotonic()
-                        if len(collected) >= self._FEED_TARGET:
-                            break
-                        if remaining <= 0.5:
-                            deadline_hit = True
-                            break
-                        if self._feed_soft_stop(len(collected), now):
-                            log.info('qishui mode feed soft stop '
-                                     'mode=%s collected=%d ms=%d',
-                                     mode['id'], len(collected),
-                                     int((time.monotonic() - now)
-                                         * 1000))
-                            break
-                        first = state['request_count'] == 0
-                        state['request_count'] += 1
-                        # Most recently served first, like the client's
-                        # own feed history; served songs are reported
-                        # fully played so the upstream moves past them.
-                        payload = {'is_first_request': first,
-                                   'is_did_first_request': first,
-                                   'did_first_use_time': state['started_at'],
-                                   'feed_counts': {
-                                       'mix_session_count':
-                                           state['request_count']},
-                                   'played_media': self._played(seen),
-                                   **self._mode_preference(mode)}
-                        account_empty = False
-                        page_source = 'account'
-                        try:
-                            page = await self.account_feed_page(
-                                mode, payload, timeout=min(8, remaining))
-                            if page is not None and not page:
-                                # Account page succeeded but empty: the
-                                # anonymous fill below keeps the mode
-                                # playable, but its generic songs are not
-                                # marked seen -- they must not filter the
-                                # account stream once it recovers.
-                                account_empty = True
-                            if not page:
-                                if not degraded:
-                                    from . import account_qishui
-                                    account_qishui.note_degraded()
-                                degraded = True
-                                log.warning('qishui mode feed anonymous '
-                                            'fallback mode=%s', mode['id'])
-                                async with asyncio.timeout(
-                                        max(0.5,
-                                            deadline - time.monotonic())):
-                                    page = await self._feed_page(
-                                        'song-tab', payload)
-                                page_source = 'anon'
-                        except Exception:
-                            # A later page failing (any failure, not
-                            # just timeout/upstream) must not 502
-                            # away fresh songs already assembled
-                            # (and already marked seen); the failed
-                            # page's count is rolled back either way.
-                            state['request_count'] -= 1
-                            if collected:
-                                return collected, True
-                            if had_seen and deadline \
-                                    - time.monotonic() <= 0.5:
-                                log.warning('qishui mode feed deadline '
-                                            'mode=%s; seen/count kept',
-                                            mode['id'])
-                                return collected, True
-                            state['request_count'] = base_count
-                            raise
-                        if not page:
-                            if collected:
-                                break
-                            # Both pages empty: not a served request.
-                            state['request_count'] = base_count
-                            break
-                        for song in page:
-                            if len(collected) >= self._FEED_TARGET:
-                                # Surplus fresh songs stay unseen on
-                                # purpose: the next request can still
-                                # serve them instead of burning them into
-                                # the ring unheard.
-                                break
-                            # fill_seen filters every source: the
-                            # recovered account re-served the fill
-                            # batch verbatim (30/30 repeat measured)
-                            # when only later fill pages were
-                            # filtered. Fill songs still stay out of
-                            # the account seen ring.
-                            # Only playable songs count toward the
-                            # batch: a wrong-kind row satisfied the
-                            # soft target, then the client queue
-                            # dropped it and the batch came up short.
-                            if song.kind != 'song' \
-                                    or song.provider != self.name \
-                                    or not song.title \
-                                    or song.id in seen \
-                                    or song.id in collected_ids \
-                                    or song.id in fill_seen:
-                                continue
-                            collected.append(song)
-                            collected_ids.add(song.id)
-                            ring = fill_seen if account_empty else seen
-                            ring[song.id] = song.duration_ms or 30000
-                            while len(ring) > self._FEED_SEEN_LIMIT:
-                                ring.popitem(last=False)
-                        # A page of pure repeats is not the end: the
-                        # session count and played_media just advanced,
-                        # so the next page is a different draw. Keep
-                        # paging until the target is met or the page
-                        # budget runs out.
-                    if collected:
-                        if deadline_hit and \
-                                len(collected) < self._FEED_TARGET:
-                            degraded = True
-                        return collected, degraded
-                    if deadline_hit:
-                        log.warning('qishui mode feed deadline mode=%s; '
-                                    'seen/count kept', mode['id'])
-                        return collected, True
-                    if not had_seen:
-                        state['request_count'] = base_count
-                        raise UpstreamProviderError(
-                            self.name, 'Public feed unavailable')
-                    if recycle_round:
-                        break
-                    if deadline - time.monotonic() <= 0.5:
-                        # Slow repeat pages finished inside the
-                        # deadline but left no time to recycle:
-                        # evicting anyway halved the ring and
-                        # zeroed the count for a round that never
-                        # ran (measured seen 30->15, count 1->0).
-                        log.warning('qishui mode feed deadline '
-                                    'mode=%s; seen/count kept',
-                                    mode['id'])
-                        return collected, True
-                    log.info('qishui mode seen exhausted mode=%s seen=%d; '
-                             'recycling oldest half',
-                             mode['id'], len(seen))
-                    self._evict_oldest_half(seen)
-                    self._evict_oldest_half(fill_seen)
-                    state['request_count'] = 0
-                    state['started_at'] = int(time.time())
-                    base_count = 0
-            except asyncio.CancelledError:
-                # As in _radio_feed: unserved collected songs
-                # leave the rings and the request count rolls
-                # back, so the retry is not a later request in
-                # a session that served nothing.
-                for song_id in collected_ids:
-                    seen.pop(song_id, None)
-                    fill_seen.pop(song_id, None)
-                state['request_count'] = base_count
-                raise
+                collected, degraded = \
+                    await self._assemble_mode_feed(mode, work, now)
+            finally:
+                # Live assembly commits on every exit, exactly as
+                # the in-place version mutated the session: marks
+                # and count on serve, count rolled back (and any
+                # recycle eviction kept) on raise/cancel -- the
+                # assembly's own handlers already shaped `work`
+                # for each of those paths.
+                self._commit_mode_work(state, work)
+            if collected:
+                self._schedule_mode_prefetch(mode, state)
             return collected, degraded
+
+    async def _assemble_mode_feed(self, mode, work, now, *,
+                                  report_degraded=True) \
+            -> tuple[list[CatalogItem], bool]:
+        """One mode-feed assembly against the work copy. Caller
+        holds the mode lock and decides when (live: always;
+        prefetch: only on delivery) the copy commits."""
+        seen: OrderedDict[str, int] = work['seen']
+        # Anonymous-fill ring, as in _radio_feed: fill songs do
+        # not filter the account stream, but must not repeat
+        # verbatim on every refill while the account is empty.
+        fill_seen: OrderedDict[str, int] = work.setdefault(
+            'fill_seen', OrderedDict())
+        had_seen = bool(seen or fill_seen)
+        collected: list[CatalogItem] = []
+        collected_ids: set[str] = set()
+        degraded = False
+        deadline = now + self._FEED_DEADLINE
+        # request_count/is_first_request are session state the
+        # upstream keys personalization off: a request where
+        # both the account and anonymous pages fail must not
+        # burn them, or the retry presents as a later request
+        # in a session that never served anything.
+        base_count = work['request_count']
+        # Two rounds: the second only when the first assembled
+        # nothing against a non-empty seen ring (pool exhausted
+        # / all repeats). Evict the oldest half and restart the
+        # session count so those songs are eligible again
+        # instead of [] on every refill forever. Deadline
+        # expiry is not exhaustion: slow repeat pages used to
+        # halve the seen ring and zero the request count for
+        # a recycle round with no time left, then return the
+        # empty page as healthy (degraded=False).
+        deadline_hit = False
+        try:
+            for recycle_round in range(2):
+                for _ in range(self._FEED_MAX_PAGES):
+                    remaining = deadline - time.monotonic()
+                    if len(collected) >= self._FEED_TARGET:
+                        break
+                    if remaining <= 0.5:
+                        deadline_hit = True
+                        break
+                    if self._feed_soft_stop(len(collected), now):
+                        log.info('qishui mode feed soft stop '
+                                 'mode=%s collected=%d ms=%d',
+                                 mode['id'], len(collected),
+                                 int((time.monotonic() - now)
+                                     * 1000))
+                        break
+                    first = work['request_count'] == 0
+                    work['request_count'] += 1
+                    # Most recently served first, like the client's
+                    # own feed history; served songs are reported
+                    # fully played so the upstream moves past them.
+                    payload = {'is_first_request': first,
+                               'is_did_first_request': first,
+                               'did_first_use_time': work['started_at'],
+                               'feed_counts': {
+                                   'mix_session_count':
+                                       work['request_count']},
+                               'played_media': self._played(seen),
+                               **self._mode_preference(mode)}
+                    account_empty = False
+                    page_source = 'account'
+                    try:
+                        page = await self.account_feed_page(
+                            mode, payload, timeout=min(8, remaining))
+                        if page is not None and not page:
+                            # Account page succeeded but empty: the
+                            # anonymous fill below keeps the mode
+                            # playable, but its generic songs are not
+                            # marked seen -- they must not filter the
+                            # account stream once it recovers.
+                            account_empty = True
+                        if not page:
+                            if not degraded and report_degraded:
+                                from . import account_qishui
+                                account_qishui.note_degraded()
+                            degraded = True
+                            log.warning('qishui mode feed anonymous '
+                                        'fallback mode=%s', mode['id'])
+                            async with asyncio.timeout(
+                                    max(0.5,
+                                        deadline - time.monotonic())):
+                                page = await self._feed_page(
+                                    'song-tab', payload)
+                            page_source = 'anon'
+                    except Exception:
+                        # A later page failing (any failure, not
+                        # just timeout/upstream) must not 502
+                        # away fresh songs already assembled
+                        # (and already marked seen); the failed
+                        # page's count is rolled back either way.
+                        work['request_count'] -= 1
+                        if collected:
+                            return collected, True
+                        if had_seen and deadline \
+                                - time.monotonic() <= 0.5:
+                            log.warning('qishui mode feed deadline '
+                                        'mode=%s; seen/count kept',
+                                        mode['id'])
+                            return collected, True
+                        work['request_count'] = base_count
+                        raise
+                    if not page:
+                        if collected:
+                            break
+                        # Both pages empty: not a served request.
+                        work['request_count'] = base_count
+                        break
+                    for song in page:
+                        if len(collected) >= self._FEED_TARGET:
+                            # Surplus fresh songs stay unseen on
+                            # purpose: the next request can still
+                            # serve them instead of burning them into
+                            # the ring unheard.
+                            break
+                        # fill_seen filters every source: the
+                        # recovered account re-served the fill
+                        # batch verbatim (30/30 repeat measured)
+                        # when only later fill pages were
+                        # filtered. Fill songs still stay out of
+                        # the account seen ring.
+                        # Only playable songs count toward the
+                        # batch: a wrong-kind row satisfied the
+                        # soft target, then the client queue
+                        # dropped it and the batch came up short.
+                        if song.kind != 'song' \
+                                or song.provider != self.name \
+                                or not song.title \
+                                or song.id in seen \
+                                or song.id in collected_ids \
+                                or song.id in fill_seen:
+                            continue
+                        collected.append(song)
+                        collected_ids.add(song.id)
+                        ring = fill_seen if account_empty else seen
+                        ring[song.id] = song.duration_ms or 30000
+                        while len(ring) > self._FEED_SEEN_LIMIT:
+                            ring.popitem(last=False)
+                    # A page of pure repeats is not the end: the
+                    # session count and played_media just advanced,
+                    # so the next page is a different draw. Keep
+                    # paging until the target is met or the page
+                    # budget runs out.
+                if collected:
+                    if deadline_hit and \
+                            len(collected) < self._FEED_TARGET:
+                        degraded = True
+                    return collected, degraded
+                if deadline_hit:
+                    log.warning('qishui mode feed deadline mode=%s; '
+                                'seen/count kept', mode['id'])
+                    return collected, True
+                if not had_seen:
+                    work['request_count'] = base_count
+                    raise UpstreamProviderError(
+                        self.name, 'Public feed unavailable')
+                if recycle_round:
+                    break
+                if deadline - time.monotonic() <= 0.5:
+                    # Slow repeat pages finished inside the
+                    # deadline but left no time to recycle:
+                    # evicting anyway halved the ring and
+                    # zeroed the count for a round that never
+                    # ran (measured seen 30->15, count 1->0).
+                    log.warning('qishui mode feed deadline '
+                                'mode=%s; seen/count kept',
+                                mode['id'])
+                    return collected, True
+                log.info('qishui mode seen exhausted mode=%s seen=%d; '
+                         'recycling oldest half',
+                         mode['id'], len(seen))
+                self._evict_oldest_half(seen)
+                self._evict_oldest_half(fill_seen)
+                work['request_count'] = 0
+                work['started_at'] = int(time.time())
+                base_count = 0
+        except asyncio.CancelledError:
+            # As in _radio_feed: unserved collected songs
+            # leave the rings and the request count rolls
+            # back, so the retry is not a later request in
+            # a session that served nothing.
+            for song_id in collected_ids:
+                seen.pop(song_id, None)
+                fill_seen.pop(song_id, None)
+            work['request_count'] = base_count
+            raise
+        return collected, degraded
