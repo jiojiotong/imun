@@ -168,7 +168,7 @@ final class SpectrumOnsetMailbox: @unchecked Sendable {
         let bass = bass.isFinite ? min(max(bass, 0), 1) : 0
         let melody = melody.isFinite ? min(max(melody, 0), 1) : 0
         guard now.isFinite else { return false }
-        storage.withLockIfAvailable { peaks in
+        return storage.withLockIfAvailable { peaks in
             if now - peaks.timestamp > 0.15 { peaks = Peaks() }
             peaks.bass = max(peaks.bass, bass)
             peaks.melody = max(peaks.melody, melody)
