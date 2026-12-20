@@ -74,7 +74,16 @@ class LicensedCatalog:
         return self.playlist_map[remote_id].model_copy(deep=True)
 
     async def search_songs(self,query,limit,offset):
-        limit=max(0,min(int(limit),100)); offset=max(0,int(offset))
+        rows,_degraded,_more=await self.search_page(query,limit,offset)
+        return rows
+
+    async def search_page(self,query,limit,offset):
+        """(rows, degraded, has_more) with relevance order:
+        insertion order buried the exact title under earlier
+        substring hits (measured 晴天娃娃 before 晴天), and
+        page length alone claimed a next page on an exact-fill
+        final page."""
+        limit=max(0,min(int(limit),100)); offset=max(0,min(int(offset),100000))
         # Token AND, order-free, punctuation/width-insensitive
         # like the other providers' corpus search: "周杰伦 晴天"
         # and "周杰伦-晴天" missed a song titled 晴天 by 周杰伦
@@ -93,16 +102,29 @@ class LicensedCatalog:
                 r'[\s\-·・/\\|]+', query or '')
             if norm(t)))[:16]
         if not tokens:
-            return []
+            return [],False,False
         def haystack(song):
             return norm(' '.join([
                 song.title,song.subtitle,
                 song.metadata.get('album',''),
                 song.metadata.get('artist',''),
                 song.metadata.get('artists','')]))
-        return [song.model_copy(deep=True) for song in self.songs.values()
-                if all(token in haystack(song) for token in tokens)
-                ][offset:offset+limit]
+        needle=''.join(tokens)
+        hits=[song for song in self.songs.values()
+              if all(token in haystack(song) for token in tokens)]
+        def rank(song):
+            title=norm(song.title)
+            segments={norm(part) for part in song.subtitle.split('/')}
+            return (title!=needle and title not in tokens,
+                    needle not in segments
+                    and not segments & set(tokens),
+                    not title.startswith(needle)
+                    and not any(title.startswith(t) for t in tokens),
+                    song.id)
+        hits.sort(key=rank)
+        return ([song.model_copy(deep=True)
+                 for song in hits[offset:offset+limit]],
+                False, offset+limit < len(hits))
 
 
 def reload_exports():

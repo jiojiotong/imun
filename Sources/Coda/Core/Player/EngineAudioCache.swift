@@ -30,6 +30,7 @@ actor EngineAudioCache {
     static let stalePartAge: TimeInterval = 60 * 60
 
     private let directory: URL
+    private let persistsLimit: Bool
     private var inflight: [Key: Task<URL, Error>] = [:]
     private(set) var limitBytes: Int64
     /// Resolved paths of files a deck currently has open (or is about to), as
@@ -39,6 +40,7 @@ actor EngineAudioCache {
     private let inUse = OSAllocatedUnfairLock(initialState: Set<String>())
 
     private init() {
+        persistsLimit = true
         directory = CodaDirectories.caches("Audio")
         if UserDefaults.standard.object(forKey: SettingsManager.Keys.audioCacheLimit) != nil {
             limitBytes = max(0, Int64(UserDefaults.standard
@@ -51,6 +53,7 @@ actor EngineAudioCache {
     /// A private cache over `directory`, for tests. Does not read or write the
     /// persisted limit.
     init(directory: URL, limitBytes: Int64) {
+        persistsLimit = false
         self.directory = directory
         self.limitBytes = limitBytes
     }
@@ -61,7 +64,11 @@ actor EngineAudioCache {
     /// eviction treats it as recently used. Returns nil on miss.
     func cachedFileURL(for key: Key) -> URL? {
         let url = fileURL(for: key)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        // A zero-byte entry (an empty 200 body committed before this
+        // check existed) is a miss, not a hit: returning it made the
+        // track fail forever with no re-download ever attempted.
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard size > 0 else { return nil }
         // LRU granularity is hours; a metadata write per lookup is
         // start-path IO for nothing.
         let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
@@ -85,7 +92,13 @@ actor EngineAudioCache {
     func cachedTrackIDs() -> Set<Int> {
         Set(allFiles().compactMap { entry in
             guard !Self.isAuxiliary(entry.url) else { return nil }
-            return Int(entry.url.lastPathComponent.prefix { $0 != "-" })
+            // File names are "<trackID>-<level>-<source>.<ext>"; a
+            // negative id's first "-" is its sign, not the separator.
+            let name = entry.url.lastPathComponent
+            let digits = name.hasPrefix("-")
+                ? "-" + String(name.dropFirst().prefix { $0.isNumber })
+                : String(name.prefix { $0.isNumber })
+            return Int(digits)
         })
     }
 
@@ -106,10 +119,17 @@ actor EngineAudioCache {
     func commitPartFile(for key: Key) throws -> URL {
         let part = partFileURL(for: key)
         let final = fileURL(for: key)
-        if FileManager.default.fileExists(atPath: final.path) {
-            try FileManager.default.removeItem(at: final)
+        // Verify the part exists before touching the committed file:
+        // removing final first and then failing the move destroyed
+        // a good cache entry for a stream that never landed.
+        guard FileManager.default.fileExists(atPath: part.path) else {
+            throw CocoaError(.fileNoSuchFile)
         }
-        try FileManager.default.moveItem(at: part, to: final)
+        if FileManager.default.fileExists(atPath: final.path) {
+            _ = try FileManager.default.replaceItemAt(final, withItemAt: part)
+        } else {
+            try FileManager.default.moveItem(at: part, to: final)
+        }
         evictIfNeeded(sparing: final)
         return final
     }
@@ -132,12 +152,18 @@ actor EngineAudioCache {
                 try? FileManager.default.removeItem(at: temp)
                 throw URLError(.badServerResponse)
             }
+            let byteCount = (try? temp.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard byteCount > 0 else {
+                try? FileManager.default.removeItem(at: temp)
+                throw URLError(.zeroByteResource)
+            }
             let final = fileURL(for: key)
             ensureDirectory()
             if FileManager.default.fileExists(atPath: final.path) {
-                try? FileManager.default.removeItem(at: final)
+                _ = try FileManager.default.replaceItemAt(final, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: final)
             }
-            try FileManager.default.moveItem(at: temp, to: final)
             evictIfNeeded(sparing: final)
             return final
         }
@@ -205,7 +231,10 @@ actor EngineAudioCache {
     /// 0 means unlimited. Shrinking the limit evicts immediately.
     func setLimitBytes(_ bytes: Int64) {
         limitBytes = max(0, bytes)
-        UserDefaults.standard.set(limitBytes, forKey: SettingsManager.Keys.audioCacheLimit)
+        // A private (test) cache must not overwrite the real limit.
+        if persistsLimit {
+            UserDefaults.standard.set(limitBytes, forKey: SettingsManager.Keys.audioCacheLimit)
+        }
         evictIfNeeded(sparing: nil)
     }
 
@@ -253,7 +282,11 @@ actor EngineAudioCache {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: keys) else { return [] }
         return urls.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+            // Directories are not cache entries: counting one at size
+            // 0 and evicting it recursively deleted whatever lived
+            // under it while freeing nothing on the books.
+            guard let values = try? url.resourceValues(forKeys: Set(keys).union([.isDirectoryKey])),
+                  values.isDirectory != true else { return nil }
             return Entry(url: url,
                          size: Int64(values.fileSize ?? 0),
                          modified: values.contentModificationDate ?? .distantPast)
@@ -297,14 +330,17 @@ actor EngineAudioCache {
 
         for entry in candidates {
             guard usage > limitBytes else { break }
-            try? FileManager.default.removeItem(at: entry.url)
+            // Only count bytes actually freed: subtracting on a
+            // failed removal stopped the pass over the limit with
+            // the file still on disk.
+            guard (try? FileManager.default.removeItem(at: entry.url)) != nil else { continue }
             usage -= entry.size
             // The lyrics follow the audio out; a file left behind would
             // otherwise outlive every track that ever passed through.
             let lyricsPath = entry.url.deletingPathExtension()
                 .appendingPathExtension(Self.lyricsExtension).path
-            if let lyricsSize = lyricsSizes[lyricsPath] {
-                try? FileManager.default.removeItem(atPath: lyricsPath)
+            if let lyricsSize = lyricsSizes[lyricsPath],
+               (try? FileManager.default.removeItem(atPath: lyricsPath)) != nil {
                 usage -= lyricsSize
             }
         }

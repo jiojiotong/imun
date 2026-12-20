@@ -726,8 +726,10 @@ def exercise():
         assert song_cache._pending_count('_download') == 0
         dl_gate = _threading.Event()
         dl_ran = []
+        dl_started = []
 
         def blocking_download(meta):
+            dl_started.append(meta['digest'])
             dl_gate.wait(10)
             dl_ran.append(meta['digest'])
 
@@ -738,6 +740,11 @@ def exercise():
                 {'digest': f'{i:016x}', 'quality': 'flac'},
                 executor=song_cache._download_executor,
                 max_pending=song_cache._MAX_PENDING_DOWNLOADS)
+        # Wait for the 4 workers to actually pop theirs: queued-
+        # but-not-popped items are cancellable/evictable by
+        # design (dig11-20), so evicting before the pops would
+        # take the oldest overall, not the oldest queued.
+        wait_for(lambda: len(dl_started) == 4, '4 downloads running')
         assert song_cache._schedule(
             blocking_download,
             {'digest': 'f' * 16, 'quality': 'flac'},

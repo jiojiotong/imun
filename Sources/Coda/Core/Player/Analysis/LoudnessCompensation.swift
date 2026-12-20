@@ -107,18 +107,24 @@ enum LoudnessCompensation {
     static func trimDB(
         for analysis: TrackAnalysis?, enabled: Bool = true, config: Config = .standard
     ) -> Double {
-        guard enabled, let loudness = analysis?.referenceLoudness, loudness.isFinite else {
+        guard enabled, let loudness = analysis?.referenceLoudness, loudness.isFinite,
+              config.targetLUFS.isFinite, config.maxBoostDB.isFinite,
+              config.maxCutDB.isFinite else {
             return 0
         }
         let wanted = config.targetLUFS - loudness
-        var trim = min(config.maxBoostDB, max(-config.maxCutDB, wanted))
+        var trim = min(max(config.maxBoostDB, 0),
+                       max(-max(config.maxCutDB, 0), wanted))
         if trim > 0 {
             // Sony's clip guard, expressed as a ceiling on the boost instead of
             // a post-hoc rescale: we cannot rescale a live playback stream.
-            let peak = (analysis?.peakDBFS ?? 0) + config.downmixPeakAllowanceDB
+            let peakValue = analysis?.peakDBFS ?? 0
+            guard peakValue.isFinite, config.peakCeilingDBFS.isFinite,
+                  config.downmixPeakAllowanceDB.isFinite else { return 0 }
+            let peak = peakValue + config.downmixPeakAllowanceDB
             trim = min(trim, max(0, config.peakCeilingDBFS - peak))
         }
-        return trim
+        return trim.isFinite ? trim : 0
     }
 
     /// How much further a track already sitting at `trimDB` may be pushed up
@@ -133,8 +139,13 @@ enum LoudnessCompensation {
         for analysis: TrackAnalysis?, afterTrimDB trimDB: Double,
         config: Config = .standard
     ) -> Double {
-        guard let peak = analysis?.peakDBFS, peak.isFinite else { return 0 }
-        return max(0, config.peakCeilingDBFS - (peak + config.downmixPeakAllowanceDB + trimDB))
+        guard let peak = analysis?.peakDBFS, peak.isFinite, trimDB.isFinite,
+              config.peakCeilingDBFS.isFinite,
+              config.downmixPeakAllowanceDB.isFinite else { return 0 }
+        // A -inf trim made this infinite headroom for the ride.
+        let headroom = config.peakCeilingDBFS
+            - (peak + config.downmixPeakAllowanceDB + trimDB)
+        return headroom.isFinite ? max(0, headroom) : 0
     }
 
     /// **Bent-rate headroom pad**: how far a deck must be held down, in dB,
@@ -193,13 +204,21 @@ enum LoudnessCompensation {
         masterLimiterActive: Bool = false, config: Config = .standard
     ) -> Double {
         guard !masterLimiterActive else { return 0 }
-        guard let peak = peakDBFS, peak.isFinite else { return 0 }
+        guard let peak = peakDBFS, peak.isFinite, trimDB.isFinite,
+              config.peakCeilingDBFS.isFinite,
+              config.timePitchOvershootDB.isFinite else { return 0 }
         let bentPeak = peak + trimDB + config.timePitchOvershootDB
-        return min(0, config.peakCeilingDBFS - bentPeak)
+        let pad = min(0, config.peakCeilingDBFS - bentPeak)
+        return pad.isFinite ? pad : 0
     }
 
     /// dB → linear gain, the multiplier a fader is scaled by.
-    static func gain(fromDB db: Double) -> Float { Float(pow(10.0, db / 20.0)) }
+    static func gain(fromDB db: Double) -> Float {
+        // NaN silenced the deck; an absurd dB overflowed to an
+        // infinite gain. Bound to the trims this type produces.
+        guard db.isFinite else { return 1 }
+        return Float(pow(10.0, min(max(db, -60), 24) / 20.0))
+    }
 
     /// The same conversion for envelope breakpoints, whose gains are `Float`
     /// already.
@@ -208,6 +227,9 @@ enum LoudnessCompensation {
     /// `0` at a call site could not tell the two apart, and they do not round
     /// identically — this one rounds once instead of twice, which is what
     /// every rendered envelope so far was computed with.
-    static func linearGain(_ db: Float) -> Float { db == 0 ? 1 : pow(10, db / 20) }
+    static func linearGain(_ db: Float) -> Float {
+        guard db.isFinite else { return 1 }
+        return db == 0 ? 1 : pow(10, min(max(db, -60), 24) / 20)
+    }
 }
 #endif

@@ -4,6 +4,7 @@ import re
 from collections import OrderedDict
 from itertools import zip_longest
 import time
+import types
 import unicodedata
 from fastapi import APIRouter, HTTPException, Query, Response
 
@@ -85,6 +86,17 @@ def _clear_search_missing(provider, query, count, offset=None):
             _search_missing.pop(key, None)
 
 
+async def _acquire_permit(deadline):
+    """Permit within a deadline, or 503 busy (not 502 upstream)."""
+    try:
+        await asyncio.wait_for(
+            _permits.acquire(),
+            max(0.01, deadline - time.monotonic()))
+    except TimeoutError:
+        raise HTTPException(503, '目录繁忙，请稍后再试',
+                            headers={'Retry-After': '2'})
+
+
 def _adapter(name):
     # Search already lowercases the provider; the shelf/detail
     # routes 404'd "NetEase" / " netease " for the same name.
@@ -116,6 +128,26 @@ async def _fetch_status(adapter, base, *args, **kwargs):
         flag = _LEGACY_DEGRADED.get(base)
         return rows, bool(getattr(adapter, flag, False)) if flag else False
     return await method(*args, **kwargs)
+
+
+async def _fetch_search(adapter, text, count, offset):
+    """(rows, degraded, has_more|None) for one search page.
+
+    Page length alone cannot say whether another page exists:
+    a full upstream page whose rows partly filter/dedupe away
+    (deleted NetEase songs, duplicate ids) reads short and
+    paging ended with results still upstream, while an exact-
+    fill final page claimed a next page that only repeated.
+    Providers that know (songCount / corpus size / exhausted)
+    expose search_page; legacy doubles fall back to length."""
+    method = getattr(adapter, 'search_page', None)
+    if method is not None and 'search_page' not in vars(adapter) \
+            and 'search_songs' not in vars(adapter):
+        rows, degraded, has_more = await method(text, count, offset)
+        return rows, degraded, bool(has_more)
+    rows, degraded = await _fetch_status(
+        adapter, 'search_songs', text, count, offset)
+    return rows, degraded, None
 
 
 def _degraded_header(response, names):
@@ -202,10 +234,21 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                             headers={'Retry-After': '2'})
 
     async def perform():
+        # Permit queue and fetch share one deadline: queueing
+        # behind 8 in-flight draws used to burn the whole budget
+        # and surface as a 502 upstream failure (client retries
+        # immediately, search notes a missing page) instead of
+        # the 503 + Retry-After a busy catalog should answer.
+        deadline = time.monotonic() + timeout
         try:
-            async with asyncio.timeout(timeout):
-                async with _permits:
-                    result = await fetch()
+            await _acquire_permit(deadline)
+        except HTTPException:
+            _pending.pop(key, None)
+            raise
+        try:
+            async with asyncio.timeout(
+                    max(0.01, deadline - time.monotonic())):
+                result = await fetch()
             if epoch != runtime.version:
                 raise HTTPException(503, '目录配置已更新，请重试',
                                     headers={'Retry-After': '1'})
@@ -241,9 +284,42 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
             raise _upstream_http_error(exc) from exc
+        except HTTPException:
+            # Licensed 404 / config-changed 503 keep their shape;
+            # stale must not resurrect a removed playlist.
+            raise
         except (ValueError, TypeError) as exc:
+            if stale is not None and epoch == runtime.version \
+                    and _cache.get(key) is hit \
+                    and time.monotonic() < hit[0] + 3600:
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
+                return stale
             raise HTTPException(422, '目录数据无效') from exc
+        except Exception as exc:
+            # A provider bug / transport shape the typed handlers
+            # missed used to 500 away a shelf still inside its
+            # TTL and stamp no refresh cooldown, so every tap
+            # re-hammered it. Stale-if-error applies like the
+            # upstream-error path; without stale it is a 502.
+            log.warning('catalog fetch failed key=%s', key[1:],
+                        exc_info=True)
+            if stale is not None and epoch == runtime.version \
+                    and _cache.get(key) is hit \
+                    and time.monotonic() < hit[0] + 3600:
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
+                return stale
+            if refresh:
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
+            raise HTTPException(
+                502, '该平台的公开目录暂时无法访问') from exc
         finally:
+            _permits.release()
             _pending.pop(key, None)
 
     task = asyncio.create_task(perform())
@@ -389,7 +465,7 @@ async def playlist(response: Response, provider: str, remote_id: str,
 
 _CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]+')
 _FORMAT_CHARS = re.compile(
-    r'[\u00ad\u061c\u180e\u200b\u200e\u200f'
+    r'[\u00ad\u061c\u180e\u200b-\u200f'
     r'\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+')
 
 
@@ -402,9 +478,16 @@ def _clean_search_text(q: str) -> str:
     # query searched upstream instead of 422ing as blank, an
     # embedded U+200B ("晴\u200b天" pasted from a web page) never
     # matched the local index, and the format chars split the
-    # cache key from the clean spelling (measured).
+    # cache key from the clean spelling (measured). ZWNJ/ZWJ
+    # (U+200C/U+200D, inside the range above) likewise: the
+    # corpus term stripper drops them, so a pasted "晴‍天"
+    # matched the corpus but never the local index or cache.
+    # NBSP/ideographic space fold to a plain space for the
+    # upstream query instead of riding in as a distinct token.
     return _CONTROL_CHARS.sub(
-        ' ', _FORMAT_CHARS.sub('', q)).strip()[:200].strip()
+        ' ', _FORMAT_CHARS.sub(
+            '', q.replace('\u00a0', ' ').replace(
+                '\u3000', ' '))).strip()[:200].strip()
 
 
 @router.get('/search/songs', response_model=list[CatalogItem])
@@ -417,7 +500,15 @@ async def search(response: Response, q: str = Query(min_length=1),
         raise HTTPException(422, '请输入关键词')
     if provider is not None:
         provider = provider.strip().lower() or None
-    count = min(limit, settings.catalog_max_limit)
+    # No catalog_max_limit cap here: the client advances its
+    # offset by the limit it asked for, so serving a smaller
+    # page than asked silently skips the difference on every
+    # load-more (measured with cap=10, limit=24: rows 10-23
+    # never served). Query already bounds limit to 100; the
+    # shelf keeps the operator cap, it has no offset arithmetic.
+    count = limit if isinstance(limit, int) \
+        and not isinstance(limit, bool) else 30
+    count = max(1, min(count, 100))
     adapters = []
     disabled = []
     for name in ([provider] if provider is not None else list(PROVIDERS)):
@@ -473,10 +564,28 @@ async def search(response: Response, q: str = Query(min_length=1),
                 # through the server browser signer). The public fallback
                 # only searches songs inside public playlists, which is
                 # why 晴天 found no Qishui results at all.
+                exhausted = True
                 try:
                     from . import account_qishui
                     async with asyncio.timeout(_SEARCH_ACCOUNT_TIMEOUT):
-                        rows = await account_qishui.search_songs(text, count, page_offset)
+                        if not isinstance(
+                                account_qishui.search_songs,
+                                types.FunctionType) or \
+                                account_qishui.search_songs.__module__ \
+                                != account_qishui.__name__:
+                            # Legacy test double: infer
+                            # exhausted from page length.
+                            rows = await account_qishui.search_songs(
+                                text, count, page_offset)
+                            exhausted = rows is None \
+                                or len(rows) < count
+                        else:
+                            page = await account_qishui.search_page(
+                                text, count, page_offset)
+                            rows = page[0] \
+                                if page is not None else None
+                            exhausted = page[1] \
+                                if page is not None else True
                 except Exception:
                     globals()['_qishui_search_failed_at'] = time.monotonic()
                     log.warning('qishui account search failed; corpus fallback',
@@ -490,10 +599,16 @@ async def search(response: Response, q: str = Query(min_length=1),
                     # must not resurrect songs upstream ruled out.
                     if rows:
                         _store_later('qishui', 'songs', rows)
-                    # full from the deduped length: duplicates in
-                    # a full-looking page made X-Imun-More claim
-                    # another page that only repeated this one.
-                    return rows, len({x.id for x in rows}) >= count, False
+                    # More from the upstream cursor, not page
+                    # length: a deep offset after snapshot
+                    # eviction draws only 10 cursor pages (200
+                    # rows) and slices short/empty while more
+                    # results exist -- length said "end" and
+                    # paging stopped for good (measured
+                    # offset=240 -> 0 rows, not exhausted).
+                    # An exact-fill final page likewise claimed
+                    # a next page that only came back empty.
+                    return rows, not exhausted, False
                 # None (not logged in / signer down / session stale)
                 # cools down exactly like an exception: without this
                 # every search re-paid the restore+signer failure
@@ -503,17 +618,26 @@ async def search(response: Response, q: str = Query(min_length=1),
                 account_qishui.note_degraded()
                 log.warning('qishui account search unavailable; corpus fallback')
             if adapter is not PROVIDERS[adapter.name]:
-                rows = songs_only(
-                    await adapter.search_songs(text, count, page_offset))
-                rows = list({x.id: x for x in rows}.values())
-                return rows, len(rows) >= count, False
-            local = songs_only(await library.run(
-                library.matches, adapter.name, 'song', text, count, page_offset) or [])
+                rows, _deg, has_more = await _fetch_search(
+                    adapter, text, count, page_offset)
+                rows = list({x.id: x
+                             for x in songs_only(rows)}.values())
+                return rows, (len(rows) >= count
+                              if has_more is None else has_more), False
+
+            async def local_rows(want):
+                return songs_only(await library.run(
+                    library.matches, adapter.name, 'song',
+                    text, want, page_offset) or [])
+
             # Upstream first, local index only as fallback/fill: a full
             # local page used to short-circuit search forever, so rows
             # stored by the degraded anonymous NetEase search (10
             # generic songs) or without covers kept being served after
-            # the upstream path was fixed.
+            # the upstream path was fixed. The local page is also
+            # fetched lazily now: prefetching it in front of every
+            # search put a DB query (and any index corruption)
+            # ahead of a healthy upstream page that never used it.
             try:
                 # Budget: account search (12s) + this upstream leg
                 # (12s) run serially for qishui inside _cached's
@@ -522,28 +646,36 @@ async def search(response: Response, q: str = Query(min_length=1),
                 # 18s outer timeout truncated the fallback leg
                 # mid-flight and 502'd the whole search.
                 async with asyncio.timeout(_SEARCH_UPSTREAM_TIMEOUT):
-                    result, degraded = await _fetch_status(
-                        adapter, 'search_songs', text, count, page_offset)
+                    result, degraded, has_more = await _fetch_search(
+                        adapter, text, count, page_offset)
             except (TimeoutError, UpstreamProviderError):
+                # count+1: a local page that exactly fills may
+                # still be the last one; the extra row is the
+                # has-more witness length alone cannot give.
+                local = await local_rows(count + 1)
                 if local:
                     log.warning('%s search upstream failed; local index '
                                 'fallback songs=%d', adapter.name, len(local),
                                 exc_info=True)
-                    return local, len({x.id for x in local}) >= count, True
+                    return (local[:count], len(local) > count, True)
                 raise
             result = songs_only(result)
             _store_later(adapter.name, 'songs', result)
             deduped = list({x.id: x for x in result}.values())
-            # Upstream-full from the deduped upstream page, before
-            # local fill: len(result) counted duplicates, so a
-            # page of repeats reported hasMore forever.
-            upstream_full = len(deduped) >= count
+            # More from the provider's own witness (songCount /
+            # corpus size) when it has one: deduped length
+            # ended paging on a full page with deleted/
+            # duplicate rows filtered out (measured 20 of 24
+            # served, songCount=100, More=0).
+            upstream_full = (len(deduped) >= count
+                             if has_more is None else has_more)
             degraded = bool(degraded or adapter.name == 'qishui')
             # Fill only the first page, and only top up a nonempty
             # healthy page (or any degraded page): fill rows repeat
             # across offsets, and a healthy empty page is a real
             # zero-result that stale index rows must not override.
             if page_offset == 0 and len(deduped) < count and (deduped or degraded):
+                local = await local_rows(count)
                 seen = {x.id for x in deduped}
                 deduped = (deduped
                            + [x for x in local if x.id not in seen])[:count]
@@ -596,10 +728,15 @@ async def radios(response: Response,
                  limit: int = Query(100, ge=1, le=100),
                  refresh: bool = False):
     feeds = public_feeds()
+    # Same operator cap as the playlist shelf (no offset
+    # arithmetic here, so capping cannot skip rows).
+    count = min(limit, settings.catalog_max_limit) \
+        if isinstance(limit, int) and not isinstance(limit, bool) \
+        else 100
     rows, degraded = await _cached(
-        ('qishui', 'radios', limit),
+        ('qishui', 'radios', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
-        lambda: _fetch_status(feeds, 'radios', limit),
+        lambda: _fetch_status(feeds, 'radios', count),
         refresh=refresh)
     if degraded:
         _degraded_header(response, ['qishui'])
@@ -613,13 +750,17 @@ async def radio(response: Response, remote_id: str):
     # No shared cache: the 120s cache handed the identical radio batch
     # to the first tap, the refresh button and every refill inside the
     # window. Each request draws a fresh page (account-signed first).
+    deadline = time.monotonic() + 25
+    await _acquire_permit(deadline)
     try:
-        async with asyncio.timeout(25):
-            async with _permits:
-                results, degraded = await _fetch_status(
-                    public_feeds(), 'feed', radio=remote_id)
+        async with asyncio.timeout(
+                max(0.01, deadline - time.monotonic())):
+            results, degraded = await _fetch_status(
+                public_feeds(), 'feed', radio=remote_id)
     except (TimeoutError, UpstreamProviderError) as exc:
         raise _upstream_http_error(exc) from exc
+    finally:
+        _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
@@ -669,9 +810,23 @@ async def modes(response: Response = None, refresh: bool = False):
         if not re.fullmatch('[a-zA-Z0-9_]{1,64}', mode_id) \
                 or not title or mode_id in seen:
             continue
+        # Scene must be a bare numeric id: str(dict) rode to
+        # the client as "{'x': 1}" and a padded " 678 " failed
+        # the feed preference regex, silently drawing the
+        # default stream under a scene tile (measured). A
+        # non-builtin mode without a usable scene is dropped
+        # rather than rendered as a duplicate default tile.
+        scene_raw = row.get('scene')
+        scene = str(scene_raw).strip() if isinstance(
+            scene_raw, (str, int)) \
+            and not isinstance(scene_raw, bool) else ''
+        if not re.fullmatch('[1-9][0-9]{0,19}', scene):
+            scene = ''
+            if mode_id not in {m['id'] for m in _BUILTIN_MODES}:
+                continue
         seen.add(mode_id)
         clean.append({'id': mode_id, 'title': title,
-                      'scene': str(row.get('scene') or '')})
+                      'scene': scene})
         if len(clean) >= 64:
             break
     if not clean:
@@ -709,16 +864,18 @@ async def mode_feed(response: Response, mode_id: str):
     # next fresh batch. The old 120s cache handed the identical batch to
     # the first tap and every queue refill inside the window, which the
     # client then replayed shuffled (熟悉模式重复, 2026-12-18).
+    await _acquire_permit(deadline)
     try:
         async with asyncio.timeout(
                 max(0.1, deadline - time.monotonic())):
-            async with _permits:
-                rows, degraded = await _fetch_status(
-                    public_feeds(), 'feed', mode=mode)
+            rows, degraded = await _fetch_status(
+                public_feeds(), 'feed', mode=mode)
     except (TimeoutError, UpstreamProviderError) as exc:
         raise _upstream_http_error(exc) from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, '目录数据无效') from exc
+    finally:
+        _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
     # Warm the batch's resolves server-side in parallel with the

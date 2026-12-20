@@ -40,8 +40,10 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         guard chunk.totalLength > 0, chunk.totalLength <= maximumBytes,
               chunk.offset >= 0, chunk.offset <= chunk.totalLength,
               !chunk.data.isEmpty, Int64(chunk.data.count) <= chunk.totalLength - chunk.offset,
-              chunk.contentType?.hasPrefix("text/") != true,
-              chunk.contentType != "application/json" else {
+              // MIME types are case-insensitive and may carry
+              // parameters; "Text/HTML" / "application/json; charset="
+              // slipped past the exact-match check into the cache.
+              Self.isCacheableContentType(chunk.contentType) else {
             finish(.failure(URLError(.cannotDecodeContentData)))
             return
         }
@@ -52,7 +54,7 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             guard totalLength == chunk.totalLength,
                   validator == nil || chunk.validator == nil || validator == chunk.validator,
                   contentType == nil || chunk.contentType == nil
-                    || contentType == chunk.contentType else {
+                    || contentType?.lowercased() == chunk.contentType?.lowercased() else {
                 finish(.failure(URLError(.resourceUnavailable)))
                 return
             }
@@ -74,6 +76,13 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
         } catch {
             finish(.failure(error))
         }
+    }
+
+    private static func isCacheableContentType(_ contentType: String?) -> Bool {
+        guard let contentType else { return true }
+        let type = contentType.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        return !type.hasPrefix("text/") && type != "application/json"
     }
 
     private func finish(_ result: Result<Completed, Error>) {

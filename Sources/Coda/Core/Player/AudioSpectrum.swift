@@ -134,6 +134,10 @@ struct SpectrumOnsetDetector {
     private var primed = false
 
     mutating func advance(flux: Float, audible: Bool, delta: Float) -> Float {
+        // A NaN flux/delta poisoned average+deviation forever (every
+        // later threshold compared false); treat it as silence.
+        let flux = flux.isFinite ? max(flux, 0) : 0
+        let delta = delta.isFinite ? min(max(delta, 0), 1) : 0
         cooldown = max(0, cooldown - delta)
         guard primed else {
             primed = true
@@ -161,6 +165,9 @@ final class SpectrumOnsetMailbox: @unchecked Sendable {
     private let storage = OSAllocatedUnfairLock(initialState: Peaks())
 
     func publish(bass: Float, melody: Float, now: TimeInterval) -> Bool {
+        let bass = bass.isFinite ? min(max(bass, 0), 1) : 0
+        let melody = melody.isFinite ? min(max(melody, 0), 1) : 0
+        guard now.isFinite else { return false }
         storage.withLockIfAvailable { peaks in
             if now - peaks.timestamp > 0.15 { peaks = Peaks() }
             peaks.bass = max(peaks.bass, bass)
@@ -360,14 +367,22 @@ private final class SpectrumStore: @unchecked Sendable {
     /// freeze them at their calibrated defaults.
     private func adoptIfNeeded(_ format: AudioStreamBasicDescription) {
         let interleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
-        guard format.mSampleRate != sampleRate
-            || Int(format.mChannelsPerFrame) != channelCount
+        // Compare the normalized values adopt() will store: a raw
+        // 0/NaN sample rate or 0 channels never equalled the stored
+        // fallback, so every buffer reset the ring and no window
+        // ever filled.
+        let rate = format.mSampleRate.isFinite && format.mSampleRate > 0
+            ? format.mSampleRate : 44_100
+        let channels = max(1, Int(format.mChannelsPerFrame))
+        guard rate != sampleRate
+            || channels != channelCount
             || interleaved != isInterleaved else { return }
         adopt(format: format)
     }
     private func adopt(format: AudioStreamBasicDescription) {
         resetLocked()
-        sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 44_100
+        sampleRate = format.mSampleRate.isFinite && format.mSampleRate > 0
+            ? format.mSampleRate : 44_100
         channelCount = max(1, Int(format.mChannelsPerFrame))
         isInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
 
@@ -473,7 +488,10 @@ private final class SpectrumStore: @unchecked Sendable {
                 other = left
             }
             let value = (left + other) * 0.5
-            ring[ringFill] = value.isFinite ? value : 0
+            // Finite but enormous samples overflowed the FFT to
+            // inf/NaN levels that never recovered; PCM beyond
+            // full scale carries no extra band information.
+            ring[ringFill] = value.isFinite ? min(max(value, -4), 4) : 0
             ringFill += 1
             if ringFill == n {
                 analyze(blockFrames: n / 2)
@@ -524,7 +542,8 @@ private final class SpectrumStore: @unchecked Sendable {
             vDSP_sve(magnitudes.advanced(by: lo), 1, &sum, vDSP_Length(hi - lo + 1))
             let mean = sum / Float(hi - lo + 1)
 
-            let db = 20 * log10f(max(mean, 1e-9))
+            let rawDB = 20 * log10f(max(mean, 1e-9))
+            let db = rawDB.isFinite ? min(max(rawDB, -180), 24) : -180
             // Digital silence sits near -180 dB and dither far
             // below audibility; only real signal counts as live.
             if db > Self.noSignalDB { sawSignal = true }
@@ -567,9 +586,10 @@ private final class SpectrumStore: @unchecked Sendable {
                 target = min(max(target, 0), 1)
             }
 
-            let previous = levels[i]
+            let previous = levels[i].isFinite ? levels[i] : 0
             let coefficient = target > previous ? attackCoefficient : releaseCoefficient
-            levels[i] = previous + (target - previous) * coefficient
+            let next = previous + (target - previous) * coefficient
+            levels[i] = next.isFinite ? min(max(next, 0), 1) : 0
         }
 
         for bin in 0..<Self.binCount {

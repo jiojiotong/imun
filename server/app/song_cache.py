@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -163,6 +164,34 @@ _FILENAME = re.compile(
     r"^(wy|qs|tx|kg|kw|mg)_([A-Za-z0-9_-]{1,80})_"
     r"(flac24bit|flac|320k|128k)_([0-9a-f]{16})\.([a-z0-9]{2,5})$")
 
+class _PriorityFuture(Future):
+    """Future cancellable until a worker actually pops it.
+
+    The old claim-at-submit marking (set_running when an idle
+    worker existed) broke under priority reordering: a burst of
+    low-priority submits claimed every idle worker, a following
+    high-priority submit jumped the heap and ran first, and the
+    claimed low item sat truly queued while marked running --
+    cancel_queued_downloads/eviction could not touch it and
+    shutdown(cancel_futures=True) ran it anyway. Cancellation
+    now succeeds while the item is still in the heap (claimed
+    or not: it has not run, cancelling is safe and is exactly
+    what stale-window cancellation wants) and refuses only once
+    a worker has popped it, which the executor records under
+    its condition so cancel/pop cannot race."""
+
+    def __init__(self, cond):
+        super().__init__()
+        self._cond = cond
+        self._started = False
+
+    def cancel(self):
+        with self._cond:
+            if self._started and not self.cancelled():
+                return False
+            return super().cancel()
+
+
 class _PriorityExecutor:
     """Thread pool whose QUEUED work runs by priority, then FIFO.
 
@@ -173,24 +202,16 @@ class _PriorityExecutor:
     (production 2026-12-20: 42MB in 21s, 23MB in 13s) while the
     song actually about to play waited behind it. Running work
     is never preempted; only the queue reorders. Lower priority
-    number runs first. submit() returns a Future with the same
-    cancel() semantics the download queue bookkeeping relies on.
+    number runs first. submit() returns a _PriorityFuture:
+    cancellable while queued, never once a worker popped it.
     """
 
     def __init__(self, max_workers, thread_name_prefix):
-        # One condition guards heap + idle count together. The
-        # old shape (PriorityQueue + idle incremented at the top
-        # of the worker loop, before get()) let a submit claim
-        # "a worker is idle" while that worker was in fact about
-        # to take an older queued item: the newcomer was marked
-        # running while still queued behind it (uncancellable,
-        # unevictable), and the idle count drifted negative.
         self._cond = threading.Condition()
         self._heap = []
         self._seq = itertools.count()
         self._shutdown = False
         self._idle = 0
-        self._claimed_pending = 0  # claimed, not yet popped
         self._threads = []
         for index in range(max_workers):
             thread = threading.Thread(
@@ -200,32 +221,12 @@ class _PriorityExecutor:
             self._threads.append(thread)
 
     def submit(self, fn, priority=0):
-        future = Future()
+        future = _PriorityFuture(self._cond)
         with self._cond:
             if self._shutdown:
                 raise RuntimeError("executor shut down")
-            # An idle worker claims the item at submit time, not
-            # whenever it happens to wake: queue bookkeeping
-            # (cancel stale queued, evict oldest queued) must see
-            # the first max_workers downloads as RUNNING -- with
-            # wake-time claiming, a burst of submits all still
-            # looked queued and eviction/cancellation took a
-            # download a worker was about to run. Claim only
-            # against a worker actually waiting (idle counts
-            # waiters under the same condition that guards the
-            # heap), so claimed really means a worker takes it
-            # next, never queued behind older work.
-            # A burst may claim up to the idle count (four
-            # submits before any worker wakes are the four
-            # running downloads, not one running + three
-            # cancellable queued); claimed_pending tracks how
-            # many idle slots those claims already consumed.
-            claimed = self._claimed_pending < self._idle
-            if claimed:
-                self._claimed_pending += 1
-                future.set_running_or_notify_cancel()
             heapq.heappush(self._heap, (priority, next(self._seq),
-                                        future, fn, claimed))
+                                        future, fn))
             self._cond.notify()
         return future
 
@@ -238,14 +239,13 @@ class _PriorityExecutor:
                         self._cond.wait()
                     finally:
                         self._idle -= 1
-                _priority, _seq, future, fn, claimed = \
+                _priority, _seq, future, fn = \
                     heapq.heappop(self._heap)
-                if claimed:
-                    self._claimed_pending -= 1
+                if future is not None:
+                    future._started = True
             if fn is None:  # shutdown sentinel
                 return
-            if not claimed \
-                    and not future.set_running_or_notify_cancel():
+            if not future.set_running_or_notify_cancel():
                 continue
             try:
                 future.set_result(fn())
@@ -258,21 +258,17 @@ class _PriorityExecutor:
                 return
             self._shutdown = True
             if cancel_futures:
-                # Claimed items stay: their futures are already
-                # running, cancel() would refuse, and dropping
-                # them would leave the futures never completing.
-                kept = []
+                # Every heap item is still queued (popped items
+                # are running and not in the heap), so all of
+                # them cancel; workers skip them via
+                # set_running_or_notify_cancel.
                 for item in self._heap:
-                    if item[4] or item[2] is None:
-                        kept.append(item)
-                    else:
+                    if item[2] is not None:
                         item[2].cancel()
-                self._heap = kept
-                heapq.heapify(self._heap)
             for _ in self._threads:
                 heapq.heappush(self._heap, (10 ** 9,
                                             next(self._seq), None,
-                                            None, False))
+                                            None))
             self._cond.notify_all()
         if wait:
             for thread in self._threads:
@@ -389,7 +385,7 @@ _SYNC_DEFERRED_POLL_SECONDS = 2.0
 _INDEX_TTL = 30.0
 _index = {}                  # dir str -> (expires_monotonic, {digest: [info]})
 _index_locks = {}            # dir str -> threading.Lock (build single-flight)
-_index_refreshing = set()    # dir strs with a refresh thread in flight
+_index_refreshing = {}       # dir str -> refresh start monotonic
 _index_pending = {}          # dir str -> {filename: (added_monotonic, info)}
 _index_generation = {}       # dir str -> int, bumped on invalidate
 
@@ -459,7 +455,7 @@ log = logging.getLogger("imun.song_cache")
 _ready_warned = {}           # dir str -> last warning monotonic
 _READY_WARN_SECONDS = 300.0
 _ready_cache = {}            # dir str -> (expiry monotonic, usable)
-_ready_refreshing = set()    # cache keys with a refresh in flight
+_ready_refreshing = {}       # cache key -> refresh start monotonic
 _ready_locks = {}            # cache key -> cold-check single-flight lock
 # NAS latency circuit breaker for lookup(): one slow NAS touch
 # (stat on the CIFS relay) used to be paid by EVERY lookup --
@@ -474,7 +470,7 @@ _ready_locks = {}            # cache key -> cold-check single-flight lock
 _NAS_SLOW_SECONDS = 0.35
 _NAS_SLOW_SKIP_SECONDS = 20.0
 _nas_slow_until = 0.0
-_prune_last = 0.0
+_prune_last = None  # monotonic of last scan; None = never
 
 
 def _warn_not_ready(directory, label, why):
@@ -484,10 +480,64 @@ def _warn_not_ready(directory, label, why):
     now = time.monotonic()
     key = str(directory)
     with _lock:
-        if now - _ready_warned.get(key, 0.0) < _READY_WARN_SECONDS:
+        # None, not 0.0: monotonic() is small right after boot,
+        # so the first not-ready warning of a fresh process was
+        # throttled away for up to _READY_WARN_SECONDS (a down
+        # NAS at startup logged nothing).
+        last = _ready_warned.get(key)
+        if last is not None and now - last < _READY_WARN_SECONDS:
             return
         _ready_warned[key] = now
     log.warning("song cache %s dir %s not usable: %s", label, directory, why)
+
+
+_REFRESH_STUCK_SECONDS = 60.0
+
+
+def _claim_refresh(registry, key):
+    """Claim a background-refresh slot, or None if one is in
+    flight. A refresh thread hung in a CIFS listdir/stat (the
+    exact NAS-relay failure these refreshes exist to hide)
+    used to hold its flag forever: the stale index/verdict was
+    served for the life of the process and recovery was never
+    noticed. A claim older than the stuck bound may be taken
+    over; the token (start time) stops the hung thread, if it
+    ever returns, from clearing its replacement's claim."""
+    now = time.monotonic()
+    with _lock:
+        started = registry.get(key)
+        if started is not None \
+                and now - started < _REFRESH_STUCK_SECONDS:
+            return None
+        registry[key] = now
+        return now
+
+
+def _release_refresh(registry, key, token):
+    with _lock:
+        if registry.get(key) == token:
+            registry.pop(key, None)
+
+
+_throttled_warned = {}       # key -> last log monotonic
+_throttled_lock = threading.Lock()  # own lock: callers may hold _lock
+_THROTTLE_LOG_SECONDS = 300.0
+
+
+def _log_throttled(key, message, *args, level=None):
+    """Info log at most once per spell per key. Queue-full and
+    host-breaker refusals are re-ensured per lookup / per stream
+    range chunk, so an unthrottled line flooded the log for the
+    whole spell (20 calls, 20 lines) and buried real warnings."""
+    now = time.monotonic()
+    with _throttled_lock:
+        last = _throttled_warned.get(key)
+        if last is not None and now - last < _THROTTLE_LOG_SECONDS:
+            return
+        if len(_throttled_warned) >= 512:
+            _throttled_warned.clear()
+        _throttled_warned[key] = now
+    log.log(level or logging.INFO, message, *args)
 
 
 def _ready(directory, create=True, label="local", write=True):
@@ -550,10 +600,9 @@ def _ready(directory, create=True, label="local", write=True):
 
 
 def _refresh_ready(directory, label, write, cache_key):
-    with _lock:
-        if cache_key in _ready_refreshing:
-            return
-        _ready_refreshing.add(cache_key)
+    token = _claim_refresh(_ready_refreshing, cache_key)
+    if token is None:
+        return
 
     def run():
         try:
@@ -563,15 +612,13 @@ def _refresh_ready(directory, label, write, cache_key):
                     time.monotonic() + (30.0 if usable else 5.0),
                     usable)
         finally:
-            with _lock:
-                _ready_refreshing.discard(cache_key)
+            _release_refresh(_ready_refreshing, cache_key, token)
 
     try:
         threading.Thread(target=run, name="song-cache-ready",
                          daemon=True).start()
     except RuntimeError:
-        with _lock:
-            _ready_refreshing.discard(cache_key)
+        _release_refresh(_ready_refreshing, cache_key, token)
         log.warning("song cache ready refresh spawn failed dir=%s",
                     directory)
 
@@ -773,16 +820,31 @@ def _build_index(directory, key, started_at):
             return by_digest
         pending = _index_pending.get(key) or {}
         for filename, (added_at, info) in list(pending.items()):
-            if added_at < started_at:
-                pending.pop(filename, None)  # snapshot is authoritative
-            elif not any(entry["filename"] == filename
-                         for entry in by_digest.get(info["digest"], [])):
+            if any(entry["filename"] == filename
+                   for entry in by_digest.get(info["digest"], [])):
+                pending.pop(filename, None)  # snapshot saw it
+            elif time.monotonic() - added_at > 3600:
+                # An hour of snapshots never saw it: the file is
+                # gone (or the mount is lying permanently); stop
+                # resurrecting it into every rebuilt index.
+                pending.pop(filename, None)
+            else:
+                # Keep merging until a snapshot actually sees the
+                # name. The old added_at < started_at cutoff
+                # assumed listdir is authoritative for anything
+                # written before the refresh started, but a CIFS
+                # relay listdir can serve a stale directory cache
+                # that misses a just-synced file: the pending add
+                # was dropped and the song missed lookups for a
+                # full TTL despite sitting on disk. Entries are
+                # stat-verified before serving, and a pick that
+                # finds the file gone drops the pending record.
                 by_digest.setdefault(info["digest"], []).append(info)
         _index[key] = (time.monotonic() + _INDEX_TTL, by_digest)
     return by_digest
 
 
-def _refresh_index(directory, key):
+def _refresh_index(directory, key, token):
     """Background TTL refresh; the per-directory lock makes it
     single-flight and the double-check drops redundant refreshes."""
     try:
@@ -793,8 +855,7 @@ def _refresh_index(directory, key):
                     return
             _build_index(directory, key, time.monotonic())
     finally:
-        with _lock:
-            _index_refreshing.discard(key)
+        _release_refresh(_index_refreshing, key, token)
 
 
 def _index_for(directory):
@@ -806,21 +867,18 @@ def _index_for(directory):
             # Expired: serve stale, refresh off the playback path.
             # One refresh thread per directory per expiry spell;
             # lookup itself never listdirs.
-            with _lock:
-                spawn = key not in _index_refreshing
-                if spawn:
-                    _index_refreshing.add(key)
-            if spawn:
+            token = _claim_refresh(_index_refreshing, key)
+            if token is not None:
                 try:
                     threading.Thread(
-                        target=_refresh_index, args=(directory, key),
+                        target=_refresh_index,
+                        args=(directory, key, token),
                         name="song-cache-index", daemon=True).start()
                 except RuntimeError:
                     # A failed spawn must not leave the directory
                     # marked refreshing forever (index never
                     # refreshes again, silently).
-                    with _lock:
-                        _index_refreshing.discard(key)
+                    _release_refresh(_index_refreshing, key, token)
                     log.warning("song cache index refresh spawn "
                                 "failed dir=%s", directory)
         return cached[1]
@@ -931,12 +989,36 @@ def _invalidate_index(directory=None):
                 _ready_cache.pop(ready_key, None)
 
 
+_STAT_RETRY_SECONDS = 5.0
+
+
+def _candidate_stat(info):
+    """Stat-verify an index entry, or None.
+
+    A failed stat used to drop the entry from the index (and
+    its pending record) outright: one transient NAS relay
+    hiccup made the song invisible until the next TTL rebuild
+    (30s of misses/re-races) even though the file never left.
+    Keep the entry -- a genuinely deleted file leaves via the
+    next listdir rebuild -- and negative-cache the failure on
+    the entry for a few seconds so repeated lookups do not
+    each re-pay a slow NAS stat."""
+    retry_at = info.get("_stat_retry_at", 0.0)
+    if retry_at > time.monotonic():
+        return None
+    stat = _regular_file_stat(info["path"])
+    if stat is None or stat.st_size <= 0:
+        info["_stat_retry_at"] = time.monotonic() + _STAT_RETRY_SECONDS
+        return None
+    info.pop("_stat_retry_at", None)
+    return stat
+
+
 def _indexed_pick(directory, digest, quality, exact_or_better=False):
     candidates = []
     for info in list(_index_for(directory).get(digest, [])):
-        stat = _regular_file_stat(info["path"])
-        if stat is None or stat.st_size <= 0:
-            _index_drop(directory, info["filename"], digest)
+        stat = _candidate_stat(info)
+        if stat is None:
             continue
         candidates.append({**info, "size": stat.st_size,
                            "mtime": stat.st_mtime})
@@ -980,9 +1062,8 @@ def _nas_better_pick(digest, quality, local_hit):
         return None
     candidates = []
     for info in better:
-        stat = _regular_file_stat(info["path"])
-        if stat is None or stat.st_size <= 0:
-            _index_drop(nas, info["filename"], digest)
+        stat = _candidate_stat(info)
+        if stat is None:
             continue
         candidates.append({**info, "size": stat.st_size,
                            "mtime": stat.st_mtime})
@@ -1274,6 +1355,13 @@ def _schedule(fn, *args, executor=None, max_pending=None):
             # (reported scheduled, never ran), shadowing the
             # high-tier fallback behind the low one.
             first = f"{first}|{args[0]['quality']}"
+            if fn.__name__ in ("_alias", "_tier_alias"):
+                # ...and per source file: two aliases to one
+                # digest from different platform files (wy flac
+                # vs qs mp3) deduped to the first, and when its
+                # source turned out missing in both dirs the
+                # second -- whose source existed -- never ran.
+                first = f"{first}|{args[0].get('filename', '')}"
     key = (fn.__name__, str(first))
     priority = DOWNLOAD_PRIORITY_NORMAL
     if fn.__name__ == "_download" and args \
@@ -1283,6 +1371,38 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                                        DOWNLOAD_PRIORITY_NORMAL))
         except (TypeError, ValueError):
             priority = DOWNLOAD_PRIORITY_NORMAL
+    queued_at = time.monotonic()
+
+    def run():
+        stale_seconds = (
+            _DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
+            if priority >= DOWNLOAD_PRIORITY_UPGRADE
+            else _DOWNLOAD_QUEUE_STALE_SECONDS)
+        if fn.__name__ == "_download" and time.monotonic() \
+                - queued_at > stale_seconds:
+            # Still queued minutes after scheduling: the prefetch
+            # window slid past this song while workers were busy.
+            # Downloading it whole now only delays the actual
+            # next track; no failure backoff, so a tap/rewarm
+            # that still wants it re-ensures at once.
+            log.info("song download stale-queued drop key=%s "
+                     "queued_s=%d", key[1],
+                     int(time.monotonic() - queued_at))
+            with _lock:
+                _inflight.discard(key)
+            return
+        try:
+            fn(*args)
+        except Exception:
+            # Cache work never surfaces to playback, but it is no
+            # longer silent: a download that died here used to be
+            # indistinguishable from one that landed.
+            log.warning("song cache %s failed", fn.__name__,
+                        exc_info=True)
+        finally:
+            with _lock:
+                _inflight.discard(key)
+
     with _lock:
         if key in _inflight:
             return False
@@ -1327,58 +1447,31 @@ def _schedule(fn, *args, executor=None, max_pending=None):
             if not evicted:
                 return False
         _inflight.add(key)
-
-    queued_at = time.monotonic()
-
-    def run():
-        stale_seconds = (
-            _DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
-            if priority >= DOWNLOAD_PRIORITY_UPGRADE
-            else _DOWNLOAD_QUEUE_STALE_SECONDS)
-        if fn.__name__ == "_download" and time.monotonic() \
-                - queued_at > stale_seconds:
-            # Still queued minutes after scheduling: the prefetch
-            # window slid past this song while workers were busy.
-            # Downloading it whole now only delays the actual
-            # next track; no failure backoff, so a tap/rewarm
-            # that still wants it re-ensures at once.
-            log.info("song download stale-queued drop key=%s "
-                     "queued_s=%d", key[1],
-                     int(time.monotonic() - queued_at))
-            with _lock:
-                _inflight.discard(key)
-            return
+        # Submit and record the future under the same lock:
+        # between inflight-add and futures-store there used to
+        # be a window where cancel_queued_downloads/eviction
+        # saw the pending count but no future to cancel, so a
+        # download from a just-slid prefetch window ran anyway.
+        # Neither pool runs work inline on submit, so holding
+        # the lock across it cannot deadlock; a worker that
+        # starts at once blocks briefly on _lock in run().
         try:
-            fn(*args)
-        except Exception:
-            # Cache work never surfaces to playback, but it is no
-            # longer silent: a download that died here used to be
-            # indistinguishable from one that landed.
-            log.warning("song cache %s failed", fn.__name__,
-                        exc_info=True)
-        finally:
-            with _lock:
-                _inflight.discard(key)
-
-    try:
-        pool = executor or _sync_executor
-        if fn.__name__ == "_download" \
-                and isinstance(pool, _PriorityExecutor):
-            future = pool.submit(run, priority=priority)
-        else:
-            future = pool.submit(run)
-        if fn.__name__ == "_download":
-            with _lock:
-                _download_futures[key] = (future, queued_at, priority)
-    except RuntimeError:
-        # Executor shut down (process exiting): the inflight key
-        # must not stay claimed, or this digest/filename could
-        # never be scheduled again in this process.
-        with _lock:
+            pool = executor or _sync_executor
+            if fn.__name__ == "_download" \
+                    and isinstance(pool, _PriorityExecutor):
+                future = pool.submit(run, priority=priority)
+            else:
+                future = pool.submit(run)
+        except RuntimeError:
+            # Executor shut down (process exiting): the inflight
+            # key must not stay claimed, or this digest/filename
+            # could never be scheduled again in this process.
             _inflight.discard(key)
-        log.warning("song cache %s submit failed key=%s",
-                    fn.__name__, key[1])
-        return False
+            log.warning("song cache %s submit failed key=%s",
+                        fn.__name__, key[1])
+            return False
+        if fn.__name__ == "_download":
+            _download_futures[key] = (future, queued_at, priority)
     return True
 
 
@@ -1428,16 +1521,31 @@ def cancel_queued_downloads(keep_digests=()):
 
 def _sync_backed_off(kind, filename):
     with _lock:
-        return _sync_failed.get((kind, filename), 0.0) \
-            > time.monotonic()
+        record = _sync_failed.get((kind, filename))
+        return record is not None \
+            and record[0] > time.monotonic()
+
+
+def _sync_backoff_reason(kind, filename):
+    with _lock:
+        record = _sync_failed.get((kind, filename))
+        if record is None or record[0] <= time.monotonic():
+            return ""
+        return record[1]
 
 
 def _mark_sync_failed(kind, filename, reason):
     with _lock:
+        # Reason is kept: schedule_sync may clear a
+        # local-file-gone backoff when the file re-lands, but
+        # must not clear a copy-failure backoff (see there).
+        # Pop first so a refreshed failure moves to the newest
+        # slot instead of being cap-evicted first.
+        _sync_failed.pop((kind, filename), None)
         if len(_sync_failed) >= 500:
             _sync_failed.pop(next(iter(_sync_failed)), None)
         _sync_failed[(kind, filename)] = (
-            time.monotonic() + _SYNC_BACKOFF_SECONDS)
+            time.monotonic() + _SYNC_BACKOFF_SECONDS, reason)
     log.warning("song cache %s failed file=%s reason=%s",
                 kind, filename, reason)
 
@@ -1469,8 +1577,11 @@ def _defer_sync(filename):
     with _lock:
         if filename not in _sync_deferred:
             if len(_sync_deferred) >= _MAX_DEFERRED_SYNCS:
-                log.warning("song cache deferred sync full, "
-                            "dropped file=%s", filename)
+                _log_throttled(
+                    ("deferred-full", filename),
+                    "song cache deferred sync full, "
+                    "dropped file=%s", filename,
+                    level=logging.WARNING)
                 return False
             _sync_deferred.add(filename)
         spawn = not _sync_deferred_running
@@ -1484,15 +1595,27 @@ def _defer_sync(filename):
 def _deferred_sync_worker():
     """Drain deferred syncs under the pending cap (the startup
     worker's shape): a name schedule_sync refuses for a real
-    reason (verified, backed off, in flight, NAS unwritable) is
-    done, not retried -- lookup/restart healing covers those."""
+    reason (verified, in flight, NAS unwritable) is done, not
+    retried -- lookup/restart healing covers those. A name in
+    copy-failure backoff stays parked until the backoff
+    expires: popping it into a refusal dropped it from the
+    backlog entirely, and the archive stayed behind until a
+    play of that song or a restart."""
     global _sync_deferred_running
     try:
         while not _shutdown.is_set():
             with _lock:
                 if not _sync_deferred:
                     return
-                filename = next(iter(_sync_deferred))
+                names = list(_sync_deferred)
+            filename = next(
+                (name for name in names
+                 if not _sync_backed_off("sync", name)
+                 or _sync_backoff_reason("sync", name)
+                 == "local-file-gone"), None)
+            if filename is None:
+                time.sleep(_SYNC_DEFERRED_POLL_SECONDS)
+                continue
             if _nas_dir() is None:
                 with _lock:
                     _sync_deferred.clear()
@@ -1559,8 +1682,16 @@ def schedule_sync(filename):
         # (pruned between scheduling and running) must not
         # delay the heal-sync once the file re-lands; a backoff
         # with the file still missing keeps refusing, so a
-        # signed URL for a pruned song cannot spam syncs.
-        if _regular_file_stat(_local_dir() / filename) is None:
+        # signed URL for a pruned song cannot spam syncs. ONLY
+        # that reason clears: the old code cleared any backoff
+        # whenever the local file existed, so a copy failure
+        # (quota/permission/deadline) was re-queued by every
+        # lookup/stream heal and the whole song re-copied over
+        # the relay per play, backoff never applying.
+        stat = _regular_file_stat(_local_dir() / filename)
+        if _sync_backoff_reason("sync", filename) \
+                != "local-file-gone" \
+                or stat is None or stat.st_size <= 0:
             return False
         with _lock:
             _sync_failed.pop(("sync", filename), None)
@@ -1578,28 +1709,58 @@ def schedule_sync(filename):
 
 
 def schedule_pull_back(filename):
-    if _nas_dir() is None or not _nas_readable():
+    nas = _nas_dir()
+    if nas is None or not _nas_readable():
         return False
     if _sync_backed_off("pull", filename):
-        return False
+        # Symmetric to schedule_sync: a nas-file-gone backoff
+        # clears once the archive file (re)appears; a copy
+        # failure keeps backing off.
+        stat = _regular_file_stat(nas / filename)
+        if _sync_backoff_reason("pull", filename) \
+                != "nas-file-gone" \
+                or stat is None or stat.st_size <= 0:
+            return False
+        with _lock:
+            _sync_failed.pop(("pull", filename), None)
     if _pending_count("_pull_back") >= _MAX_PENDING_SYNCS:
-        log.info("song cache pull queue full, dropped file=%s",
-                 filename)
+        _log_throttled("pull-queue-full",
+                       "song cache pull queue full, "
+                       "dropped file=%s", filename)
         return False
     return _schedule(_pull_back, filename,
                      executor=_sync_executor,
                      max_pending=_MAX_PENDING_SYNCS)
 
 
+def _download_key(digest, url):
+    """Backoff/actual-record key: digest + scheme/host/path.
+
+    Signed CDN URLs rotate their query (sig/exp) on every
+    resolve, so keying failure backoff and the measured-tier
+    record on the full URL meant neither ever hit again: a
+    dead address was re-downloaded whole on every tap and a
+    claimed-flac/actual-128k address re-fetched forever, the
+    exact loops both records exist to stop. The path still
+    identifies the file (digest distinguishes the song); a
+    query-only quality switch on one path shares the record
+    for the backoff spell, which is the cheaper error."""
+    parts = urlsplit(url or "")
+    host = (parts.hostname or "").lower()
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return (digest, f"{parts.scheme.lower()}://{host}{parts.path}")
+
+
 def _download_actual_quality(digest, url):
     """Tier this URL was last measured serving, or None."""
     with _lock:
-        record = _download_actual.get((digest, url))
+        record = _download_actual.get(_download_key(digest, url))
         if record is None:
             return None
         quality, retry_after = record
         if retry_after <= time.monotonic():
-            _download_actual.pop((digest, url), None)
+            _download_actual.pop(_download_key(digest, url), None)
             return None
         return quality
 
@@ -1641,11 +1802,16 @@ def _record_host_timeout(host):
     with _lock:
         if len(_host_timeout_failures) >= 256 \
                 and host not in _host_timeout_failures:
-            _host_timeout_failures.clear()
-            _host_breaker_until.clear()
+            # Evict the oldest host only: clearing both tables
+            # re-armed every dead host's breaker at once when
+            # the 257th distinct host timed out.
+            oldest = next(iter(_host_timeout_failures))
+            _host_timeout_failures.pop(oldest, None)
+            _host_breaker_until.pop(oldest, None)
         recent = [at for at in _host_timeout_failures.get(host, [])
                   if now - at < _HOST_TIMEOUT_WINDOW_SECONDS]
         recent.append(now)
+        _host_timeout_failures.pop(host, None)
         _host_timeout_failures[host] = recent
         if len(recent) >= _HOST_TIMEOUT_THRESHOLD:
             _host_breaker_until[host] = max(
@@ -1704,7 +1870,8 @@ def schedule_download(url, digest, platform, song_id, quality,
             and "sig=" in parts.query and "exp=" in parts.query:
         return False
     with _lock:
-        retry_after = _download_failed.get((digest, url), 0.0)
+        retry_after = _download_failed.get(
+            _download_key(digest, url), 0.0)
         if retry_after > time.monotonic():
             return False
     if _actual_already_on_disk(digest, url):
@@ -1715,8 +1882,10 @@ def schedule_download(url, digest, platform, song_id, quality,
         # downloads other hosts could land. No backoff is
         # recorded against the song -- the next tap/prefetch
         # after the spell re-ensures it.
-        log.info("song download host-breaker skip host=%s title=%s",
-                 _download_host(url), str(title or "")[:64])
+        _log_throttled(
+            ("host-breaker", _download_host(url)),
+            "song download host-breaker skip host=%s title=%s",
+            _download_host(url), str(title or "")[:64])
         return False
     # No queue-full pre-check: _schedule evicts a queued download
     # to admit this newer one, dropping only when every pending
@@ -1890,9 +2059,8 @@ def _same_id_entries(local, platform, safe_id):
                     or info["song_id"] != safe_id \
                     or info["ext"] not in PLAYABLE_EXTS:
                 continue
-            result = _regular_file_stat(info["path"])
-            if result is None or result.st_size <= 0:
-                _index_drop(local, info["filename"], info["digest"])
+            result = _candidate_stat(info)
+            if result is None:
                 continue
             found.append({**info, "size": result.st_size})
     return found
@@ -2013,6 +2181,12 @@ def _fetch_song_file(meta, part, started, title):
                 # Deadline checked only per body chunk used to let
                 # a redirect chain pin a worker well past it.
                 raise _DownloadFail("download-deadline")
+            # Record the hop's host BEFORE the request: a timeout
+            # on the redirect target used to be charged to the
+            # redirector host in meta["url"], opening the breaker
+            # for an innocent shared api host while the dead CDN
+            # kept re-paying timeouts via other redirectors.
+            state["host"] = urlsplit(current).hostname or "-"
             client = audio_sources._probe_http_client()
             ctx = client.stream(
                 "GET", current,
@@ -2024,7 +2198,11 @@ def _fetch_song_file(meta, part, started, title):
                     read=DOWNLOAD_READ_TIMEOUT_SECONDS,
                     write=DOWNLOAD_READ_TIMEOUT_SECONDS,
                     pool=DOWNLOAD_POOL_TIMEOUT_SECONDS))
-            response = ctx.__enter__()
+            try:
+                response = ctx.__enter__()
+            except Exception as exc:
+                exc._song_host = state["host"]
+                raise
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location")
                 close_ctx(ctx)
@@ -2043,6 +2221,17 @@ def _fetch_song_file(meta, part, started, title):
 
     def read_into(response, sink, expected, capture_head,
                   abort=None, hash_body=True):
+        count = 0
+        try:
+            return _read_into(response, sink, expected,
+                              capture_head, abort, hash_body)
+        except Exception as exc:
+            if not hasattr(exc, "_song_host"):
+                exc._song_host = state["host"]
+            raise
+
+    def _read_into(response, sink, expected, capture_head,
+                   abort=None, hash_body=True):
         count = 0
         for chunk in response.iter_bytes(256 * 1024):
             if abort is not None and abort.is_set():
@@ -2289,6 +2478,16 @@ def _fetch_song_file(meta, part, started, title):
                 # per-host breaker, and a later race can win a
                 # different source/host.
                 raise error
+        for error in errors:
+            if isinstance(error, (OSError,
+                                  audio_sources.ScriptError)):
+                # Local IO failure (ENOSPC writing a segment) or
+                # a redirect target validation refused: neither
+                # is a CDN concurrency refusal, and the old
+                # wrap-everything fallback re-downloaded the
+                # whole song single-stream into the same full
+                # disk / same refused redirect before failing.
+                raise error
         if errors:
             raise _SegmentFallback(
                 f"{type(errors[0]).__name__}:{errors[0]}"[:96])
@@ -2340,7 +2539,18 @@ def _fetch_song_file(meta, part, started, title):
         state["rate_origin"] = time.monotonic()
         ctx, response, current = open_response(
             audio_sources.validate_public_url(meta["url"]), None)
-        if response.status_code != 200:
+        if response.status_code == 206:
+            # Some CDNs answer a plain GET with a whole-file
+            # 206 (bytes 0-N/N): that IS the whole song, and
+            # refusing it failed the download with backoff
+            # after the Range try already proved the address.
+            whole = _parse_content_range(
+                response.headers.get("content-range"))
+            if whole is None or whole[0] != 0 \
+                    or whole[2] is None or whole[1] != whole[2] - 1:
+                close_ctx(ctx)
+                raise _DownloadFail("http-206-partial")
+        elif response.status_code != 200:
             close_ctx(ctx)
             raise _DownloadFail(
                 f"http-{response.status_code}")
@@ -2378,10 +2588,12 @@ def _download(meta):
     def fail(reason, backoff=True):
         if backoff:
             with _lock:
+                key = _download_key(meta["digest"], meta["url"])
+                _download_failed.pop(key, None)
                 if len(_download_failed) >= 500:
                     _download_failed.pop(
                         next(iter(_download_failed)), None)
-                _download_failed[(meta["digest"], meta["url"])] = (
+                _download_failed[key] = (
                     time.monotonic() + _DOWNLOAD_BACKOFF_SECONDS)
         # ms is worker time only; queue_ms is the wait before a
         # worker picked it up. The old log had only ms, so a file
@@ -2552,17 +2764,18 @@ def _download(meta):
             stem = (f"{meta['platform']}_{safe_id}_{quality}_"
                     f"{meta['digest']}")
         with _lock:
+            actual_key = _download_key(meta["digest"], meta["url"])
             if TOKEN_RANK.get(quality, 0) \
                     < TOKEN_RANK.get(meta["quality"], 0):
+                _download_actual.pop(actual_key, None)
                 if len(_download_actual) >= 500:
                     _download_actual.pop(
                         next(iter(_download_actual)), None)
-                _download_actual[(meta["digest"], meta["url"])] = (
+                _download_actual[actual_key] = (
                     quality,
                     time.monotonic() + _DOWNLOAD_ACTUAL_SECONDS)
             else:
-                _download_actual.pop(
-                    (meta["digest"], meta["url"]), None)
+                _download_actual.pop(actual_key, None)
         filename = f"{stem}.{ext}"
         target = local / filename
         if target.is_dir() and not target.is_symlink():
@@ -2593,6 +2806,7 @@ def _download(meta):
                 cached_at = 0
             if not cached_at or cached_at >= wall_started - 60:
                 _clear_host_timeouts(_download_host(meta["url"]))
+                _clear_host_timeouts(host)
                 _index_add(local, filename)
                 schedule_sync(filename)
                 log.info("song download kept first landing "
@@ -2674,6 +2888,7 @@ def _download(meta):
         # The host just served a whole song: its timeout record
         # (and any open breaker from sibling failures) clears.
         _clear_host_timeouts(_download_host(meta["url"]))
+        _clear_host_timeouts(host)
         # NAS sync on its own pool: the download worker is free
         # for the next prefetched song as soon as the file lands.
         schedule_sync(filename)
@@ -2689,12 +2904,15 @@ def _download(meta):
             return fail("disk-full", backoff=False)
         return fail(f"{type(exc).__name__}:{exc}"[:96])
     except Exception as exc:
+        # Charge the host that actually timed out (redirect
+        # target), not the redirector in meta["url"].
+        fail_host = getattr(exc, "_song_host", None) \
+            or _download_host(meta["url"])
         if _is_host_timeout_failure(exc) \
-                and _record_host_timeout(
-                    _download_host(meta["url"])):
+                and _record_host_timeout(fail_host):
             log.warning(
                 "song download host breaker open host=%s "
-                "reason=%s", _download_host(meta["url"]),
+                "reason=%s", fail_host,
                 type(exc).__name__)
         # Name alone ("ScriptError") hid why every download of a
         # dead-host address failed instantly (2026-12-19).
@@ -2859,7 +3077,58 @@ def _ensure_sidecar(source, target, force=False):
                     target.name, exc)
 
 
+_copy_locks = {}             # filename -> [lock, refcount]
+
+
+@contextmanager
+def _filename_copy_lock(filename):
+    """Serialize sync/pull-back/alias copies of ONE filename.
+
+    Dedupe is per function, so a sync and a pull-back of the
+    same file ran concurrently on the two sync workers: with
+    same-size different bytes on each side (different takes,
+    equal cached_at) each direction source-wins copied over
+    the other -- local and NAS swapped bytes, both stamped
+    sync-ok, and the sidecars ended up describing the opposite
+    file's bytes, so the heal-sync throttle then hid the
+    divergence for an hour. One lock per filename (refcounted,
+    dropped when idle) makes the second direction re-check
+    against the first's result instead."""
+    with _lock:
+        entry = _copy_locks.setdefault(
+            filename, [threading.Lock(), 0])
+        entry[1] += 1
+        lock = entry[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _lock:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                _copy_locks.pop(filename, None)
+
+
+def _stamp_sync_ok(filename):
+    """Record a verified local==NAS file, bounded: the pull
+    paths stamped without the cap the sync path had, so an
+    archive-only library grew _sync_ok without limit; and a
+    refreshed stamp kept its old insertion slot, so the cap
+    evicted the freshest-verified names first."""
+    with _lock:
+        _sync_ok.pop(filename, None)
+        if len(_sync_ok) >= 1000:
+            _sync_ok.pop(next(iter(_sync_ok)), None)
+        _sync_ok[filename] = time.monotonic()
+
+
 def _sync_to_nas(filename):
+    with _filename_copy_lock(filename):
+        _sync_to_nas_locked(filename)
+
+
+def _sync_to_nas_locked(filename):
     nas = _nas_dir()
     if nas is None:
         return
@@ -2868,7 +3137,8 @@ def _sync_to_nas(filename):
         return
     source = _local_dir() / filename
     target = nas / filename
-    if _regular_file_stat(source) is None:
+    source_stat = _regular_file_stat(source)
+    if source_stat is None or source_stat.st_size <= 0:
         # Pruned/replaced between scheduling and running:
         # nothing to sync. Back off (a signed URL for the pruned
         # song re-ensuring per play must not spam), but
@@ -2904,14 +3174,17 @@ def _sync_to_nas(filename):
         _mark_sync_failed("sync", filename,
                           f"{type(exc).__name__}: {exc}")
         return
+    _stamp_sync_ok(filename)
     with _lock:
-        if len(_sync_ok) >= 1000:
-            _sync_ok.pop(next(iter(_sync_ok)), None)
-        _sync_ok[filename] = time.monotonic()
         _sync_failed.pop(("sync", filename), None)
 
 
 def _pull_back(filename):
+    with _filename_copy_lock(filename):
+        _pull_back_locked(filename)
+
+
+def _pull_back_locked(filename):
     local, nas = _local_dir(), _nas_dir()
     if nas is None:
         return
@@ -2919,7 +3192,8 @@ def _pull_back(filename):
         _mark_sync_failed("pull", filename, "dir-not-ready")
         return
     source, target = nas / filename, local / filename
-    if _regular_file_stat(source) is None:
+    source_stat = _regular_file_stat(source)
+    if source_stat is None or source_stat.st_size <= 0:
         _mark_sync_failed("pull", filename, "nas-file-gone")
         return
     try:
@@ -2938,9 +3212,9 @@ def _pull_back(filename):
             _ensure_sidecar(source, target)
             with _lock:
                 _sync_failed.pop(("pull", filename), None)
-                # Verified local==archive: stamp it, or the next
-                # local hit's heal-sync re-stats the NAS at once.
-                _sync_ok[filename] = time.monotonic()
+            # Verified local==archive: stamp it, or the next
+            # local hit's heal-sync re-stats the NAS at once.
+            _stamp_sync_ok(filename)
             return
         try:
             _copy_verified(source, target, fsync=True)
@@ -2964,7 +3238,7 @@ def _pull_back(filename):
         return
     with _lock:
         _sync_failed.pop(("pull", filename), None)
-        _sync_ok[filename] = time.monotonic()
+    _stamp_sync_ok(filename)
 
 
 def _prune_local(keep="", force=True):
@@ -2982,7 +3256,11 @@ def _prune_local(keep="", force=True):
     global _prune_last
     if not force:
         with _lock:
-            if time.monotonic() - _prune_last < 30:
+            # None, not 0.0: monotonic() is small right after
+            # boot, and 0.0 as "never" throttled the first
+            # landing prune of a fresh process.
+            if _prune_last is not None \
+                    and time.monotonic() - _prune_last < 30:
                 return
             _prune_last = time.monotonic()
     if _nas_is_local_alias():
@@ -3080,6 +3358,7 @@ def _prune_local(keep="", force=True):
                     synced = ok_at is not None and \
                         time.monotonic() - ok_at \
                         < _SYNC_OK_SECONDS
+                verified = False
                 if synced and _nas_readable():
                     # A fresh ok stamp is still only a memory: the
                     # archive file may have been removed since
@@ -3093,16 +3372,20 @@ def _prune_local(keep="", force=True):
                     # sparing everything would fill the local disk.
                     synced = _same_file_verified(local / name,
                                                  nas / name)
+                    verified = True
                     if not synced:
                         # The stamp lied: clear it, or schedule_sync
                         # below refuses the heal sync as "recently
                         # verified" and the archive stays missing.
                         with _lock:
                             _sync_ok.pop(name, None)
-                if not synced:
+                if not synced and not verified:
                     # Same size is not proof the archive holds
                     # these bytes (sidecar sha must agree too),
                     # or prune could delete the only good copy.
+                    # (The fresh-stamp branch above already ran
+                    # this exact verify; running it twice per
+                    # candidate doubled NAS stats on prune.)
                     synced = _same_file_verified(local / name,
                                                  nas / name)
                 if not synced:
@@ -3144,8 +3427,9 @@ def schedule_alias(info, new_digest):
     if not info or info.get("digest") == new_digest:
         return False
     if _pending_count("_alias") >= _MAX_PENDING_SYNCS:
-        log.info("song cache alias queue full, dropped digest=%s",
-                 new_digest)
+        _log_throttled("alias-queue-full",
+                       "song cache alias queue full, "
+                       "dropped digest=%s", new_digest)
         return False
     return _schedule(_alias, {**info, "digest": new_digest,
                               "from_digest": info["digest"]},
@@ -3159,8 +3443,9 @@ def schedule_tier_alias(info, quality):
     if not info or info.get("quality") == quality:
         return False
     if _pending_count("_tier_alias") >= _MAX_PENDING_SYNCS:
-        log.info("song cache tier alias queue full, dropped "
-                 "digest=%s", info.get("digest"))
+        _log_throttled("tier-alias-queue-full",
+                       "song cache tier alias queue full, "
+                       "dropped digest=%s", info.get("digest"))
         return False
     return _schedule(
         _tier_alias,
@@ -3180,6 +3465,11 @@ def _alias(meta):
     filename = meta.get("target_filename") or (
         f"{meta['platform']}_{meta['song_id']}_{meta['quality']}_"
         f"{meta['digest']}.{meta['ext']}")
+    with _filename_copy_lock(filename):
+        _alias_locked(meta, filename)
+
+
+def _alias_locked(meta, filename):
     for directory, create in ((_local_dir(), True), (_nas_dir(), False)):
         # NAS aliasing needs only readability to check an existing
         # target; the link/copy itself fails (logged) on a

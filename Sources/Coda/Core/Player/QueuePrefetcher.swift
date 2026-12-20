@@ -297,6 +297,14 @@ final class QueuePrefetcher {
                 // request is a no-op once stopped). A second
                 // failure ends the window; an unavailable song
                 // only consumes its slot.
+                // Deterministic answers (empty body, non-2xx) will
+                // not change on a retry: consume the slot and let
+                // later songs fill instead of stopping the window.
+                if let urlError = error as? URLError,
+                   urlError.code == .zeroByteResource
+                    || urlError.code == .badServerResponse {
+                    continue
+                }
                 if error is URLError {
                     guard !retriedTrackIDs.contains(track.id) else {
                         windowStopped = true
@@ -399,10 +407,14 @@ final class QueuePrefetcher {
         // Duration probe: a spoken notice must not enter the cache
         // as the song (playback would reject and evict it, but the
         // window budget was spent fetching it).
-        if track.duration > 60 {
+        if track.duration > 30 {
             let seconds = (try? await AVURLAsset(url: temporary).load(.duration).seconds) ?? -1
             guard isCurrent(ticket) else { return nil }
-            if seconds >= 0, seconds < 15 { return nil }
+            // A spoken notice is a few seconds whatever the song's
+            // length; the old >60s gate cached notices as short
+            // songs. NaN/inf durations are not a measured song.
+            if seconds.isNaN || seconds == .infinity { return nil }
+            if seconds >= 0, seconds < min(15, track.duration / 2) { return nil }
         }
         let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
@@ -458,7 +470,10 @@ final class QueuePrefetcher {
                 // playing stream instead of competing at equal
                 // priority.
                 task.priority = URLSessionTask.lowPriority
-                task.resume()
+                // Cancellation may have landed between the check
+                // above and here, invalidating the session under a
+                // task about to resume; begin() decides atomically.
+                box.begin(task)
             }
         } onCancel: {
             box.cancel()
@@ -640,5 +655,20 @@ private final class BoundedDownloadBox: @unchecked Sendable {
     func cancel() {
         lock.lock(); _cancelled = true; let delegate = _delegate; lock.unlock()
         delegate?.cancelTransfer()
+    }
+    /// Resumes `task` unless cancellation already won the race.
+    func begin(_ task: URLSessionDataTask) {
+        // Hold the lock across resume: cancel() sets its flag under
+        // the same lock, so it either wins before the resume (and
+        // the task is cancelled unstarted) or runs after it (and
+        // cancelTransfer cancels a live task) -- never between.
+        lock.lock()
+        if _cancelled {
+            lock.unlock()
+            task.cancel()
+        } else {
+            task.resume()
+            lock.unlock()
+        }
     }
 }

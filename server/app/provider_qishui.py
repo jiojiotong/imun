@@ -586,6 +586,17 @@ class QishuiCatalog(CatalogProvider):
     async def search_songs_with_status(
             self, query: str, limit: int = 50,
             offset: int = 0) -> tuple[list[CatalogItem], bool]:
+        rows, degraded, _more = await self.search_page(
+            query, limit, offset)
+        return rows, degraded
+
+    async def search_page(
+            self, query: str, limit: int = 50,
+            offset: int = 0) -> tuple[list[CatalogItem], bool, bool]:
+        """(rows, degraded, has_more) from the corpus size:
+        an exact-fill final page claimed a next page by length
+        alone, and a short page is only the end because the
+        corpus slice says so."""
         # Clamp/blank-guard before slicing: limit=-1 returned
         # almost the whole corpus, a blank query's empty needle
         # matched every song, and negative offset sliced from
@@ -593,7 +604,7 @@ class QishuiCatalog(CatalogProvider):
         limit = max(1, min(int(limit), 100))
         offset = max(0, min(int(offset), 100000))
         if not _term(query or ''):
-            return [], True
+            return [], True, False
         self._check_account_flag()
         # Only the public playlist corpus. Never return user favorites as search results.
         if not self._songs:
@@ -646,14 +657,23 @@ class QishuiCatalog(CatalogProvider):
             # Subtitle is "A / B": exact-artist must match a
             # segment, not the whole joined string, or a
             # featured singer's own songs buried under
-            # substring hits.
-            return needle in {_term(part) for part in
-                              song.subtitle.split('/')}
+            # substring hits. Token-wise too: "周杰伦 晴天"
+            # needle is the joined string, which no title or
+            # artist segment ever equals, so the exact song
+            # ranked by id among substring hits (measured).
+            segments = {_term(part) for part in
+                        song.subtitle.split('/')}
+            return needle in segments or bool(
+                segments & set(terms))
         hits.sort(key=lambda song: (
-            _term(song.title) != needle,
+            _term(song.title) != needle
+            and _term(song.title) not in terms,
             not artist_exact(song),
-            not _term(song.title).startswith(needle),
-            _term(song.metadata.get('album', '')) != needle,
+            not _term(song.title).startswith(needle)
+            and not any(_term(song.title).startswith(t)
+                        for t in terms),
+            _term(song.metadata.get('album', '')) != needle
+            and _term(song.metadata.get('album', '')) not in terms,
             song.id))
         # Corpus search is the degraded fallback by construction
         # (account search is tried first in catalog.py). Copies,
@@ -661,7 +681,8 @@ class QishuiCatalog(CatalogProvider):
         # search row (cover fill does) rewrote the corpus entry
         # every later search/detail served.
         return [s.model_copy(deep=True)
-                for s in hits[offset:offset + limit]], True
+                for s in hits[offset:offset + limit]], True, \
+            offset + limit < len(hits)
 
     _params = {'aid': 386088, 'app_name': 'luna_pc', 'region': 'cn'}
 

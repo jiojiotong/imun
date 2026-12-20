@@ -363,6 +363,17 @@ class NeteaseCatalog(CatalogProvider):
     async def search_songs_with_status(
             self, query: str, limit: int = 50,
             offset: int = 0) -> tuple[list[CatalogItem], bool]:
+        rows, degraded, _more = await self.search_page(
+            query, limit, offset)
+        return rows, degraded
+
+    async def search_page(
+            self, query: str, limit: int = 50,
+            offset: int = 0) -> tuple[list[CatalogItem], bool, bool]:
+        """(rows, degraded, has_more): has_more from songCount,
+        not page length -- a full page with deleted/duplicate
+        rows filtered out served 20 of 24 with songCount=100
+        and length-based paging ended there (measured)."""
         # Clamp before anything reaches the upstream or a slice:
         # limit=-5/offset=-2 rode into the cloudsearch body
         # verbatim and [:limit] then trimmed from the wrong end.
@@ -372,7 +383,7 @@ class NeteaseCatalog(CatalogProvider):
             # Blank query drew a generic page upstream and
             # cached it as a healthy answer for "" (qishui
             # already guards this).
-            return [], True
+            return [], True, False
         self._check_account_key()
         # Anonymous /search/get silently degrades: it answers 10
         # generic, unrelated songs for most queries (晴天/周杰伦/稻香
@@ -414,7 +425,7 @@ class NeteaseCatalog(CatalogProvider):
                 songs = list(songs.values())
             if not isinstance(songs, list):
                 if songs is None and _code(result.get("songCount")) == 0:
-                    return []
+                    return [], False
                 raise UpstreamProviderError(
                     self.name, "Missing public catalogue results")
             found = {}
@@ -431,7 +442,15 @@ class NeteaseCatalog(CatalogProvider):
                     raise UpstreamProviderError(
                         self.name,
                         "Missing public catalogue results")
-            return list(found.values())[:limit]
+            total = _code(result.get("songCount"))
+            # Client advances offset by limit: another page
+            # exists iff the total reaches past this window.
+            # No total: a raw page that filled the window is
+            # the only witness left.
+            has_more = (total > offset + limit
+                        if total is not None
+                        else len(songs) >= limit)
+            return list(found.values())[:limit], has_more
 
         try:
             headers = {"Referer": "https://music.163.com/"}
@@ -455,7 +474,7 @@ class NeteaseCatalog(CatalogProvider):
             if _code(as_dict(data).get("code")) != 200:
                 raise UpstreamProviderError(
                     self.name, "NetEase cloudsearch request rejected")
-            items = parse_search(data)
+            items, has_more = parse_search(data)
         except UpstreamProviderError:
             degraded = True
             self.degraded_search = True
@@ -463,12 +482,12 @@ class NeteaseCatalog(CatalogProvider):
                         "logged_in=%s", bool(cookies), exc_info=True)
             data = await self._get("/search/get", cookies=cookies,
                                    s=query, type=1, limit=limit, offset=offset)
-            items = parse_search(data)
+            items, has_more = parse_search(data)
         await self._fill_covers(items)
         self.degraded_search = degraded
         if degraded:
             account_netease.note_degraded()
-        return items, degraded
+        return items, degraded, has_more
 
     async def _fill_covers(self, items: list[CatalogItem]) -> None:
         # /search/get albums carry only picId, never picUrl, so search

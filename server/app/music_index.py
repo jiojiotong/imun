@@ -6,7 +6,6 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select, func, case
 from sqlalchemy.orm import mapped_column, Mapped
-from sqlalchemy.exc import SQLAlchemyError
 from .db import Base, SessionLocal
 from .schemas import CatalogItem, CatalogDetail
 
@@ -30,8 +29,13 @@ class Snapshot(Base):
 
 
 def _norm_text(value):
-    return ''.join(unicodedata.normalize(
-        'NFKC', value or '').casefold().split())
+    # Punctuation/format stripped like query tokens: a title
+    # "晴天 (Live)" normed with parentheses never equalled the
+    # stripped needle "晴天live" for exact-title ranking.
+    return ''.join(
+        ch for ch in unicodedata.normalize(
+            'NFKC', value or '').casefold()
+        if not unicodedata.category(ch).startswith(('P', 'Z', 'C')))
 
 
 def _words(data):
@@ -43,7 +47,13 @@ def _words(data):
     # Also the despaced form: a title stored as "晴 天" never
     # matched the token "晴天" (the qishui corpus, which strips
     # spaces, found it; the local index did not -- measured).
-    return spaced + ' ' + ''.join(spaced.split())
+    # And the punctuation-stripped form: query tokens are
+    # stripped the same way (see matches), so "dont" finds
+    # "don't" and "晴天live" finds "晴天 (Live)".
+    stripped = ''.join(
+        ch for ch in spaced
+        if not unicodedata.category(ch).startswith(('P', 'Z', 'C')))
+    return spaced + ' ' + ''.join(spaced.split()) + ' ' + stripped
 
 
 def clean(item):
@@ -104,15 +114,20 @@ def store(provider,kind,value,limit=0):
     with SessionLocal.begin() as db:
         _prune(db, now)
         if detail:
-            if not value.title.strip() or value.provider!=provider or any(('song',i.id) not in data for i in rows):
-                return
-            summary=clean(value)
-            data['playlist',value.id]=summary
-            db.merge(Snapshot(provider=provider,remote=value.id,updated=now,
-                              payload={'info':summary,'ids':[i.id for i in rows]}))
+            # One wrong-provider/blank row used to poison the
+            # whole store: no snapshot and none of the valid
+            # songs indexed either (measured). Snapshot the
+            # valid subset; entries below index regardless.
+            valid_ids=[i.id for i in rows if ('song',i.id) in data]
+            if value.title.strip() and value.provider==provider and valid_ids:
+                summary=clean(value)
+                data['playlist',value.id]=summary
+                db.merge(Snapshot(provider=provider,remote=value.id,updated=now,
+                                  payload={'info':summary,'ids':valid_ids}))
         elif kind=='list':
             old=db.get(Snapshot,(provider,'shelf'))
-            if not old or (old.payload.get('limit') or 0)<=len([1 for k,rid in data if k=='playlist']) or old.updated+86400<now:
+            old_limit=(old.payload.get('limit') or 0) if old and isinstance(old.payload,dict) else 0
+            if not old or old_limit<=len([1 for k,rid in data if k=='playlist']) or old.updated+86400<now:
                 db.merge(Snapshot(provider=provider,remote='shelf',updated=now,
                                   payload={'limit':len([1 for k,rid in data if k=='playlist']),'ids':[rid for k,rid in data if k=='playlist']}))
         # A poorer later sighting (search row whose cover fill failed,
@@ -156,6 +171,21 @@ def store(provider,kind,value,limit=0):
             for (k,rid),d in data.items()])
 
 
+def _item(payload):
+    """CatalogItem from a stored payload, or None if corrupt.
+
+    A hand-edited / older-build row (payload as list/str)
+    raised TypeError out of read/matches, which run() did not
+    catch: one corrupt index row 502'd search/shelf/detail
+    despite a healthy upstream (measured)."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return CatalogItem(**payload)
+    except Exception:
+        return None
+
+
 def read(provider,remote,limit,expired=False):
     shelf=remote=='shelf'
     with SessionLocal() as db:
@@ -175,7 +205,12 @@ def read(provider,remote,limit,expired=False):
         # 5xx hides a deleted/changed playlist forever.
         if expired and age>30*86400:
             return None
+        if not isinstance(row.payload,dict):
+            return None
         ids=row.payload.get('ids') or []
+        if not isinstance(ids,list) or not all(
+                isinstance(i,str) for i in ids):
+            return None
         if shelf:
             if not expired and limit>(row.payload.get('limit') or 0):
                 return None
@@ -183,14 +218,21 @@ def read(provider,remote,limit,expired=False):
         found={}
         for i in range(0,len(ids),500):
             query=select(Entry).where(Entry.provider==provider,Entry.kind==('playlist' if shelf else 'song'),Entry.remote.in_(ids[i:i+500]))
-            found.update((x.remote,CatalogItem(**x.payload)) for x in db.scalars(query))
+            for x in db.scalars(query):
+                if (item:=_item(x.payload)) is not None:
+                    found[x.remote]=item
         if not ids or not all(key in found for key in ids):
             return None
         items=[found[key] for key in ids]
         if shelf:
             return items
         info=row.payload.get('info')
-        return CatalogDetail(**info,items=items) if info else None
+        if not isinstance(info,dict):
+            return None
+        try:
+            return CatalogDetail(**info,items=items)
+        except Exception:
+            return None
 
 
 def delete_snapshot(provider,remote):
@@ -211,14 +253,34 @@ def matches(provider,kind,text,limit,offset,admin=False):
     # Clamp like every provider search: SQLite LIMIT -1 is
     # "unlimited", so a negative limit returned the whole
     # matching index instead of a page (measured).
-    limit=max(1,min(int(limit),100))
+    # 101, not 100: catalog's local fallback asks count+1
+    # (count max 100) for a has-more witness row.
+    limit=max(1,min(int(limit),101))
     offset=max(0,min(int(offset),100000))
     query=select(Entry).where(Entry.kind==kind)
     if provider:
         query=query.where(Entry.provider==provider)
     # Dedupe/cap tokens: "a a a ..." built one LIKE per repeat.
+    # Punctuation-insensitive like the qishui corpus/licensed
+    # search: "周杰伦-晴天" and "晴天。" were single tokens that
+    # never occur in words, so local fill/fallback missed songs
+    # the other legs found (measured). Split on separators,
+    # then strip remaining punctuation/format from each token.
+    import re as _re
+    def _token(part):
+        return ''.join(
+            ch for ch in unicodedata.normalize(
+                'NFKC',part).casefold()
+            if not unicodedata.category(ch).startswith(
+                ('P','Z','C')))
     tokens=list(dict.fromkeys(
-        unicodedata.normalize('NFKC',text or '').casefold().split()))[:16]
+        t for t in (_token(part) for part in _re.split(
+            r'[\s\-·・/\\|]+',text or '')) if t))[:16]
+    if not tokens and not admin:
+        # A punctuation-only query matched the whole index
+        # (no LIKE clauses) and filled search with freshest
+        # unrelated songs.
+        return []
     for token in tokens:
         # Token AND, not whole-string contains: "周杰伦 晴天" never
         # matched words stored as "晴天 周杰伦 ..." in title order.
@@ -232,7 +294,8 @@ def matches(provider,kind,text,limit,offset,admin=False):
     with SessionLocal() as db:
         if admin:
             order=(Entry.updated.desc(),Entry.provider,Entry.remote)
-            items=[CatalogItem(**e.payload) for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))]
+            items=[item for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))
+                   if (item:=_item(e.payload)) is not None]
         else:
             # Relevance ordering pushed into SQL, pagination after
             # sorting: exact title, exact artist, title prefix, then
@@ -272,27 +335,36 @@ def matches(provider,kind,text,limit,offset,admin=False):
             if title is not None:
                 prefix=needle.replace('\\','\\\\').replace(
                     '%','\\%').replace('_','\\_')+'%'
+                # Token-wise exactness too: "周杰伦 晴天" needle
+                # is the joined string no title/subtitle equals,
+                # so the exact song ranked behind fresher
+                # partial hits (measured 晴天娃娃 before 晴天).
                 order=(
-                    case((title==needle,0),else_=1),
-                    case((subtitle==needle,0),else_=1),
+                    case((title==needle,0),
+                         (title.in_(tokens),0),else_=1),
+                    case((subtitle==needle,0),
+                         (subtitle.in_(tokens),0),else_=1),
                     case((title.like(prefix,escape='\\'),0),else_=1),
                     Entry.updated.desc(),Entry.remote)
                 rows=list(db.scalars(
                     query.order_by(*order).limit(limit).offset(offset)))
-                items=[CatalogItem(**e.payload) for e in rows]
+                items=[item for e in rows
+                       if (item:=_item(e.payload)) is not None]
             else:
-                rows=list(db.scalars(query))
+                rows=[e for e in db.scalars(query)
+                      if _item(e.payload) is not None]
                 def rank(entry):
-                    item=CatalogItem(**entry.payload)
-                    title_text=''.join(unicodedata.normalize(
-                        'NFKC',item.title).casefold().split())
-                    artist=''.join(unicodedata.normalize(
-                        'NFKC',item.subtitle).casefold().split())
-                    return (title_text!=needle, artist!=needle,
+                    item=_item(entry.payload)
+                    title_text=_norm_text(item.title)
+                    artist=_norm_text(item.subtitle)
+                    return (title_text!=needle
+                            and title_text not in tokens,
+                            artist!=needle
+                            and artist not in tokens,
                             not title_text.startswith(needle),
                             -entry.updated, entry.remote)
                 rows.sort(key=rank)
-                items=[CatalogItem(**e.payload)
+                items=[_item(e.payload)
                        for e in rows[offset:offset+limit]]
         if not admin:
             return items
@@ -310,6 +382,12 @@ async def run(fn,*args):
     try:
         return await asyncio.get_running_loop().run_in_executor(
             _executor, fn, *args)
-    except (SQLAlchemyError,ValueError,KeyError):
-        logging.warning('Music index operation unavailable: %s',fn.__name__)
+    except Exception:
+        # The index is a fallback cache, never the answer: any
+        # failure shape (corrupt payload TypeError/AttributeError
+        # escaped the old narrow tuple and 502'd search/shelf
+        # despite a healthy upstream, measured) degrades to
+        # "no local copy", logged with the traceback.
+        logging.warning('Music index operation unavailable: %s',
+                        fn.__name__, exc_info=True)
         return None

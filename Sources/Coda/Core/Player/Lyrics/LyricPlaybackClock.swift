@@ -19,8 +19,10 @@ struct LyricPlaybackClock: Sendable {
         anchorPosition = position.isFinite
             ? max(position, 0)
             : 0
+        // Cap like LyricsCursor does: an unbounded rate projected
+        // the position to infinity between engine samples.
         playbackRate = rate.isFinite
-            ? max(rate, 0)
+            ? min(max(rate, 0), 4)
             : 0
         anchorDate = date
     }
@@ -33,10 +35,8 @@ struct LyricPlaybackClock: Sendable {
             date.timeIntervalSince(anchorDate),
             0
         )
-        let estimated = max(
-            anchorPosition + elapsed * playbackRate,
-            0
-        )
+        let projected = anchorPosition + elapsed * playbackRate
+        let estimated = projected.isFinite ? max(projected, 0) : anchorPosition
         guard duration.isFinite, duration > 0 else {
             return estimated
         }

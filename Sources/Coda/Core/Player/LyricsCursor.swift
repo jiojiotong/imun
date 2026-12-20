@@ -27,8 +27,9 @@ final class LyricsCursor: ObservableObject {
     var playbackTime: TimeInterval { clock.position(duration: duration) + timeOffset }
 
     func timeUntilFocus(at lyricTime: TimeInterval) -> TimeInterval? {
-        guard rate > 0 else { return nil }
-        return (lyricTime - (playbackTime + advanceTime)) / rate
+        guard rate > 0, lyricTime.isFinite else { return nil }
+        let remaining = (lyricTime - (playbackTime + advanceTime)) / rate
+        return remaining.isFinite ? remaining : nil
     }
 
     func synchronize(lyrics: ParsedLyrics?, at time: TimeInterval, playing: Bool,
@@ -96,7 +97,10 @@ final class LyricsCursor: ObservableObject {
                     try? await Task.sleep(for: .milliseconds(1))
                     continue
                 }
-                do { try await Task.sleep(for: .seconds(remaining)) }
+                // Clamp the wake: a far-future authored transition
+                // slept past any plausible song and the loop never
+                // rechecked the projected clock.
+                do { try await Task.sleep(for: .seconds(min(remaining, 60))) }
                 catch { return }
             }
         }

@@ -38,14 +38,13 @@ enum LyricPlaybackTimeline {
         at playbackTime: TimeInterval,
         in lyrics: [TimedLyricLine]
     ) -> LyricPlaybackPosition {
-        guard !lyrics.isEmpty else {
+        guard playbackTime.isFinite, !lyrics.isEmpty else {
             return LyricPlaybackPosition(
                 highlightedLyricID: nil,
                 activeLyricIDs: [],
                 nextTransitionTime: nil
             )
         }
-
         var lowerBound = lyrics.startIndex
         var upperBound = lyrics.endIndex
         while lowerBound < upperBound {
@@ -65,7 +64,7 @@ enum LyricPlaybackTimeline {
             switch line.timingKind {
             case .precise:
                 guard let duration = line.duration,
-                      duration > 0 else {
+                      duration.isFinite, duration > 0 else {
                     return line.id == latestStartedLyricID
                 }
                 return playbackTime < line.time + duration
@@ -95,14 +94,18 @@ enum LyricPlaybackTimeline {
         let nextEndTime = activeLyrics.compactMap { line -> TimeInterval? in
             guard line.timingKind == .precise,
                   let duration = line.duration,
-                  duration > 0 else {
+                  duration.isFinite, duration > 0 else {
                 return nil
             }
             let end = line.time + duration
             return end > playbackTime ? end : nil
         }.min()
+        // An infinite/NaN transition (corrupt precise duration or
+        // line time) reached Task.sleep(.seconds(inf)) in the
+        // cursor; only finite future transitions schedule a wake.
         let nextTransitionTime = [nextStartTime, nextEndTime]
             .compactMap { $0 }
+            .filter { $0.isFinite }
             .min()
         return LyricPlaybackPosition(
             highlightedLyricID: highlightedLyricID,
@@ -149,7 +152,7 @@ enum LyricPlaybackTimeline {
 
             guard line.timingKind == .precise,
                   let duration = line.duration,
-                  duration > 0 else {
+                  duration.isFinite, duration > 0 else {
                 continue
             }
             overlappingEntries.append(

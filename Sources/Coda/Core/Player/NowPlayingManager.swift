@@ -204,7 +204,12 @@ final class NowPlayingManager {
         // playback while paused; a new track starts from the player's own
         // position/state (restored sessions are paused at their progress,
         // resumed tracks start at resumeAt, not 0).
-        let identity = "\(track.id)|\(track.name)|\(track.artistNames)|\(track.album.name)|\(track.album.picUrl ?? "")"
+        // Length-prefixed fields: a bare "|" join collided when a
+        // title/artist itself contained "|" (name "a|b"+artist "c"
+        // vs name "a"+artist "b|c"), retaining the wrong artwork.
+        let identity = [String(track.id), track.name, track.artistNames,
+                        track.album.name, track.album.picUrl ?? ""]
+            .map { "\($0.count):\($0)" }.joined(separator: "|")
         let sameTrack = metadataIdentity == identity
         // Not the preserved info value: republishing it would restart the
         // system's extrapolation from a stale position.
@@ -213,8 +218,10 @@ final class NowPlayingManager {
         // or a NaN elapsed the system extrapolates forever.
         let safeDuration = duration.isFinite && duration > 0 ? duration : 0
         let rawElapsed = player?.progress ?? 0
+        // Unknown duration is not unbounded elapsed: a corrupt
+        // 1e308 progress was published for the system to extrapolate.
         let elapsed = rawElapsed.isFinite
-            ? min(max(rawElapsed, 0), safeDuration > 0 ? safeDuration : max(rawElapsed, 0))
+            ? min(max(rawElapsed, 0), safeDuration > 0 ? safeDuration : 86_400)
             : 0
         let rawRate = sameTrack
             ? (info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? (player?.isPlaying == true ? 1.0 : 0.0))
@@ -279,7 +286,7 @@ final class NowPlayingManager {
         guard metadataIdentity != nil, !info.isEmpty else { return }
         let duration = info[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0
         let safeElapsed = elapsed.isFinite
-            ? min(max(elapsed, 0), duration > 0 ? duration : max(elapsed, 0)) : 0
+            ? min(max(elapsed, 0), duration > 0 ? duration : 86_400) : 0
         let safeRate = rate.isFinite ? min(max(rate, 0), 4) : 0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = safeElapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = safeRate

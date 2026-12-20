@@ -204,7 +204,10 @@ class Dig100BTest(unittest.TestCase):
         ext, _head = song_cache._file_magic(part)
         self.assertEqual(ext, "mp3")
 
-    # 19: claimed futures really run next; queued stay cancellable
+    # 19: queued futures stay cancellable until a worker pops
+    # them (dig11-20: claim-at-submit marking broke under
+    # priority reordering -- a claimed low item sat queued
+    # behind a jumping high item while marked running)
     def test_priority_executor_claim_semantics(self):
         pool = song_cache._PriorityExecutor(
             max_workers=1, thread_name_prefix="test-claim")
@@ -224,11 +227,12 @@ class Dig100BTest(unittest.TestCase):
                 self.assertTrue(future.cancel())
             gate.set()
             first.result(timeout=5)
-            # Idle worker claims the next submit at once.
+            # Idle worker runs the next submit at once; once it
+            # has popped the item, cancel refuses.
             ran = threading.Event()
             claimed = pool.submit(ran.set)
-            self.assertFalse(claimed.cancel())
             self.assertTrue(ran.wait(2))
+            self.assertFalse(claimed.cancel())
         finally:
             gate.set()
             pool.shutdown(wait=True)

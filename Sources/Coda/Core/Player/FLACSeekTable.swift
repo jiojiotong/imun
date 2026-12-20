@@ -105,20 +105,28 @@ struct FLACSeekTable: Equatable, Sendable {
 
     /// The last point at or before `seconds`, if it is past the start of the stream.
     func point(atOrBefore seconds: TimeInterval) -> Point? {
-        guard seconds.isFinite, seconds > 0 else { return nil }
-        let target = UInt64(seconds * sampleRate)
+        guard seconds.isFinite, seconds > 0, sampleRate.isFinite, sampleRate > 0 else { return nil }
+        // A corrupt duration (1e20 s) overflowed UInt64 and trapped;
+        // anything past the last point simply selects it.
+        let targetSamples = seconds * sampleRate
+        let target = targetSamples >= Double(UInt64.max) ? UInt64.max : UInt64(targetSamples)
         guard let point = points.last(where: { $0.sample <= target }), point.sample > 0 else { return nil }
         return point
     }
 
     /// Absolute byte offset of `point` in the file.
     func byteOffset(of point: Point) -> Int64 {
-        Int64(audioStart) + Int64(point.offset)
+        // A corrupt table can name an offset past Int64.max; saturate
+        // instead of trapping (the range request then fails cleanly).
+        let start = Int64(max(audioStart, 0))
+        guard point.offset <= UInt64(Int64.max - start) else { return Int64.max }
+        return start + Int64(point.offset)
     }
 
     /// Time of the first sample of `point`.
     func time(of point: Point) -> TimeInterval {
-        Double(point.sample) / sampleRate
+        guard sampleRate.isFinite, sampleRate > 0 else { return 0 }
+        return Double(point.sample) / sampleRate
     }
 }
 
@@ -138,7 +146,9 @@ struct FLACSeekTableCollector {
     /// Feed the next chunk read from the stream's start.
     mutating func append(_ data: Data) {
         guard isCollecting, !data.isEmpty else { return }
-        buffer.append(data)
+        // parse() only ever reads the first maximumHeaderBytes; a
+        // single huge chunk must not be retained whole while waiting.
+        buffer.append(data.prefix(max(0, FLACSeekTable.maximumHeaderBytes - buffer.count)))
         result = FLACSeekTable.parse(buffer)
         if !isCollecting { buffer = Data() }
     }

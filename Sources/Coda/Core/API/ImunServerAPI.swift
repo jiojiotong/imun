@@ -421,10 +421,15 @@ private struct ImunTokenResponse: Decodable {
 }
 
 struct ImunProfile: Decodable, Sendable {
+    // Optional only because an older server may not send it;
+    // when present it must name the signed-in account (see
+    // applyProfile).
+    let userID: Int?
     let displayName: String
     let hasAvatar: Bool
     let avatarVersion: Int
     enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
         case displayName = "display_name", hasAvatar = "has_avatar"
         case avatarVersion = "avatar_version"
     }
@@ -848,6 +853,14 @@ final class ImunServerAPI: ObservableObject {
     private func applyProfile(_ profile: ImunProfile,
                               avatarAuthoritative: Bool = false) -> Bool {
         guard var session = loginState else { return false }
+        // A profile response that raced a logout + sign-in as a
+        // different account describes the previous account:
+        // applying it stamped that name/avatar state (and, on
+        // upload, its image) onto the new session.
+        if let profileUserID = profile.userID,
+           profileUserID != session.userID {
+            return false
+        }
         let current = session.avatarVersion ?? 0
         if profile.avatarVersion < current,
            !(avatarAuthoritative && profile.avatarVersion == 0) {
@@ -1016,7 +1029,25 @@ final class ImunServerAPI: ObservableObject {
         // used to 422 and the retry button replayed the same 422).
         let query = String(String.UnicodeScalarView(
             Array(query.unicodeScalars.prefix(200))))
-        let cacheKey = "search:\(query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()):\(limit):\(offset)"
+        // Clamp to the server's Query bounds and never send a
+        // blank query: both 422'd, and the retry button then
+        // replayed the same 422 instead of searching.
+        let limit = min(max(limit, 1), 100)
+        let offset = min(max(offset, 0), 100000)
+        if query.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            return ImunSongPage(items: [], hasMore: false,
+                                unavailable: [])
+        }
+        // Fold width/case and whitespace runs like the server
+        // cache key: "ＡＢＣ", "abc" and "晴  天" are one
+        // search, not three cache entries.
+        let folded = query.folding(
+            options: [.caseInsensitive, .widthInsensitive],
+            locale: nil)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        let cacheKey = "search:\(folded):\(limit):\(offset)"
         if !force, let hit: ImunSongPage = cached(cacheKey, ttl: 300) { return hit }
         var queryItems: [URLQueryItem] = [
             .init(name: "q", value: query), .init(name: "offset", value: String(offset)),

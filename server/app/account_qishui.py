@@ -1340,7 +1340,29 @@ class QishuiAccount:
         return result
 
     async def search_songs(self, query, limit, offset=0) -> list[CatalogItem] | None:
-        """Logged-in account search: GET /luna/pc/search/track with the
+        page = await self.search_page(query, limit, offset)
+        return page[0] if page is not None else None
+
+    def _store_search_snapshot(self, cache_key, snapshot):
+        # Evict oldest, not clear-all: the 65th distinct query
+        # used to wipe every other query's resumable snapshot,
+        # so their next load-more re-drew from page 1 (and a
+        # deep offset then sliced short -- see search_page).
+        if cache_key not in self._search_cache:
+            while len(self._search_cache) >= 64:
+                self._search_cache.pop(
+                    next(iter(self._search_cache)))
+        self._search_cache[cache_key] = snapshot
+
+    async def search_page(self, query, limit, offset=0):
+        """(rows, exhausted) | None. exhausted is the paging
+        witness page length cannot give: a deep offset after
+        snapshot eviction draws only 10 cursor pages and slices
+        short/empty while upstream still has more (measured
+        offset=240 -> 0 rows, not exhausted), and an exact-fill
+        final page is exhausted despite looking full.
+
+        Logged-in account search: GET /luna/pc/search/track with the
         PC client shape (3.7.0) plus app signature. Returns None when
         not logged in or the signer/upstream fails, so the caller falls
         back to the public playlist corpus. A successful upstream answer
@@ -1363,8 +1385,9 @@ class QishuiAccount:
             # Copies: cached rows handed out verbatim let a
             # caller's cover-fill/mutation rewrite the snapshot
             # every later search served.
-            return [row.model_copy(deep=True)
-                    for row in hit[1][offset:offset + limit]]
+            return ([row.model_copy(deep=True)
+                     for row in hit[1][offset:offset + limit]],
+                    bool(hit[2]))
         if not self.context:
             await self._open()
         jar_header = await self._cookie_header()
@@ -1391,11 +1414,9 @@ class QishuiAccount:
             # return None: a short partial page served as healthy
             # would end client paging (short page == end).
             if found:
-                if len(self._search_cache) >= 64:
-                    self._search_cache.clear()
-                self._search_cache[cache_key] = (
+                self._store_search_snapshot(cache_key, (
                     time.monotonic() + 300, list(found.values()),
-                    False, cursor, search_id)
+                    False, cursor, search_id))
             return None
         while len(found) < offset + limit and cursor not in visited and len(visited) < 10:
             visited.add(cursor)
@@ -1529,15 +1550,14 @@ class QishuiAccount:
                 break
             cursor = nxt
         rows = list(found.values())
-        if len(self._search_cache) >= 64:
-            self._search_cache.clear()
-        self._search_cache[cache_key] = (
+        self._store_search_snapshot(cache_key, (
             time.monotonic() + 300, rows, exhausted,
-            '' if exhausted else cursor, search_id)
+            '' if exhausted else cursor, search_id))
         _note_healthy()
         await self._persist_throttled()
-        return [row.model_copy(deep=True)
-                for row in rows[offset:offset + limit]]
+        return ([row.model_copy(deep=True)
+                 for row in rows[offset:offset + limit]],
+                exhausted)
 
     async def signed_feed_page_full(self, path, payload):
         """One logged-in feed page: POST /luna/pc/feed/<path> with
@@ -1917,10 +1937,16 @@ async def search_songs(query, limit, offset=0):
     """Account search for catalog aggregation; None when not logged in
     (caller falls back to the public playlist corpus). Restores the
     saved session on first use, like check() does."""
+    page = await search_page(query, limit, offset)
+    return page[0] if page is not None else None
+
+
+async def search_page(query, limit, offset=0):
+    """(rows, exhausted) | None, for catalog paging."""
     account = await _ensure_account()
     if not account:
         return None
-    return await account.search_songs(query, limit, offset)
+    return await account.search_page(query, limit, offset)
 
 
 async def mode_feed_page(payload):

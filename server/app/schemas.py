@@ -164,7 +164,20 @@ def clean_payload(data: dict) -> dict:
 def clean_display_name(value: str) -> str:
     """Account display name: control chars out, whitespace folded,
     capped at 32 chars. Empty stays empty (email-prefix fallback)."""
-    return " ".join(clean_text(value, 64).split())[:32].strip()
+    name = " ".join(clean_text(value, 64).split())[:32].strip()
+    # The 32-char cut can land inside an emoji sequence: a
+    # trailing ZWJ glues the next UI text onto the name, and a
+    # lone regional indicator renders as a boxed letter instead
+    # of half a flag. Drop the dangling piece.
+    name = name.rstrip("\u200c\u200d").strip()
+    trailing = 0
+    for ch in reversed(name):
+        if not "\U0001f1e6" <= ch <= "\U0001f1ff":
+            break
+        trailing += 1
+    if trailing % 2:
+        name = name[:-1].rstrip("\u200c\u200d").strip()
+    return name
 
 
 class Credentials(BaseModel):
@@ -245,7 +258,12 @@ class CatalogItem(BaseModel):
                 # catalog song (licensed exports carry arbitrary
                 # ids; every provider parser caps its own well
                 # under this). Reject like clean_remote_id does.
-                cleaned = clean_text(value, 4096)
+                # No platform id contains whitespace: "a b"
+                # stored as a catalog identity while the
+                # favorite/playlist clean (clean_remote_id)
+                # strips it to "ab", so the same song split
+                # into two identities (measured).
+                cleaned = "".join(clean_text(value, 4096).split())
                 if len(cleaned) > 256:
                     raise ValueError("歌曲编号太长（最多 256 位）")
                 return cleaned
@@ -265,6 +283,14 @@ class CatalogItem(BaseModel):
             for k, v in value.items():
                 if len(cleaned) >= 32:
                     break
+                # Numeric metadata (duration_ms: 123 in a
+                # licensed export) coerces like clean_payload
+                # instead of dropping silently.
+                if isinstance(v, (int, float)) \
+                        and not isinstance(v, bool) \
+                        and v == v and abs(v) != float("inf"):
+                    v = str(int(v)) if float(v).is_integer() \
+                        else str(v)
                 if not (isinstance(k, str) and len(k) <= 64
                         and isinstance(v, str) and v.strip()):
                     continue

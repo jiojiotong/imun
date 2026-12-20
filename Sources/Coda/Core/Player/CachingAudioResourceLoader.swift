@@ -982,19 +982,23 @@ final class CachingAudioResourceLoader: NSObject {
         }
     }
 
-    private static func parseContentRange(_ value: String) -> (lowerBound: Int64, upperBound: Int64, totalLength: Int64)? {
+    static func parseContentRange(_ value: String) -> (lowerBound: Int64, upperBound: Int64, totalLength: Int64)? {
         let parts = value.split(separator: " ", maxSplits: 1)
         guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
         let rangeAndLength = parts[1].split(separator: "/", maxSplits: 1)
         guard rangeAndLength.count == 2,
-              let totalLength = Int64(rangeAndLength[1]),
+              let totalLength = Int64(rangeAndLength[1].trimmingCharacters(in: .whitespaces)),
               totalLength > 0 else { return nil }
         let bounds = rangeAndLength[0].split(separator: "-", maxSplits: 1)
         guard bounds.count == 2,
-              let lowerBound = Int64(bounds[0]),
-              let inclusiveUpperBound = Int64(bounds[1]),
+              let lowerBound = Int64(bounds[0].trimmingCharacters(in: .whitespaces)),
+              let inclusiveUpperBound = Int64(bounds[1].trimmingCharacters(in: .whitespaces)),
               lowerBound >= 0,
-              inclusiveUpperBound >= lowerBound else { return nil }
+              inclusiveUpperBound >= lowerBound,
+              // A buggy/hostile CDN header naming Int64.max trapped
+              // on the +1 below; a range reaching past the declared
+              // total is not a range of this resource at all.
+              inclusiveUpperBound < totalLength else { return nil }
         return (lowerBound, inclusiveUpperBound + 1, totalLength)
     }
 
@@ -1007,7 +1011,7 @@ final class CachingAudioResourceLoader: NSObject {
         }
 
         let normalizedContentType = contentType?.split(separator: ";", maxSplits: 1)
-            .first?.lowercased()
+            .first?.trimmingCharacters(in: .whitespaces).lowercased()
         switch normalizedContentType {
         case "audio/mpeg", "audio/mp3": return "mp3"
         case "audio/mp4", "audio/x-m4a": return "m4a"
@@ -1026,7 +1030,13 @@ final class CachingAudioResourceLoader: NSObject {
     }
 
     static func canCache(contentLength: Int64, maximumSizeMB: Int) -> Bool {
-        contentLength > 0 && contentLength <= Int64(max(maximumSizeMB, 0)) * 1_000_000
+        guard contentLength > 0, maximumSizeMB > 0 else { return false }
+        // Divide instead of multiplying the limit out: an absurd
+        // persisted limit overflowed Int64 in the product.
+        let wholeMB = contentLength / 1_000_000
+        let remainder = contentLength % 1_000_000
+        return wholeMB < Int64(maximumSizeMB)
+            || (wholeMB == Int64(maximumSizeMB) && remainder == 0)
     }
 }
 

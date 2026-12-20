@@ -37,6 +37,15 @@ final class StreamCacheTests: XCTestCase {
         ], maximum: 32)
     }
 
+    func testErrorPageContentTypesAreRejectedWhateverTheirCase() async throws {
+        // Dig 44: MIME is case-insensitive and may carry parameters.
+        try await rejected(chunks: [.init(data: Data([0, 1]), offset: 0, totalLength: 2,
+                                          contentType: "Text/HTML")], maximum: 32)
+        try await rejected(chunks: [.init(data: Data([0, 1]), offset: 0, totalLength: 2,
+                                          contentType: "application/json; charset=utf-8")],
+                           maximum: 32)
+    }
+
     func testInvalidOffsetsCannotCreateACompleteCache() async throws {
         try await rejected(chunks: [.init(data: Data([0, 1]), offset: -1, totalLength: 2)], maximum: 32)
     }

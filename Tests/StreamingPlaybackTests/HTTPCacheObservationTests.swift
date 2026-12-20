@@ -20,6 +20,9 @@ final class HTTPCacheObservationTests: XCTestCase {
             XCTAssertNil(HTTPAudioDataRange(response: response(206, ["Content-Range": header])))
         }
         XCTAssertNil(HTTPAudioDataRange(response: response(200, ["Content-Length": "10", "Content-Encoding": "gzip"])))
+        // Dig 44: padded identity encoding is still identity.
+        XCTAssertNotNil(HTTPAudioDataRange(response: response(200,
+            ["Content-Length": "10", "Content-Encoding": " Identity "])))
         XCTAssertNil(HTTPAudioDataRange(response: response(403, ["Content-Length": "10"])))
         var oversized = try XCTUnwrap(HTTPAudioDataRange(response: response(200, ["Content-Length": "5"])))
         XCTAssertNil(oversized.consume(Data(repeating: 0, count: 6)))

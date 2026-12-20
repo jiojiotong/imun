@@ -31,7 +31,8 @@ struct HTTPAudioDataRange {
     private let validator: String?
 
     init?(response: HTTPURLResponse) {
-        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?
+            .trimmingCharacters(in: .whitespaces).lowercased()
         guard encoding == nil || encoding == "identity" else { return nil }
         let type = response.mimeType?.lowercased()
         guard type?.hasPrefix("text/") != true, type != "application/json" else { return nil }
@@ -46,9 +47,13 @@ struct HTTPAudioDataRange {
             guard let header = response.value(forHTTPHeaderField: "Content-Range"),
                   header.lowercased().hasPrefix("bytes ") else { return nil }
             let parts = header.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
-            guard parts.count == 2, let total = Int64(parts[1]), total > 0 else { return nil }
+            guard parts.count == 2,
+                  let total = Int64(parts[1].trimmingCharacters(in: .whitespaces)),
+                  total > 0 else { return nil }
             let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
-            guard bounds.count == 2, let start = Int64(bounds[0]), let last = Int64(bounds[1]),
+            guard bounds.count == 2,
+                  let start = Int64(bounds[0].trimmingCharacters(in: .whitespaces)),
+                  let last = Int64(bounds[1].trimmingCharacters(in: .whitespaces)),
                   start >= 0, last >= start, last < total,
                   response.expectedContentLength <= 0 || response.expectedContentLength == last - start + 1 else { return nil }
             offset = start

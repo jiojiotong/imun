@@ -131,18 +131,24 @@ class Round6CacheTest(unittest.TestCase):
     def test_cancel_queued_downloads_keeps_running_and_kept(self):
         gate = threading.Event()
         ran = []
+        started = []
 
         def blocking(meta):
+            started.append(meta["digest"])
             gate.wait(10)
             ran.append(meta["digest"])
 
         blocking.__name__ = "_download"
-        # 4 workers busy, 3 queued behind them.
+        # 4 workers busy, 3 queued behind them. Wait until the
+        # four are actually running: queued-but-not-popped items
+        # are cancellable by design (dig11-20), so cancelling
+        # before the workers pop them would take those too.
         for i in range(7):
             self.assertTrue(song_cache._schedule(
                 blocking, {"digest": f"{i:016x}", "quality": "flac"},
                 executor=song_cache._download_executor,
                 max_pending=song_cache._MAX_PENDING_DOWNLOADS))
+        self.wait_for(lambda: len(started) == 4, "4 downloads running")
         # Window slid: keep only digest 5 of the queued three.
         cancelled = song_cache.cancel_queued_downloads({f"{5:016x}"})
         self.assertEqual(cancelled, 2)
