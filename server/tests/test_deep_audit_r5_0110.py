@@ -121,7 +121,7 @@ class Round5Test(unittest.IsolatedAsyncioTestCase):
     async def test_prefetch_queues_behind_foreground_leader(self):
         queued = []
 
-        async def fake_prefetch(rq, user_id, generation=0):
+        async def fake_prefetch(rq, user_id, generation=0, **kw):
             queued.append(rq.title)
 
         async def cached(rq):

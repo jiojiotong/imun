@@ -178,6 +178,12 @@ struct PlaylistDetailView: View {
         await model.load(allowNetwork: allowNetwork,
                          summary: account.userPlaylists.first { $0.id == playlistID })
         refreshGate.finish(ticket, success: allowNetwork && model.errorMessage == nil && model.detail != nil)
+        // Opening the playlist preheats its first six tracks on
+        // the server (head priority, behind any playing queue),
+        // so play-all does not start with a cold resolve.
+        if allowNetwork, !model.orderedTracks.isEmpty {
+            player.warmPlaylistHead(model.orderedTracks)
+        }
     }
 
     @ViewBuilder

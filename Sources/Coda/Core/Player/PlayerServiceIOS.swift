@@ -489,6 +489,11 @@ final class PlayerService: ObservableObject {
     /// still letting a failed attempt retry after a cooldown and a
     /// long pause re-warm before the cached addresses expire.
     private var warmAttempt: (currentID: Int, nextIDs: [Int], quality: String, at: Date, succeeded: Bool)?
+    /// Playlist-open preheat (first six tracks, head priority):
+    /// its own attempt signature so browsing never disturbs the
+    /// next-track warm-up above.
+    private var headWarmTask: Task<Void, Never>?
+    private var headWarmAttempt: (ids: [Int], quality: String, at: Date, succeeded: Bool)?
     /// The queue cache-fill window opens once per current track;
     /// the warm-up check above is the one that may repeat.
     private var queuePrefetchWindowTrackID: Int?
@@ -733,6 +738,9 @@ final class PlayerService: ObservableObject {
             currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex], userInitiated: true)
+        // Warm the next six in parallel with the first song's
+        // resolve, not after it starts sounding.
+        scheduleUpdatePrefetch()
         if let artist = startTrack.artists.first?.name {
             ImunListeningHistory.record(artists: [artist])
         }
@@ -766,6 +774,7 @@ final class PlayerService: ObservableObject {
             currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex], userInitiated: true)
+        scheduleUpdatePrefetch()
         resetQishuiContinuation()
         prefetchQishuiContinuationIfNeeded()
     }
@@ -1360,8 +1369,8 @@ final class PlayerService: ObservableObject {
             progress = seconds
             NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
         }
-        // Server warm-up of the next three tracks fires as soon as
-        // the current song is playing (see scheduleUpdatePrefetch);
+        // Server warm-up of the next six tracks fires as soon as
+        // the current song starts (see scheduleUpdatePrefetch);
         // the clock only re-checks when the last attempt is stale
         // (failed 30s ago, or accepted 3 minutes ago -- 202 means
         // queued, not resolved, so re-ask while there is still
@@ -3237,7 +3246,7 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// Warms the next three tracks on the server
+    /// Warms the next six tracks on the server
     /// (`POST v1/me/prefetch`, one batch): the server resolves and
     /// caches them in the background without writing playback
     /// logs, so a switch -- automatic or an early manual skip --
@@ -3245,12 +3254,18 @@ final class PlayerService: ObservableObject {
     /// running joins that race server-side instead of starting a
     /// second one. The quality is the playback preference, so the
     /// cached entries are keyed at the tier the switch will ask
-    /// for. Three tracks, not one: skipping twice in a row used to
-    /// land on a cold song every second skip, and the third covers
-    /// the queue shifting under a feed refill.
+    /// for. Six tracks, not three: a cold playlist start resolved
+    /// the first song for 3.5s and only then started warming, so
+    /// the next songs landed 4.5-5.3s after that (2026-12-20);
+    /// the wider window covers a run of early skips while the
+    /// server's priority gate keeps the nearest tracks first.
     ///
-    /// Fires as soon as the current song is playing (not near its
-    /// end); the gates below make repeats cheap and failures
+    /// Fires in parallel with the current song's own resolve (not
+    /// after it starts sounding, not near its end): server-side
+    /// the foreground resolve never queues behind prefetch and
+    /// background source calls yield to it, so serializing here
+    /// only stacked the two cold starts. The gates below make
+    /// repeats cheap and failures
     /// retryable: one in-flight attempt at a time, a failed
     /// attempt retries after 30s, and an accepted warm repeats
     /// after 3 minutes -- 202 only means queued, not resolved
@@ -3262,18 +3277,16 @@ final class PlayerService: ObservableObject {
     private func warmNextSourceIfNeeded() {
         guard sourceWarmTask == nil,
               let current = currentTrack,
-              isPlaying,
-              // Not while the current song itself is still resolving: the
-              // warm races would compete with the cold start they exist
-              // to make unnecessary. Buffering ending re-triggers this.
-              trackResolution == nil,
-              !isBuffering,
+              // Playing, or starting: the warm batch goes out while
+              // the first song is still resolving/buffering instead
+              // of waiting for sound. A plain pause does not warm.
+              isPlaying || trackResolution != nil,
               networkState.connected,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         var seen: Set<Int> = [current.id]
         let next = nextCandidates().map(\.track)
             .filter { seen.insert($0.id).inserted }
-            .prefix(3)
+            .prefix(6)
         guard !next.isEmpty else { return }
         let nextIDs = next.map(\.id)
         let quality = SettingsManager.shared.preferredPlaybackQuality
@@ -3313,6 +3326,49 @@ final class PlayerService: ObservableObject {
             // tracks cold for the whole cooldown. Re-check once;
             // an unchanged signature returns immediately above.
             self.scheduleUpdatePrefetch()
+        }
+    }
+
+    /// Playlist-open preheat: warm the first six tracks (head
+    /// priority) the moment the playlist page has its tracks, so
+    /// pressing play -- or tapping an early row -- does not pay a
+    /// cold resolve for the first song and then wait on the next
+    /// ones. Head priority queues behind the playing song's
+    /// next-track window server-side and never supersedes it, so
+    /// browsing playlists cannot starve playback. Same cooldown
+    /// shape as the next-track warm: accepted repeats after
+    /// 3 minutes, failures retry after 30s.
+    func warmPlaylistHead(_ tracks: [Track]) {
+        guard headWarmTask == nil,
+              networkState.connected,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        var seen: Set<Int> = []
+        let head = tracks.filter { seen.insert($0.id).inserted }.prefix(6)
+        guard !head.isEmpty else { return }
+        // Already playing from this head: the next-track warm
+        // covers it at higher priority.
+        if isPlaying, let current = currentTrack,
+           head.contains(where: { $0.id == current.id }) { return }
+        let ids = head.map(\.id)
+        let quality = SettingsManager.shared.preferredPlaybackQuality
+        if let attempt = headWarmAttempt,
+           attempt.ids == ids, attempt.quality == quality.rawValue {
+            let age = Date().timeIntervalSince(attempt.at)
+            if attempt.succeeded, age < 180 { return }
+            if !attempt.succeeded, age < 30 { return }
+        }
+        let queries = head.map { UnblockQuery(track: $0) }
+        let attemptAt = Date()
+        headWarmAttempt = (ids, quality.rawValue, attemptAt, false)
+        headWarmTask = Task { [weak self] in
+            let accepted = await ImunServerAPI.shared.prefetchOnServer(
+                queries, quality: quality, priority: "head")
+            guard let self,
+                  self.headWarmAttempt?.ids == ids,
+                  self.headWarmAttempt?.quality == quality.rawValue,
+                  self.headWarmAttempt?.at == attemptAt else { return }
+            self.headWarmTask = nil
+            self.headWarmAttempt = (ids, quality.rawValue, Date(), accepted)
         }
     }
 
@@ -3804,6 +3860,8 @@ final class PlayerService: ObservableObject {
         playbackAccountID = nil
         sourceWarmTask?.cancel(); sourceWarmTask = nil
         warmAttempt = nil
+        headWarmTask?.cancel(); headWarmTask = nil
+        headWarmAttempt = nil
         queuePrefetchWindowTrackID = nil
         queuePrefetcher.update(nil)
         showNowPlaying = false

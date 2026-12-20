@@ -1465,15 +1465,9 @@ def _magic_ext(head):
 
 
 def _flac_bits_per_sample(head):
-    """Bits per sample from a FLAC STREAMINFO block, or 0.
-    Layout: fLaC + block header (4) + STREAMINFO: block sizes
-    (4) + frame sizes (6), then 20 bits sample rate, 3 bits
-    channels, 5 bits bps-1."""
-    if len(head) < 20 or not head.startswith(b"fLaC"):
-        return 0
-    if head[4] & 0x7F != 0:  # first block is not STREAMINFO
-        return 0
-    return (((head[18] & 0x01) << 4) | (head[19] >> 4)) + 1
+    # One STREAMINFO parser for probe and landing alike
+    # (audio_sources.flac_bits_per_sample).
+    return audio_sources.flac_bits_per_sample(head)
 
 
 def _actual_quality(claimed, ext, head, total, duration_ms):
@@ -1489,9 +1483,14 @@ def _actual_quality(claimed, ext, head, total, duration_ms):
         if ext == "flac" and _flac_bits_per_sample(head) > 16:
             return "flac24bit"
         return "flac"
-    # Lossy container (mp3/aac/m4a/wma).
+    # Lossy container (mp3/aac/m4a/wma) -- except m4a, which
+    # also carries ALAC: a measured bitrate far above AAC's
+    # ceiling is lossless bytes landing as 320k (and then
+    # re-raced for a flac that was already on disk).
     if duration_ms:
         bitrate = total * 8 / (duration_ms / 1000)
+        if ext == "m4a" and bitrate >= 500_000:
+            return "flac"
         # Thresholds sit between tiers with room for VBR and
         # duration-metadata jitter: a true 320k file measures
         # ~310-330k, a 192k file must not pass as 320k.

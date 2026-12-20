@@ -89,16 +89,111 @@ class TierGraceTest(unittest.TestCase):
         self.assertTrue(outcome[2])
 
     def test_upgrade_grace_waits_longer_still(self):
-        # Beyond even the background grace (320k live 0.2s +
-        # 1.2s = 1.4s), inside the upgrade grace.
+        # Beyond the background grace (320k live 0.2s + 1.2s =
+        # 1.4s) but inside the background exposure floor (3s
+        # from the flac candidate's own call): prefetch no
+        # longer cuts it there. With the floor patched away
+        # the old grace cut returns, and the upgrade grace
+        # still out-waits both.
         self.lat.update({"flac": 1.6, "320k": 0.1})
         outcome = self.race(background=True)
+        self.assertEqual(outcome[0].token, "flac")
+        saved = R.BACKGROUND_MIN_HIGHER_EXPOSURE
+        R.BACKGROUND_MIN_HIGHER_EXPOSURE = 0.0
+        try:
+            outcome = self.race(background=True)
+        finally:
+            R.BACKGROUND_MIN_HIGHER_EXPOSURE = saved
         self.assertEqual(outcome[0].token, "320k")
         outcome = self.race(
             background=True,
             tier_grace=R.UPGRADE_HIGHER_TIER_GRACE,
-            prefer_tier_over_confirmed=True)
+            prefer_tier_over_confirmed=True,
+            min_higher_exposure=R.UPGRADE_MIN_HIGHER_EXPOSURE)
         self.assertEqual(outcome[0].token, "flac")
+
+    def test_background_exposure_floor_saves_flac24bit(self):
+        # Production shape: explicit flac24bit, genuine flac
+        # confirms fast, flac24bit candidate needs longer
+        # than win+grace (0.2+1.2) for call+probe. The floor
+        # (patched to 1.6s for test speed) holds the race.
+        self.lat.update({"flac": 1.45, "320k": 0.1})
+        saved = R.BACKGROUND_MIN_HIGHER_EXPOSURE
+        R.BACKGROUND_MIN_HIGHER_EXPOSURE = 1.6
+        try:
+            outcome = self.race(background=True)
+        finally:
+            R.BACKGROUND_MIN_HIGHER_EXPOSURE = saved
+        self.assertEqual(outcome[0].token, "flac")
+
+    def test_fake_flac_demoted_to_actual_tier(self):
+        # Claimed flac, probed bytes are 320k MP3: the winner
+        # must carry the true tier so caches, download and
+        # upgrade scheduling all see 320k, not lossless.
+        self.lat.update({"flac": 0.05, "320k": 0.1})
+        self.verdicts["flac"] = {"ok": True,
+                                 "actual_quality": "320k"}
+        outcome = self.race(background=True)
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertEqual(outcome[0].rank, 2)
+        self.assertTrue(R._below_desired(REQ, outcome[0].token))
+
+    def test_probe_actual_quality_classification(self):
+        from app import audio_sources
+        mp3 = b"ID3" + b"\x00" * 61
+        # 320k bytes over 20s; 128k bytes over 20s.
+        self.assertEqual(audio_sources.probe_actual_quality(
+            mp3, 320000 * 20 // 8, 20000), "320k")
+        self.assertEqual(audio_sources.probe_actual_quality(
+            mp3, 128000 * 20 // 8, 20000), "128k")
+        # Unknown bitrate still caps a lossy container.
+        self.assertEqual(audio_sources.probe_actual_quality(
+            mp3, None, 20000), "320k")
+        flac24 = bytearray(64)
+        flac24[:4] = b"fLaC"
+        flac24[18] = 0x01
+        flac24[19] = 0x70
+        self.assertEqual(audio_sources.probe_actual_quality(
+            bytes(flac24), 1000000, 20000), "flac24bit")
+        self.assertEqual(audio_sources.probe_actual_quality(
+            b"fLaC" + b"\x00" * 60, 1000000, 20000), "flac")
+        m4a = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 52
+        # AAC vs ALAC cannot split on the head alone.
+        self.assertIsNone(audio_sources.probe_actual_quality(
+            m4a, None, 20000))
+        self.assertEqual(audio_sources.probe_actual_quality(
+            m4a, 800000 * 20 // 8, 20000), "flac")  # ALAC
+        self.assertEqual(audio_sources.probe_actual_quality(
+            m4a, 256000 * 20 // 8, 20000), "320k")  # AAC
+        # Download landing agrees on ALAC.
+        self.assertEqual(song_cache._actual_quality(
+            "flac", "m4a", m4a, 800000 * 20 // 8, 20000), "flac")
+
+    def test_upgrade_delays_keyed_to_desired_tier(self):
+        # Explicit flac24bit upgrade: below-desired flac must
+        # launch late (1.2s), not at the auto-designed +0.15s
+        # rank-distance stagger that started the grace clock.
+        req = R.ResolveRequest(title="tier-song", artists=["a"],
+                               duration_ms=240000, platform="kw",
+                               platform_id="1",
+                               quality="flac24bit")
+        sources = [{"id": i, "name": f"s{i}",
+                    "script_hash": f"h{i}"} for i in range(1, 4)]
+        caps = {i: {"kw": {"actions": ["musicUrl"],
+                           "qualitys": ["flac24bit", "flac",
+                                        "320k"]}}
+                for i in range(1, 4)}
+        buckets = R._build_buckets(
+            req, sources, caps, {"kw": "1"},
+            wave_delay=R.BACKGROUND_WAVE_DELAY,
+            tier_delays=R.UPGRADE_TIER_LAUNCH_DELAYS)
+        by_token = {}
+        for bucket in buckets.values():
+            by_token.setdefault(bucket[0].token, []).extend(
+                c.delay for c in bucket)
+        self.assertEqual(min(by_token["flac24bit"]), 0.0)
+        self.assertTrue(all(d >= 1.2 for d in by_token["flac"]))
+        self.assertTrue(all(d >= 1.6 for d in by_token["320k"]))
 
     def test_upgrade_prefers_unconfirmed_flac_over_confirmed_320k(self):
         self.lat.update({"flac": 0.05, "320k": 0.1})
@@ -147,6 +242,12 @@ class TierGraceTest(unittest.TestCase):
             "quality": "320k",
             "attempts": [{"quality": "flac", "result": "fail",
                           "reason": "404"}]}))
+        # A probe-timeout higher-tier loser carries its verdict
+        # message, not 验活未确认: still a non-verdict.
+        self.assertTrue(R._upgrade_inconclusive(REQ, {
+            "quality": "320k",
+            "attempts": [{"quality": "flac", "result": "fail",
+                          "reason": "后端无响应（超时）"}]}))
 
         async def run_case(body):
             R._upgrade_attempts.clear()

@@ -1045,12 +1045,19 @@ final class ImunServerAPI: ObservableObject {
     /// themselves can still fail, in which case playback
     /// re-resolves (joining the same race if it is still running).
     @discardableResult
-    func prefetchOnServer(_ queries: [UnblockQuery], quality: AudioQuality?) async -> Bool {
-        struct Batch: Encodable { let items: [ImunResolveRequest] }
+    func prefetchOnServer(_ queries: [UnblockQuery], quality: AudioQuality?,
+                          priority: String = "next") async -> Bool {
+        // "head" is playlist-open preheat: the server queues it
+        // behind the next-track window and never lets it supersede
+        // that window. Older servers ignore the extra field.
+        struct Batch: Encodable {
+            let items: [ImunResolveRequest]
+            let priority: String
+        }
         guard isLoggedIn, !queries.isEmpty,
               let body = try? JSONEncoder().encode(Batch(items: queries.map {
                   ImunResolveRequest(query: $0, quality: quality)
-              }))
+              }, priority: priority))
         else { return false }
         do {
             let (data, _) = try await send("v1/me/prefetch", method: "POST", body: body,

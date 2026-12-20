@@ -1319,6 +1319,68 @@ def _audio_magic(body):
     return False
 
 
+def flac_bits_per_sample(head):
+    """Bits per sample from a FLAC STREAMINFO block, or 0.
+    Layout: fLaC + block header (4) + STREAMINFO: block sizes
+    (4) + frame sizes (6), then 20 bits sample rate, 3 bits
+    channels, 5 bits bps-1."""
+    if len(head) < 20 or not head.startswith(b"fLaC"):
+        return 0
+    if head[4] & 0x7F != 0:  # first block is not STREAMINFO
+        return 0
+    return (((head[18] & 0x01) << 4) | (head[19] >> 4)) + 1
+
+
+def probe_actual_quality(body, total, duration_ms):
+    """Tier the probed bytes actually are, or None when the head
+    cannot prove it. The probe used to verify only playability:
+    a "flac" address serving 320k MP3 bytes won the race AS
+    flac -- starting the higher-tier grace clock early enough
+    to cut the real flac24bit candidate, filing the resolved
+    cache under flac, and (auto: flac is desired) scheduling
+    no upgrade at all; only the whole-song download later
+    measured the truth and landed a 320k file (production
+    2026-12-20 寂静之空 claimed flac, actual 320k). Container
+    decides lossless vs lossy, FLAC STREAMINFO decides
+    24-bit, measured bitrate (total/duration) decides the
+    lossy tier. An m4a head alone cannot split AAC from ALAC,
+    so it only classifies with a measured bitrate (ALAC runs
+    well above AAC's ceiling). Unknown bitrate still caps a
+    proven-lossy container at 320k, mirroring the download
+    landing rule in song_cache._actual_quality."""
+    if not body or len(body) < 4:
+        return None
+    head = bytes(body[:64])
+    bitrate = (total * 8 / (duration_ms / 1000)
+               if total and duration_ms else None)
+    if head.startswith(b"fLaC"):
+        return "flac24bit" if flac_bits_per_sample(head) > 16 \
+            else "flac"
+    if (head[:4] in (b"RIFF", b"RF64", b"BW64")
+            and head[8:12] == b"WAVE") or (
+            head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC")):
+        return "flac"  # lossless container, flac-tier equivalent
+    if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
+                     b"moov"):
+        if bitrate is None:
+            return None  # AAC or ALAC: the head cannot say
+        if bitrate >= 500_000:
+            return "flac"  # ALAC, not AAC
+    elif not (head.startswith((b"ID3", b"ADIF", b"#!AMR"))
+              or (head[0] == 0xFF and head[1] & 0xE0 == 0xE0)):
+        return None  # ape/wma/dsd/...: no tier claim either way
+    if bitrate is None:
+        return "320k"
+    if bitrate >= 500_000:
+        # No MP3/AAC stream runs this hot: an ID3-tagged
+        # lossless file (or lying duration metadata). Not
+        # proof of a lossy tier -- do not demote.
+        return None
+    # Same threshold as the download landing: a true 320k file
+    # measures ~310-330k, a 192k file must not pass as 320k.
+    return "320k" if bitrate >= 240_000 else "128k"
+
+
 def probe_media(url, duration_ms=0):
     """Strict address verdict, mirroring the client's probeURL."""
     deadline = time.monotonic() + 6.0
@@ -1443,6 +1505,10 @@ def probe_media(url, duration_ms=0):
                     "message": "地址是试听/占位音频"}
     elif not _size_ok(proven):
         return {"ok": False, "kind": "unverified", "status": status,
+                "actual_quality": probe_actual_quality(
+                    body, total, duration_ms),
                 "message": "无法确认音频大小，疑似试听/占位音频"}
     return {"ok": True, "kind": "playable", "status": status,
-            "total": total, "content_type": mime, "message": "地址可播"}
+            "total": total, "content_type": mime, "message": "地址可播",
+            "actual_quality": probe_actual_quality(
+                body, total, duration_ms)}

@@ -419,6 +419,9 @@ final class PlayerService: ObservableObject {
     private var offlineScan: Task<Void, Never>?
     private var offlineScanID = UUID()
     private var networkState = DownloadNetworkState.unknown
+    /// Playlist-open preheat state; see `warmPlaylistHead`.
+    private var headWarmTask: Task<Void, Never>?
+    private var headWarmAttempt: (ids: [Int], quality: String, at: Date, succeeded: Bool)?
     private var networkObservation: AnyCancellable?
     private var queueOrderSettingsObservation: AnyCancellable?
     private var offlineActivatedScope: String?
@@ -562,6 +565,41 @@ final class PlayerService: ObservableObject {
 
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
+
+    /// Playlist-open preheat, iOS parity: warm the first six
+    /// tracks on the server at head priority (behind any playing
+    /// queue's next-track window) so play-all does not start with
+    /// a cold resolve. Accepted repeats after 3 minutes, failures
+    /// retry after 30s.
+    func warmPlaylistHead(_ tracks: [Track]) {
+        guard headWarmTask == nil, networkState.connected else { return }
+        var seen: Set<Int> = []
+        let head = tracks.filter { seen.insert($0.id).inserted }.prefix(6)
+        guard !head.isEmpty else { return }
+        if isPlaying, let current = currentTrack,
+           head.contains(where: { $0.id == current.id }) { return }
+        let ids = head.map(\.id)
+        let quality = SettingsManager.shared.preferredPlaybackQuality
+        if let attempt = headWarmAttempt,
+           attempt.ids == ids, attempt.quality == quality.rawValue {
+            let age = Date().timeIntervalSince(attempt.at)
+            if attempt.succeeded, age < 180 { return }
+            if !attempt.succeeded, age < 30 { return }
+        }
+        let queries = head.map { UnblockQuery(track: $0) }
+        let attemptAt = Date()
+        headWarmAttempt = (ids, quality.rawValue, attemptAt, false)
+        headWarmTask = Task { [weak self] in
+            let accepted = await ImunServerAPI.shared.prefetchOnServer(
+                queries, quality: quality, priority: "head")
+            guard let self,
+                  self.headWarmAttempt?.ids == ids,
+                  self.headWarmAttempt?.quality == quality.rawValue,
+                  self.headWarmAttempt?.at == attemptAt else { return }
+            self.headWarmTask = nil
+            self.headWarmAttempt = (ids, quality.rawValue, Date(), accepted)
+        }
+    }
 
     // MARK: - Entry points
 
@@ -4737,6 +4775,8 @@ final class PlayerService: ObservableObject {
         playNextHistory.removeAll()
         showNowPlaying = false
         audioQualityBadgeState = nil
+        headWarmTask?.cancel(); headWarmTask = nil
+        headWarmAttempt = nil
         lyricsRequestID = UUID()
         lyrics = nil
         lyricsSourceLoading = false
