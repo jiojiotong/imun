@@ -8,7 +8,7 @@ import AppKit
 enum ScrollActivity {
     /// Hover entries are ignored for this long after the last scroll event,
     /// which also covers the gaps between momentum events.
-    private static let settleInterval: TimeInterval = 0.2
+    private nonisolated static let settleInterval: TimeInterval = 0.2
     private static var lastScrollTime: TimeInterval = -.infinity
     private static var monitor: Any?
 
@@ -21,7 +21,7 @@ enum ScrollActivity {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
             // Event timestamps share the system uptime clock.
-            ScrollActivity.lastScrollTime = event.timestamp
+            MainActor.assumeIsolated { ScrollActivity.lastScrollTime = event.timestamp }
             return event
         }
     }
@@ -36,7 +36,7 @@ extension View {
     func scrollAwareHover(perform action: @escaping (Bool) -> Void) -> some View {
         #if os(macOS)
         onHover { hovering in
-            if hovering, ScrollActivity.isScrolling { return }
+            if hovering, MainActor.assumeIsolated({ ScrollActivity.isScrolling }) { return }
             action(hovering)
         }
         #else

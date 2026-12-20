@@ -578,7 +578,7 @@ final class FluidBackgroundNativeView: PlatformView {
         // A new drawable stays black until its frame is presented. While the
         // window turns, keep the current frame stretched to the new bounds and
         // resize once the rotation ends.
-        if CoverRotation.isActive, current != nil, !surface.isHidden { return }
+        if MainActor.assumeIsolated({ CoverRotation.isActive }), current != nil, !surface.isHidden { return }
         #endif
         surface.drawableSize = size
         drawFrame()

@@ -220,9 +220,11 @@ final class KaraokeLineView: NSView {
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
                            alignment: NSTextAlignment, rounded: Bool,
                            width: CGFloat?) -> CGSize? {
-        let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
-                                                   alignment: alignment, rounded: rounded,
-                                                   width: width.map { max(1, $0 - 16) })
+        let fitted = MainActor.assumeIsolated {
+            KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
+                                          alignment: alignment, rounded: rounded,
+                                          width: width.map { max(1, $0 - 16) })
+        }
         return CGSize(width: fitted.width + 16, height: fitted.height + 16)
     }
 
@@ -328,9 +330,11 @@ final class KaraokeLineView: UIView {
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
                            alignment: NSTextAlignment, rounded: Bool,
                            width: CGFloat?) -> CGSize? {
-        let fitted = KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
-                                                   alignment: alignment, rounded: rounded,
-                                                   width: width.map { max(1, $0 - 16) })
+        let fitted = MainActor.assumeIsolated {
+            KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
+                                          alignment: alignment, rounded: rounded,
+                                          width: width.map { max(1, $0 - 16) })
+        }
         return CGSize(width: fitted.width + 16, height: fitted.height + 16)
     }
 

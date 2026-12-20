@@ -1635,7 +1635,7 @@ struct LyricMainText: View {
         let syllables = words.map {
             LyricSyllable(text: $0.text, startTime: $0.start, endTime: $0.end)
         }
-        let timing = TimedLyricTextBuilder.attributes(from: syllables)
+        let timing = MainActor.assumeIsolated { TimedLyricTextBuilder.attributes(from: syllables) }
         let alphas = timing.map {
             let progress = LyricHighlightRevealProgress.progress(
                 playbackTime: time, timing: $0, detectionMode: .character,

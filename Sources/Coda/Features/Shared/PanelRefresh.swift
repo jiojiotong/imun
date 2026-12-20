@@ -186,7 +186,7 @@ enum SidebarResources {
         NotificationCenter.default.post(name: .panelDataChanged, object: nil)
     }
 
-    static func dailyPeriod(now: Date = Date()) -> String {
+    nonisolated static func dailyPeriod(now: Date = Date()) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
         let shifted = now.addingTimeInterval(-6 * 3600)

@@ -177,7 +177,7 @@ struct DesktopNowPlayingPresentation<Content: View>: NSViewRepresentable {
         private func zoomSourceFrame() -> (frame: CGRect, cornerRadius: CGFloat)? {
             guard let root = window?.contentView else { return nil }
             let rootBounds = CGRect(origin: .zero, size: root.bounds.size)
-            guard let source = NowPlayingZoomSource.source(within: rootBounds) else { return nil }
+            guard let source = MainActor.assumeIsolated({ NowPlayingZoomSource.source(within: rootBounds) }) else { return nil }
             var rect = source.frame
             if !root.isFlipped { rect.origin.y = root.bounds.height - rect.maxY }
             let local = convert(rect, from: root)

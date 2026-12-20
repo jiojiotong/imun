@@ -527,7 +527,7 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
     private func collapsedGeometry(of surface: UIView) -> Geometry {
         let bounds = surface.bounds
         guard let window = surface.window,
-              let zoomSource = NowPlayingZoomSource.source(within: window.bounds),
+              let zoomSource = MainActor.assumeIsolated({ NowPlayingZoomSource.source(within: window.bounds) }),
               bounds.width > 0 else {
             return Geometry(
                 transform: CGAffineTransform(translationX: 0, y: bounds.height),
@@ -670,7 +670,7 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
 /// takes its final layout at once and turns with the window, like UIKit views.
 @MainActor
 enum CoverRotation {
-    static let didEnd = Notification.Name("CoverRotationDidEnd")
+    nonisolated static let didEnd = Notification.Name("CoverRotationDidEnd")
     /// Counted, so a turn that starts before the previous one finishes keeps
     /// the flag set until both have ended.
     private static var active = 0
@@ -925,7 +925,7 @@ public struct IOSMainWindow: View {
                 OverFullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
                     systemNowPlayingPresentation
                         .transaction { transaction in
-                            guard CoverRotation.isActive else { return }
+                            guard MainActor.assumeIsolated({ CoverRotation.isActive }) else { return }
                             transaction.animation = nil
                             transaction.disablesAnimations = true
                         }

@@ -422,7 +422,7 @@ private struct OutputDevicePanel: View {
         case .device(let uid):
             select(.device(uid: uid))
         case .soundSettings:
-            SoundSettings.open()
+            MainActor.assumeIsolated { SoundSettings.open() }
         }
     }
 
@@ -501,7 +501,7 @@ private extension AudioOutputKind {
 /// the legacy prefPane ID is kept as a fallback, then System Settings itself.
 @MainActor
 enum SoundSettings {
-    static let urls = [
+    nonisolated static let urls = [
         "x-apple.systempreferences:com.apple.Sound-Settings.extension",
         "x-apple.systempreferences:com.apple.preference.sound",
     ]
