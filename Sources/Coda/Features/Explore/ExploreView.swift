@@ -8,7 +8,7 @@ private struct ExploreCategoryChip: Identifiable, Equatable {
 
 @MainActor
 final class ExploreViewModel: ObservableObject {
-    static let categories: [String] = [
+    nonisolated static let categories: [String] = [
         "全部", "推荐歌单", "精品歌单", "排行榜", "官方",
         "华语", "流行", "摇滚", "民谣", "电子", "轻音乐", "说唱", "爵士", "古典",
         "影视原声", "ACG", "古风", "怀旧", "治愈", "放松", "伤感", "快乐",

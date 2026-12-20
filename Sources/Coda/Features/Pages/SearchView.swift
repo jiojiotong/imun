@@ -12,7 +12,7 @@ final class SearchViewModel: ObservableObject {
         var id: String { rawValue }
     }
 
-    static func supports(_ tab: Tab, provider: MusicProvider) -> Bool {
+    nonisolated static func supports(_ tab: Tab, provider: MusicProvider) -> Bool {
         switch tab {
         case .all: return true
         case .songs: return true

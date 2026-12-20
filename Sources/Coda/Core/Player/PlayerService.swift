@@ -4557,7 +4557,7 @@ final class PlayerService: ObservableObject {
     /// land every few seconds during an escalation, and a pool one track richer
     /// does not meaningfully change an eight-step preview. So the pool-growth
     /// trigger is throttled and the work is skipped rather than queued.
-    static let lookaheadRefreshInterval: TimeInterval = 5
+    nonisolated static let lookaheadRefreshInterval: TimeInterval = 5
 
     /// The throttle rule, in one place: a commit always goes, a landing
     /// analysis waits its turn, and only one computation is ever in flight.

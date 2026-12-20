@@ -87,14 +87,14 @@ final class ImunFavoritesStore: ObservableObject {
     /// reading back as "123" are one song, but keying the
     /// snapshot by the raw item key made `contains` miss and a
     /// toggle add a second copy instead of unliking.
-    private static func normalizedKey(provider: String, kind: String,
+    private nonisolated static func normalizedKey(provider: String, kind: String,
                                       id: String) -> String {
         "\(provider)/\(kind)/\(ImunServerAPI.normalizedRemoteID(provider: provider, id: id))"
     }
-    private static func normalizedKey(_ item: ImunCatalogItem) -> String {
+    private nonisolated static func normalizedKey(_ item: ImunCatalogItem) -> String {
         normalizedKey(provider: item.provider, kind: item.kind, id: item.id)
     }
-    private static func normalizedKey(_ favorite: ImunFavorite) -> String {
+    private nonisolated static func normalizedKey(_ favorite: ImunFavorite) -> String {
         normalizedKey(provider: favorite.provider, kind: favorite.kind,
                       id: favorite.remoteID)
     }
@@ -149,7 +149,7 @@ final class ImunFavoritesStore: ObservableObject {
     /// is unknown, the albums must match. Same title by another
     /// artist, or a same-artist recording of a different length,
     /// does not match.
-    static func sameSongIdentity(_ item: ImunCatalogItem, _ favorite: ImunFavorite) -> Bool {
+    nonisolated static func sameSongIdentity(_ item: ImunCatalogItem, _ favorite: ImunFavorite) -> Bool {
         guard item.kind == "song", favorite.kind == "song" else { return false }
         let title = LyricsMatching.normalized(item.title)
         guard !title.isEmpty, title == LyricsMatching.normalized(favorite.title) else { return false }
@@ -164,7 +164,7 @@ final class ImunFavoritesStore: ObservableObject {
             && album == LyricsMatching.normalized(favorite.payload["album"] ?? "")
     }
 
-    private static func artistKeys(_ item: ImunCatalogItem) -> Set<String> {
+    private nonisolated static func artistKeys(_ item: ImunCatalogItem) -> Set<String> {
         // Explicit credits win over the subtitle, which may be the
         // album name when a song has no credits.
         let credits = item.metadata["artists"] ?? item.metadata["artist"] ?? item.subtitle

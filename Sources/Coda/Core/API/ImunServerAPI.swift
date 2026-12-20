@@ -598,7 +598,7 @@ final class ImunServerAPI: ObservableObject {
     /// prefix(32) counts graphemes, so a 32-grapheme emoji name
     /// passed here and 422'd there (registration then silently
     /// retried nameless).
-    static func cappedScalars(_ value: String, _ limit: Int) -> String {
+    nonisolated static func cappedScalars(_ value: String, _ limit: Int) -> String {
         String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(limit))))
     }
 
@@ -1055,7 +1055,7 @@ final class ImunServerAPI: ObservableObject {
     /// ("0123") are the same song as "123" and read back stripped.
     /// Response checks must compare normalized ids, or a stored
     /// favorite/playlist song is reported to the user as a failure.
-    static func normalizedRemoteID(provider: String, id: String) -> String {
+    nonisolated static func normalizedRemoteID(provider: String, id: String) -> String {
         guard ["netease", "qishui", "bodian"].contains(provider),
               !id.isEmpty, id.allSatisfy({ $0.isNumber && $0.isASCII })
         else { return id }
@@ -1373,7 +1373,7 @@ extension ImunServerAPI {
     /// fail the response check after a successful add, and a
     /// metadata-heavy item blow the 64KB body cap before the
     /// server could drop the unknown keys it never stores.
-    static func playlistSong(_ item: ImunCatalogItem) -> ImunCatalogItem? {
+    nonisolated static func playlistSong(_ item: ImunCatalogItem) -> ImunCatalogItem? {
         let providers = ["netease", "qishui", "qq", "kugou", "bodian"]
         let remoteID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard providers.contains(item.provider), item.kind == "song",

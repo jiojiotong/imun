@@ -172,11 +172,11 @@ enum AirPods4Route {
 @MainActor
 final class EqualizerSettings: ObservableObject {
     static let shared = EqualizerSettings()
-    static let customPresetID = "custom"
+    nonisolated static let customPresetID = "custom"
     /// Custom presets persist as one UserDefaults blob re-encoded
     /// on every slider edit of the selected preset; unbounded
     /// growth made that write (and the chip row) heavier forever.
-    static let maximumCustomPresets = 64
+    nonisolated static let maximumCustomPresets = 64
 
     private enum Keys {
         static let enabled = "equalizer.enabled"
