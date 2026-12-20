@@ -76,7 +76,7 @@ UPGRADE_HIGHER_TIER_GRACE = 4.0            # tier-upgrade race: a playable
                                 # race replay the original race and
                                 # usually re-win the same low tier,
                                 # then burn the full retry spell
-BACKGROUND_MIN_HIGHER_EXPOSURE = 3.0
+BACKGROUND_MIN_HIGHER_EXPOSURE = 4.5
                                 # prefetch: a higher-tier candidate
                                 # gets at least this long from its
                                 # own call before a low live hit may
@@ -87,7 +87,16 @@ BACKGROUND_MIN_HIGHER_EXPOSURE = 3.0
                                 # unwrap (<=1s) + probe (<=2s
                                 # background) in series -- it was
                                 # cut mid-probe on production even
-                                # when the source had answered.
+                                # when the source had answered. The
+                                # old 3.0s floor still cut it there
+                                # (tier grace cut winner=flac
+                                # best_cut=flac24bit grace=1.2s on
+                                # production): a source answering
+                                # at ~2.5s needs its probe window
+                                # on top, and no listener waits on
+                                # a prefetch -- only races whose
+                                # higher tier is still pending at
+                                # the old floor pay the difference.
 UPGRADE_MIN_HIGHER_EXPOSURE = 6.0
                                 # upgrade race: same floor, longer.
                                 # Grace 4s from a ~0.7s flac win
@@ -98,6 +107,28 @@ UPGRADE_MIN_HIGHER_EXPOSURE = 6.0
                                 # inconclusive 900s spell just
                                 # replayed the same cut. No
                                 # listener waits on an upgrade.
+FAKE_TIER_STRIKES = 2       # proven claimed>actual verdicts on
+                                # DISTINCT songs before a source's
+                                # tiers above the proven actual are
+                                # benched: one song may simply have
+                                # no lossless copy upstream (the
+                                # script answers 320k instead of an
+                                # error), but production showed the
+                                # same source claiming flac24bit and
+                                # delivering 320k song after song --
+                                # with no penalty it kept the
+                                # first-wave flac24bit slot, earned
+                                # health success + winner boost for
+                                # the fake, and its fast 320k bytes
+                                # armed the grace clock against the
+                                # genuine flac24bit candidate.
+FAKE_TIER_BENCH_SECONDS = 1800  # tiers above the proven actual
+                                # are not raced for this source+
+                                # platform; at/below actual it still
+                                # races (the 320k it really serves
+                                # is playable). A genuine delivery
+                                # at a claimed tier clears the
+                                # strikes and the bench at once.
 WAVE_DELAY = 1.0                  # second wave only if first wave has not won by then
 BACKGROUND_WAVE_DELAY = 0.35      # prefetch/upgrade: a second-wave flac
                                 # source (index>=4 or demoted) launching
@@ -426,11 +457,34 @@ SEARCH_BENCH_PROBE_AFTER_SECONDS = 60  # half-open probe: a bench
                                    # when its platform has no healthy
                                    # searcher left. A probe that
                                    # answers clears the bench; one
-                                   # that fails re-benches fresh, so
-                                   # probes are at most one per bench
-                                   # per minute, never a storm. Fresh
-                                   # benches are respected: the searcher
-                                   # just proved itself dead/slow
+                                   # that fails re-benches fresh.
+                                   # Fresh benches are respected: the
+                                   # searcher just proved itself
+                                   # dead/slow. Two guards keep the
+                                   # probe half-open rather than a
+                                   # floodgate (production 2026-12-20
+                                   # declared=5 searchers=1
+                                   # unsupported_benched=3, and the
+                                   # timeout searcher re-benched on a
+                                   # 3500ms timeout round after
+                                   # round): the probe is single-flight
+                                   # (_search_probe_claims -- every
+                                   # concurrent prefetch used to
+                                   # restore and probe the same aged
+                                   # bench at once, and the worker
+                                   # contention timed every probe out),
+                                   # and the probe interval doubles per
+                                   # consecutive failure (below), so a
+                                   # searcher that keeps failing its
+                                   # probe is not re-probed every 60s
+                                   # forever, bypassing its 180-1800s
+                                   # bench a minute at a time
+SEARCH_BENCH_PROBE_MAX_SECONDS = 480  # cap on the doubling probe
+                                   # interval above (60/120/240/480):
+                                   # a repeatedly failing searcher
+                                   # still gets a recovery chance
+                                   # inside its longest bench, just
+                                   # not one costly timeout a minute
 DEAD_ENDPOINT_BENCH_SECONDS = 1800  # a source+platform whose returned
                                    # address host is NXDOMAIN (域名不存在)
                                    # races second-wave for this long and
@@ -522,11 +576,27 @@ _search_bench_noted_at = {}  # (source_id, script_hash, platform,
                                # fresh bench is left alone. A bench
                                # with no noted time (never noted by
                                # this process) is treated as fresh
+_search_probe_claims = {}  # (source_id, script_hash, platform,
+                           # kind) -> monotonic expiry: the one
+                           # in-flight half-open probe of that
+                           # bench. Claimed on restore, released
+                           # when the probe's verdict lands
+                           # (bench cleared or re-noted); the
+                           # expiry is only a backstop for a
+                           # restored hedge that never launched
+                           # (healthy searcher answered first),
+                           # so a claim can never wedge probing
 _dead_endpoints = {}       # (source_id, script_hash, platform)
                                # -> (monotonic expiry, host): returned
                                # address host proven NXDOMAIN
 _dead_hosts = {}           # host -> monotonic expiry (NXDOMAIN is a
                                # property of the host, whoever returns it)
+_fake_tier = {}            # (source_id, script_hash, platform) ->
+                               # {strikes, last_title, cap, until}:
+                               # proven claimed>actual tier verdicts
+                               # (see FAKE_TIER_STRIKES); cap is the
+                               # proven actual tier, until the bench
+                               # expiry (0 while only striking)
 _prefetch_satisfied = {}   # no-duration digest|quality -> monotonic
                                # expiry of the last 200 prefetch
 _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
@@ -595,6 +665,11 @@ class _PrefetchGate:
     def __init__(self, capacity, on_stale_drop=None):
         self.capacity = capacity
         self.running = 0
+        self.running_head = 0
+        self._running_priorities = {}  # key -> priority at grant:
+                            # a head item promoted while queued is
+                            # granted (and released) as next-track,
+                            # whatever priority its caller queued at
         self.waiters = []   # dicts: priority, seq, event, granted,
                             # stale (callable), key
         self._seq = 0
@@ -619,15 +694,53 @@ class _PrefetchGate:
                 waiter["priority"] = PREFETCH_PRIORITY_NEXT
         self._pump()
 
+    def _eligible(self, waiter):
+        # One slot is reserved for the next-track window: priority
+        # ordering alone only reorders QUEUED waiters, so a head /
+        # catalog-warm wave that grabbed every slot first held all
+        # of them for a whole cold race (identity search + race,
+        # up to the 12s background budget) while the actual next
+        # tracks queued behind it -- production 2026-12-20
+        # queue_ms=14804/14827/14851, three next items released
+        # together when the head wave finally finished. Head work
+        # may therefore run at most capacity-1 wide; the reserved
+        # slot idles only until a next item arrives (or a head
+        # race ends and the next head item takes its place).
+        # Capacity 1 keeps the old behaviour: reserving its only
+        # slot would starve head work forever.
+        if waiter["priority"] > PREFETCH_PRIORITY_NEXT \
+                and self.capacity >= 2 \
+                and self.running_head >= self.capacity - 1:
+            return False
+        return True
+
     def _pump(self):
         while self.running < self.capacity and self.waiters:
-            waiter = min(self.waiters,
-                         key=lambda w: (w["priority"], w["seq"]))
-            if waiter["stale"]():
-                self._drop(waiter)
-                continue
+            ordered = sorted(self.waiters,
+                             key=lambda w: (w["priority"], w["seq"]))
+            waiter = None
+            dropped = False
+            for candidate in ordered:
+                if candidate["stale"]():
+                    self._drop(candidate)
+                    dropped = True
+                    break
+                if self._eligible(candidate):
+                    waiter = candidate
+                    break
+            if waiter is None:
+                if dropped:
+                    continue   # re-scan without the stale waiter
+                # Every queued waiter is head work held out of
+                # the reserved slot.
+                break
             self.waiters.remove(waiter)
             self.running += 1
+            if waiter["key"]:
+                self._running_priorities[waiter["key"]] = \
+                    waiter["priority"]
+            if waiter["priority"] > PREFETCH_PRIORITY_NEXT:
+                self.running_head += 1
             waiter["granted"] = True
             waiter["event"].set()
 
@@ -646,12 +759,16 @@ class _PrefetchGate:
             if waiter in self.waiters:
                 self.waiters.remove(waiter)
             elif waiter["granted"]:
-                self.release()
+                self.release(waiter["priority"])
             raise
         return waiter["granted"]
 
-    def release(self):
+    def release(self, priority=PREFETCH_PRIORITY_NEXT, key=None):
+        if key:
+            priority = self._running_priorities.pop(key, priority)
         self.running = max(0, self.running - 1)
+        if priority > PREFETCH_PRIORITY_NEXT:
+            self.running_head = max(0, self.running_head - 1)
         self._pump()
 
 
@@ -1253,19 +1370,78 @@ def _search_unsupported_benched(source, platform, action, now=None):
          action), 0) > now
 
 
+def _bench_probe_after(source, platform, kind, action=None):
+    """Seconds a bench must age before a half-open probe.
+
+    Doubles per consecutive failure (the streak the graduated
+    bench durations already track), capped: the first failure
+    probes after SEARCH_BENCH_PROBE_AFTER_SECONDS, a searcher
+    that keeps failing its probe -- the 3500ms-timeout searcher
+    re-benched round after round in production -- backs off
+    120/240/480s instead of paying a full call timeout every
+    minute and holding the floor slot while it does. An answer
+    resets the streak, so a recovered searcher probes fast
+    again after any later single failure."""
+    key = (source["id"], source.get("script_hash"), platform)
+    if kind == "unsupported":
+        streak = _search_unsupported_streak.get(
+            key + (action,), 0)
+    elif kind == "error":
+        streak = _search_error_streak.get(key, 0)
+    else:
+        streak = _search_slow_streak.get(key, 0)
+    return min(
+        SEARCH_BENCH_PROBE_AFTER_SECONDS
+        * 2 ** max(streak - 1, 0),
+        SEARCH_BENCH_PROBE_MAX_SECONDS)
+
+
 def _bench_probe_aged(source, platform, kind, action=None,
                       now=None):
     """Half-open eligibility: this bench was noted at least
-    SEARCH_BENCH_PROBE_AFTER_SECONDS ago, so probing it back in
-    (as hedge) is gradual recovery, not re-asking a searcher
-    that just proved itself dead. No noted time = fresh."""
+    _bench_probe_after ago, so probing it back in (as hedge) is
+    gradual recovery, not re-asking a searcher that just proved
+    itself dead. No noted time = fresh."""
     if now is None:
         now = time.monotonic()
     key = (source["id"], source.get("script_hash"), platform)
     key = key + ((action, kind) if action is not None else (kind,))
     noted = _search_bench_noted_at.get(key)
     return noted is not None and \
-        now - noted >= SEARCH_BENCH_PROBE_AFTER_SECONDS
+        now - noted >= _bench_probe_after(
+            source, platform, kind, action)
+
+
+def _search_probe_claimed(source, platform, kind, now=None):
+    """Another search already holds this bench's half-open
+    probe: restoring it here too would run concurrent probes
+    of one benched searcher on one worker, and the contention
+    is itself what timed the probes out and re-benched it."""
+    if now is None:
+        now = time.monotonic()
+    key = (source["id"], source.get("script_hash"), platform,
+           kind)
+    return _search_probe_claims.get(key, 0) > now
+
+
+def _claim_search_probe(source, platform, kind, ttl, now=None):
+    if now is None:
+        now = time.monotonic()
+    for key in [k for k, until in _search_probe_claims.items()
+                if until <= now]:
+        del _search_probe_claims[key]
+    _search_probe_claims[
+        (source["id"], source.get("script_hash"), platform,
+         kind)] = now + ttl
+
+
+def _release_search_probe(source, platform, kind):
+    """The probe's verdict landed (bench cleared or re-noted):
+    the claim has done its job. A restored hedge that never
+    launched releases by claim expiry instead."""
+    _search_probe_claims.pop(
+        (source["id"], source.get("script_hash"), platform,
+         kind), None)
 
 
 def _note_search_unsupported(source, platform, action):
@@ -1295,6 +1471,7 @@ def _clear_search_unsupported(source, platform, action):
     _search_unsupported_until.pop(key, None)
     _search_unsupported_streak.pop(key, None)
     _search_bench_noted_at.pop(key + ("unsupported",), None)
+    _release_search_probe(source, platform, "unsupported")
 
 
 def _search_error_category(exc):
@@ -1337,6 +1514,7 @@ def _note_search_error(source, platform, category):
                 else SEARCH_ERROR_BENCH_SECONDS)
     _search_error_until[key] = now + duration
     _search_bench_noted_at[key + ("error",)] = now
+    _release_search_probe(source, platform, "error")
     if fresh:
         log.info("identity searcher error-benched source=%s "
                  "platform=%s category=%s streak=%d; benched %ds "
@@ -1353,6 +1531,7 @@ def _clear_search_error(source, platform):
     _search_error_streak.pop(key, None)
     _search_error_until.pop(key, None)
     _search_bench_noted_at.pop(key + ("error",), None)
+    _release_search_probe(source, platform, "error")
 
 
 def _note_search_slow(source, platform):
@@ -1370,6 +1549,7 @@ def _note_search_slow(source, platform):
                 else SEARCH_SLOW_BENCH_SECONDS)
     _search_slow_until[key] = now + duration
     _search_bench_noted_at[key + ("slow",)] = now
+    _release_search_probe(source, platform, "slow")
     if fresh:
         log.info("identity searcher slow source=%s platform=%s "
                  "streak=%d; benched %ds for prefetch",
@@ -1384,6 +1564,7 @@ def _clear_search_slow(source, platform):
     _search_slow_until.pop(key, None)
     _search_slow_streak.pop(key, None)
     _search_bench_noted_at.pop(key + ("slow",), None)
+    _release_search_probe(source, platform, "slow")
 
 
 def _note_dead_endpoint(source, platform, host):
@@ -1421,6 +1602,85 @@ def _dead_endpoint_benched(source, platform):
         entry = _dead_endpoints.get(
             (source["id"], source.get("script_hash"), platform))
     return bool(entry and entry[0] > time.monotonic())
+
+
+def _fake_tier_key(source, platform):
+    if not source or source.get("id") is None:
+        return None
+    return (source["id"], source.get("script_hash"), platform)
+
+
+def _note_fake_tier(source, platform, claimed, actual, title):
+    """Record one proven claimed>actual verdict.
+
+    Strikes count DISTINCT songs only: the same song re-raced
+    (prefetch, tap, upgrade, its flac AND flac24bit candidates)
+    is one catalogue gap, not a pattern. At FAKE_TIER_STRIKES
+    the tiers above the proven actual are benched for
+    FAKE_TIER_BENCH_SECONDS -- the source keeps racing at the
+    tier it really serves, so playback loses nothing, but it
+    stops occupying the first-wave slot of a tier it fakes and
+    stops arming the grace clock with fast low-tier bytes.
+    A repeat fake after the bench expires re-benches at once
+    (strikes are kept until a genuine delivery clears them)."""
+    key = _fake_tier_key(source, platform)
+    if key is None:
+        return
+    now = time.monotonic()
+    with _dead_lock:
+        entry = _fake_tier.setdefault(key, {
+            "strikes": 0, "last_title": None, "cap": actual,
+            "until": 0.0})
+        if entry["last_title"] != title:
+            entry["strikes"] += 1
+            entry["last_title"] = title
+        # The cap only ever tightens on a fresh verdict: a
+        # later 320k proof must not raise a cap a 128k proof
+        # already set, and vice versa the lowest proven tier
+        # is what the source demonstrably serves.
+        if TOKEN_ORDER.index(actual) < TOKEN_ORDER.index(
+                entry["cap"]):
+            entry["cap"] = actual
+        benched = entry["strikes"] >= FAKE_TIER_STRIKES
+        fresh = benched and entry["until"] <= now
+        if benched:
+            entry["until"] = now + FAKE_TIER_BENCH_SECONDS
+        strikes = entry["strikes"]
+        cap = entry["cap"]
+    if fresh:
+        log.info("fake tier benched source=%s platform=%s "
+                 "claimed=%s cap=%s strikes=%d for %ds",
+                 source.get("name"), platform, claimed, cap,
+                 strikes, FAKE_TIER_BENCH_SECONDS)
+
+
+def _clear_fake_tier(source, platform, claimed):
+    """A genuine delivery at a tier above the proven cap: the
+    source can serve it after all, so strikes and any bench
+    clear. A genuine delivery AT the cap (asked 320k, got
+    320k) proves nothing about the faked tier and clears
+    nothing."""
+    key = _fake_tier_key(source, platform)
+    if key is None or claimed not in TOKEN_ORDER:
+        return
+    with _dead_lock:
+        entry = _fake_tier.get(key)
+        if entry and TOKEN_ORDER.index(claimed) \
+                > TOKEN_ORDER.index(entry["cap"]):
+            _fake_tier.pop(key, None)
+
+
+def _fake_tier_benched(source, platform, token):
+    """Is this source+platform benched for racing `token`
+    (a tier above its proven actual)?"""
+    key = _fake_tier_key(source, platform)
+    if key is None or token not in TOKEN_ORDER:
+        return False
+    with _dead_lock:
+        entry = _fake_tier.get(key)
+    return bool(entry and entry["until"] > time.monotonic()
+                and TOKEN_ORDER.index(token)
+                > TOKEN_ORDER.index(entry["cap"]))
 
 
 def _tokens(quality, declared):
@@ -2226,12 +2486,17 @@ def _identity_key(req, include_duration=True, legacy=False):
 class _Candidate:
     __slots__ = ("source", "platform", "token", "info", "delay",
                  "started", "called", "called_at", "rank", "seq",
-                 "undeclared")
+                 "undeclared", "claimed_token")
 
     def __init__(self, source, platform, token, info, rank=0):
         self.source = source
         self.platform = platform
         self.token = token
+        # Tier the source was ASKED for; _demote_to_actual moves
+        # token/rank to the proven tier but claimed_token keeps
+        # the lie on record, so health/winner accounting can
+        # tell a genuine win from a fake-tier one.
+        self.claimed_token = token
         self.info = info
         self.delay = 0.0
         self.started = False
@@ -2285,6 +2550,14 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                 str(t).strip().lower() in TOKEN_ORDER
                 for t in declared.get("qualitys", []))
             for token in tokens:
+                if _fake_tier_benched(source, platform, token):
+                    # Proven fake at this tier on distinct
+                    # songs: asking again only re-delivers
+                    # the low tier fast, arms the grace clock
+                    # against the genuine higher candidate,
+                    # and holds a first-wave slot. Its real
+                    # tier below still races.
+                    continue
                 rank = _rank(req.quality, token, tokens)
                 candidate = _Candidate(
                     source, platform, token,
@@ -2585,17 +2858,28 @@ def _demote_to_actual(candidate, verdict, req):
     Never promotes: bytes above the claimed tier stay labelled
     claimed (the explicit ceiling; the download landing files
     the true tier plus a claimed-tier alias). Returns True
-    when demoted."""
+    when demoted. The verdict also feeds the fake-tier bench
+    (_note_fake_tier): demoting the candidate alone left the
+    source claiming the same fake tier on the next song, and
+    the next, earning health success each time."""
     actual = verdict.get("actual_quality")
-    if actual not in TOKEN_ORDER \
-            or candidate.token not in TOKEN_ORDER \
-            or TOKEN_ORDER.index(actual) \
-            >= TOKEN_ORDER.index(candidate.token):
+    claimed = candidate.claimed_token
+    if actual not in TOKEN_ORDER or claimed not in TOKEN_ORDER:
         return False
+    if TOKEN_ORDER.index(actual) >= TOKEN_ORDER.index(claimed):
+        if not candidate.undeclared:
+            _clear_fake_tier(candidate.source, candidate.platform,
+                             claimed)
+        return False
+    if candidate.token == actual:
+        return False  # already demoted by an earlier probe
     log.info("claimed quality corrected title=%s claimed=%s "
              "actual=%s source=%s platform=%s",
-             req.title[:64], candidate.token, actual,
+             req.title[:64], claimed, actual,
              candidate.source.get("name"), candidate.platform)
+    if not candidate.undeclared:
+        _note_fake_tier(candidate.source, candidate.platform,
+                        claimed, actual, req.title)
     candidate.token = actual
     candidate.rank = _rank(req.quality, actual, [actual])
     return True
@@ -2792,16 +3076,22 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         # cut: its own call start + the exposure floor. A
         # candidate still in its launch delay has not been
         # called; its delay is our scheduling, so the floor
-        # runs from race start + delay. The EARLIEST higher
-        # candidate sets the floor -- later same-tier candidates
-        # do not extend it, or a second wave would hold every
-        # race open.
+        # runs from race start + delay. The LATEST-starting
+        # pending higher candidate sets the floor: the old
+        # earliest-start rule short-changed every second-wave
+        # candidate by its wave delay, and when the earliest
+        # candidate then failed or demoted as fake, the genuine
+        # candidate behind it was cut before its own floor --
+        # production tier grace cut winner=flac
+        # best_cut=flac24bit. Launch delays are bounded
+        # (tier stagger + wave delay), so the extension is
+        # bounded too; it cannot hold a race open.
         starts = [(c.called_at if c.called_at is not None
                    else race_started + c.delay)
                   for c in pending.values() if c.rank < best_rank]
         if not starts or not min_higher_exposure:
             return 0.0
-        return min(starts) + min_higher_exposure
+        return max(starts) + min_higher_exposure
 
     try:
         while pending:
@@ -2819,6 +3109,16 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     # exposure floor) from that win.
                     grace_rank = best_rank
                     grace_end = max(now + tier_grace,
+                                    exposure_floor(best_rank))
+                else:
+                    # Recompute against the candidates still
+                    # pending: if the higher candidate the
+                    # floor was computed for has since failed
+                    # or demoted as fake, the genuine one
+                    # behind it (later start) is owed its own
+                    # full floor, not the remainder of the
+                    # first candidate's.
+                    grace_end = max(grace_end,
                                     exposure_floor(best_rank))
                 wait_until = min(budget_end, grace_end)
             elif fallback is not None:
@@ -2912,11 +3212,18 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         live_sources = {(item[3][0].source["id"],
                          item[3][0].source.get("script_hash"))
                         for item in live
-                        if not item[3][0].undeclared}
+                        if not item[3][0].undeclared
+                        and item[3][0].claimed_token
+                        == item[3][0].token}
         for source_id, script_hash in live_sources:
             _record_health(source_id, True, script_hash=script_hash)
+        # A demoted delivery earns no credit above, but it did
+        # deliver a playable address: a sibling candidate's
+        # failure must not count against the source either.
+        delivered_ids = {item[3][0].source["id"] for item in live
+                         if not item[3][0].undeclared}
         for source_id, script_hash in failed_sources:
-            if source_id not in {sid for sid, _h in live_sources}:
+            if source_id not in delivered_ids:
                 _record_health(source_id, False,
                                script_hash=script_hash)
         _cancel_background(pending)
@@ -2958,11 +3265,18 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         # which the old live-only check never reported.
         cut = [c for c in pending.values() if c.rank < winner[0].rank]
         if cut:
+            # grace= is the nominal tier grace; waited= is how
+            # long the race actually ran before cutting (the
+            # exposure floor usually extends it well past the
+            # grace, which the old line hid).
             log.info("tier grace cut title=%s winner=%s cut=%d "
-                     "best_cut=%s grace=%.1fs background=%s",
+                     "best_cut=%s grace=%.1fs waited=%.1fs "
+                     "exposure=%.1fs background=%s",
                      req.title[:64], winner[0].token, len(cut),
                      min(cut, key=lambda c: c.rank).token,
-                     tier_grace, background)
+                     tier_grace,
+                     time.monotonic() - race_started,
+                     min_higher_exposure, background)
             for candidate in cut:
                 # A fallback winner at budget end already rowed
                 # these as 超时未响应 above; a second
@@ -2995,10 +3309,17 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         # at streak 4 that kept delivering live addresses in the
         # same batch as the winner stayed one failure from
         # demotion. One credit per source, winner included.
+        # A demoted (claimed>actual) delivery earns NO credit:
+        # it is playable, so it is not a failure either, but
+        # crediting it let a fake-flac24bit source climb the
+        # health order and hold the first-wave slot of the
+        # tier it fakes, song after song.
         live_sources = {(item[3][0].source["id"],
                          item[3][0].source.get("script_hash"))
                         for item in live
-                        if not item[3][0].undeclared}
+                        if not item[3][0].undeclared
+                        and item[3][0].claimed_token
+                        == item[3][0].token}
         for source_id, script_hash in live_sources:
             _record_health(source_id, True, script_hash=script_hash)
         # Live losers earned health credit above but left no
@@ -3014,9 +3335,10 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             if loser is not winner_candidate:
                 attempts.append(loser.attempt(
                     "success", "验活通过（未胜出）", item[3][3]))
+        delivered_ids = {item[3][0].source["id"] for item in live
+                         if not item[3][0].undeclared}
         failed_sources = {item for item in failed_sources
-                          if item[0] not in
-                          {sid for sid, _hash in live_sources}}
+                          if item[0] not in delivered_ids}
         for source_id, script_hash in failed_sources:
             _record_health(source_id, False, script_hash=script_hash)
         if prefer_fallback:
@@ -3880,10 +4202,29 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     # SEARCH_BENCH_PROBE_AFTER_SECONDS.
     restored_items = []
     covered = {platform for _s, platform, _a, _e in searchers}
+    # Aged benches another search is already probing: counted
+    # for the log line, so searchers=1 below the floor says
+    # whether the probe is in flight or the benches are fresh.
+    probe_claimed = sum(
+        1 for item in restorable if item[6]
+        and _search_probe_claimed(item[2], item[3], item[1], now))
 
     def restore(item):
         restored_items.append(item)
         covered.add(item[3])
+        # Single-flight: claim this bench's probe for the whole
+        # search (queue wait + deadline extension included).
+        # Concurrent background searches skip a claimed bench
+        # instead of piling duplicate probes onto its worker;
+        # a foreground tap still probes (one song, and it
+        # ignores slow/error benches outright), but its claim
+        # still holds background duplicates off.
+        _claim_search_probe(item[2], item[3], item[1],
+                            timeout + 3.0, now)
+
+    def probe_available(item):
+        return not background or not _search_probe_claimed(
+            item[2], item[3], item[1], now)
 
     if not searchers and restorable:
         # Never bench the last searcher: the earliest-expiring
@@ -3894,8 +4235,10 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         # may have been a misread refusal and gets one probe
         # instead of sitting out the whole cooldown.
         candidates = [item for item in restorable
-                      if item[1] != "unsupported"] or \
-            [item for item in restorable if item[6]]
+                      if item[1] != "unsupported"
+                      and probe_available(item)] or \
+            [item for item in restorable
+             if item[6] and probe_available(item)]
         if candidates:
             restore(min(candidates, key=lambda item: item[0]))
     # Top the pool up to the floor, and give a platform with no
@@ -3906,7 +4249,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             (item for item in restorable
              if item not in restored_items),
             key=lambda item: (item[3] in covered, item[0])):
-        if not item[6]:
+        if not item[6] or not probe_available(item):
             continue
         if len(searchers) + len(restored_items) \
                 < SEARCH_MIN_SEARCHERS:
@@ -3919,10 +4262,12 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     if slow_benched or unsupported_benched or error_benched:
         log.info("identity searchers declared=%d searchers=%d "
                  "slow_benched=%d unsupported_benched=%d "
-                 "error_benched=%d restored=%s background=%s",
+                 "error_benched=%d restored=%s probe_claimed=%d "
+                 "background=%s",
                  declared, len(searchers) + len(restored_items),
                  slow_benched, unsupported_benched,
-                 error_benched, restored or "-", background)
+                 error_benched, restored or "-", probe_claimed,
+                 background)
     if not searchers and not restored_items:
         # Nobody declares search, or every declared searcher is
         # unsupported-benched: the alternate chain cannot run.
@@ -5004,6 +5349,17 @@ UPGRADE_SCHEDULE_DELAY_SECONDS = 10.0  # upgrade race starts this
                                 # foreground resolves on the same
                                 # workers (test_resolve SSRF sibling
                                 # candidate starved past the win)
+UPGRADE_CONCURRENCY = 2         # upgrade races in flight at once.
+                                # They bypass the prefetch gate (no
+                                # slot held), so without a cap a
+                                # batch of low-tier wins spawned up
+                                # to PREFETCH_QUEUE_LIMIT of them,
+                                # each taking a background identity
+                                # slot (cap 3, FIFO) ahead of the
+                                # next-track prefetches and holding
+                                # it through a 20s budget. Refused
+                                # schedules stamp no spell, so the
+                                # next play/hit re-asks.
 
 
 def _below_desired(req, token):
@@ -5079,6 +5435,8 @@ def _schedule_upgrade(req, user_id, digest,
         # an inconclusive race that had earned a 15-minute retry.
         if now - last_attempt < last_spell:
             return False
+    if len(_upgrade_inflight) >= UPGRADE_CONCURRENCY:
+        return False
     if len(_upgrade_inflight) + len(_prefetch_inflight) \
             >= PREFETCH_QUEUE_LIMIT:
         return False
@@ -5448,10 +5806,13 @@ async def _resolve_track_inner(req, user_id, background=False,
                 priority=song_cache.DOWNLOAD_PRIORITY_UPGRADE
                 if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL)
         if confirmed and candidate.source["id"] is not None \
-                and not candidate.undeclared:
+                and not candidate.undeclared \
+                and candidate.claimed_token == candidate.token:
             # Winner boost only for a CONFIRMED winner, and only
             # on the platform it won on. An undeclared-tier win
-            # is not health-accounted (see _tokens).
+            # is not health-accounted (see _tokens), and neither
+            # is a demoted fake-tier win: the boost would jump
+            # it back into the first wave of the tier it fakes.
             _set_last_winner(candidate.source["id"],
                              candidate.platform)
         if not cached and confirmed \
@@ -6269,6 +6630,10 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
             entry.pop("confirming", None)
         return
     entry.pop("confirming", None)
+    # Demote BEFORE health/winner accounting: a fake-tier
+    # address confirms playable but must not earn the success
+    # or the winner boost (see _race_buckets / finish).
+    demoted = _demote_to_actual(candidate, verdict, req)
     # The unconfirmed winner earned no health success in its
     # race (the probe had not verified it); confirmation is
     # that verification, so record it now -- sources winning
@@ -6277,12 +6642,13 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
     # confirming flag dedupes spawns and a confirmed entry
     # returns at the top.
     if not candidate.undeclared \
+            and candidate.claimed_token == candidate.token \
             and candidate.source.get("id") is not None \
             and not entry.get("health_recorded"):
         entry["health_recorded"] = True
         _record_health(candidate.source["id"], True,
                        script_hash=candidate.source.get("script_hash"))
-    if _demote_to_actual(candidate, verdict, req):
+    if demoted:
         # The address confirms playable but at a lower tier
         # than claimed (fake flac): the entry is filed under
         # the claimed tier, so evict it and let the fresh
@@ -6301,7 +6667,8 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
         entry["expires"] = now + CACHE_TTL
         entry["verified_at"] = now
         _touch_resolved(entry)
-        if not candidate.undeclared:
+        if not candidate.undeclared \
+                and candidate.claimed_token == candidate.token:
             _set_last_winner(candidate.source["id"],
                              candidate.platform)
     elif all(item is None for item in current):
@@ -6309,7 +6676,8 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
         # verified now; file it fresh. A different entry in place
         # is newer and is never clobbered.
         _store_resolved(req, candidate, url, confirmed=True)
-        if not candidate.undeclared:
+        if not candidate.undeclared \
+                and candidate.claimed_token == candidate.token:
             _set_last_winner(candidate.source["id"],
                              candidate.platform)
 
@@ -6512,6 +6880,12 @@ async def _probe_resolved_entry(cached, req, timeout):
                                  "title=%s claimed=%s actual=%s",
                                  req.title[:64],
                                  cached["quality"], actual)
+                        if not cached.get("undeclared"):
+                            _note_fake_tier(
+                                cached.get("source") or {},
+                                cached.get("platform"),
+                                cached["quality"], actual,
+                                req.title)
                         cached["quality"] = actual
                     now = time.monotonic()
                     cached["verified_at"] = now
@@ -6846,39 +7220,93 @@ async def _prefetch_one(req, user_id, generation=0,
                     break
                 # Address died between peek and resolve: fall
                 # through to the normal slotted race below.
-            slot_wait_started = time.monotonic()
-            # Priority gate, not FIFO: next-track items take the
-            # next freed slot ahead of queued head preheat, and an
-            # item superseded while queued drops without holding
-            # a slot (rapid skipping used to leave the queue
-            # warming songs already skipped past while the actual
-            # next track waited behind them; running races still
-            # finish). queue_ms therefore measures only races
-            # actually running ahead of this song.
-            gate = _get_prefetch_gate()
-            granted = await gate.acquire(priority, stale, key)
-            if attempt == 0:
-                queue_ms = int(
-                    (time.monotonic() - slot_wait_started) * 1000)
-            if not granted:
-                log.info("prefetch stale-drop title=%s",
-                         req.title[:64])
-                return
-            try:
-                # No _already_cached re-check inside the slot: the
-                # batch check already ran it before queueing, and
-                # the resolve's own file_hit repeats the same
-                # multi-digest lookup (up to the 2s background
-                # budget on a slow NAS relay) and serves a landed
-                # desired-tier file without racing. The duplicate
-                # scan sat serially inside one of three prefetch
-                # slots in front of every cold race -- up to ~4s
-                # of lookup before identity search even started,
-                # and it delayed the songs queued behind it too.
-                status, _body = await _resolve_track(
-                    req, user_id, log=False, background=True)
-            finally:
-                gate.release()
+            # A duplicate of this song may already be racing as
+            # the dedupe leader (catalog warm under user 0 vs the
+            # client's next-track item under the real user: the
+            # prefetch keys differ, so both queue). Joining that
+            # leader inside a gate slot held one of three slots
+            # for the leader's whole race doing no work of its
+            # own, starving cold songs behind it. Join OUTSIDE
+            # the slot; only a leader that lost earns this item
+            # its own slotted race. The same check repeats after
+            # a grant, for a leader that appeared while this
+            # item queued.
+            joined_won = False
+            for _slot_round in range(3):
+                leader = _inflight.get(_dedupe_key(req))
+                if leader is not None and not leader[0].done():
+                    leader_duration = _inflight_durations.get(
+                        _dedupe_key(req), 0)
+                    if not (leader_duration and req.duration_ms
+                            and abs(leader_duration
+                                    - req.duration_ms) > 15000):
+                        leader_budget = (
+                            BACKGROUND_TOTAL_BUDGET if leader[1]
+                            else TOTAL_BUDGET)
+                        wait = (leader[2] + leader_budget
+                                + LEADER_WAIT_SLACK_SECONDS
+                                - time.monotonic())
+                        try:
+                            leader_status, _lb = await asyncio.wait_for(
+                                asyncio.shield(leader[0]),
+                                max(0.0, wait))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            leader_status = None
+                        if leader_status == 200:
+                            status = 200
+                            joined_won = True
+                            break
+                        if stale():
+                            log.info("prefetch stale-drop title=%s",
+                                     req.title[:64])
+                            return
+                slot_wait_started = time.monotonic()
+                # Priority gate, not FIFO: next-track items take
+                # the next freed slot ahead of queued head
+                # preheat (and one slot is reserved for them --
+                # see _PrefetchGate._eligible), and an item
+                # superseded while queued drops without holding
+                # a slot. queue_ms therefore measures only races
+                # actually running ahead of this song.
+                gate = _get_prefetch_gate()
+                granted = await gate.acquire(priority, stale, key)
+                if attempt == 0 and _slot_round == 0:
+                    queue_ms = int(
+                        (time.monotonic() - slot_wait_started) * 1000)
+                if not granted:
+                    log.info("prefetch stale-drop title=%s",
+                             req.title[:64])
+                    return
+                # A leader (or a warm address) appeared while
+                # queued: hand the slot back and join / fast-path
+                # outside it instead of waiting inside.
+                leader = _inflight.get(_dedupe_key(req))
+                if (leader is not None and not leader[0].done()) \
+                        or _resolved_peek_warm(req):
+                    gate.release(priority, key)
+                    if _resolved_peek_warm(req):
+                        status, _body = await _resolve_track(
+                            req, user_id, log=False, background=True)
+                        if status == 200:
+                            joined_won = True
+                            break
+                    continue
+                try:
+                    # No _already_cached re-check inside the slot:
+                    # the batch check already ran it before
+                    # queueing, and the resolve's own file_hit
+                    # repeats the same multi-digest lookup and
+                    # serves a landed desired-tier file without
+                    # racing. The duplicate scan sat serially
+                    # inside one of three prefetch slots in front
+                    # of every cold race.
+                    status, _body = await _resolve_track(
+                        req, user_id, log=False, background=True)
+                finally:
+                    gate.release(priority, key)
+                break
             if status == 200:
                 _note_prefetch_satisfied(req)
                 break
@@ -6919,24 +7347,36 @@ def warm_catalog_songs(items, limit=6):
     next-track prefetch then only has to top up. Best-effort:
     bounded by the same queue limit, already-queued songs are
     skipped, failures only log inside _prefetch_one."""
-    queued = 0
+    requests = []
     for item in list(items)[:limit]:
-        if len(_prefetch_inflight) + len(_upgrade_inflight) \
-                >= PREFETCH_QUEUE_LIMIT:
-            break
         credits = (item.metadata.get("artists")
                    or item.metadata.get("artist")
                    or item.subtitle or "")
         artists = [part.strip() for part in
                    re.split(r"\s*/\s*", credits) if part.strip()]
         try:
-            req = ResolveRequest(
+            requests.append(ResolveRequest(
                 title=item.title, artists=artists,
                 album=item.metadata.get("album", ""),
                 duration_ms=item.duration_ms or 0,
-                platform="qs", platform_id=item.id)
+                platform="qs", platform_id=item.id))
         except ValidationError:
             continue
+    # Register this draw as user 0's head batch: queued warm
+    # items from the previous draw (a refill the listener has
+    # already skipped past, or a mode switch) stale-drop instead
+    # of holding slots. Generation 0 never went stale, so every
+    # draw's six items piled up behind the last draw's. Items in
+    # this draw survive via the latest-keys set, inflight or not.
+    generation = _prefetch_register_batch(
+        0, {_prefetch_key(req, 0) for req in requests},
+        priority=PREFETCH_PRIORITY_HEAD)
+    _get_prefetch_gate().drop_stale()
+    queued = 0
+    for req in requests:
+        if len(_prefetch_inflight) + len(_upgrade_inflight) \
+                >= PREFETCH_QUEUE_LIMIT:
+            break
         key = _prefetch_key(req, 0)
         if key in _prefetch_inflight:
             continue
@@ -6945,7 +7385,7 @@ def warm_catalog_songs(items, limit=6):
         _prefetch_inflight.add(key)
         # Head priority: nobody pressed play on these yet, so a
         # real next-track window always takes slots ahead of them.
-        _spawn(_prefetch_one(req, 0, 0,
+        _spawn(_prefetch_one(req, 0, generation,
                              priority=PREFETCH_PRIORITY_HEAD))
         queued += 1
     if queued:

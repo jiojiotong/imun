@@ -154,6 +154,15 @@ class QishuiAccount:
         self._save_lock = asyncio.Lock()
         self._state_revoked = False
         self._sign_failed_at = -3600.0
+        # Shared httpx clients (signer + signed feed): a fresh
+        # AsyncClient per page paid a new TLS handshake to
+        # api.qishui.com on every familiar/fresh draw, serially
+        # in front of the first song (feed page ~1.3-1.7s
+        # upstream, 1788ms end to end in production). Reused
+        # clients keep the connection warm between draws.
+        self._signer_client = None
+        self._feed_client = None
+        self._persist_tasks = set()
         # query -> (expires, rows, exhausted): one upstream ranking
         # snapshot per query, so page 2 slices the same list page 1
         # came from instead of re-drawing (and possibly reordering)
@@ -377,6 +386,14 @@ class QishuiAccount:
                 return
             self._last_persist_at = time.monotonic()
 
+    def _shared_client(self, slot, **kwargs):
+        client = getattr(self, slot)
+        if client is None or client.is_closed:
+            import httpx
+            client = httpx.AsyncClient(**kwargs)
+            setattr(self, slot, client)
+        return client
+
     async def _absorb_response_cookies(self, response):
         """Signed feed goes through httpx, not the browser jar, so
         its Set-Cookie rotation never reached the saved state."""
@@ -399,7 +416,16 @@ class QishuiAccount:
                             exc_info=True)
                 return
             self._last_persist_at = -3600.0
-            await self._persist_throttled()
+            # Persist off the response path: the storage_state
+            # dump (browser IPC + file replace) sat serially
+            # after the upstream page, in front of the first
+            # song, on every cookie rotation. The jar already
+            # holds the rotated cookies for the next page; the
+            # dump only guards a restart, and _save_locked still
+            # refuses to write after logout.
+            task = asyncio.ensure_future(self._persist_throttled())
+            self._persist_tasks.add(task)
+            task.add_done_callback(self._persist_tasks.discard)
 
     async def _passport(self, address, method="POST", headers=None, body=None):
         # Let the real browser manage origin, cookies, UA and verification.
@@ -1206,9 +1232,9 @@ class QishuiAccount:
         payload = {"url": url, "method": method, "body": body, "headers": headers,
                    "ts_ms": int(time.time() * 1000)}
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                r = await client.post(signer, json=payload, headers=(
-                    {"Authorization": f"Bearer {token}"} if token else {}))
+            client = self._shared_client("_signer_client", timeout=10)
+            r = await client.post(signer, json=payload, headers=(
+                {"Authorization": f"Bearer {token}"} if token else {}))
             r.raise_for_status()
         except Exception:
             self._sign_failed_at = time.monotonic()
@@ -1488,10 +1514,11 @@ class QishuiAccount:
             if value:
                 url += f"&{name}={quote(value, safe='')}"
         headers.update(signed)
-        import httpx
         try:
-            async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
-                r = await client.post(url, content=body.encode(), headers=headers)
+            client = self._shared_client(
+                "_feed_client", timeout=12, trust_env=False)
+            r = await client.post(url, content=body.encode(),
+                                  headers=headers)
         except Exception:
             log.warning("qishui feed %s upstream unavailable", path)
             return None

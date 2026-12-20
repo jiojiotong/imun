@@ -35,6 +35,7 @@ REQ = R.ResolveRequest(title="tier-song", artists=["a"],
 
 class TierGraceTest(unittest.TestCase):
     def setUp(self):
+        R._fake_tier.clear()
         self.lat = {}
         self.verdicts = {}
         self.real_pool = R.pool
@@ -59,6 +60,7 @@ class TierGraceTest(unittest.TestCase):
         R._record_health = lambda *a, **_kw: None
 
     def tearDown(self):
+        R._fake_tier.clear()
         R.pool = self.real_pool
         R._probe = self.real_probe
         R._unwrap_endpoint = self.real_unwrap
@@ -137,6 +139,121 @@ class TierGraceTest(unittest.TestCase):
         self.assertEqual(outcome[0].token, "320k")
         self.assertEqual(outcome[0].rank, 2)
         self.assertTrue(R._below_desired(REQ, outcome[0].token))
+
+    def test_fake_tier_benched_after_distinct_songs(self):
+        # Production: one source claimed flac24bit and
+        # delivered 320k song after song, keeping its
+        # first-wave flac24bit slot every time. Two proven
+        # fakes on DISTINCT songs bench the tiers above the
+        # proven actual; the same song re-raced is one strike,
+        # and the tier it really serves still races.
+        source = {"id": 9001, "name": "fake24",
+                  "script_hash": "h9001"}
+        caps = {9001: {"kw": {"actions": ["musicUrl"],
+                              "qualitys": ["flac24bit", "flac",
+                                           "320k"]}}}
+        req = R.ResolveRequest(title="song-a", artists=["a"],
+                               duration_ms=240000, platform="kw",
+                               platform_id="1",
+                               quality="flac24bit")
+
+        def raced_tokens():
+            buckets = R._build_buckets(req, [source], caps,
+                                       {"kw": "1"})
+            return {c.token for b in buckets.values() for c in b}
+
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-a")
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-a")
+        self.assertIn("flac24bit", raced_tokens())
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-b")
+        self.assertEqual(raced_tokens(), {"320k"})
+        # A genuine delivery AT the cap clears nothing; one
+        # above it (after the bench) clears strikes + bench.
+        R._clear_fake_tier(source, "kw", "320k")
+        self.assertEqual(raced_tokens(), {"320k"})
+        R._clear_fake_tier(source, "kw", "flac")
+        self.assertIn("flac24bit", raced_tokens())
+        # Repeat fake after a bench expires re-benches at once
+        # (strikes kept), without needing two fresh songs.
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-c")
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-d")
+        self.assertEqual(raced_tokens(), {"320k"})
+        entry = R._fake_tier[(9001, "h9001", "kw")]
+        entry["until"] = time.monotonic() - 1
+        self.assertIn("flac24bit", raced_tokens())
+        R._note_fake_tier(source, "kw", "flac24bit", "320k",
+                          "song-e")
+        self.assertEqual(raced_tokens(), {"320k"})
+
+    def test_fake_winner_earns_no_health_credit(self):
+        # The demoted fake win is playable (no failure), but
+        # crediting it let the source climb the health order
+        # and hold the first-wave slot of the tier it fakes.
+        records = []
+        R._record_health = lambda sid, ok, **_kw: records.append(
+            (sid, ok))
+        self.lat.update({"flac": 0.05, "320k": 0.2})
+        self.verdicts["flac"] = {"ok": True,
+                                 "actual_quality": "320k"}
+        outcome = self.race(background=True)
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertEqual(outcome[0].claimed_token, "flac")
+        self.assertEqual(records, [])
+        # A genuine win still earns its credit.
+        self.verdicts.clear()
+        self.lat.update({"flac": 0.05, "320k": 0.2})
+        outcome = self.race(background=True)
+        self.assertEqual(outcome[0].token, "flac")
+        self.assertEqual(records, [(1, True)])
+
+    def test_exposure_floor_covers_second_wave_flac24bit(self):
+        # Explicit flac24bit background shape, scaled down:
+        # genuine flac confirms at 0.1s, a fake flac24bit
+        # demotes to 320k at 0.15s, and the genuine flac24bit
+        # is second-wave (starts 0.3s, lands 1.1s). The old
+        # earliest-start floor (0 + 0.9s) cut it; its own
+        # floor is 0.3 + 0.9s, which saves it.
+        self.assertGreaterEqual(
+            R.BACKGROUND_MIN_HIGHER_EXPOSURE, 4.5)
+        lat = {9101: 0.1, 9102: 0.15, 9103: 0.8}
+
+        async def fake_call(source, platform, action, info,
+                            timeout=None, background=False, **_kw):
+            await asyncio.sleep(lat[source["id"]])
+            return {"url": "https://cdn.example/"
+                           f"{source['id']}.audio"}
+
+        async def fake_probe(url, duration_ms, timeout):
+            if "/9102." in url:
+                return {"ok": True, "actual_quality": "320k"}
+            return {"ok": True}
+
+        R.pool = type("P", (), {"call": staticmethod(fake_call)})()
+        R._probe = fake_probe
+        req = R.ResolveRequest(title="floor-song", artists=["a"],
+                               duration_ms=240000, platform="kw",
+                               platform_id="1",
+                               quality="flac24bit")
+        buckets = {}
+        for rank, token, delay, sid in [
+                (1, "flac", 0.0, 9101),
+                (0, "flac24bit", 0.0, 9102),
+                (0, "flac24bit", 0.3, 9103)]:
+            cand = R._Candidate({"id": sid, "name": f"s{sid}"},
+                                "kw", token, {}, rank)
+            cand.delay = delay
+            buckets.setdefault(rank, []).append(cand)
+        outcome = asyncio.run(R._race_buckets(
+            buckets, req, time.monotonic() + 9, [],
+            background=True, tier_grace=0.2,
+            min_higher_exposure=0.9))
+        self.assertEqual(outcome[0].source["id"], 9103)
+        self.assertEqual(outcome[0].token, "flac24bit")
 
     def test_probe_actual_quality_classification(self):
         from app import audio_sources

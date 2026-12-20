@@ -63,6 +63,7 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
             dict(R._search_unsupported_streak),
             dict(R._search_slow_streak),
             dict(R._search_bench_noted_at),
+            dict(R._search_probe_claims),
             R._background_identity_active,
             settings.song_cache_dir, settings.song_cache_nas_dir)
         settings.song_cache_dir = self._tmp.name + "/cache"
@@ -80,6 +81,7 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
         R._search_unsupported_streak.clear()
         R._search_slow_streak.clear()
         R._search_bench_noted_at.clear()
+        R._search_probe_claims.clear()
         R._background_identity_active = 0
         # 101 is the healthiest kw searcher, 102 the hedge.
         R._health[101] = {
@@ -94,7 +96,7 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
         (health, loaded, id_loaded, identity, miss, inflight,
          slow, unsupported, error_until, error_streak,
          unsupported_streak, slow_streak, bench_noted,
-         active, cache_dir, nas_dir) = self._saved
+         probe_claims, active, cache_dir, nas_dir) = self._saved
         R._health.clear(); R._health.update(health)
         R._health_loaded = loaded
         R._identity_loaded = id_loaded
@@ -117,6 +119,8 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
         R._search_slow_streak.update(slow_streak)
         R._search_bench_noted_at.clear()
         R._search_bench_noted_at.update(bench_noted)
+        R._search_probe_claims.clear()
+        R._search_probe_claims.update(probe_claims)
         R._background_identity_active = active
         settings.song_cache_dir = cache_dir
         settings.song_cache_nas_dir = nas_dir
@@ -997,6 +1001,164 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(
             "restored=s201/tx/slow" in line
             for line in logs.output), logs.output)
+
+    def test_probe_interval_doubles_per_failure(self):
+        # Half-open backoff: first failure probes after 60s, a
+        # searcher that keeps failing its probe (production
+        # 3500ms timeout, re-benched round after round) backs
+        # off 120/240s, capped, instead of paying a full call
+        # timeout every minute inside its bench.
+        source = sources(201)[0]
+        now = time.monotonic()
+        key = (201, "h201", "tx")
+        R._search_bench_noted_at[key + ("error",)] = now - 61
+        R._search_error_streak[key] = 1
+        self.assertTrue(R._bench_probe_aged(
+            source, "tx", "error", now=now))
+        R._search_error_streak[key] = 2
+        self.assertFalse(R._bench_probe_aged(
+            source, "tx", "error", now=now))
+        R._search_bench_noted_at[key + ("error",)] = now - 121
+        self.assertTrue(R._bench_probe_aged(
+            source, "tx", "error", now=now))
+        # Cap: streak 5 would be 960s uncapped.
+        R._search_error_streak[key] = 5
+        self.assertEqual(
+            R._bench_probe_after(source, "tx", "error"),
+            R.SEARCH_BENCH_PROBE_MAX_SECONDS)
+        R._search_bench_noted_at[key + ("error",)] = \
+            now - R.SEARCH_BENCH_PROBE_MAX_SECONDS + 1
+        self.assertFalse(R._bench_probe_aged(
+            source, "tx", "error", now=now))
+        # Same doubling for slow and per-spelling unsupported.
+        R._search_slow_streak[key] = 3
+        self.assertEqual(
+            R._bench_probe_after(source, "tx", "slow"), 240)
+        R._search_unsupported_streak[key + ("search",)] = 2
+        self.assertEqual(R._bench_probe_after(
+            source, "tx", "unsupported", "search"), 120)
+        # No streak (bench noted by an older shape): base 60s.
+        self.assertEqual(R._bench_probe_after(
+            source, "kg", "error"),
+            R.SEARCH_BENCH_PROBE_AFTER_SECONDS)
+
+    async def test_concurrent_searches_single_flight_probe(self):
+        # Production shape: declared=5, 3 unsupported fresh + 1
+        # error aged, 1 healthy. Two concurrent prefetch
+        # searches used to BOTH restore and probe the aged
+        # error bench; the duplicate probes contended on its
+        # worker, timed out, and re-benched it. Now the first
+        # claims the probe and the second runs on the healthy
+        # searcher alone, saying so in the log.
+        now = time.monotonic()
+        R._search_error_until[(201, "h201", "tx")] = now + 100
+        R._search_error_streak[(201, "h201", "tx")] = 1
+        R._search_bench_noted_at[(201, "h201", "tx", "error")] = \
+            now - R.SEARCH_BENCH_PROBE_AFTER_SECONDS - 1
+        for sid, platform in ((202, "kg"), (203, "wy"),
+                              (204, "mg")):
+            for action in ("search", "musicSearch"):
+                R._search_unsupported_until[
+                    (sid, f"h{sid}", platform, action)] = \
+                    now + 1000
+                R._search_bench_noted_at[
+                    (sid, f"h{sid}", platform, action,
+                     "unsupported")] = now
+        calls = []
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            calls.append(source["id"])
+            if platform == "tx":
+                await asyncio.sleep(0.3)
+                return {"results": [hit(song_id="tx1")]}
+            return {"results": [hit(name="别的歌")]}
+        caps = {101: {"kw": {"actions": ["search"]}},
+                201: {"tx": {"actions": ["search"]}},
+                202: {"kg": {"actions": ["search"]}},
+                203: {"wy": {"actions": ["search"]}},
+                204: {"mg": {"actions": ["search"]}}}
+        platforms = ["kw", "tx", "kg", "wy", "mg"]
+        with patch.object(R.pool, "call", fake):
+            first = asyncio.create_task(R._search_identity(
+                req(), sources(101, 201, 202, 203, 204), caps,
+                platforms, 5.0, background=True))
+            await asyncio.sleep(0.1)
+            self.assertIn(201, calls)  # probe in flight
+            with self.assertLogs("imun.resolve",
+                                 level="INFO") as logs:
+                second = await R._search_identity(
+                    req(title="稻香"), sources(
+                        101, 201, 202, 203, 204), caps,
+                    platforms, 5.0, background=True)
+            pick = await first
+        self.assertEqual(pick["id"], "tx1")
+        self.assertIsNone(second)
+        # Exactly one probe of the benched searcher ran.
+        self.assertEqual(calls.count(201), 1)
+        self.assertTrue({202, 203, 204}.isdisjoint(calls))
+        self.assertTrue(any(
+            "declared=5" in line and "searchers=1" in line
+            and "unsupported_benched=3" in line
+            and "probe_claimed=1" in line
+            for line in logs.output), logs.output)
+        # The answering probe cleared bench and claim.
+        self.assertNotIn((201, "h201", "tx"),
+                         R._search_error_until)
+        self.assertFalse(R._search_probe_claimed(
+            sources(201)[0], "tx", "error"))
+
+    async def test_failed_probe_backs_off_next_probe(self):
+        # The timeout searcher: probe fails with another
+        # timeout, streak 2, so the next probe waits 120s of
+        # bench age, not 60 -- at 61s the pool stays at the
+        # healthy searcher, at 121s it probes again.
+        now = time.monotonic()
+        key = (201, "h201", "tx")
+        R._search_error_until[key] = now + 100
+        R._search_error_streak[key] = 1
+        R._search_bench_noted_at[key + ("error",)] = \
+            now - R.SEARCH_BENCH_PROBE_AFTER_SECONDS - 1
+        calls = []
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            calls.append(source["id"])
+            if platform == "tx":
+                raise lx_runtime.LXTimeout("search timeout")
+            return {"results": [hit(name="别的歌")]}
+        caps = {101: {"kw": {"actions": ["search"]}},
+                201: {"tx": {"actions": ["search"]}}}
+        with patch.object(R.pool, "call", fake):
+            pick = await R._search_identity(
+                req(), sources(101, 201), caps, ["kw", "tx"],
+                5.0, background=True)
+            self.assertIsNone(pick)
+            self.assertEqual(calls.count(201), 1)
+            self.assertEqual(R._search_error_streak[key], 2)
+            # 61s of bench age: aged for streak 1, not streak 2.
+            R._search_bench_noted_at[key + ("error",)] = \
+                time.monotonic() - 61
+            with self.assertLogs("imun.resolve",
+                                 level="INFO") as logs:
+                pick = await R._search_identity(
+                    req(title="乙歌"), sources(101, 201), caps,
+                    ["kw", "tx"], 5.0, background=True)
+            self.assertIsNone(pick)
+            self.assertEqual(calls.count(201), 1)
+            self.assertTrue(any(
+                "searchers=1" in line and "restored=-" in line
+                for line in logs.output), logs.output)
+            # 121s: probe again (claim was released by the
+            # re-bench verdict, not held to its TTL).
+            R._search_bench_noted_at[key + ("error",)] = \
+                time.monotonic() - 121
+            pick = await R._search_identity(
+                req(title="丙歌"), sources(101, 201), caps,
+                ["kw", "tx"], 5.0, background=True)
+            self.assertIsNone(pick)
+            self.assertEqual(calls.count(201), 2)
+            self.assertEqual(R._search_error_streak[key], 3)
 
     async def test_acceptable_exact_cut_never_slow_benches(self):
         # tx ran past the fair window but was cut because kw
