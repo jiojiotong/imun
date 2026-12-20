@@ -110,6 +110,10 @@ struct NowPlayingView: View {
     /// follows the finger (0 = resting at the current track).
     @State private var pageDragOffset: CGFloat = 0
     @State private var isCompletingPageSwipe = false
+    /// A swipe that lands while the previous page is still sliding out is
+    /// queued, not dropped: fast repeated swipes each advance one track.
+    @State private var pendingPageSwipe = false
+    @State private var pageSwipeGeneration = 0
     @State private var suppressAlbumTapUntil = Date.distantPast
     /// The full-page swipe-up pager is only active on the phone artwork page:
     /// lyrics and queue panels scroll, and other layouts have no next page.
@@ -133,7 +137,7 @@ struct NowPlayingView: View {
                 if pageDragOffset > 0 {
                     Group {
                         if let nextTrack = player.upNextTrackPreview {
-                            NowPlayingUpNextPage(track: nextTrack, width: geo.size.width, height: pageHeight)
+                            NowPlayingUpNextPage(track: nextTrack, width: geo.size.width, height: pageHeight).equatable()
                         } else {
                             NowPlayingUpNextLoadingPage(width: geo.size.width, height: pageHeight)
                         }
@@ -180,7 +184,7 @@ struct NowPlayingView: View {
             .frame(width: geo.size.width, height: pageHeight)
             #if os(iOS)
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
-                                 including: pageSwipeAllowed && !isCompletingPageSwipe ? .all : .none)
+                                 including: pageSwipeAllowed ? .all : .none)
             .simultaneousGesture(albumTapGuardGesture(), including: .all)
             #endif
         }
@@ -464,11 +468,25 @@ struct NowPlayingView: View {
                     if pageDragOffset != 0 { pageDragOffset = 0 }
                     return
                 }
-                pageDragOffset = min(pageHeight, -dy)
+                // Quantize to whole points: sub-point updates only re-render
+                // the whole player (fluid backdrop, lyrics) for no visible gain.
+                let offset = min(pageHeight, -dy).rounded()
+                if offset != pageDragOffset { pageDragOffset = offset }
             }
             .onEnded { value in
-                guard !isCompletingPageSwipe, pageDragOffset > 0 else { return }
                 let predictedUp = -value.predictedEndTranslation.height
+                if isCompletingPageSwipe {
+                    // The page is still sliding out; queue this swipe so a
+                    // fast second flick is not swallowed by the animation.
+                    let dragDistance = -value.translation.height
+                    if player.hasUpNextPage,
+                       dragDistance > pageHeight * 0.16
+                        || (dragDistance > 48 && predictedUp > pageHeight * 0.3) {
+                        pendingPageSwipe = true
+                    }
+                    return
+                }
+                guard pageDragOffset > 0 else { return }
                 let distance = pageDragOffset
                 let shouldAdvance = player.hasUpNextPage
                     && (distance > pageHeight * 0.16
@@ -486,30 +504,31 @@ struct NowPlayingView: View {
     private func completeUpNextPageSwipe(pageHeight: CGFloat) {
         guard !isCompletingPageSwipe else { return }
         isCompletingPageSwipe = true
-        let duration: TimeInterval = reducePlayerMotion ? 0.12 : 0.24
-        let previousTrackID = player.currentTrack?.id
+        pageSwipeGeneration += 1
+        let generation = pageSwipeGeneration
+        let duration: TimeInterval = reducePlayerMotion ? 0.10 : 0.18
         withAnimation(.easeOut(duration: duration)) {
             pageDragOffset = pageHeight
         }
+        // Advance immediately, not after the slide: the new track is in
+        // place when the offset resets, and a refill that resolves
+        // asynchronously (FM / Qishui continuation) must never hold the
+        // page at full offset with the gesture dead while it loads —
+        // that was the fast-swipe freeze (up to 6s on the preview page).
+        player.next()
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(duration))
-            player.next()
-            // Ordinary queue/playNext switches synchronously. FM refills and
-            // Qishui's next recommendation page are fetched asynchronously;
-            // keep the loading page up until the new track is actually here.
-            if player.currentTrack?.id == previousTrackID {
-                let deadline = Date().addingTimeInterval(6)
-                while Date() < deadline,
-                      player.currentTrack?.id == previousTrackID,
-                      !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(80))
-                }
-            }
+            guard generation == pageSwipeGeneration else { return }
             pageDragOffset = 0
             isCompletingPageSwipe = false
+            if pendingPageSwipe {
+                pendingPageSwipe = false
+                if player.hasUpNextPage {
+                    completeUpNextPageSwipe(pageHeight: pageHeight)
+                }
+            }
         }
     }
-
     private func portraitLayout(size: CGSize) -> some View {
         portraitControlsAutoHide(portraitLayoutContent(size: size), showsArtwork: portraitShowsArtwork)
     }

@@ -5,7 +5,7 @@ import SwiftUI
 /// the portrait artwork page so the page revealed under the dragged player
 /// reads as the upcoming song instead of a blank backdrop. Purely visual:
 /// the real NowPlayingView replaces it once the swipe commits.
-struct NowPlayingUpNextPage: View {
+struct NowPlayingUpNextPage: View, Equatable {
     let track: Track
     let width: CGFloat
     let height: CGFloat
@@ -51,6 +51,9 @@ struct NowPlayingUpNextPage: View {
                 .frame(width: width, height: height)
                 .blur(radius: 48)
                 .scaleEffect(1.2)
+                // Rasterize the full-screen blur once; during the drag only
+                // the offset changes and re-blurring every frame stalls it.
+                .drawingGroup()
                 .opacity(0.9)
             LinearGradient(colors: [Color.black.opacity(0.18), Color.black.opacity(0.78)],
                            startPoint: .top, endPoint: .bottom)
