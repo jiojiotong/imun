@@ -497,9 +497,9 @@ struct ImunAccountPanel: View {
 
     /// Downsize/crop to a 512px square JPEG before upload so the
     /// stored avatar stays small whatever the source photo was.
-    @MainActor private func uploadAvatar(_ data: Data, expectedUserID: String? = nil) async {
+    @MainActor private func uploadAvatar(_ data: Data, expectedUserID: Int?) async {
         guard !avatarBusy else { return }
-        let userID = expectedUserID ?? api.userID
+        let userID = expectedUserID
         guard api.userID == userID else { return }
         avatarBusy = true
         defer { avatarBusy = false }
