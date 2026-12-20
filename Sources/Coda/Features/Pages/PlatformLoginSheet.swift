@@ -57,7 +57,7 @@ struct PlatformLoginSheet: View {
                     .padding(.horizontal, Theme.Layout.contentInset)
             }
             #endif
-            Text(status).font(Theme.Typography.caption).foregroundStyle(statusIsError ? Color.red : .secondary).multilineTextAlignment(.center)
+            Text(status).font(Theme.Typography.caption).foregroundStyle(statusIsError ? Theme.danger : .secondary).multilineTextAlignment(.center)
             if pendingSave != nil {
                 Button("重试保存账号") {
                     guard let save = pendingSave else { return }

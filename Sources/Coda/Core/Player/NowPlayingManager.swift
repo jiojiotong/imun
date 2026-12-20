@@ -23,6 +23,17 @@ final class NowPlayingManager {
         self.player = player
         playbackStateCancellables.removeAll()
         let center = MPRemoteCommandCenter.shared()
+        // addTarget stacks: a second attach (player rebuilt) left
+        // every remote command firing twice -- next skipped two
+        // songs, toggle cancelled itself out.
+        for command in [center.playCommand, center.pauseCommand,
+                        center.togglePlayPauseCommand, center.nextTrackCommand,
+                        center.previousTrackCommand,
+                        center.changePlaybackPositionCommand,
+                        center.changeShuffleModeCommand,
+                        center.changeRepeatModeCommand, center.likeCommand] {
+            command.removeTarget(nil)
+        }
 
         // Explicit intent, not toggle: during an interruption or a
         // foreground load `isPlaying` does not reflect the intent,

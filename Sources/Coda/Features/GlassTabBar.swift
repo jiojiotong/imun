@@ -119,6 +119,7 @@ struct GlassTabBar: View {
                 .symbolVariant(.fill)
             Text(item.title)
                 .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1).minimumScaleFactor(0.8)
         }
         .foregroundStyle(isSelected
                          ? AnyShapeStyle(Theme.accent)

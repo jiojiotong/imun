@@ -297,7 +297,7 @@ public final class CarPlayConnector: NSObject {
 
     private func nowPlayingGlyph(_ systemName: String, active: Bool) -> UIImage {
         let config = UIImage.SymbolConfiguration(pointSize: 18, weight: active ? .bold : .regular)
-        let tint: UIColor = active ? .systemRed : .secondaryLabel
+        let tint: UIColor = active ? .label : .secondaryLabel
         return UIImage(systemName: systemName, withConfiguration: config)?
             .withTintColor(tint, renderingMode: .alwaysOriginal)
             ?? UIImage()

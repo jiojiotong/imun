@@ -23,6 +23,10 @@ enum Theme {
     /// dark in both schemes so white labels keep contrast.
     static let accentDeep = Color(red: 0.10, green: 0.10, blue: 0.11)
 
+    /// The one semantic colour left in the monochrome chrome:
+    /// errors and destructive emphasis. Everything else is ink.
+    static let danger = Color.red
+
     /// Shared translucent surface for the iPad navigation and playback bars.
     static let barMaterial: Material = .regular
 
@@ -266,11 +270,14 @@ private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
     let shape: S
     let interactive: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if reduceTransparency {
-            content.background(Platform.windowBackgroundColor, in: shape)
+            // Mono paper, not system white/black: a system fill
+            // seams against every page's warm canvas.
+            content.background(Theme.Mono.background(colorScheme), in: shape)
         } else {
             nativeOrLegacy(content)
         }

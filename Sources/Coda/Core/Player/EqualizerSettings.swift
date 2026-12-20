@@ -166,8 +166,12 @@ final class EqualizerSettings: ObservableObject {
             // Cap and sanitize on load too: a blob written by a
             // build without the cap (or hand-edited) must not
             // resurrect hundreds of presets / oversized names.
+            var seenPresetIDs: Set<String> = []
             decodedCustomPresets = decoded
                 .filter { $0.id.hasPrefix(Self.customPresetID + ".") }
+                // Duplicate ids break ForEach identity and made
+                // rename/delete hit only the first copy.
+                .filter { seenPresetIDs.insert($0.id).inserted }
                 .prefix(Self.maximumCustomPresets)
                 .map { preset in
                     EqualizerPreset(
@@ -184,6 +188,7 @@ final class EqualizerSettings: ObservableObject {
         }
         self.customPresets = decodedCustomPresets
         let hiddenBuiltIns = Set(defaults.stringArray(forKey: Keys.hiddenBuiltInPresets) ?? [])
+            .intersection(Set(EqualizerPreset.all.map(\.id)))
         self.hiddenBuiltInPresetIDs = hiddenBuiltIns
         let storedPreset = defaults.string(forKey: Keys.preset) ?? EqualizerPreset.flat.id
         if (EqualizerPreset.preset(withID: storedPreset) != nil
@@ -364,6 +369,9 @@ final class EqualizerSettings: ObservableObject {
         var next = configuration
         next.gains = EqualizerConfiguration.normalizedGains(EqualizerPreset.flat.gains)
         next.preamp = EqualizerPreset.flat.preamp
+        // Reset means off, not an enabled flat curve still running
+        // through the EQ unit (and reporting 原声 instead of 关闭).
+        next.enabled = false
         configuration = next
         selectedPresetID = EqualizerPreset.flat.id
     }

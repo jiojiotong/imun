@@ -120,8 +120,11 @@ final class PlayerService: ObservableObject {
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
+            // Clamp on restore too: a value persisted by an older
+            // unbounded build must not resurrect an offset no line
+            // can ever highlight under.
             lyricsTimingSteps = currentTrack.map {
-                UserDefaults.standard.integer(forKey: "lyrics.timing.\($0.id)")
+                min(max(UserDefaults.standard.integer(forKey: "lyrics.timing.\($0.id)"), -100), 100)
             } ?? 0
         }
     }
@@ -322,6 +325,7 @@ final class PlayerService: ObservableObject {
     @Published private(set) var resolvedLyricsSource: LyricsSource?
     @Published private(set) var lyricsSourceLoading = false
     private var lyricsRequestID = UUID()
+    private var lyricsSourceSelectionID = 0
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
 
@@ -343,7 +347,15 @@ final class PlayerService: ObservableObject {
     /// The song a user-initiated "next" would start, when it can be known
     /// locally. Drives the interactive swipe-up page preview.
     var upNextTrackPreview: Track? {
-        if usesOfflineQueue, let first = nextCandidates().first { return first.track }
+        if usesOfflineQueue {
+            // Offline advance skips to the first song on the device;
+            // previewing the raw head showed a song that then did
+            // not start. Cached copies are not synchronously known,
+            // so a cache-only landing shows the loading page.
+            return nextCandidates().first {
+                DownloadManager.shared.isDownloaded(trackID: $0.track.id)
+            }?.track
+        }
         if isFMMode { return fmUpcoming.first }
         if let first = playNextList.first { return first }
         let list = activeQueue
@@ -359,6 +371,7 @@ final class PlayerService: ObservableObject {
     /// continuation page or a Personal FM refill.
     var hasUpNextPage: Bool {
         if upNextTrackPreview != nil { return true }
+        if usesOfflineQueue, !nextCandidates().isEmpty { return true }
         if isFMMode { return true }
         if let feed = source.qishuiFeed, feed.hasMore || feed.isScene { return true }
         return false
@@ -522,8 +535,9 @@ final class PlayerService: ObservableObject {
         }
         // The iPad uses the system volume control; avoid a second persisted
         // gain underneath it. Other layouts retain their in-app volume control.
+        let restoredVolume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         volume = UIDevice.current.userInterfaceIdiom == .pad
-            ? 1 : (UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8)
+            ? 1 : (restoredVolume.isFinite ? min(max(restoredVolume, 0), 1) : 0.8)
         engine.volume = volume
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
@@ -1152,7 +1166,7 @@ final class PlayerService: ObservableObject {
         engine.seek(to: target)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
-        NowPlayingManager.shared.updateElapsed(target, rate: 0)
+        NowPlayingManager.shared.updateElapsed(target, rate: isPlaying ? 1 : 0)
         persistState()
     }
 
@@ -1593,9 +1607,12 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// 单曲循环 → 随机循环 → 顺序循环 → 单曲循环…
+    /// 顺序播放 → 单曲循环 → 随机循环 → 顺序循环 → 顺序播放…
     /// Sets the (repeatMode, shuffleEnabled) pair for the next mode:
-    /// single = (.one, off), shuffle = (.all, on), sequential = (.all, off).
+    /// off = (.off, off), single = (.one, off), shuffle = (.all, on),
+    /// sequential = (.all, off). The cycle must return to off: the
+    /// old three-state walk left no way back to plain sequential
+    /// playback from this button once it had been tapped.
     /// Both switches persist (UserDefaults + session via persistState
     /// below / toggleShuffle); the session copy wins on relaunch, so it
     /// must be written even when only repeatMode changed.
@@ -1603,7 +1620,7 @@ final class PlayerService: ObservableObject {
         guard !isFMMode else { return }
         switch loopMode {
         case .off:
-            repeatMode = .all
+            repeatMode = .one
             if shuffleEnabled { toggleShuffle() }
         case .one:
             repeatMode = .all
@@ -1612,7 +1629,7 @@ final class PlayerService: ObservableObject {
             repeatMode = .all
             if shuffleEnabled { toggleShuffle() }
         case .all:
-            repeatMode = .one
+            repeatMode = .off
             if shuffleEnabled { toggleShuffle() }
         }
         persistState()
@@ -3063,6 +3080,8 @@ final class PlayerService: ObservableObject {
 
     func selectLyricsSource(_ source: LyricsSource) async {
         guard let track = currentTrack else { return }
+        lyricsSourceSelectionID &+= 1
+        let selectionID = lyricsSourceSelectionID
         let previousSource = lyricsSource
         lyricsLoad?.task.cancel()
         lyricsLoad = nil
@@ -3072,6 +3091,9 @@ final class PlayerService: ObservableObject {
         // one (or, with no lyrics yet, poisoned every later play).
         let loaded = await loadLyrics(for: track, generation: resolveGeneration,
                                       userInitiated: true, explicitSource: source)
+        // A newer pick superseded this one while it loaded: its
+        // failure must not restore the old source over the new pick.
+        guard selectionID == lyricsSourceSelectionID else { return }
         if loaded {
             source.save(for: track.id)
         } else if currentTrack?.id == track.id {

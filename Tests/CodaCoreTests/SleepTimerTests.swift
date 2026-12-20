@@ -31,6 +31,15 @@ import Testing
         #expect(count == 2)
     }
 
+    @Test func nonPositiveMinutesClampInsteadOfCrashing() {
+        let timer = SleepTimer()
+        timer.schedule(afterMinutes: 0)
+        #expect(timer.state.isActive)
+        timer.schedule(afterMinutes: Int.max)
+        #expect(timer.state.isActive)
+        timer.cancel()
+    }
+
     @Test func consumingIsOnlyForTheEndOfTrackMode() {
         let timer = SleepTimer()
         timer.schedule(afterMinutes: 30)

@@ -36,7 +36,7 @@ struct ImunAccountSection: View {
                     } message: {
                         Text("修改后其他设备会退出登录，本机保持登录。")
                     }
-                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                if let error { Text(error).font(.caption).foregroundStyle(Theme.danger) }
                 Button("退出登录", role: .destructive) { confirmLogout = true }
                     .confirmationDialog("退出登录？", isPresented: $confirmLogout,
                                         titleVisibility: .visible) {
@@ -59,7 +59,7 @@ struct ImunAccountSection: View {
                     #endif
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
-                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                if let error { Text(error).font(.caption).foregroundStyle(Theme.danger) }
                 Button {
                     busy = true
                     error = nil
@@ -133,6 +133,8 @@ struct ImunLoginSheet: View {
     var body: some View {
         NavigationStack {
             Form { ImunAccountSection() }
+                .pageFormRows()
+                .pageFormStyle()
                 .navigationTitle("登录 imun")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
@@ -173,6 +175,7 @@ struct ImunAccountPanel: View {
     @State private var displayName = ""
     @State private var showRename = false
     @State private var renameText = ""
+    @State private var renameBusy = false
     @State private var showAvatarMenu = false
     @State private var avatarBusy = false
     #if os(iOS)
@@ -191,7 +194,7 @@ struct ImunAccountPanel: View {
                 loginForm
             }
             if let error {
-                Text(error).font(.caption).foregroundStyle(.red)
+                Text(error).font(.caption).foregroundStyle(Theme.danger)
                     .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
@@ -303,7 +306,7 @@ struct ImunAccountPanel: View {
                             showRename = true
                         } label: {
                             Text(api.displayName ?? displayName(email))
-                                .font(.system(size: 26, weight: .bold)).lineLimit(1)
+                                .font(.title.bold()).lineLimit(1)
                                 .foregroundStyle(.primary)
                         }
                         .buttonStyle(.plain)
@@ -314,7 +317,7 @@ struct ImunAccountPanel: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 } else {
-                    Text("未登录").font(.system(size: 26, weight: .bold)).lineLimit(1)
+                    Text("未登录").font(.title.bold()).lineLimit(1)
                     Text("登录后同步收藏")
                         .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -337,7 +340,7 @@ struct ImunAccountPanel: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 32, height: 32)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -374,10 +377,18 @@ struct ImunAccountPanel: View {
     }
 
     private func rename() {
-        let name = renameText
+        // Two renames in flight raced: the older response could
+        // land last and the panel showed a name the server no
+        // longer held (or vice versa).
+        guard !renameBusy else { return }
+        let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        renameBusy = true
         Task { @MainActor in
+            defer { renameBusy = false }
             do {
                 try await api.updateDisplayName(name)
+                error = nil
                 ToastCenter.shared.show("名字已修改")
             } catch {
                 self.error = error.localizedDescription
@@ -386,11 +397,14 @@ struct ImunAccountPanel: View {
     }
 
     private func removeAvatar() {
+        guard !avatarBusy else { return }
         avatarBusy = true
         Task { @MainActor in
             defer { avatarBusy = false }
-            do { try await api.deleteAvatar() }
-            catch { self.error = error.localizedDescription }
+            do {
+                try await api.deleteAvatar()
+                error = nil
+            } catch { self.error = error.localizedDescription }
         }
     }
 
@@ -401,10 +415,12 @@ struct ImunAccountPanel: View {
             error = "无法读取这张图片"
             return
         }
+        guard !avatarBusy else { return }
         avatarBusy = true
         defer { avatarBusy = false }
         do {
             try await api.uploadAvatar(jpeg)
+            error = nil
             ToastCenter.shared.show("头像已更新")
         } catch {
             self.error = error.localizedDescription
@@ -500,6 +516,14 @@ struct ImunAccountPanel: View {
             field {
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        guard canSubmit else { return }
+                        busy = true
+                        error = nil
+                        submitTask?.cancel()
+                        submitTask = Task { await submit() }
+                    }
             }
             Button {
                 busy = true
@@ -577,7 +601,8 @@ struct ImunAccountPanel: View {
             && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !password.isEmpty
             && (!registering
-                || !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                || (password.count >= 10
+                    && !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
     }
 
     @MainActor private func submit() async {

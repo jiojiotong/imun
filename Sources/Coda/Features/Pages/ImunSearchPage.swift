@@ -17,6 +17,7 @@ struct ImunSearchPage: View {
     @State private var recommendationRefreshID = UUID()
     @Binding private var focusRequested: Bool
     @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var colorScheme
     private let limit = 24
     private var keyword: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -28,18 +29,35 @@ struct ImunSearchPage: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("搜索歌曲、歌手或专辑名", text: $query)
                         .textFieldStyle(.plain).autocorrectionDisabled().submitLabel(.search)
-                        .focused($focused).onSubmit { focused = false }
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .focused($focused)
+                        .onSubmit {
+                            focused = false
+                            // Same keyword again (e.g. after an
+                            // error) never re-fires the debounce
+                            // task; Return must retry explicitly.
+                            if !keyword.isEmpty {
+                                Task { await load(reset: true, force: true) }
+                            }
+                        }
+                        .accessibilityLabel("搜索歌曲、歌手或专辑名")
                     if !query.isEmpty {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(12).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.leading, 16).padding(.trailing, query.isEmpty ? 16 : 4)
+                .frame(minHeight: 48)
+                .background(Theme.Mono.fill(colorScheme),
+                            in: RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal, Theme.Layout.contentInset).padding(.top, 8)
                 Text("网易云 · 汽水音乐")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
@@ -54,27 +72,32 @@ struct ImunSearchPage: View {
                             // Partial pages are not cached, and only a
                             // forced reload proves the missing source
                             // is back instead of replaying the cache.
-                            Button("重新搜索") { Task { await load(reset: true, force: true) } }
-                                .font(.caption).disabled(loading)
+                            Button { Task { await load(reset: true, force: true) } } label: {
+                                Text("重新搜索").padding(.vertical, 10).contentShape(Rectangle())
+                            }
+                            .font(.caption).disabled(loading)
                         }.padding(.horizontal, Theme.Layout.contentInset)
                     }
                     ImunSongRows(queue: queue)
                     if loading { ProgressView().frame(maxWidth: .infinity).padding() }
                     else if let error {
-                        Text(error).font(.subheadline).foregroundStyle(.secondary).padding(.horizontal)
+                        Text(error).font(.subheadline).foregroundStyle(.secondary)
+                            .padding(.horizontal, Theme.Layout.contentInset)
                         Button("重试") { Task { await load(reset: offset == 0, force: true) } }
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     } else if queue.songs.isEmpty {
                         Text("没有找到相关歌曲").frame(maxWidth: .infinity).foregroundStyle(.secondary).padding()
                         Button("重新搜索") { Task { await load(reset: true, force: true) } }
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     } else if hasMore {
-                        Button("加载更多") { Task { await load(reset: false) } }.frame(maxWidth: .infinity).padding()
+                        Button("加载更多") { Task { await load(reset: false) } }
+                            .frame(maxWidth: .infinity, minHeight: 44).padding()
                     }
                 }
                 PlayerClearanceSpacer()
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .monoPageBackground()
         .appRootNavigationTitle(String(localized: "探索"))
         .refreshable {

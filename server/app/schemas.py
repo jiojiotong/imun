@@ -112,8 +112,11 @@ class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
     # Optional for older clients; new clients require a name at
-    # registration. Empty stores as email-prefix fallback.
-    display_name: str = Field(default="", max_length=32)
+    # registration. Empty stores as email-prefix fallback. The
+    # wire cap is headroom for surrounding whitespace; the stored
+    # name is cleaned and capped at 32 by clean_display_name (a
+    # 32-char name typed with a trailing space used to 422).
+    display_name: str = Field(default="", max_length=128)
 
 
 class LoginCredentials(BaseModel):
@@ -137,7 +140,9 @@ class ProfileResponse(BaseModel):
 
 class ProfileUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    display_name: str = Field(min_length=1, max_length=32)
+    # Wire headroom like registration; clean_display_name caps
+    # the stored name at 32 after folding whitespace.
+    display_name: str = Field(min_length=1, max_length=128)
 
 
 class TokenResponse(BaseModel):

@@ -112,7 +112,7 @@ struct NowPlayingView: View {
     @State private var isCompletingPageSwipe = false
     /// A swipe that lands while the previous page is still sliding out is
     /// queued, not dropped: fast repeated swipes each advance one track.
-    @State private var pendingPageSwipe = false
+    @State private var pendingPageSwipeCount = 0
     @State private var pageSwipeGeneration = 0
     @State private var suppressAlbumTapUntil = Date.distantPast
     /// The full-page swipe-up pager is only active on the phone artwork page:
@@ -220,6 +220,16 @@ struct NowPlayingView: View {
             if !isCompletingPageSwipe { pageDragOffset = 0 }
             #endif
         }
+        #if os(iOS)
+        .onDisappear {
+            // A queued swipe must not advance playback after the
+            // player page is gone; invalidate the completion task.
+            pageSwipeGeneration += 1
+            pendingPageSwipeCount = 0
+            isCompletingPageSwipe = false
+            pageDragOffset = 0
+        }
+        #endif
         #if os(macOS)
         .onExitCommand {
             close()
@@ -482,7 +492,7 @@ struct NowPlayingView: View {
                     if player.hasUpNextPage,
                        dragDistance > pageHeight * 0.16
                         || (dragDistance > 48 && predictedUp > pageHeight * 0.3) {
-                        pendingPageSwipe = true
+                        pendingPageSwipeCount += 1
                     }
                     return
                 }
@@ -521,10 +531,12 @@ struct NowPlayingView: View {
             guard generation == pageSwipeGeneration else { return }
             pageDragOffset = 0
             isCompletingPageSwipe = false
-            if pendingPageSwipe {
-                pendingPageSwipe = false
+            if pendingPageSwipeCount > 0 {
+                pendingPageSwipeCount -= 1
                 if player.hasUpNextPage {
                     completeUpNextPageSwipe(pageHeight: pageHeight)
+                } else {
+                    pendingPageSwipeCount = 0
                 }
             }
         }
@@ -2212,7 +2224,7 @@ struct NowPlayingScrubber: View {
                 cancelScrubbing()
             }
         }
-        .onDisappear { cancelScrubbing() }
+        .onDisappear { cancelScrubbing(); cancelledDuringGesture = false }
     }
 
     private func scrubber(fraction: Double, elapsed: TimeInterval) -> some View {

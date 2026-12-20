@@ -132,4 +132,22 @@ struct EqualizerTests {
         #expect(settings.configuration.preamp == 0)
         #expect(settings.selectedPresetID == EqualizerPreset.flat.id)
     }
+
+    @Test func resetDisablesAndDuplicateCustomIDsLoadOnce() throws {
+        let suite = "equalizer.reset.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dup = EqualizerPreset(id: "custom.dup", name: "重复", gains: [1,0,0,0,0,0,0,0,0,0], preamp: 0)
+        defaults.set(try JSONEncoder().encode([dup, dup]), forKey: "equalizer.customPresets")
+        defaults.set(["rock", "bogus"], forKey: "equalizer.hiddenBuiltInPresets")
+        let settings = EqualizerSettings(defaults: defaults)
+        #expect(settings.customPresets.count == 1)
+        #expect(settings.hiddenBuiltInPresetIDs == ["rock"])
+        settings.select(EqualizerPreset.rock)
+        #expect(settings.configuration.enabled)
+        settings.reset()
+        #expect(!settings.configuration.enabled)
+        #expect(settings.activePresetName == "关闭")
+    }
 }

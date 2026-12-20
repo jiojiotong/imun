@@ -328,7 +328,7 @@ enum TimedLyricParser {
         to lines: [TimedLyricLine],
         kind: SecondaryLyricKind
     ) -> [TimedLyricLine] {
-        guard !secondaryLines.isEmpty else { return lines }
+        guard !secondaryLines.isEmpty, !lines.isEmpty else { return lines }
 
         var lineIndex = 0
         var secondaryTextByLineIndex: [Int: String] = [:]
@@ -421,6 +421,9 @@ enum TimedLyricParser {
 
         var minimumTargetIndex = 0
         var secondaryTextByTargetIndex: [Int: String] = [:]
+        // Normalized once: recomputing inside the candidate filter
+        // made a long lyric sheet quadratic in folding work.
+        let normalizedTargets = targetLines.map { normalizedLyricText($0.text) }
         for sourceLine in sourceLines {
             guard let secondaryText = kind.text(in: sourceLine),
                   minimumTargetIndex < targetLines.count else { continue }
@@ -432,7 +435,7 @@ enum TimedLyricParser {
                     guard !normalizedSource.isEmpty else { return false }
                     let targetLine = targetLines[index]
                     return abs(targetLine.time - sourceLine.time) <= textMatchWindow
-                        && normalizedLyricText(targetLine.text) == normalizedSource
+                        && normalizedTargets[index] == normalizedSource
                 }
                 .min { left, right in
                     abs(targetLines[left].time - sourceLine.time)

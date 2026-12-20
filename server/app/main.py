@@ -22,7 +22,7 @@ import time as _time
 from .catalog import router
 from sqlalchemy import and_, delete as sql_delete, or_, select, func, text as sql_text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 from sqlalchemy.orm.exc import StaleDataError
 from .config import settings
 from typing import Literal
@@ -425,6 +425,9 @@ _FIELD_LABELS = {
     "sig": "签名", "filename": "文件名", "mode_id": "模式编号",
     "action": "操作", "play_count": "播放量", "track_count": "歌曲数",
     "payload": "附加信息", "active": "启用状态",
+    "display_name": "名字", "avatar": "头像",
+    "expected_active": "启用状态",
+    "expected_password_version": "密码版本",
 }
 
 
@@ -600,8 +603,15 @@ def healthz():
                        exc_info=True)
         return JSONResponse({"ok": False, "service": "imun-server",
                              **checks}, status_code=503)
+    # The cache dir is created lazily by the first lookup/
+    # download, so on a fresh deploy it may not exist yet:
+    # os.access on the missing dir reported not-writable while
+    # the parent mount was fine. A missing dir under a writable
+    # parent is writable-in-effect.
+    cache_dir = settings.song_cache_dir
     checks["song_cache_writable"] = os.access(
-        settings.song_cache_dir, os.W_OK)
+        cache_dir if os.path.isdir(cache_dir)
+        else os.path.dirname(cache_dir) or "/", os.W_OK)
     return {"ok": True, "service": "imun-server", **checks,
             "uptime_seconds": max(
                 0, int(_time.time()) - runtime.started)}
@@ -670,11 +680,20 @@ def auth_result(user: User, db: Session | None = None,
             recorded_expires = int(
                 _token_claims(issued).get("exp")
                 or now + settings.access_token_minutes * 60) + 86400
+            # A future origin (clock rollback between login and
+            # refresh, a hand-edited row) made the chain age
+            # negative and pushed the absolute cap out by the
+            # offset on every refresh. Anchor at now instead.
+            chain_origin = origin if origin is not None else now
+            if chain_origin <= 0 or chain_origin > now:
+                chain_origin = now
+            recorded = False
             for _attempt in range(2):
                 existing = db.get(TokenSession, digest)
                 if existing is not None:
                     existing.chain = chain or secrets.token_hex(16)
-                    existing.origin = origin if origin is not None else now
+                    existing.user_id = user.id
+                    existing.origin = chain_origin
                     existing.expires = recorded_expires
                     existing.revoked = False
                     runtime.revoked_tokens.discard(digest)
@@ -683,23 +702,31 @@ def auth_result(user: User, db: Session | None = None,
                         digest=digest,
                         chain=chain or secrets.token_hex(16),
                         user_id=user.id,
-                        origin=origin if origin is not None else now,
+                        origin=chain_origin,
                         expires=recorded_expires,
                         revoked=False))
                 try:
                     db.commit()
+                    recorded = True
                     break
                 except IntegrityError:
                     # Belt and braces behind the lock (a second
                     # process sharing the DB): re-read the winner's
                     # row instead of 500ing the login.
                     db.rollback()
+            if not recorded:
+                # Never hand out an unrecorded token: refresh
+                # would anchor its absolute cap at each token's
+                # own iat (renewable forever) and logout could
+                # not revoke the chain. A retryable 503 beats a
+                # silently unrevocable login.
+                raise HTTPException(503, "登录状态保存失败，请重试")
         return TokenResponse(
             access_token=issued,
             expires_in=settings.access_token_minutes * 60,
             user_id=user.id,
             display_name=user.display_name or "",
-            has_avatar=bool(user.avatar_version),
+            has_avatar=_has_avatar(user),
             avatar_version=user.avatar_version or 0)
 
 
@@ -777,6 +804,12 @@ def refresh_token(request: Request, user: User = Depends(current_user),
     claims = _token_claims(token)
     origin = session.origin if session is not None else int(
         claims.get("iat") or _time.time())
+    if origin <= 0 or origin > _time.time():
+        # A future origin (clock rollback, hand-edited row) must
+        # not push the absolute cap out; anchor at the presented
+        # token's issue time instead.
+        origin = min(int(claims.get("iat") or _time.time()),
+                     int(_time.time()))
     chain = session.chain if session is not None else None
     if _time.time() - origin > settings.refresh_absolute_days * 86400:
         log.warning("refresh refused past absolute cap user=%s "
@@ -874,11 +907,29 @@ def change_password(value: PasswordChange, user: User = Depends(current_user),
         return auth_result(fresh, db, expected_hash=new_hash)
 
 
+def _has_avatar(user: User) -> bool:
+    """Whether avatar bytes are actually stored.
+
+    avatar_version is a change counter, not a presence flag:
+    deleting used to reset it to 0, so a delete+re-upload inside
+    one second could reproduce the pre-delete version and a
+    client comparing versions never refetched. The version now
+    only moves forward (delete bumps it too) and presence is
+    read from the data column's length, without dragging the
+    deferred image bytes into every profile/token response."""
+    db = object_session(user)
+    if db is None:
+        return bool(user.avatar_data)
+    length = db.scalar(select(func.length(User.avatar_data))
+                       .where(User.id == user.id))
+    return bool(length)
+
+
 def _profile_response(user: User) -> ProfileResponse:
     return ProfileResponse(
         user_id=user.id, email=user.email,
         display_name=user.display_name or "",
-        has_avatar=bool(user.avatar_version),
+        has_avatar=_has_avatar(user),
         avatar_version=user.avatar_version or 0)
 
 
@@ -894,21 +945,31 @@ def update_profile(value: ProfileUpdate,
     name = clean_display_name(value.display_name)
     if not name:
         raise HTTPException(422, "名字不能为空")
-    fresh = db.get(User, user.id, populate_existing=True)
-    if fresh is None or not fresh.is_active:
-        raise HTTPException(401, "账号不可用，请重新登录")
-    fresh.display_name = name
-    db.commit()
-    log.info("profile renamed user=%s", fresh.id)
-    return _profile_response(fresh)
+    # Serialized with avatar writes: two concurrent uploads read
+    # the same avatar_version and both wrote version+1, so the
+    # second image landed under the first's version and clients
+    # comparing versions never refetched it.
+    with _write_lock:
+        fresh = db.get(User, user.id, populate_existing=True)
+        if fresh is None or not fresh.is_active:
+            raise HTTPException(401, "账号不可用，请重新登录")
+        fresh.display_name = name
+        db.commit()
+        log.info("profile renamed user=%s", fresh.id)
+        return _profile_response(fresh)
 
 
 # Avatar upload: raw image bytes (client downsizes/crops to a
 # small JPEG). Magic bytes decide the type, never the header the
-# client claims; anything else is refused before storage.
+# client claims; anything else is refused before storage. The
+# trailer must be there too: a truncated upload (magic only)
+# used to store happily, after which has_avatar was true, the
+# client rendered its fallback icon, and only a manual remove
+# cleared the broken image.
 _AVATAR_MAX_BYTES = 512 * 1024
-_AVATAR_TYPES = ((b"\xff\xd8\xff", "image/jpeg"),
-                 (b"\x89PNG\r\n\x1a\n", "image/png"))
+_AVATAR_TYPES = ((b"\xff\xd8\xff", b"\xff\xd9", "image/jpeg"),
+                 (b"\x89PNG\r\n\x1a\n", b"IEND\xaeB`\x82",
+                  "image/png"))
 
 
 @app.put("/v1/me/avatar", response_model=ProfileResponse)
@@ -916,43 +977,53 @@ async def upload_avatar(request: Request,
                         user: User = Depends(current_user),
                         db: Session = Depends(db_session)):
     data = await request.body()
-    if not data or len(data) > _AVATAR_MAX_BYTES:
+    if not data:
+        raise HTTPException(422, "头像图片为空，请换一张")
+    if len(data) > _AVATAR_MAX_BYTES:
         raise HTTPException(422, "头像图片过大，请换一张")
-    content_type = next((kind for magic, kind in _AVATAR_TYPES
-                         if data.startswith(magic)), None)
+    content_type = next(
+        (kind for magic, trailer, kind in _AVATAR_TYPES
+         if data.startswith(magic) and data.endswith(trailer)), None)
     if content_type is None:
         raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
-    fresh = db.get(User, user.id, populate_existing=True)
-    if fresh is None or not fresh.is_active:
-        raise HTTPException(401, "账号不可用，请重新登录")
-    fresh.avatar_data = data
-    fresh.avatar_content_type = content_type
-    # Monotonic even for two uploads inside the same second, so
-    # clients can compare versions to detect a changed avatar.
-    fresh.avatar_version = max(int(_time.time()), (fresh.avatar_version or 0) + 1)
-    db.commit()
-    log.info("avatar updated user=%s bytes=%d", fresh.id, len(data))
-    return _profile_response(fresh)
+    with _write_lock:
+        fresh = db.get(User, user.id, populate_existing=True)
+        if fresh is None or not fresh.is_active:
+            raise HTTPException(401, "账号不可用，请重新登录")
+        fresh.avatar_data = data
+        fresh.avatar_content_type = content_type
+        # Monotonic even for two uploads inside the same second, so
+        # clients can compare versions to detect a changed avatar.
+        fresh.avatar_version = max(
+            int(_time.time()), (fresh.avatar_version or 0) + 1)
+        db.commit()
+        log.info("avatar updated user=%s bytes=%d", fresh.id, len(data))
+        return _profile_response(fresh)
 
 
 @app.delete("/v1/me/avatar", response_model=ProfileResponse)
 def delete_avatar(user: User = Depends(current_user),
                   db: Session = Depends(db_session)):
-    fresh = db.get(User, user.id, populate_existing=True)
-    if fresh is None or not fresh.is_active:
-        raise HTTPException(401, "账号不可用，请重新登录")
-    fresh.avatar_data = None
-    fresh.avatar_content_type = ""
-    fresh.avatar_version = 0
-    db.commit()
-    return _profile_response(fresh)
+    with _write_lock:
+        fresh = db.get(User, user.id, populate_existing=True)
+        if fresh is None or not fresh.is_active:
+            raise HTTPException(401, "账号不可用，请重新登录")
+        fresh.avatar_data = None
+        fresh.avatar_content_type = ""
+        # The version only moves forward (see _has_avatar): a
+        # reset to 0 let a same-second re-upload reproduce the
+        # pre-delete version.
+        fresh.avatar_version = max(
+            int(_time.time()), (fresh.avatar_version or 0) + 1)
+        db.commit()
+        return _profile_response(fresh)
 
 
 @app.get("/v1/me/avatar")
 def my_avatar(user: User = Depends(current_user),
               db: Session = Depends(db_session)):
     fresh = db.get(User, user.id, populate_existing=True)
-    if fresh is None or not fresh.avatar_version or not fresh.avatar_data:
+    if fresh is None or not fresh.avatar_data:
         raise HTTPException(404, "还没有设置头像")
     return Response(content=fresh.avatar_data,
                     media_type=fresh.avatar_content_type or "image/jpeg",
@@ -973,9 +1044,22 @@ def _favorite_response(row: Favorite) -> FavoriteResponse:
 
 @app.get("/v1/me/favorites", response_model=list[FavoriteResponse])
 def favorites(user: User = Depends(current_user), db: Session = Depends(db_session)):
-    return [_favorite_response(row) for row in db.scalars(
-        select(Favorite).where(Favorite.user_id == user.id)
-        .order_by(Favorite.created_at.desc(), Favorite.id.desc()))]
+    # One row per normalized identity, newest first: legacy
+    # variant rows ("0123" beside "123") read back as two
+    # favorites with one client key (duplicate list ids, the
+    # song twice in liked songs) for what add/delete treat as
+    # one favorite.
+    rows, seen = [], set()
+    for row in db.scalars(
+            select(Favorite).where(Favorite.user_id == user.id)
+            .order_by(Favorite.created_at.desc(), Favorite.id.desc())):
+        response = _favorite_response(row)
+        key = (response.provider, response.kind, response.remote_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(response)
+    return rows
 
 def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) -> FavoriteResponse:
     """Re-adding a favorite refreshes its display data in place.
@@ -1178,10 +1262,27 @@ class SongCreate(CatalogItem):
         return self
     _clean_subtitle = field_validator("subtitle")(clean_subtitle)
 
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _truncate_metadata(cls, value):
+        # CatalogItem's before-validator drops empty values;
+        # here they are clear signals and must survive to the
+        # merge. Non-string entries still drop, as upstream.
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items()
+                    if isinstance(k, str) and isinstance(v, str)}
+        return value
+
     @field_validator("metadata")
     @classmethod
     def _clean_metadata(cls, value):
-        return {k: v for k, v in clean_metadata(value).items() if v}
+        # Empty known keys stay, like favorites: they are the
+        # explicit clear signal the merge path honors. Stripping
+        # them here made a stale playback handle (qq_mid from a
+        # wrong match) impossible to clear by re-adding the song
+        # without it. Storage strips empties again (see
+        # _stored_song), so a fresh row never persists one.
+        return clean_metadata(value)
 
     @field_validator("duration_ms", "play_count", "track_count",
                      mode="before")
@@ -1203,6 +1304,15 @@ class SongCreate(CatalogItem):
     @classmethod
     def _bound_counts(cls, value: int) -> int:
         return max(0, min(value, 10**12))
+
+
+def _stored_song(value: SongCreate) -> SongCreate:
+    """The song as persisted/returned: empty metadata entries are
+    merge-time clear signals, never stored state."""
+    if any(not item for item in value.metadata.values()):
+        return value.model_copy(update={
+            "metadata": {k: v for k, v in value.metadata.items() if v}})
+    return value
 
 
 @app.get("/v1/me/playlists", response_model=list[PlaylistResponse])
@@ -1236,6 +1346,14 @@ def _idempotent_replay(user, db, key, fingerprint, response):
         raise HTTPException(409, "Idempotency-Key 已用于另一次创建")
     playlist = db.get(Playlist, row.playlist_id, populate_existing=True)
     if playlist is None or playlist.user_id != user.id:
+        # Stale row (playlist deleted without the cascade firing,
+        # a restore that kept one table and not the other):
+        # returning None let the create proceed and then die on
+        # the idempotency primary key as a 500. Drop the stale
+        # row so this create starts fresh, as the cascade
+        # semantics promise.
+        db.delete(row)
+        db.commit()
         return None
     response.headers["Idempotent-Replay"] = "true"
     return playlist
@@ -1284,9 +1402,23 @@ def create_playlist(value: PlaylistCreate, response: Response,
         _check_playlist_cap(user, db)
         playlist = Playlist(user_id=user.id, title=value.title)
         db.add(playlist)
-        db.flush()
-        _record_idempotency(user, db, idempotency_key, fingerprint, playlist)
-        db.commit()
+        try:
+            db.flush()
+            _record_idempotency(user, db, idempotency_key,
+                                fingerprint, playlist)
+            db.commit()
+        except IntegrityError:
+            # A second process sharing the DB won the same
+            # idempotency key (or the account went away): replay
+            # the winner when there is one, else a clean 409 --
+            # the with-song route already answered this way, the
+            # plain create 500ed.
+            db.rollback()
+            replay = _idempotent_replay(user, db, idempotency_key,
+                                        fingerprint, response)
+            if replay is not None:
+                return replay
+            raise HTTPException(409, "歌单创建冲突，请重试")
         db.refresh(playlist)
     log.info("playlist created user=%s id=%s", user.id, playlist.id)
     return playlist
@@ -1338,7 +1470,7 @@ def create_playlist_with_song(value: PlaylistWithSongCreate,
         try:
             db.flush()
             db.add(PlaylistSong(playlist_id=playlist.id, provider=value.song.provider,
-                                remote_id=value.song.id, payload=value.song.model_dump_json(),
+                                remote_id=value.song.id, payload=_stored_song(value.song).model_dump_json(),
                                 position=0))
             _record_idempotency(user, db, idempotency_key, fingerprint,
                                 playlist)
@@ -1415,7 +1547,14 @@ def _decode_song(payload: str, row: PlaylistSong | None = None
                 song.provider = row.provider
                 song.id = _normalize_remote_id(row.provider,
                                                row.remote_id)
-        return song
+            else:
+                # The row identity itself is unusable (unknown
+                # provider, empty/overlong id): showing the song
+                # under its payload identity left a row the
+                # client could neither delete (422 on the query)
+                # nor reorder. Skip it like a corrupt payload.
+                raise ValueError("unusable playlist song row identity")
+        return _stored_song(song)
     except Exception:
         # One corrupt/legacy row must not brick the whole playlist
         # read (500 on every open); skip it and leave a trace.
@@ -1424,14 +1563,31 @@ def _decode_song(payload: str, row: PlaylistSong | None = None
         return None
 
 
+def _decode_rows(rows) -> list[SongCreate]:
+    """Decoded songs, one per normalized identity.
+
+    Legacy variant rows ("0123" beside "123") both read back
+    under the normalized id: the client list then held two rows
+    with one identity (duplicate SwiftUI ids, the song twice in
+    the play queue) for what delete/reorder treat as one song.
+    First by playlist order wins."""
+    songs, seen = [], set()
+    for row in rows:
+        song = _decode_song(row.payload, row)
+        if song is None or (song.provider, song.id) in seen:
+            continue
+        seen.add((song.provider, song.id))
+        songs.append(song)
+    return songs
+
+
 @app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
 def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     _fresh_playlist(db, playlist.id)
     query = (select(PlaylistSong)
              .where(PlaylistSong.playlist_id == playlist.id)
              .order_by(PlaylistSong.position, PlaylistSong.id))
-    return [song for row in db.scalars(query)
-            if (song := _decode_song(row.payload, row)) is not None]
+    return _decode_rows(db.scalars(query))
 
 
 def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongCreate:
@@ -1441,9 +1597,15 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
     downgraded by a poorer one, and a stale cover/title heals."""
     old = _decode_song(existing.payload, existing)
     if old is None:
-        existing.payload = value.model_dump_json()
+        existing.payload = _stored_song(value).model_dump_json()
         _commit_song_merge(db)
-        return value
+        return _stored_song(value)
+    metadata = {k: v for k, v in old.metadata.items() if v}
+    for key, item in value.metadata.items():
+        if item:
+            metadata[key] = item
+        else:
+            metadata.pop(key, None)
     merged = old.model_copy(update={
         "title": value.title if value.title != "未知标题" else old.title,
         "subtitle": value.subtitle or old.subtitle,
@@ -1451,8 +1613,7 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
         "duration_ms": value.duration_ms or old.duration_ms,
         "play_count": value.play_count or old.play_count,
         "track_count": value.track_count or old.track_count,
-        "metadata": {**old.metadata,
-                     **{k: v for k, v in value.metadata.items() if v}},
+        "metadata": metadata,
     })
     existing.payload = merged.model_dump_json()
     _commit_song_merge(db)
@@ -1497,7 +1658,7 @@ def _add_playlist_song(value, playlist, db):
         raise HTTPException(413, "歌单歌曲数量已达到上限")
     tail = db.scalar(select(func.max(PlaylistSong.position))
                      .where(PlaylistSong.playlist_id == playlist.id))
-    db.add(PlaylistSong(**key, payload=value.model_dump_json(),
+    db.add(PlaylistSong(**key, payload=_stored_song(value).model_dump_json(),
                         position=(tail if tail is not None else -1) + 1))
     try:
         db.commit()
@@ -1514,7 +1675,7 @@ def _add_playlist_song(value, playlist, db):
         return _merge_song(existing, value, db)
     log.info("playlist song added playlist=%s provider=%s",
              playlist.id, value.provider)
-    return value
+    return _stored_song(value)
 
 
 class PlaylistOrder(BaseModel):
@@ -1590,8 +1751,7 @@ def _reorder_playlist_songs(value, playlist, db):
     except StaleDataError:
         db.rollback()
         raise HTTPException(404, "歌单不存在")
-    return [song for row in ordered
-            if (song := _decode_song(row.payload, row)) is not None]
+    return _decode_rows(ordered)
 
 
 @app.delete("/v1/me/playlists/{playlist_id}/songs", status_code=204)

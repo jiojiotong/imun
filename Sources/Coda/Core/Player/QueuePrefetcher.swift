@@ -108,7 +108,10 @@ final class QueuePrefetcher {
         completedTrackIDs = []
         windowBytes = 0
         retriedTrackIDs = []
-        visitedTrackIDs = next.map { Set([$0.currentTrackID]) } ?? []
+        // Not seeded with the current id: when the next occurrence
+        // is the same song (repeat / duplicate), it still needs its
+        // cache fill; downloaded/cached copies skip free in run().
+        visitedTrackIDs = []
         windowStopped = false
         guard let next else { return }
         startWorker(next)

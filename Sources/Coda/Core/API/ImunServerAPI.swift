@@ -435,10 +435,15 @@ private struct ImunSession: Codable {
     let userID: Int
     let token: String
     let expiry: Date
-    let origin: String
+    var origin: String
     // Optional so sessions saved before profiles existed decode.
     var displayName: String? = nil
     var avatarVersion: Int? = nil
+    // Presence is its own fact: avatarVersion is a change
+    // counter that also moves on delete, so version > 0 no
+    // longer means an avatar is stored. Nil on old sessions
+    // (derive from the version, the old rule).
+    var hasAvatar: Bool? = nil
 }
 
 /// A logout revocation that has not reached the server yet. The
@@ -541,7 +546,9 @@ final class ImunServerAPI: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (name?.isEmpty ?? true) ? nil : name
     }
-    var hasAvatar: Bool { (loginState?.avatarVersion ?? 0) > 0 }
+    var hasAvatar: Bool {
+        loginState?.hasAvatar ?? ((loginState?.avatarVersion ?? 0) > 0)
+    }
     /// Avatar image bytes for the library page; nil = default
     /// imun icon. Fetched after login/launch, replaced on upload.
     @Published private(set) var avatarData: Data?
@@ -558,8 +565,17 @@ final class ImunServerAPI: ObservableObject {
         baseURL = url?.scheme == "https" && url?.host != nil && url?.user == nil && url?.password == nil
             && url?.query == nil && url?.fragment == nil ? url : nil
         if let data = ProviderCredentialDefaults.shared.data(forKey: Self.sessionKey),
-           let saved = try? JSONDecoder().decode(ImunSession.self, from: data),
-           saved.expiry > Date(), saved.origin == text, !saved.token.isEmpty {
+           var saved = try? JSONDecoder().decode(ImunSession.self, from: data),
+           saved.expiry > Date(),
+           saved.origin == text || saved.origin == baseURL?.absoluteString,
+           !saved.token.isEmpty {
+            // Normalize to the URL's own spelling: the pending-
+            // revocation check compares against
+            // baseURL.absoluteString, and a session saved under
+            // the raw config text (host case, trailing slash)
+            // made logout's revocation record look foreign and
+            // get dropped undelivered.
+            if let baseURL { saved.origin = baseURL.absoluteString }
             loginState = saved
         } else {
             ProviderCredentialDefaults.shared.removeObject(forKey: Self.sessionKey)
@@ -578,6 +594,14 @@ final class ImunServerAPI: ObservableObject {
         }
     }
 
+    /// Cap by unicode scalars, the way the server counts length:
+    /// prefix(32) counts graphemes, so a 32-grapheme emoji name
+    /// passed here and 422'd there (registration then silently
+    /// retried nameless).
+    static func cappedScalars(_ value: String, _ limit: Int) -> String {
+        String(String.UnicodeScalarView(Array(value.unicodeScalars.prefix(limit))))
+    }
+
     func authenticate(email: String, password: String, register: Bool,
                       displayName: String = "") async throws {
         guard let baseURL else { throw ImunAPIError.invalidServerURL }
@@ -585,7 +609,7 @@ final class ImunServerAPI: ObservableObject {
         loginAttempt = id
         let user = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var payload = ["email": user, "password": password]
-        let name = String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        let name = Self.cappedScalars(displayName.trimmingCharacters(in: .whitespacesAndNewlines), 32)
         if register && !name.isEmpty { payload["display_name"] = name }
         let path = register ? "v1/auth/register" : "v1/auth/login"
         let data: Data
@@ -607,7 +631,8 @@ final class ImunServerAPI: ObservableObject {
         guard token.userID > 0, token.expiresIn > 0, !token.accessToken.isEmpty else { throw ImunAPIError.decoding }
         let value = ImunSession(email: user, userID: token.userID, token: token.accessToken,
                                 expiry: Date().addingTimeInterval(Double(token.expiresIn)), origin: baseURL.absoluteString,
-                                displayName: token.displayName, avatarVersion: token.avatarVersion)
+                                displayName: token.displayName, avatarVersion: token.avatarVersion,
+                                hasAvatar: token.hasAvatar ?? ((token.avatarVersion ?? 0) > 0))
         avatarData = nil
         try commitSession(value)
         if token.hasAvatar == true {
@@ -682,7 +707,8 @@ final class ImunServerAPI: ObservableObject {
                     expiry: Date().addingTimeInterval(Double(token.expiresIn)),
                     origin: baseURL.absoluteString,
                     displayName: token.displayName ?? self.loginState?.displayName,
-                    avatarVersion: token.avatarVersion ?? self.loginState?.avatarVersion))
+                    avatarVersion: token.avatarVersion ?? self.loginState?.avatarVersion,
+                    hasAvatar: token.hasAvatar ?? self.loginState?.hasAvatar))
             } catch {
                 // Keep the current token; the throttle above bounds
                 // retries and expiry still logs out cleanly.
@@ -707,7 +733,8 @@ final class ImunServerAPI: ObservableObject {
             expiry: Date().addingTimeInterval(Double(token.expiresIn)),
             origin: baseURL.absoluteString,
             displayName: token.displayName ?? loginState?.displayName,
-            avatarVersion: token.avatarVersion ?? loginState?.avatarVersion))
+            avatarVersion: token.avatarVersion ?? loginState?.avatarVersion,
+            hasAvatar: token.hasAvatar ?? loginState?.hasAvatar))
         // The token rotated: requests still in flight under the old
         // one must not commit over the new session (the refresh race
         // `refreshSessionIfNeeded` guards on this revision), and
@@ -727,7 +754,7 @@ final class ImunServerAPI: ObservableObject {
             let (data, _) = try await send("v1/me/profile", authenticated: true)
             let profile: ImunProfile = try decode(data)
             let versionChanged = profile.avatarVersion != (loginState?.avatarVersion ?? 0)
-            applyProfile(profile)
+            guard applyProfile(profile) else { return }
             if profile.hasAvatar {
                 if avatarData == nil || versionChanged { await fetchAvatar() }
             } else {
@@ -739,7 +766,7 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func updateDisplayName(_ name: String) async throws {
-        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        let trimmed = Self.cappedScalars(name.trimmingCharacters(in: .whitespacesAndNewlines), 32)
         guard !trimmed.isEmpty else { throw ImunAPIError.server("名字不能为空") }
         let body = try JSONEncoder().encode(["display_name": trimmed])
         let (data, _) = try await send("v1/me/profile", method: "PATCH",
@@ -754,30 +781,57 @@ final class ImunServerAPI: ObservableObject {
             "v1/me/avatar", method: "PUT", body: jpeg,
             authenticated: true,
             extraHeaders: ["Content-Type": "image/jpeg"])
-        applyProfile(try decode(data))
-        avatarData = jpeg
+        if applyProfile(try decode(data), avatarAuthoritative: true) {
+            avatarData = jpeg
+        }
     }
 
     func deleteAvatar() async throws {
         let (data, _) = try await send("v1/me/avatar", method: "DELETE",
                                        authenticated: true)
-        applyProfile(try decode(data))
-        avatarData = nil
+        if applyProfile(try decode(data), avatarAuthoritative: true) {
+            avatarData = nil
+        }
     }
 
     private func fetchAvatar() async {
         guard isLoggedIn else { return }
+        let revision = tokenRevision
+        let version = loginState?.avatarVersion ?? 0
         if let (data, _) = try? await send("v1/me/avatar", authenticated: true),
-           !data.isEmpty {
+           !data.isEmpty,
+           // An upload/delete that landed while this fetch was in
+           // flight owns avatarData now; the fetched bytes are
+           // the older image.
+           revision == tokenRevision,
+           (loginState?.avatarVersion ?? 0) == version, hasAvatar {
             avatarData = data
         }
     }
 
-    private func applyProfile(_ profile: ImunProfile) {
-        guard var session = loginState else { return }
+    /// Apply a profile snapshot unless it is older than the one
+    /// already held. avatarVersion only moves forward on the
+    /// server, so a response carrying a smaller version is a
+    /// stale snapshot (a refresh that raced an upload, a rename
+    /// response that raced a delete) and applying it rolled the
+    /// name/avatar state back. An old server's delete answered
+    /// version 0; the avatar endpoints themselves are
+    /// authoritative for that one case. Returns whether the
+    /// snapshot was applied.
+    @discardableResult
+    private func applyProfile(_ profile: ImunProfile,
+                              avatarAuthoritative: Bool = false) -> Bool {
+        guard var session = loginState else { return false }
+        let current = session.avatarVersion ?? 0
+        if profile.avatarVersion < current,
+           !(avatarAuthoritative && profile.avatarVersion == 0) {
+            return false
+        }
         session.displayName = profile.displayName
         session.avatarVersion = profile.avatarVersion
+        session.hasAvatar = profile.hasAvatar
         try? commitSession(session)
+        return true
     }
 
     func logout() {
@@ -1284,6 +1338,47 @@ struct ImunPersonalList: Decodable, Identifiable {
 }
 
 extension ImunServerAPI {
+    /// A playlist song as the server will store it, or nil when
+    /// it cannot be stored at all. Encoding the catalog item
+    /// verbatim let an overlong id 422, a whitespace-padded id
+    /// fail the response check after a successful add, and a
+    /// metadata-heavy item blow the 64KB body cap before the
+    /// server could drop the unknown keys it never stores.
+    static func playlistSong(_ item: ImunCatalogItem) -> ImunCatalogItem? {
+        let providers = ["netease", "qishui", "qq", "kugou", "bodian"]
+        let remoteID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard providers.contains(item.provider), item.kind == "song",
+              !remoteID.isEmpty, remoteID.unicodeScalars.count <= 256,
+              remoteID.unicodeScalars.allSatisfy({
+                  !CharacterSet.controlCharacters.contains($0)
+              }) else { return nil }
+        let allowed: Set<String> = [
+            "album", "artist", "artists", "album_id", "artist_id",
+            "qq_mid", "qq_media_mid", "kugou_hash",
+            "kugou_album_audio_id", "bodian_music_id",
+            "duration_ms", "track_count", "play_count",
+        ]
+        var metadata: [String: String] = [:]
+        for (key, value) in item.metadata where allowed.contains(key) {
+            metadata[key] = cappedScalars(
+                value.trimmingCharacters(in: .whitespacesAndNewlines), 1024)
+        }
+        let cover = item.coverURL.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let title = item.title.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return ImunCatalogItem(
+            id: remoteID, provider: item.provider, kind: "song",
+            title: title.isEmpty ? "未知标题" : cappedScalars(title, 512),
+            subtitle: cappedScalars(item.subtitle.trimmingCharacters(
+                in: .whitespacesAndNewlines), 1024),
+            coverURL: (cover.hasPrefix("https://")
+                       || cover.hasPrefix("http://"))
+                ? cappedScalars(cover, 2048) : "",
+            durationMS: item.durationMS, trackCount: item.trackCount,
+            playCount: item.playCount, metadata: metadata)
+    }
+
     func personalLists() async throws -> [ImunPersonalList] {
         let (data, _) = try await send("v1/me/playlists", authenticated: true)
         return try decode(data)
@@ -1293,7 +1388,7 @@ extension ImunServerAPI {
     /// response cannot mint a duplicate list.
     func createList(_ title: String, idempotencyKey: String = UUID().uuidString) async throws -> ImunPersonalList {
         let (data, _) = try await send("v1/me/playlists", method: "POST",
-            body: JSONEncoder().encode(["title": title]), authenticated: true,
+            body: JSONEncoder().encode(["title": Self.cappedScalars(title.trimmingCharacters(in: .whitespacesAndNewlines), 512)]), authenticated: true,
             extraHeaders: ["Idempotency-Key": idempotencyKey])
         return try decode(data)
     }
@@ -1303,7 +1398,13 @@ extension ImunServerAPI {
     }
     func createList(_ title: String, with song: ImunCatalogItem,
                     idempotencyKey: String = UUID().uuidString) async throws -> ImunPersonalList {
-        let body = try JSONEncoder().encode(PlaylistWithSongBody(title: title, song: song))
+        guard let clean = Self.playlistSong(song) else {
+            throw ImunAPIError.server("这首歌信息不完整，暂时无法加入歌单")
+        }
+        let body = try JSONEncoder().encode(PlaylistWithSongBody(
+            title: Self.cappedScalars(
+                title.trimmingCharacters(in: .whitespacesAndNewlines), 512),
+            song: clean))
         let (data, _) = try await send("v1/me/playlists/with-song", method: "POST",
             body: body, authenticated: true,
             extraHeaders: ["Idempotency-Key": idempotencyKey])
@@ -1311,13 +1412,23 @@ extension ImunServerAPI {
     }
     func renameList(_ id: Int, title: String) async throws -> ImunPersonalList {
         let (data, _) = try await send("v1/me/playlists/\(id)", method: "PATCH",
-            body: JSONEncoder().encode(["title": title]), authenticated: true)
+            body: JSONEncoder().encode(["title": Self.cappedScalars(title.trimmingCharacters(in: .whitespacesAndNewlines), 512)]), authenticated: true)
         return try decode(data)
     }
     func reorderSongs(_ songs: [ImunCatalogItem], in id: Int) async throws {
         struct Body: Encodable { let songs: [[String]] }
-        let body = try JSONEncoder().encode(
-            Body(songs: songs.map { [$0.provider, $0.id] }))
+        // One pair per normalized identity: a list holding both
+        // variant copies sent a duplicate pair, which the server
+        // rejects as a duplicated order list.
+        var seen = Set<String>()
+        let pairs = songs.compactMap { song -> [String]? in
+            let pair = [song.provider, Self.normalizedRemoteID(
+                provider: song.provider,
+                id: song.id.trimmingCharacters(in: .whitespacesAndNewlines))]
+            return seen.insert(pair.joined(separator: "/")).inserted
+                ? pair : nil
+        }
+        let body = try JSONEncoder().encode(Body(songs: pairs))
         _ = try await send("v1/me/playlists/\(id)/songs/order", method: "PUT",
                            body: body, authenticated: true)
     }
@@ -1334,12 +1445,15 @@ extension ImunServerAPI {
         // Verify the stored song the server echoes back, like
         // addFavorite: discarding the body reported success even
         // if the response named a different song.
+        guard let clean = Self.playlistSong(item) else {
+            throw ImunAPIError.server("这首歌信息不完整，暂时无法加入歌单")
+        }
         let (data, _) = try await send("v1/me/playlists/\(id)/songs", method: "POST",
-            body: JSONEncoder().encode(item), authenticated: true)
+            body: JSONEncoder().encode(clean), authenticated: true)
         let stored: ImunCatalogItem = try decode(data)
-        guard stored.provider == item.provider, stored.kind == "song",
+        guard stored.provider == clean.provider, stored.kind == "song",
               stored.id == Self.normalizedRemoteID(
-                provider: item.provider, id: item.id)
+                provider: clean.provider, id: clean.id)
         else { throw ImunAPIError.decoding }
     }
     func personalSongs(_ id: Int) async throws -> [ImunCatalogItem] {

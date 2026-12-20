@@ -190,7 +190,7 @@ struct NeteaseLoginSheet: View {
                     Text("登录成功！")
                 case .failed(let message):
                     VStack(spacing: Theme.Spacing.small) {
-                        Text(message).foregroundStyle(.red)
+                        Text(message).foregroundStyle(Theme.danger)
                         if pendingSaveNickname != nil {
                             Button("重试保存账号") {
                                 Task { await retrySave() }
@@ -412,7 +412,7 @@ struct NeteaseLoginSheet: View {
             if let phoneMessage {
                 Text(phoneMessage)
                     .font(Theme.Typography.caption)
-                    .foregroundStyle(phoneMessageIsError ? Color.red : .secondary)
+                    .foregroundStyle(phoneMessageIsError ? Theme.danger : .secondary)
                     .multilineTextAlignment(.center)
             }
 

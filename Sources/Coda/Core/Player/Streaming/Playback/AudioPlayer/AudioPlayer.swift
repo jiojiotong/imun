@@ -22,7 +22,7 @@ open class AudioPlayer {
     /// The value is restricted from 0.0 to 1.0
     public var volume: Float {
         get { audioEngine.mainMixerNode.outputVolume }
-        set { audioEngine.mainMixerNode.outputVolume = min(1.0, max(0.0, newValue)) }
+        set { audioEngine.mainMixerNode.outputVolume = newValue.isFinite ? min(1.0, max(0.0, newValue)) : 0 }
     }
 
     /// The playback rate of the player.
@@ -33,7 +33,7 @@ open class AudioPlayer {
     /// result in the audio being exhausted before it could fetch new data.
     public var rate: Float {
         get { rateNode.rate }
-        set { rateNode.rate = newValue }
+        set { rateNode.rate = newValue.isFinite ? min(32.0, max(1.0 / 32.0, newValue)) : 1.0 }
     }
 
     /// The player's current state.
@@ -315,13 +315,27 @@ open class AudioPlayer {
         guard depth > 0.001, rateHz > 0 else { return }
         let interval = UInt64(max(0.02, min(0.08, 1.0 / Double(rateHz * 24))) * 1_000_000_000)
         panTask = Task { @MainActor [weak self] in
-            let started = ContinuousClock.now
+            var elapsed = 0.0
+            var lastTick = ContinuousClock.now
             while !Task.isCancelled {
-                let components = started.duration(to: .now).components
-                let elapsed = Double(components.seconds)
-                    + Double(components.attoseconds) / 1_000_000_000_000_000_000
+                let now = ContinuousClock.now
+                let components = lastTick.duration(to: now).components
+                lastTick = now
+                // Only sounding time advances the pan phase, so a
+                // pause does not teleport the image on resume.
+                if self?.state == .playing {
+                    elapsed += Double(components.seconds)
+                        + Double(components.attoseconds) / 1_000_000_000_000_000_000
+                }
+                // Paused/stopped: hold position and wake rarely
+                // instead of spinning at render rate forever while
+                // an 8D preset merely stays selected.
+                guard let self, self.state == .playing else {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 let pan = Double(sin(elapsed * Double(rateHz) * 2 * .pi)) * Double(depth)
-                self?.effectMixer.pan = Float(max(-1, min(1, pan)))
+                self.effectMixer.pan = Float(max(-1, min(1, pan)))
                 try? await Task.sleep(nanoseconds: interval)
             }
         }

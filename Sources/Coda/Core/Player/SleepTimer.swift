@@ -34,7 +34,9 @@ final class SleepTimer: ObservableObject {
     private var generation = 0
 
     func schedule(afterMinutes minutes: Int) {
-        precondition(minutes > 0, "Sleep timer duration must be positive")
+        // A bad caller value must not crash the player (or overflow
+        // minutes * 60); clamp to a sane sleep window.
+        let minutes = min(max(minutes, 1), 24 * 60)
 
         generation += 1
         let scheduledGeneration = generation

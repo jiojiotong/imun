@@ -67,6 +67,11 @@ struct LibraryView: View {
             NavigationStack {
                 SettingsView()
                     .navigationTitle("设置")
+                    .navigationDestination(for: Destination.self) { destination in
+                        if destination == .openSourceLicenses {
+                            OpenSourceLicensesView()
+                        }
+                    }
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") {

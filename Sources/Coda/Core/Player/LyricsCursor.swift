@@ -43,7 +43,10 @@ final class LyricsCursor: ObservableObject {
         if changed {
             self.lyrics = lyrics
             lines = lyrics?.synchronizedLines ?? []
-            indicesByID = Dictionary(uniqueKeysWithValues: lines.enumerated().map { ($0.element.id, $0.offset) })
+            // Provider timelines can repeat an id; uniqueKeysWithValues
+            // trapped on the duplicate instead of highlighting a line.
+            indicesByID = Dictionary(lines.enumerated().map { ($0.element.id, $0.offset) },
+                                     uniquingKeysWith: { first, _ in first })
         }
         self.duration = duration
         self.advanceTime = advanceTime

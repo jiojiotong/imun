@@ -103,7 +103,7 @@ struct AutoMixDebugPanel: View {
                 .frame(width: 76, alignment: .leading)
             Text(verbatim: String(format: "×%.4f", deck.rate))
                 .fontWeight(deck.rateIsSuspect ? .bold : .regular)
-                .foregroundStyle(deck.rateIsSuspect ? Color.red : Color.primary)
+                .foregroundStyle(deck.rateIsSuspect ? Theme.danger : Color.primary)
             Text(verbatim: String(format: "pad %+.2f · ride %+.2f · trim %+.2f dB · %@",
                                   deck.ratePadDB, deck.rideDB, deck.trimDB, deck.role))
                 .foregroundStyle(.secondary)

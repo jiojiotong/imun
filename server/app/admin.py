@@ -275,6 +275,7 @@ def _scan_song_cache_dir(path):
     if not usage['configured']:
         return usage
     files = total = partial_files = partial_bytes = 0
+    seen_inodes = set()
     try:
         with os.scandir(path) as entries:
             for entry in entries:
@@ -296,6 +297,16 @@ def _scan_song_cache_dir(path):
                 if not _stat.S_ISREG(info.st_mode):
                     continue
                 if song:
+                    # Alias hardlinks share one inode: counting
+                    # every name overstated usage (and the cap
+                    # percentage) against prune's own accounting,
+                    # which counts each inode once.
+                    inode = (getattr(info, 'st_dev', 0),
+                             getattr(info, 'st_ino', None)
+                             or entry.name)
+                    if inode in seen_inodes:
+                        continue
+                    seen_inodes.add(inode)
                     files += 1
                     total += info.st_size
                 else:

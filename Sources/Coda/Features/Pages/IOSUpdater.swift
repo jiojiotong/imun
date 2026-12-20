@@ -280,7 +280,7 @@ struct IOSUpdaterSheet: View {
 
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 40)).foregroundStyle(.red)
+                    .font(.system(size: 40)).foregroundStyle(Theme.danger)
                 Text(message).font(Theme.Typography.secondary)
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 doneButton

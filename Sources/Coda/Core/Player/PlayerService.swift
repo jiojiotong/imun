@@ -1284,7 +1284,10 @@ final class PlayerService: ObservableObject {
         guard !isFMMode else { return }
         repeatMode = repeatMode.next
         // Repeat-one forbids auto hand-overs; the other modes change what
-        // comes after the final queue entry.
+        // comes after the final queue entry. Persist the session too:
+        // its repeatMode overrides UserDefaults on relaunch, so a
+        // cycle that only wrote defaults reverted (iOS parity).
+        persistState()
         schedulePrefetch()
     }
 

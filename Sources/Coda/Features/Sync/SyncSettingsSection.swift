@@ -37,7 +37,7 @@ struct SyncSettingsSection: View {
                 #endif
             }
             if let error = errorMessage {
-                Text(error).font(Theme.Typography.caption).foregroundStyle(.red)
+                Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.danger)
             }
         }
         .fileImporter(isPresented: $showDirectoryPicker, allowedContentTypes: [.folder]) { result in

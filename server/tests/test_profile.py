@@ -44,7 +44,7 @@ class ProfileTests(unittest.TestCase):
             '/v1/me/profile', json={'display_name': '  '},
             headers=h).status_code, 422)
         # Avatar: magic bytes decide, round-trip, delete restores 404.
-        jpg = b'\xff\xd8\xff\xe0' + b'0' * 100
+        jpg = b'\xff\xd8\xff\xe0' + b'0' * 100 + b'\xff\xd9'
         r = client.put('/v1/me/avatar', content=jpg, headers=h)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertTrue(r.json()['has_avatar'])

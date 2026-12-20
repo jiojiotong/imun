@@ -84,7 +84,7 @@ struct StorageSpaceSections: View {
                 }
                 #else
                 Toggle(isOn: $settings.enableAudioCache) {
-                    Label("歌曲缓存", systemImage: "slider.horizontal.3")
+                    Label("歌曲缓存", systemImage: "archivebox")
                 }
                 if settings.enableAudioCache {
                     Picker(selection: cacheLimitSelection) {
@@ -97,7 +97,7 @@ struct StorageSpaceSections: View {
                             Text(format(Int64(megabytes) * 1_000_000)).tag(megabytes)
                         }
                     } label: {
-                        Label("上限", systemImage: "arrow.up.to.line")
+                        Label("上限", systemImage: "slider.horizontal.3")
                     }
                 }
                 #endif

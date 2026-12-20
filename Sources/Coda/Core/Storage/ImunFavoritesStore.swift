@@ -77,6 +77,23 @@ final class ImunFavoritesStore: ObservableObject {
         CodaPaths.applicationSupport.appendingPathComponent("favorites-snapshot.json")
     }
 
+    /// Identity key with the server's id normalization applied:
+    /// a catalog copy arriving as "0123" and the stored favorite
+    /// reading back as "123" are one song, but keying the
+    /// snapshot by the raw item key made `contains` miss and a
+    /// toggle add a second copy instead of unliking.
+    private static func normalizedKey(provider: String, kind: String,
+                                      id: String) -> String {
+        "\(provider)/\(kind)/\(ImunServerAPI.normalizedRemoteID(provider: provider, id: id))"
+    }
+    private static func normalizedKey(_ item: ImunCatalogItem) -> String {
+        normalizedKey(provider: item.provider, kind: item.kind, id: item.id)
+    }
+    private static func normalizedKey(_ favorite: ImunFavorite) -> String {
+        normalizedKey(provider: favorite.provider, kind: favorite.kind,
+                      id: favorite.remoteID)
+    }
+
     private func seedFromSnapshot() {
         guard loaded == false, favorites.isEmpty,
               let userID = api.userID,
@@ -85,8 +102,8 @@ final class ImunFavoritesStore: ObservableObject {
               snapshot.userID == userID else { return }
         let rows = snapshot.rows.compactMap(\.favorite)
         var seen = Set<String>()
-        let unique = rows.filter { seen.insert($0.key).inserted }
-        self.snapshot = Dictionary(uniqueKeysWithValues: unique.map { ($0.key, $0) })
+        let unique = rows.filter { seen.insert(Self.normalizedKey($0)).inserted }
+        self.snapshot = Dictionary(uniqueKeysWithValues: unique.map { (Self.normalizedKey($0), $0) })
         favorites = unique
         // Seeded rows are display state only: `loaded` stays false
         // so toggle() still waits for a server-confirmed snapshot
@@ -157,7 +174,7 @@ final class ImunFavoritesStore: ObservableObject {
     private func identityMatches(_ item: ImunCatalogItem) -> [ImunFavorite] {
         guard item.kind == "song" else { return [] }
         return (identityIndex[LyricsMatching.normalized(item.title)] ?? [])
-            .filter { $0.key != item.key && Self.sameSongIdentity(item, $0) }
+            .filter { Self.normalizedKey($0) != Self.normalizedKey(item) && Self.sameSongIdentity(item, $0) }
     }
 
     func clear() {
@@ -193,8 +210,8 @@ final class ImunFavoritesStore: ObservableObject {
                 let rows = try await self.api.favorites()
                 guard self.revision == id, self.api.tokenRevision == account else { return }
                 var seen = Set<String>()
-                let unique = rows.filter { seen.insert($0.key).inserted }
-                self.snapshot = Dictionary(uniqueKeysWithValues: unique.map { ($0.key, $0) })
+                let unique = rows.filter { seen.insert(Self.normalizedKey($0)).inserted }
+                self.snapshot = Dictionary(uniqueKeysWithValues: unique.map { (Self.normalizedKey($0), $0) })
                 self.favorites = unique
                 self.persistSnapshot()
                 self.loaded = true
@@ -215,7 +232,7 @@ final class ImunFavoritesStore: ObservableObject {
     /// until this becomes true.
     var isReady: Bool { loaded && refreshTask == nil }
     func contains(_ item: ImunCatalogItem) -> Bool {
-        snapshot[item.key] != nil || !identityMatches(item).isEmpty
+        snapshot[Self.normalizedKey(item)] != nil || !identityMatches(item).isEmpty
     }
 
     func toggle(_ item: ImunCatalogItem) async throws {
@@ -227,11 +244,12 @@ final class ImunFavoritesStore: ObservableObject {
             }
         }
         let account = api.tokenRevision
-        guard writes.insert(item.key).inserted else { return }
+        let itemKey = Self.normalizedKey(item)
+        guard writes.insert(itemKey).inserted else { return }
         // Rows this toggle ends up removing (the exact row, or
         // same-song rows under other providers) join the write set
         // so a concurrent toggle of another copy cannot race them.
-        var writeKeys = [item.key]
+        var writeKeys = [itemKey]
         defer {
             if api.tokenRevision == account {
                 for key in writeKeys { writes.remove(key) }
@@ -245,10 +263,10 @@ final class ImunFavoritesStore: ObservableObject {
         // otherwise every same-song row under another provider.
         // Adding a second copy instead would leave the heart lit
         // and the song impossible to unlike from this copy.
-        let removals = snapshot[item.key].map { [$0] } ?? identityMatches(item)
-        for row in removals where row.key != item.key {
-            guard writes.insert(row.key).inserted else { return }
-            writeKeys.append(row.key)
+        let removals = snapshot[itemKey].map { [$0] } ?? identityMatches(item)
+        for row in removals where Self.normalizedKey(row) != itemKey {
+            guard writes.insert(Self.normalizedKey(row)).inserted else { return }
+            writeKeys.append(Self.normalizedKey(row))
         }
         let added: ImunFavorite?
         if !removals.isEmpty {
@@ -260,8 +278,8 @@ final class ImunFavoritesStore: ObservableObject {
                     guard account == api.tokenRevision else { throw CancellationError() }
                     revision = UUID()
                     refreshTask?.cancel(); refreshTask = nil
-                    snapshot[previous.key] = nil
-                    favorites.removeAll { $0.key == previous.key }
+                    snapshot[Self.normalizedKey(previous)] = nil
+                    favorites.removeAll { Self.normalizedKey($0) == Self.normalizedKey(previous) }
                     AccountStore.shared.imunFavoritesChanged()
                     await refresh()
                     return
@@ -277,10 +295,10 @@ final class ImunFavoritesStore: ObservableObject {
         refreshTask?.cancel()
         refreshTask = nil
         isLoading = false
-        let removalKeys = Set(removals.map(\.key))
+        let removalKeys = Set(removals.map { Self.normalizedKey($0) })
         for key in removalKeys { snapshot[key] = nil }
-        snapshot[item.key] = added
-        var next = favorites.filter { $0.key != item.key && !removalKeys.contains($0.key) }
+        if let added { snapshot[Self.normalizedKey(added)] = added }
+        var next = favorites.filter { Self.normalizedKey($0) != itemKey && !removalKeys.contains(Self.normalizedKey($0)) }
         if let added { next.insert(added, at: 0) }
         favorites = next
         persistSnapshot()

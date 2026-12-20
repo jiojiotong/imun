@@ -39,7 +39,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -663,6 +663,9 @@ _foreground_digests = {}
 _FOREGROUND_DIGEST_TTL = 600.0
 _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
+_inflight_durations = {}     # dedupe key -> leader duration_ms:
+                             # a far-off-duration follower is a
+                             # different take, not a dedupe hit
 _identity_inflight = {}      # identity cache key -> shared search entry
                              # {task, waiters, background, promoted}:
                              # prefetch and the tap (and a tap racing
@@ -1049,8 +1052,20 @@ def _artist_tokens(text):
     substring matching confirmed "Ann Lee" against "Ann Leech"
     and "Al" against "Alan" once spaces were normalized away."""
     folded = unicodedata.normalize("NFKC", text or "").casefold()
-    return re.findall(r"[a-z0-9]+|[\u3400-\u9fff\uf900-\ufaff]+",
-                      folded.translate(_T2S))
+    # Fold accents (Beyoncé == Beyonce, Rós == Ros): without it the
+    # tokeniser split on the accented letter (beyonc / r+s) and the
+    # same singer never matched across catalogues. Kana and hangul
+    # are billing tokens too: dropping them left 宇多田ヒカル as
+    # just 宇多田 (matched a shorter billing) and a hangul name
+    # with NO tokens, which fell through to substring matching
+    # (방탄소년단 confirmed against 방탄소년단소년).
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKD", folded)
+        if not unicodedata.combining(ch))
+    return re.findall(
+        r"[a-z0-9]+|[\u3400-\u9fff\uf900-\ufaff]+"
+        r"|[\u3040-\u30ff\u31f0-\u31ff]+|[\uac00-\ud7a3]+",
+        folded.translate(_T2S))
 
 
 def _single_artist_matches(artist, hit):
@@ -1094,7 +1109,12 @@ def _single_artist_matches(artist, hit):
     # CJK/mixed: substring only for longer names -- a 1-2
     # character wanted name is a substring of countless other
     # singers (李荣 in 李荣浩) and must not confirm identity.
-    return len(wanted) >= 3 and wanted in hit_whole
+    # Ideographs only: hangul/kana names now tokenise, and the
+    # substring fallback re-confirmed 방탄소년단 against
+    # 방탄소년단소년 past the token check above.
+    return len(wanted) >= 3 and wanted in hit_whole and all(
+        "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff"
+        for ch in wanted)
 
 
 def _artist_matches(want, hit):
@@ -1370,6 +1390,11 @@ def _tokens(quality, declared):
     128k -- the tier every LX source can answer -- and let
     _build_buckets mark the candidate undeclared so the answer
     is not health-accounted either way."""
+    # Declared tiers from a worker that did not go through
+    # decode_capabilities may carry case/space ("FLAC", " flac "):
+    # unnormalised they read as no tier at all and the source was
+    # asked only for undeclared 128k.
+    declared = {str(t).strip().lower() for t in declared or []}
     known = [t for t in TOKEN_ORDER if t in declared]
     if not known:
         return ["128k"]
@@ -1924,9 +1949,16 @@ def _version_tag(title, legacy=False):
             # takes in every cache keyed by this tag. The boundary
             # is ASCII-only: \b fails between "live" and 版
             # (both are \w), so Live版/KTV版 went untagged.
+            # Version context only, like the R6 markers: a bare
+            # title word is the song's name, not a take claim --
+            # "Live Forever" / "Clean" / "Intro" / "Cover Me"
+            # were tagged live/clean/intro/cover and merged with
+            # their actual version takes in every cache. Suffix
+            # tokens and parentheticals still count ("Song -
+            # Live", "Song Live版", "Song (Live)").
             return re.search(
                 r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])",
-                folded) is not None
+                context) is not None
         if marker.endswith("版") or marker in _VERSION_ANYWHERE:
             return marker in folded
         return marker in context
@@ -2009,7 +2041,14 @@ def _title_feat_artists(title):
     folded = unicodedata.normalize("NFKC", title or "")
     guests = []
     for match in re.finditer(
-            r"(?<![a-z0-9])(?:feat\.?|ft\.?|featuring)\s+"
+            # "feat.蔡依林" (no space) is the common Chinese
+            # catalogue spelling; requiring \s+ dropped the guest
+            # whole, so the feat take shared the studio cut's
+            # identity, cache key and file digest. The dotted
+            # forms may glue to the name; the bare words still
+            # need a separator.
+            r"(?<![a-z0-9])(?:(?:feat|ft)\.\s*"
+            r"|(?:feat|ft|featuring)\s+)"
             r"([^)\]）】\[\(（【]+)", folded, flags=re.I):
         segment = match.group(1)
         # A bare feat runs to the end / a " - " version tail.
@@ -2133,7 +2172,7 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
             tokens = _tokens(req.quality, declared.get("qualitys", []))
             extra = (extra_by_platform or {}).get(platform)
             undeclared = not any(
-                t in TOKEN_ORDER
+                str(t).strip().lower() in TOKEN_ORDER
                 for t in declared.get("qualitys", []))
             for token in tokens:
                 rank = _rank(req.quality, token, tokens)
@@ -2343,15 +2382,24 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                 data = json.loads(result["body"].decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 return url
-            for value in (data.get("url") if isinstance(data, dict) else None,
-                          (data.get("data") or {}).get("url")
-                          if isinstance(data, dict) and isinstance(data.get("data"), dict)
-                          else None,
-                          data.get("audio_url") if isinstance(data, dict) else None,
-                          data.get("link") if isinstance(data, dict) else None,
-                          data.get("src") if isinstance(data, dict) else None):
-                if isinstance(value, str) and value.startswith(("http://", "https://")):
-                    return value
+            if isinstance(data, dict):
+                nested = data.get("data")
+                for value in (data.get("url"),
+                              nested.get("url")
+                              if isinstance(nested, dict) else None,
+                              data.get("audio_url"),
+                              data.get("link"), data.get("src")):
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    value = value.strip()
+                    if value.startswith(("http://", "https://")):
+                        return value
+                    # Relative / protocol-relative envelope URLs
+                    # are still the real address; returning the
+                    # endpoint instead sent the probe at a JSON
+                    # page and killed a playable candidate.
+                    if value.startswith(("/", "./", "../")):
+                        return urljoin(result["url"], value)
         return url
 
     try:
@@ -2412,7 +2460,9 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             {"type": candidate.token, "musicInfo": candidate.info},
             timeout=call_timeout,
             background=background)
-        url = reply.get("url") or ""
+        url = reply.get("url") if isinstance(reply, dict) else ""
+        if not isinstance(url, str):
+            url = ""
         # A host already proven NXDOMAIN (by any source) cannot
         # answer unwrap or probe; both used to re-pay the DNS dead
         # verdict serially on every song.
@@ -2526,6 +2576,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     pending = {}          # task -> candidate
     live = []             # (rank, finished_at, seq, outcome)
     grace_end = None
+    grace_rank = None     # best rank grace_end was computed for
     fallback_at = None
     fallback_key = None   # (rank, batch_at, seq) of the fallback
     seq = 0
@@ -2567,7 +2618,14 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                 best_rank = min(item[0] for item in live)
                 if not any(c.rank < best_rank for c in pending.values()):
                     break
-                if grace_end is None:
+                if grace_end is None or best_rank < grace_rank:
+                    # A better tier landing inside the first
+                    # grace re-arms it: the clock computed for
+                    # the 320k win used to cut a flac24bit
+                    # candidate a sliver after the flac win it
+                    # was racing, instead of a full grace (and
+                    # exposure floor) from that win.
+                    grace_rank = best_rank
                     grace_end = max(now + tier_grace,
                                     exposure_floor(best_rank))
                 wait_until = min(budget_end, grace_end)
@@ -2718,8 +2776,17 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         candidate.called_at or race_started)) * 1000)))
     _cancel_background(pending)
     if outcome is not None:
-        if fallback is not None \
+        prefer_fallback = bool(
+            prefer_tier_over_confirmed and fallback is not None
+            and fallback[0].rank < outcome[0].rank)
+        if fallback is not None and not prefer_fallback \
                 and fallback[0].source["id"] != outcome[0].source["id"]:
+            # Not when the fallback IS the winner (prefer-tier):
+            # it used to carry both a fail row here and the
+            # success row finish() appends, so the log showed
+            # the winning source failing and succeeding at once
+            # and _upgrade_inconclusive read its own winner's
+            # row as a non-verdict higher-tier attempt.
             attempts.append(fallback[0].attempt(
                 "fail", "验活未确认", fallback[3]))
         # Every source that delivered a verified address in this
@@ -2739,8 +2806,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                           {sid for sid, _hash in live_sources}}
         for source_id, script_hash in failed_sources:
             _record_health(source_id, False, script_hash=script_hash)
-        if prefer_tier_over_confirmed and fallback is not None \
-                and fallback[0].rank < outcome[0].rank:
+        if prefer_fallback:
             # Tier-upgrade race: an unconfirmed (probe-timeout)
             # higher-tier address beats a confirmed low-tier one.
             # The playable low copy already exists, the download
@@ -2817,7 +2883,7 @@ def _hit_duration_ms(hit):
             return 0
         # Bare milliseconds for a song are five-plus digits;
         # bare seconds stay under a few thousand.
-        ms = value if value > 20000 else value * 1000
+        ms = value if value >= 20000 else value * 1000
         return cap_ms if ms > cap_ms else int(ms)
 
     raw = hit.get("interval")
@@ -2840,9 +2906,12 @@ def _hit_duration_ms(hit):
         return 0
     if any(not math.isfinite(n) or n < 0 for n in numbers):
         return 0
-    if len(parts) == 2:
+    # A component past 59 ("4:75", "1:99:00") is not a clock
+    # interval; reading it as one invented a duration the gate
+    # then trusted. Unknown is the honest verdict.
+    if len(parts) == 2 and numbers[1] < 60:
         seconds = numbers[0] * 60 + numbers[1]
-    elif len(parts) == 3:
+    elif len(parts) == 3 and numbers[1] < 60 and numbers[2] < 60:
         seconds = (numbers[0] * 60 + numbers[1]) * 60 + numbers[2]
     else:
         return 0
@@ -2855,9 +2924,14 @@ def _identity_cache_key(req, platforms):
     # Version tag included: the pick cache used to key on title
     # core + artist only, so a Live/童声版 request and the studio
     # cut shared one cached pick and served each other's recording.
+    # Title-feat guests are part of the billing: keying on the
+    # artist column alone filed the feat take's pick under the
+    # studio cut's key (and vice versa) for 24h, even though
+    # _identity_key already separated them.
+    billing = list(req.artists or []) + _title_feat_artists(req.title)
     return (f"{_normalized(_title_core_raw(req.title))}"
             f"|{_version_tag(req.title)}‖"
-            f"{_artist_key(req.artists)}|{','.join(platforms)}")
+            f"{_artist_key(billing)}|{','.join(platforms)}")
 
 
 def _load_identity_cache():
@@ -2928,8 +3002,14 @@ def _load_identity_cache():
                 artist_segment = key.rsplit("‖", 1)[-1] \
                     .rsplit("|", 1)[0]
                 singer = pick["singer"]
-                if artist_segment and singer and not _artist_coverage(
-                        artist_segment.split("+"), singer):
+                # The guest may be billed in the pick's title,
+                # not its singer column (the cache key now
+                # carries title-feat guests).
+                guests = _title_feat_artists(pick["name"])
+                billed = "、".join([singer, *guests]) if singer \
+                    else "、".join(guests)
+                if artist_segment and billed and not _artist_coverage(
+                        artist_segment.split("+"), billed):
                     log.warning("identity cache pick dropped "
                                 "key=%s singer=%s", key[:80], singer)
                     continue
@@ -3158,9 +3238,32 @@ def _identity_cache_peek(req, platforms):
     return best[1]
 
 
+def _guest_billing_ok(req, hit):
+    """Title-feat guests agree between request and hit.
+
+    The title core strips the feat parenthetical, so without
+    this a feat.蔡依林 request exact-matched the studio cut (and
+    feat.林俊杰) on title+main-artist alone. A guest billed in
+    either side's title must appear in the other side's title
+    guests or artist/singer column."""
+    req_guests = _title_feat_artists(req.title)
+    hit_guests = _title_feat_artists(hit.get("name") or "")
+    if req_guests and not _artist_coverage(
+            req_guests, "、".join([hit.get("singer") or "",
+                                   *hit_guests])):
+        return False
+    if hit_guests and not _artist_coverage(
+            hit_guests, "、".join([*(req.artists or []),
+                                   *req_guests])):
+        return False
+    return True
+
+
 def _identity_confident(req, hit):
     """Exact title + artist, duration not wildly off: safe to stop
     searching instead of waiting for the slowest searcher."""
+    if not _guest_billing_ok(req, hit):
+        return False
     if not _artist_matches(req.artists, hit["singer"]):
         return False
     if hit["duration_ms"] and req.duration_ms:
@@ -3181,6 +3284,8 @@ def _identity_acceptable(req, hit):
     on a shared inflight pick: the cache key carries no
     duration, so a pick gated for the leader's take must not
     serve a follower whose duration it contradicts."""
+    if not _guest_billing_ok(req, hit):
+        return False
     if _artist_matches(req.artists, hit["singer"]):
         # Artist-confirmed: a far-off duration alone does not
         # reject (queue duration metadata can be off; the
@@ -3212,9 +3317,11 @@ def _identity_cacheable(req, hit):
         # shadow a duration-known pick filed later under
         # the same key until eviction). Serve once, uncached.
         return False
-    if _artist_coverage(req.artists, hit["singer"]):
+    if _artist_coverage(req.artists, hit["singer"]) \
+            and _guest_billing_ok(req, hit):
         return True
     return (not hit["singer"].strip()
+            and _guest_billing_ok(req, hit)
             and bool(hit["duration_ms"] and req.duration_ms))
 
 
@@ -3282,6 +3389,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
     if leader:
         entry = {"task": None, "waiters": 0, "fg_waiters": 0,
                  "background": background, "promoted": False,
+                 "platforms": list(platforms),
                  "deadline": time.monotonic() + timeout}
         task = asyncio.create_task(_run_identity_search(
             req, sources, capabilities, platforms, timeout,
@@ -3356,6 +3464,16 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
             background, _retried=_retried + 1)
     if pick is None and not background and entry["background"] \
             and _retried < 2:
+        return await _search_identity(
+            req, sources, capabilities, platforms, timeout,
+            background, _retried=_retried + 1)
+    if pick is None and _retried < 2 and not set(platforms) \
+            <= set(entry.get("platforms") or platforms):
+        # Joined a variant search that never covered every
+        # platform this request needs (leader carried IDs the
+        # follower does not): its miss proves nothing about the
+        # uncovered platforms, so search them ourselves instead
+        # of inheriting the miss.
         return await _search_identity(
             req, sources, capabilities, platforms, timeout,
             background, _retried=_retried + 1)
@@ -3751,8 +3869,15 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         _clear_search_slow(source, platform)
         _clear_search_unsupported(source, platform,
                                   answered_action)
+        if not isinstance(reply, dict):
+            # A non-dict reply crashed the whole identity search
+            # on .get; it is this searcher's error, nobody else's.
+            note_error_bench("error")
+            note_search(source, False)
+            return [], "error"
         hits = []
-        for hit in reply.get("results") or []:
+        results = reply.get("results")
+        for hit in results if isinstance(results, list) else []:
             if not isinstance(hit, dict):
                 continue
             song_id = _hit_id(platform, hit)
@@ -3812,7 +3937,8 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
 
     def is_exact(hit):
         return (_normalized(_title_core_raw(hit["name"])) == want_title
-                and _version_tag(hit["name"]) == _version_tag(req.title))
+                and _version_tag(hit["name"]) == _version_tag(req.title)
+                and _guest_billing_ok(req, hit))
 
     # Background concurrency cap: at most this many prefetch
     # identity searches run at once, however many prefetches
@@ -4109,8 +4235,13 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                         platform_answered_ever.add(platform)
                     exact = [h for h in hits if is_exact(h)]
                     if any(_identity_confident(req, h) for h in exact):
+                        # Do not break: the rest of this wait
+                        # batch already answered, and its hits
+                        # (possibly a better platform/duration)
+                        # were dropped while its searchers were
+                        # counted abandoned in the finally below.
                         confident_found = True
-                        break
+                        continue
                     # Second searcher for this platform: the
                     # first failed, or answered without an
                     # acceptable exact hit. An acceptable exact
@@ -4124,7 +4255,8 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     # without ever answering (production
                     # 2026-12-20). Skipping it loses nothing it
                     # was delivering and stops the contention.
-                    if not has_acceptable_exact() \
+                    if not confident_found \
+                            and not has_acceptable_exact() \
                             and queues.get(platform) and (
                                 hedge_cap_end(time.monotonic())
                                 - time.monotonic()
@@ -4353,9 +4485,16 @@ def _load_sources():
         _sources_load_seq += 1
         seq = _sources_load_seq
     with SessionLocal() as db:
+        # Name/version/capabilities ride the stamp too: a rename
+        # or a re-probe that only rewrote capabilities (same
+        # script, same updated_at second) used to validate the
+        # stale rows, so races kept the old name and the old
+        # declared tiers until some other edit moved the stamp.
         stamp = tuple(db.execute(
             select(AudioSource.id, AudioSource.updated_at,
-                   func.length(AudioSource.script))
+                   func.length(AudioSource.script),
+                   AudioSource.name, AudioSource.version,
+                   func.length(AudioSource.capabilities))
             .where(AudioSource.enabled.is_(True))
             .order_by(AudioSource.id)).all())
         with _sources_cache_lock:
@@ -4478,7 +4617,7 @@ _lookup_slots = threading.BoundedSemaphore(8)
 # that drop themselves at their deadline (see _lookup_file_sync).
 _lookup_executor = ThreadPoolExecutor(
     max_workers=24, thread_name_prefix="file-lookup")
-_lookup_inflight = {}        # (digest, quality) -> Task, single-flight
+_lookup_inflight = {}        # (digest, quality) -> (Task, deadline)
 
 
 def _lookup_file_sync(digest, quality, deadline):
@@ -4507,7 +4646,7 @@ def _lookup_file_sync(digest, quality, deadline):
         _lookup_slots.release()
 
 
-async def _lookup_file(digest, quality, deadline=None):
+async def _lookup_file(digest, quality, deadline=None, _retried=False):
     """song_cache.lookup off the event loop, time-capped: it stats
     directories, and the NAS archive is a slow relay -- a hung
     mount used to stall every request on the loop. On timeout
@@ -4526,19 +4665,25 @@ async def _lookup_file(digest, quality, deadline=None):
     if timeout <= 0.02:
         return None
     key = (digest, quality)
-    task = _lookup_inflight.get(key)
-    if task is None or task.done():
-        async def leader():
+    existing = _lookup_inflight.get(key)
+    task = existing[0] if existing else None
+    leader_deadline = existing[1] if existing else None
+    joined = task is not None and not task.done()
+    if not joined:
+        leader_deadline = time.monotonic() + timeout
+
+        async def leader(deadline_at=leader_deadline):
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 _lookup_executor, _lookup_file_sync, digest, quality,
-                time.monotonic() + timeout)
+                deadline_at)
 
         task = asyncio.create_task(leader())
-        _lookup_inflight[key] = task
+        _lookup_inflight[key] = (task, leader_deadline)
 
         def _forget(done, key=key, task=task):
-            if _lookup_inflight.get(key) is task:
+            current = _lookup_inflight.get(key)
+            if current is not None and current[0] is task:
                 _lookup_inflight.pop(key, None)
             if not done.cancelled():
                 done.exception()  # silence unretrieved if all left
@@ -4548,7 +4693,18 @@ async def _lookup_file(digest, quality, deadline=None):
     try:
         # Shield: one caller timing out (or being cancelled by a
         # skip) must not cancel the shared lookup for the others.
-        return await asyncio.wait_for(asyncio.shield(task), timeout)
+        result = await asyncio.wait_for(asyncio.shield(task), timeout)
+        if result is None and joined and not _retried \
+                and deadline is not None \
+                and leader_deadline is not None \
+                and deadline > leader_deadline + 0.05 \
+                and deadline - time.monotonic() > 0.05:
+            # The leader's shorter deadline dropped this lookup
+            # (slot wait / NAS stat) before ours: its false miss
+            # is not ours. One fresh lookup inside our budget.
+            return await _lookup_file(
+                digest, quality, deadline=deadline, _retried=True)
+        return result
     except asyncio.TimeoutError:
         _warn_persist("lookup-timeout",
                       f"file lookup exceeded {timeout:.2f}s "
@@ -4682,6 +4838,10 @@ def _schedule_upgrade(req, user_id, digest,
                              "proven absent title=%s",
                              body.get("quality"), req.title[:64])
         except Exception:
+            # Same as a failed status: an exception proved
+            # nothing about the higher tier, so it must not burn
+            # the caller's full spell (up to 6h at 320k).
+            _upgrade_attempts[digest] = (time.monotonic(), 300)
             log.warning("upgrade race failed title=%s",
                         req.title[:64], exc_info=True)
         finally:
@@ -4719,22 +4879,37 @@ async def _resolve_track(req, user_id, log=True, background=False,
     started = time.monotonic()
     key = _dedupe_key(req, upgrade)
     entry = _inflight.get(key)
+    leader = entry is None
     if entry is None:
         task = asyncio.create_task(
             _resolve_track_inner(req, user_id, background, upgrade))
         entry = (task, background, started)
         _inflight[key] = entry
+        _inflight_durations[key] = req.duration_ms
 
         def _forget(done, key=key, entry=entry):
             if _inflight.get(key) is entry:
                 _inflight.pop(key, None)
+                _inflight_durations.pop(key, None)
             if not done.cancelled():
                 done.exception()  # silence unretrieved if all skipped
         task.add_done_callback(_forget)
-    task, leader_background, leader_started = entry
+    task, leader_background, leader_started = entry[:3]
+    leader_duration = _inflight_durations.get(key, 0)
     own_task = None
     status, body = None, None
-    if leader_background and not background and not task.done():
+    if not leader and leader_duration and req.duration_ms \
+            and abs(leader_duration - req.duration_ms) > 15000:
+        # Same title/artist/version, far-off duration: a
+        # different take that happens to share the dedupe key
+        # (which carries no duration, for bucket-boundary
+        # jitter). Serving the leader's result unchecked played
+        # the wrong take; race our own resolve instead. The
+        # caches inside still gate on duration.
+        leader_background = background
+        status, body = await _resolve_track_inner(
+            req, user_id, background, upgrade)
+    elif leader_background and not background and not task.done():
         # A tap joining a prefetch leader: give the leader a
         # grace measured from ITS start, then race our own
         # resolve alongside instead of waiting out the leader's
@@ -4813,6 +4988,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
                                 or started - leader_started > 1.0):
             if _inflight.get(key) is entry:
                 _inflight.pop(key, None)
+                _inflight_durations.pop(key, None)
             status, body = await _resolve_track_inner(
                 req, user_id, background, upgrade,
                 budget_seconds=remaining)
@@ -5192,6 +5368,20 @@ async def _resolve_track_inner(req, user_id, background=False,
                 cached_outcome = resolved_task.result()
             else:
                 resolved_task.cancel()
+    if cached_outcome is not None and low_hit is not None:
+        # A warm address beats the low file only when it is
+        # actually better: any cached outcome used to win, so a
+        # 128k address (explicit request) or a 320k address
+        # beside a 320k file downgraded playback to an upstream
+        # stream when a confirmed local file was in hand.
+        order = AUTO_ORDER if req.quality == "auto" \
+            else list(reversed(TOKEN_ORDER))
+        cached_token = cached_outcome[0].token
+        file_token = low_hit[0]["quality"]
+        if cached_token not in order or file_token not in order \
+                or order.index(cached_token) \
+                >= order.index(file_token):
+            cached_outcome = None
     if cached_outcome is not None:
         candidate, url, confirmed, entry = cached_outcome
         return 200, await finish(
@@ -5365,7 +5555,12 @@ async def _resolve_track_inner(req, user_id, background=False,
         pick2 = await _search_identity(
             req, sources, capabilities, remaining_platforms,
             min(identity_timeout, search_left), background=background)
-        if pick2 is None or time.monotonic() >= budget_end:
+        if pick2 is None or time.monotonic() >= budget_end \
+                or pick2["platform"] not in remaining_platforms:
+            # The variant-key peek can hand back the SAME pick
+            # (its platform is outside remaining_platforms by
+            # construction): re-racing it repeats the low win
+            # and burns the upgrade budget for nothing.
             return outcome
         buckets2 = _build_buckets(
             req, sources, capabilities,
@@ -5818,7 +6013,12 @@ def _fallback_song_digests(req):
     # traditional-spelled billing still reads as a subset when a
     # feat guest was added on top of it.
     folded_legacy = {a.translate(_T2S) for a in legacy_artists}
-    if tags > legacy_tags or artists > folded_legacy:
+    # Any tag difference orphans the old digest: when the new
+    # identity DROPS a marker the old one carried (a bare title
+    # word like "Clean" no longer tags), the old digest was
+    # shared with the actual version take, so serving whatever
+    # file sits there could play that take for this song.
+    if tags != legacy_tags or artists > folded_legacy:
         return ()
     digests = []
     for include_duration in (True, False):
@@ -5890,7 +6090,10 @@ def _resolved_probe_keys(req):
     never served to a 320k request. Each tier probes the primary
     (duration-bucketed) key then the no-duration-bucket alias."""
     if req.quality == "auto":
-        tiers = ["auto", "flac", "flac24bit", "320k"]
+        # Legacy "auto" key LAST: it may hold a 320k filed by the
+        # old dual-key store, and probing it first served that
+        # 320k ahead of a real flac entry under the flac key.
+        tiers = ["flac", "flac24bit", "320k", "auto"]
     else:
         tiers = list(reversed(
             TOKEN_ORDER[:TOKEN_ORDER.index(req.quality) + 1]))
@@ -6044,7 +6247,14 @@ async def _resolved_cache_hit(req, background=False):
                 continue
             # The re-probe may have re-tiered the entry (fake
             # flac): the candidate built before it must not
-            # keep serving the claimed tier.
+            # keep serving the claimed tier -- and acceptability
+            # must be re-judged at the true tier: an auto
+            # request refuses a cached 128k, but a fake-flac
+            # entry re-tiered to 128k by this very probe was
+            # served anyway, skipping the race that could do
+            # better. The entry stays for explicit-tier taps.
+            if not _resolved_entry_acceptable(req, cached):
+                continue
             if cached.get("quality") in TOKEN_ORDER:
                 candidate.token = cached["quality"]
                 candidate.rank = _rank(req.quality,

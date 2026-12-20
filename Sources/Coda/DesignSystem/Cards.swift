@@ -239,9 +239,11 @@ struct EmptyStateView: View {
                     Text(subtitle)
                         .font(Theme.Typography.secondary)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(Theme.Layout.emptyStateInset)
     }
 }

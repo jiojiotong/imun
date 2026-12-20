@@ -1,7 +1,5 @@
 import SwiftUI
-#if os(iOS)
 import Combine
-#endif
 
 @MainActor
 struct ImunHomePage: View {
@@ -60,7 +58,7 @@ struct ImunRecommendationSection: View {
                 if loading { ProgressView() }
                 else {
                     Button { forceRefresh = true; request = UUID() } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 38, height: 38)
+                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("刷新\(label)")
                 }
             }.padding(.horizontal, Theme.Layout.contentInset)
@@ -68,8 +66,10 @@ struct ImunRecommendationSection: View {
                 HStack(spacing: 12) {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
                     if !loading {
-                        Button("重试") { forceRefresh = true; request = UUID() }
-                            .font(.subheadline)
+                        Button { forceRefresh = true; request = UUID() } label: {
+                            Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                        }
+                        .font(.subheadline)
                     }
                 }.padding(.horizontal, Theme.Layout.contentInset)
             }
@@ -122,9 +122,15 @@ struct ImunCardRow: View {
     @State private var availableWidth: CGFloat = 0
     @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 38
     private let spacing: CGFloat = 10
-    private var side: CGFloat { max(1, (availableWidth - 2 * Theme.Layout.contentInset - 3 * spacing) / 4) }
+    /// Four across on a phone; capped at the shared card size so
+    /// iPad/Mac shelves do not balloon to quarter-window covers.
+    private var side: CGFloat {
+        min(Theme.Layout.cardSize,
+            max(1, (availableWidth - 2 * Theme.Layout.contentInset - 3 * spacing) / 4))
+    }
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -143,6 +149,8 @@ struct ImunCardRow: View {
                         }.frame(width: side)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("\(kindLabel(item))：\(item.title)")
+                    .accessibilityHint(favorites.contains(item) ? "已收藏" : "")
                     .contextMenu {
                         Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
                             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
@@ -165,12 +173,22 @@ struct ImunCardRow: View {
         })
     }
 
+    private func kindLabel(_ item: ImunCatalogItem) -> String {
+        switch item.kind {
+        case "album": return "专辑"
+        case "artist": return "歌手"
+        case "radio": return "电台"
+        default: return "歌单"
+        }
+    }
+
     @ViewBuilder private func artwork(_ item: ImunCatalogItem) -> some View {
         ZStack(alignment: .bottomTrailing) {
             if item.coverURL.isEmpty {
                 Image(systemName: item.kind == "artist" ? "person.fill" : "music.note.list")
-                    .font(.title2).foregroundStyle(Theme.accent)
-                    .frame(width: side, height: side).background(Theme.accent.opacity(0.09))
+                    .font(.title2).foregroundStyle(.secondary)
+                    .frame(width: side, height: side)
+                    .background(Theme.Mono.placeholder(colorScheme).opacity(0.55))
             } else {
                 CachedAsyncImage(url: item.coverURL.resizedImageURL(256))
                     .frame(width: side, height: side)
@@ -214,7 +232,7 @@ struct ImunSaveButton: View {
         }
         .buttonStyle(.plain).disabled(saving || favorites.isLoading)
         .opacity(favorites.isLoading ? 0.45 : 1)
-        .accessibilityLabel(saved ? "取消收藏" : "收藏到 imun")
+        .accessibilityLabel(saved ? "取消收藏\(item.title)" : "收藏\(item.title)到 imun")
     }
 }
 
@@ -222,6 +240,7 @@ struct ImunSaveButton: View {
 struct ImunSongRows: View {
     let queue: ImunSongQueue
     @ObservedObject private var favorites = ImunFavoritesStore.shared
+    @StateObject private var playing = ImunPlayingState()
     @Environment(\.openLogin) private var openLogin
     @State private var addToPlaylistTrack: Track?
 
@@ -234,7 +253,9 @@ struct ImunSongRows: View {
                             .frame(width: 46, height: 46)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title).font(.body.weight(.medium)).lineLimit(1)
+                            Text(item.title)
+                                .font(.body.weight(isCurrent(item) ? .semibold : .medium))
+                                .lineLimit(1)
                             HStack(spacing: 6) {
                                 Text(item.platformName).font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary).fixedSize()
@@ -242,12 +263,21 @@ struct ImunSongRows: View {
                             }
                         }
                         Spacer(minLength: 0)
+                        if isCurrent(item) {
+                            Image(systemName: playing.isPlaying
+                                  ? "speaker.wave.2.fill" : "pause.fill")
+                                .font(.caption).foregroundStyle(.primary)
+                                .accessibilityHidden(true)
+                        }
                         if let duration = item.durationMS, duration > 0 {
-                            Text(String(format: "%d:%02d", duration / 60000, duration / 1000 % 60))
+                            Text(imunDurationText(duration))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                .accessibilityLabel(isCurrent(item)
+                    ? "正在播放：\(item.title)，\(item.subtitle)"
+                    : "\(item.title)，\(item.subtitle)")
                 ImunSaveButton(item: item)
             }
             .contextMenu {
@@ -275,6 +305,12 @@ struct ImunSongRows: View {
         }
     }
 
+    private func isCurrent(_ item: ImunCatalogItem) -> Bool {
+        guard let index = queue.songs.firstIndex(where: { $0.key == item.key }),
+              queue.tracks.indices.contains(index) else { return false }
+        return playing.trackID == queue.tracks[index].id
+    }
+
     private func saveRelated(_ item: ImunCatalogItem, label: String) -> some View {
         Button((favorites.contains(item) ? "取消收藏" : "收藏") + label + " · " + item.title) {
             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
@@ -297,6 +333,7 @@ struct ImunPlaylistView: View {
     @State private var forceRefresh = false
     @State private var filter = ""
     @ObservedObject private var api = ImunServerAPI.shared
+    @Environment(\.colorScheme) private var colorScheme
     @State private var loadedScope: String?
     private var visible: ImunSongQueue {
         guard !filter.isEmpty else { return queue }
@@ -339,19 +376,46 @@ struct ImunPlaylistView: View {
                     } else if loading {
                         ProgressView().padding(.top, 4)
                     }
-                    Button { queue.play() } label: {
-                        Label("播放全部", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
-                    }.buttonStyle(.borderedProminent).tint(Theme.accentDeep).padding(.horizontal, Theme.Layout.contentInset)
+                    HStack(spacing: 12) {
+                        Button { queue.play() } label: {
+                            Label("播放全部", systemImage: "play.fill")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }.buttonStyle(.borderedProminent).tint(Theme.accentDeep)
+                        Button { ImunSongQueue(queue.songs.shuffled()).play() } label: {
+                            Label("随机播放", systemImage: "shuffle")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }.buttonStyle(.bordered)
+                    }.padding(.horizontal, Theme.Layout.contentInset)
                     // A loaded playlist needs a refresh entry too:
                     // songs added on the platform were invisible
                     // until every cache layer expired on its own.
                     Button(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单") {
                         forceRefresh = true; request = UUID()
                     }.padding(.top, 10)
-                    TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter).textFieldStyle(.plain)
-                        .padding(12).background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(Theme.Layout.contentInset)
-                    ImunSongRows(queue: visible)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
+                            .textFieldStyle(.plain).autocorrectionDisabled()
+                        if !filter.isEmpty {
+                            Button { filter = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("清除筛选")
+                        }
+                    }
+                    .padding(.leading, 16).padding(.trailing, filter.isEmpty ? 16 : 4)
+                    .frame(minHeight: 48)
+                    .background(Theme.Mono.fill(colorScheme),
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .padding(Theme.Layout.contentInset)
+                    if visible.songs.isEmpty {
+                        Text("没有匹配「\(filter)」的歌曲")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity).padding()
+                    } else {
+                        ImunSongRows(queue: visible)
+                    }
                 }
                 PlayerClearanceSpacer()
             }
@@ -413,6 +477,7 @@ private struct ImunPublicModes: View {
     @State private var reload = UUID()
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var loadedScope: String?
+    @ScaledMetric(relativeTo: .subheadline) private var tileSize: CGFloat = 98
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -440,7 +505,7 @@ private struct ImunPublicModes: View {
                         ForEach(modes) { mode in
                             ListeningModeTile(title: mode.title, icon: icon(mode.id), isSelected: selected == mode.id,
                                               isPending: pending == mode.id) { play(mode) }
-                                .frame(width: 98, height: 98)
+                                .frame(width: tileSize, height: tileSize)
                         }
                     }.padding(.horizontal, Theme.Layout.contentInset)
                 }
@@ -679,3 +744,32 @@ private final class ImunModeContinuation {
     }
 }
 #endif
+
+/// Current-track identity for song rows, subscribed narrowly:
+/// observing the whole player would re-render every row on each
+/// progress tick.
+@MainActor
+final class ImunPlayingState: ObservableObject {
+    @Published private(set) var trackID: Int?
+    @Published private(set) var isPlaying = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    init() {
+        let player = PlayerService.shared
+        trackID = player.currentTrack?.id
+        isPlaying = player.isPlaying
+        player.$currentTrack.map { $0?.id }.removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.trackID = $0 }
+            .store(in: &cancellables)
+        player.$isPlaying.removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.isPlaying = $0 }
+            .store(in: &cancellables)
+    }
+}
+
+/// Shared m:ss duration text for catalog song rows.
+func imunDurationText(_ durationMS: Int) -> String {
+    String(format: "%d:%02d", durationMS / 60000, durationMS / 1000 % 60)
+}

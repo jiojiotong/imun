@@ -7,6 +7,7 @@ struct AboutSections: View {
         Section {
             AboutHeader(info: info)
             LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
+                .textSelection(.enabled)
             if let commit = info.commit {
                 LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
                     .textSelection(.enabled)

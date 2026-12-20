@@ -19,6 +19,7 @@ import os
 import queue
 import re
 import shutil
+import stat as _stat
 import threading
 import time
 import uuid
@@ -528,6 +529,40 @@ def _parse(filename):
             "ext": match.group(5), "filename": filename}
 
 
+def _regular_file_stat(path):
+    """lstat of a real regular file, else None.
+
+    A directory (or symlink to somewhere else) wearing a cache
+    filename has st_size > 0, so size-only checks treated it as
+    a cached song: lookup minted a signed URL for it, the stream
+    endpoint then 500ed opening a directory, and the download
+    existing-check refused to ever replace it. Hardlink aliases
+    are regular files and pass; symlinks do not (the archive
+    never creates one, and following one would serve bytes from
+    outside the cache dir under a signed URL)."""
+    try:
+        result = path.lstat()
+    except OSError:
+        return None
+    return result if _stat.S_ISREG(result.st_mode) else None
+
+
+# Same-tier tie-break: container preference first (a flac-tier
+# .wav is the same lossless audio at several times the bytes of
+# the .flac; an mp3/m4a pair at one lossy tier is a coin flip
+# the index order used to decide), then the larger file (closer
+# to the tier's nominal bitrate), then filename so the pick is
+# deterministic across index rebuilds.
+_EXT_PREFERENCE = {"flac": 0, "mp3": 1, "m4a": 2, "aac": 3,
+                   "wav": 4, "ape": 5, "wma": 6}
+
+
+def _pick_tiebreak(candidate):
+    return (_EXT_PREFERENCE.get(candidate.get("ext", "mp3"), 9),
+            -candidate.get("size", 0),
+            candidate.get("filename", ""))
+
+
 def _scan(directory, digest):
     found = []
     try:
@@ -538,12 +573,10 @@ def _scan(directory, digest):
         info = _parse(name)
         if info and info["digest"] == digest:
             path = directory / name
-            try:
-                size = path.stat().st_size
-                if size > 0:
-                    found.append({**info, "path": path, "size": size})
-            except OSError:
-                continue
+            result = _regular_file_stat(path)
+            if result is not None and result.st_size > 0:
+                found.append({**info, "path": path,
+                              "size": result.st_size})
     return found
 
 
@@ -567,7 +600,8 @@ def _pick(candidates, quality, exact_or_better=False):
     if not candidates:
         return None
     if quality == "auto" and not exact_or_better:
-        candidates.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
+        candidates.sort(key=lambda c: (
+            QUALITY_RANK.get(c["quality"], 9), _pick_tiebreak(c)))
         return candidates[0]
     want = TOKEN_RANK.get(quality, 0)
     if exact_or_better:
@@ -575,13 +609,15 @@ def _pick(candidates, quality, exact_or_better=False):
                       if TOKEN_RANK.get(c["quality"], -1) >= want]
         if not acceptable:
             return None
-        acceptable.sort(key=lambda c: QUALITY_RANK.get(c["quality"], 9))
+        acceptable.sort(key=lambda c: (
+            QUALITY_RANK.get(c["quality"], 9), _pick_tiebreak(c)))
         return acceptable[0]
     acceptable = [c for c in candidates
                   if TOKEN_RANK.get(c["quality"], 9) <= want]
     if not acceptable:
         return None
-    acceptable.sort(key=lambda c: -TOKEN_RANK.get(c["quality"], -1))
+    acceptable.sort(key=lambda c: (
+        -TOKEN_RANK.get(c["quality"], -1), _pick_tiebreak(c)))
     return acceptable[0]
 
 
@@ -694,7 +730,13 @@ def _index_add(directory, filename):
     with _lock:
         pending = _index_pending.setdefault(key, {})
         if len(pending) >= 512:
-            pending.clear()  # refresh snapshots bound the growth
+            # Drop the oldest half, not everything: a refresh
+            # whose listdir snapshot missed just-added files
+            # merges pending back in, and clearing the whole set
+            # dropped every one of those songs from the index
+            # until the next TTL rebuild.
+            for stale in list(pending)[:256]:
+                pending.pop(stale, None)
         pending[filename] = (time.monotonic(), entry)
         cached = _index.get(key)
         if cached is not None:
@@ -760,14 +802,12 @@ def _invalidate_index(directory=None):
 def _indexed_pick(directory, digest, quality, exact_or_better=False):
     candidates = []
     for info in list(_index_for(directory).get(digest, [])):
-        try:
-            stat = info["path"].stat()
-        except OSError:
+        stat = _regular_file_stat(info["path"])
+        if stat is None or stat.st_size <= 0:
             _index_drop(directory, info["filename"], digest)
             continue
-        if stat.st_size > 0:
-            candidates.append({**info, "size": stat.st_size,
-                               "mtime": stat.st_mtime})
+        candidates.append({**info, "size": stat.st_size,
+                           "mtime": stat.st_mtime})
     return _pick(candidates, quality, exact_or_better=exact_or_better)
 
 
@@ -804,14 +844,12 @@ def _nas_better_pick(digest, quality, local_hit):
             return None
     candidates = []
     for info in better:
-        try:
-            stat = info["path"].stat()
-        except OSError:
+        stat = _regular_file_stat(info["path"])
+        if stat is None or stat.st_size <= 0:
             _index_drop(nas, info["filename"], digest)
             continue
-        if stat.st_size > 0:
-            candidates.append({**info, "size": stat.st_size,
-                               "mtime": stat.st_mtime})
+        candidates.append({**info, "size": stat.st_size,
+                           "mtime": stat.st_mtime})
     return _pick(candidates, quality)
 
 
@@ -1018,11 +1056,12 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
             continue
         path = directory / filename
         try:
-            # One stat per directory per Range request (is_file +
-            # stat + utime used to be three metadata ops, the utime
-            # a write, on every chunk AVPlayer asked for).
-            stat = path.stat()
-            if stat.st_size > 0:
+            # One lstat per directory per Range request. Regular
+            # files only: a directory wearing the cache name used
+            # to pass the size check and 500 in FileResponse, and
+            # a symlink would serve bytes from outside the cache.
+            stat = _regular_file_stat(path)
+            if stat is not None and stat.st_size > 0:
                 if directory == _local_dir():
                     if time.time() - stat.st_mtime > _LRU_TOUCH_SECONDS:
                         try:
@@ -1035,10 +1074,9 @@ def stream_cached(filename: str, exp: int = Query(0), sig: str = Query("")):
                     # lacks the file, not on every chunk after it
                     # landed (sync-pool churn + NAS stats).
                     local_path = _local_dir() / filename
-                    try:
-                        have_local = local_path.stat().st_size > 0
-                    except OSError:
-                        have_local = False
+                    local_stat = _regular_file_stat(local_path)
+                    have_local = (local_stat is not None
+                                  and local_stat.st_size > 0)
                     if not have_local:
                         schedule_pull_back(filename)
                 return FileResponse(
@@ -1539,13 +1577,11 @@ def _same_id_entries(local, platform, safe_id):
                     or info["song_id"] != safe_id \
                     or info["ext"] not in PLAYABLE_EXTS:
                 continue
-            try:
-                size = info["path"].stat().st_size
-            except OSError:
+            result = _regular_file_stat(info["path"])
+            if result is None or result.st_size <= 0:
                 _index_drop(local, info["filename"], info["digest"])
                 continue
-            if size > 0:
-                found.append({**info, "size": size})
+            found.append({**info, "size": result.st_size})
     return found
 
 
@@ -1960,6 +1996,25 @@ def _fetch_song_file(meta, part, started, title):
         return single_from(ctx, response, current)
 
 
+def _safe_song_id(raw):
+    """Filename-safe song id, collision-free under sanitizing.
+
+    Plain sanitizing mapped distinct ids onto one filename stem
+    ("a/b" and "a_b", or two long ids sharing an 80-char prefix):
+    the second song then aliased/served the first song's file
+    under its own digest. An id that survives sanitizing whole
+    keeps its readable form (the common catalog ids); a changed
+    one carries a hash of the original so distinct ids stay
+    distinct files. Same-id alias matching computes the same
+    form on both sides, so aliasing still works."""
+    text = str(raw or "song")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", text)
+    if cleaned == text and len(cleaned) <= 80:
+        return cleaned
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"{cleaned[:71]}_{digest}"
+
+
 def _download(meta):
     """Download one song into the local cache. Every exit is
     logged: landed (title/bytes/ms) or failed (title/reason), so
@@ -1989,7 +2044,11 @@ def _download(meta):
 
     local = _local_dir()
     if not _ready(local):
-        return fail("local-dir-not-ready")
+        # The address is fine; the disk is not. Backing the URL
+        # off for 600s meant a transient mount/permission spell
+        # kept the song uncached long after the dir recovered
+        # (same reasoning as the disk-full path below).
+        return fail("local-dir-not-ready", backoff=False)
     # Index pick, not a listdir scan per download.
     existing = _indexed_pick(local, meta["digest"], meta["quality"],
                              exact_or_better=True)
@@ -2009,7 +2068,7 @@ def _download(meta):
             # fetching it again lands the same bytes.
             schedule_sync(landed["filename"])
             return True
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(meta["song_id"] or "song"))[:80]
+    safe_id = _safe_song_id(meta["song_id"])
     # Same platform track ID already on disk under another
     # identity digest (official vs source-only queueing): alias
     # it to this digest instead of downloading a second copy.
@@ -2320,9 +2379,12 @@ def _ensure_sidecar(source, target, force=False):
     try:
         sidecar = source.with_suffix(".json")
         target_sidecar = target.with_suffix(".json")
-        if sidecar.is_file() and (force
+        if _regular_file_stat(sidecar) is not None and (force
                                   or not target_sidecar.is_file()):
-            shutil.copyfile(sidecar, target_sidecar)
+            # _copy_verified, not copyfile: a hung NAS relay
+            # pinned a sync worker in copyfile with no deadline,
+            # for a few hundred bytes of JSON.
+            _copy_verified(sidecar, target_sidecar)
     except OSError as exc:
         log.warning("song cache sidecar copy failed file=%s: %s",
                     target.name, exc)
@@ -2500,16 +2562,16 @@ def _prune_local(keep="", force=True):
                 if synced and _nas_readable():
                     # A fresh ok stamp is still only a memory: the
                     # archive file may have been removed since
-                    # (operator cleanup, another instance). One
-                    # size stat on a readable NAS before deleting
-                    # the last local copy; an unreadable NAS keeps
-                    # trusting the fresh stamp, since offline is
-                    # not evidence of deletion and sparing
-                    # everything would fill the local disk.
-                    try:
-                        synced = (nas / name).stat().st_size == size
-                    except OSError:
-                        synced = False
+                    # (operator cleanup, another instance), or
+                    # replaced by same-size different bytes. Verify
+                    # properly (size + sidecar sha, the same check
+                    # the no-stamp branch below runs) on a readable
+                    # NAS before deleting the last local copy; an
+                    # unreadable NAS keeps trusting the fresh stamp,
+                    # since offline is not evidence of deletion and
+                    # sparing everything would fill the local disk.
+                    synced = _same_file_verified(local / name,
+                                                 nas / name)
                     if not synced:
                         # The stamp lied: clear it, or schedule_sync
                         # below refuses the heal sync as "recently

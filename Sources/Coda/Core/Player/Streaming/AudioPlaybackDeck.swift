@@ -91,8 +91,9 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         set {
             if newValue == 0 { pause() }
             else {
-                playbackRate = newValue
-                player?.rate = newValue
+                let clamped = newValue.isFinite ? min(max(newValue, 0.25), 4) : 1
+                playbackRate = clamped
+                player?.rate = clamped
                 play()
             }
         }
@@ -100,8 +101,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var volume: Float {
         get { outputVolume }
         set {
-            outputVolume = newValue
-            if isReady { player?.volume = newValue }
+            outputVolume = newValue.isFinite ? min(max(newValue, 0), 1) : 0
+            if isReady { player?.volume = outputVolume }
         }
     }
 
@@ -154,6 +155,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
                 self.loadTimeoutTask = nil
                 self.loadContinuation?.resume(returning: false)
                 self.loadContinuation = nil
+                // A cancelled load must not keep decoding and then
+                // start sounding when it settles: nobody owns it.
+                self.wantsPlayback = false
+                self.isSeeking = false
+                self.retirePlayer()
+                self.transition(to: .paused)
             }
         }
     }
