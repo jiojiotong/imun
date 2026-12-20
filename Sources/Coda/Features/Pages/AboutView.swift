@@ -59,6 +59,8 @@ private struct AboutUpdateRows: View {
         .buttonStyle(.plain)
         #if os(macOS)
         .disabled(!updater.canCheckForUpdates)
+        #endif
+        #if os(macOS)
         if !updater.isConfigured {
             Text("此构建未配置自动更新，请从 GitHub Releases 手动下载新版。")
                 .font(Theme.Typography.caption)

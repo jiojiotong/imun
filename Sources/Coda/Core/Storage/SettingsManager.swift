@@ -146,8 +146,8 @@ final class SettingsManager: ObservableObject {
         alwaysHighestAudioQuality ? .jymaster : audioQuality
     }
 
-    static let audioCacheSizeRangeMB = 100...10_000
-    static let audioCacheSizeStepMB = 100
+    nonisolated static let audioCacheSizeRangeMB = 100...10_000
+    nonisolated static let audioCacheSizeStepMB = 100
 
     /// Use locally stored audio files before resolving a remote source and
     /// retain completed remote playback for future requests.
@@ -287,7 +287,7 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(desktopLyricsCentered, forKey: Keys.desktopLyricsCentered) }
     }
 
-    static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
+    nonisolated static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
     #if os(macOS)
     /// Default song-cache ceiling, shared with `AudioCache` so the two cannot
