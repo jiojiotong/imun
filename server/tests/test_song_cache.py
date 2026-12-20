@@ -203,8 +203,10 @@ def exercise():
         assert response.status_code == 200, response.text
         assert response.json()['quality'] == '128k', response.text
         assert response.json()['source_name'] == '缓存', response.text
+        # Upgrade races start UPGRADE_SCHEDULE_DELAY_SECONDS (10s)
+        # after scheduling; the default 10s wait raced that delay.
         wait_for(lambda: list(local.glob('wy_song128_flac_*.flac')),
-                 '128k upgrade race downloads flac')
+                 '128k upgrade race downloads flac', timeout=20)
         assert downloads['count'] == before_downloads + 1
         response = client.post('/v1/me/resolve', json=low_song,
                                headers=auth)
@@ -600,7 +602,7 @@ def exercise():
         assert response.status_code == 200, response.text
         assert response.json()['quality'] == '320k', response.text
         wait_for(lambda: list(local.glob('wy_song320_flac_*.flac')),
-                 '320k upgrade race downloads flac')
+                 '320k upgrade race downloads flac', timeout=20)
         attempt = resolve_module._upgrade_attempts.get(digest320)
         assert attempt is not None and attempt[1] == \
             resolve_module.UPGRADE_RETRY_SECONDS_320K, attempt

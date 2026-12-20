@@ -967,6 +967,19 @@ final class ImunServerAPI: ObservableObject {
         return try decode(data)
     }
 
+    /// Server-side id normalization (`_normalize_remote_id`):
+    /// leading-zero variants of a numeric NetEase/Qishui/Bodian id
+    /// ("0123") are the same song as "123" and read back stripped.
+    /// Response checks must compare normalized ids, or a stored
+    /// favorite/playlist song is reported to the user as a failure.
+    static func normalizedRemoteID(provider: String, id: String) -> String {
+        guard ["netease", "qishui", "bodian"].contains(provider),
+              !id.isEmpty, id.allSatisfy({ $0.isNumber && $0.isASCII })
+        else { return id }
+        let stripped = id.drop(while: { $0 == "0" })
+        return stripped.isEmpty ? "0" : String(stripped)
+    }
+
     func addFavorite(_ item: ImunCatalogItem) async throws -> ImunFavorite {
         guard let create = ImunFavoriteCreate(item) else {
             throw ImunAPIError.server("这项内容信息不完整，暂时无法收藏")
@@ -974,7 +987,9 @@ final class ImunServerAPI: ObservableObject {
         let body = try JSONEncoder().encode(create)
         let (data, _) = try await send("v1/me/favorites", method: "POST", body: body, authenticated: true)
         let result: ImunFavorite = try decode(data)
-        guard result.key == "\(item.provider)/\(item.kind)/\(create.remoteID)" else {
+        let expected = Self.normalizedRemoteID(
+            provider: item.provider, id: create.remoteID)
+        guard result.key == "\(item.provider)/\(item.kind)/\(expected)" else {
             throw ImunAPIError.decoding
         }
         return result
@@ -1309,8 +1324,16 @@ extension ImunServerAPI {
                            method: "DELETE", authenticated: true)
     }
     func addSong(_ item: ImunCatalogItem, to id: Int) async throws {
-        _ = try await send("v1/me/playlists/\(id)/songs", method: "POST",
+        // Verify the stored song the server echoes back, like
+        // addFavorite: discarding the body reported success even
+        // if the response named a different song.
+        let (data, _) = try await send("v1/me/playlists/\(id)/songs", method: "POST",
             body: JSONEncoder().encode(item), authenticated: true)
+        let stored: ImunCatalogItem = try decode(data)
+        guard stored.provider == item.provider, stored.kind == "song",
+              stored.id == Self.normalizedRemoteID(
+                provider: item.provider, id: item.id)
+        else { throw ImunAPIError.decoding }
     }
     func personalSongs(_ id: Int) async throws -> [ImunCatalogItem] {
         let (data, _) = try await send("v1/me/playlists/\(id)/songs", authenticated: true)

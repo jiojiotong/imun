@@ -23,7 +23,10 @@ os.environ.setdefault("JWT_SECRET", "x" * 44)
 os.environ.setdefault("SONG_CACHE_DIR", f"{_tmp}/cache")
 os.environ.setdefault("SONG_CACHE_NAS_DIR", f"{_tmp}/nas")
 
+from unittest.mock import patch  # noqa: E402
+
 from app import resolve as R  # noqa: E402
+from app import song_cache  # noqa: E402
 
 REQ = R.ResolveRequest(title="tier-song", artists=["a"],
                        duration_ms=240000, platform="kw",
@@ -61,7 +64,7 @@ class TierGraceTest(unittest.TestCase):
         R._unwrap_endpoint = self.real_unwrap
         R._record_health = self.real_health
 
-    def race(self, **kw):
+    def race(self, attempts=None, **kw):
         buckets = {}
         for rank, token, delay in [(0, "flac", 0.0),
                                    (2, "320k", 0.1)]:
@@ -70,7 +73,8 @@ class TierGraceTest(unittest.TestCase):
             cand.delay = delay
             buckets[rank] = [cand]
         return asyncio.run(R._race_buckets(
-            buckets, REQ, time.monotonic() + 9, [], **kw))
+            buckets, REQ, time.monotonic() + 9,
+            [] if attempts is None else attempts, **kw))
 
     def test_foreground_grace_still_cuts_slow_flac(self):
         # 320k live at 0.2s, grace ends 0.5s, flac lands 0.55s.
@@ -108,6 +112,262 @@ class TierGraceTest(unittest.TestCase):
             prefer_tier_over_confirmed=True)
         self.assertEqual(outcome[0].token, "flac")
         self.assertFalse(outcome[2])
+
+    def test_unconfirmed_low_fallback_does_not_cut_flac(self):
+        # 320k probe-times-out first (fallback in hand ~0.15s);
+        # the old 0.7s fallback clock ended the background race
+        # at ~0.85s, cutting the flac confirming at 1.0s despite
+        # the 1.2s tier grace.
+        self.lat.update({"flac": 1.0, "320k": 0.05})
+        self.verdicts["320k"] = {"ok": False, "kind": "timeout"}
+        outcome = self.race(background=True)
+        self.assertEqual(outcome[0].token, "flac")
+        self.assertTrue(outcome[2])
+
+    def test_grace_cut_flac_leaves_attempt_row(self):
+        self.lat.update({"flac": 0.55, "320k": 0.1})
+        attempts = []
+        outcome = self.race(attempts=attempts)
+        self.assertEqual(outcome[0].token, "320k")
+        cut = [a for a in attempts if a["quality"] == "flac"]
+        self.assertEqual([a["reason"] for a in cut], ["高档等待超时"])
+
+    def test_upgrade_inconclusive_spell_shortened(self):
+        # Upgrade lands 320k with flac grace-cut: not proof flac
+        # is absent, so the 6h spell must not burn.
+        self.assertTrue(R._upgrade_inconclusive(REQ, {
+            "quality": "320k",
+            "attempts": [{"quality": "flac", "result": "fail",
+                          "reason": "高档等待超时"}]}))
+        # No higher-tier row at all: identity platform has no flac.
+        self.assertTrue(R._upgrade_inconclusive(REQ, {
+            "quality": "320k", "attempts": []}))
+        # Every flac candidate definitively dead: long spell earned.
+        self.assertFalse(R._upgrade_inconclusive(REQ, {
+            "quality": "320k",
+            "attempts": [{"quality": "flac", "result": "fail",
+                          "reason": "404"}]}))
+
+        async def run_case(body):
+            R._upgrade_attempts.clear()
+            R._upgrade_inflight.clear()
+
+            async def fake_resolve(req, user_id, log=True,
+                                   background=False, upgrade=False):
+                return 200, body
+
+            with patch.object(R, "_resolve_track", fake_resolve):
+                self.assertTrue(R._schedule_upgrade(
+                    REQ, 1, "digest-x",
+                    retry_seconds=R.UPGRADE_RETRY_SECONDS_320K,
+                    delay_seconds=0))
+                await asyncio.sleep(0.05)
+            return R._upgrade_attempts["digest-x"][1]
+
+        spell = asyncio.run(run_case({
+            "quality": "320k",
+            "attempts": [{"quality": "flac", "result": "fail",
+                          "reason": "音源繁忙"}]}))
+        self.assertEqual(spell, R.UPGRADE_INCONCLUSIVE_RETRY_SECONDS)
+        spell = asyncio.run(run_case({
+            "quality": "320k",
+            "attempts": [{"quality": "flac", "result": "fail",
+                          "reason": "404"}]}))
+        self.assertEqual(spell, R.UPGRADE_RETRY_SECONDS_320K)
+        R._upgrade_attempts.clear()
+        R._upgrade_inflight.clear()
+
+    def test_build_buckets_background_wave_and_upgrade_delays(self):
+        sources = [{"id": i, "name": f"s{i}", "script_hash": f"h{i}"}
+                   for i in range(1, 7)]
+        caps = {i: {"kw": {"actions": ["musicUrl"],
+                           "qualitys": ["flac", "320k"]}}
+                for i in range(1, 7)}
+        buckets = R._build_buckets(
+            REQ, sources, caps, {"kw": "1"},
+            wave_delay=R.BACKGROUND_WAVE_DELAY,
+            tier_delays=R.UPGRADE_TIER_LAUNCH_DELAYS)
+        flac_delays = sorted(c.delay for c in buckets[0])
+        # First wave immediate; second wave at the short delay.
+        self.assertEqual(flac_delays[:4], [0.0] * 4)
+        self.assertEqual(flac_delays[4:],
+                         [R.BACKGROUND_WAVE_DELAY] * 2)
+        # Low tier launches late in an upgrade race so its win
+        # cannot start the grace clock early.
+        self.assertTrue(all(
+            c.delay >= 1.2 for c in buckets[2]))
+
+    def test_cross_phase_background_waits_for_identity_flac(self):
+        # Carried phase confirms 320k at once; identity phase
+        # confirms flac 0.3s later. Foreground keeps latency
+        # (320k), background waits the tier grace (flac).
+        req = R.ResolveRequest(title="cross-phase-song",
+                               artists=["a"], duration_ms=240000,
+                               platform="wy", platform_id="1")
+        sources = [{"id": 501, "name": "s501", "script_hash": "h501",
+                    "capabilities": {
+                        "wy": {"actions": ["musicUrl"],
+                               "qualitys": ["320k"]},
+                        "tx": {"actions": ["musicUrl"],
+                               "qualitys": ["flac"]}}}]
+
+        async def fake_search(req_, sources_, caps, platforms,
+                              timeout, background=False):
+            return {"platform": "tx", "id": "tx1", "extra": {}}
+
+        async def fake_race(buckets, req_, budget_end, attempts,
+                            background=False, **kw):
+            cands = [c for b in buckets.values() for c in b]
+            cand = min(cands, key=lambda c: c.rank)
+            if cand.token == "flac":
+                await asyncio.sleep(0.3)
+            return cand, f"https://cdn.example/{cand.token}", True, 10
+
+        async def fake_warm(source):
+            return None
+
+        pool = type("P", (), {
+            "peek": staticmethod(lambda sid: None),
+            "worker_for": staticmethod(fake_warm)})()
+        with patch.object(R, "_load_sources", lambda: sources), \
+                patch.object(R, "_search_identity", fake_search), \
+                patch.object(R, "_race_buckets", fake_race), \
+                patch.object(R, "pool", pool), \
+                patch.object(R, "_schedule_upgrade",
+                             lambda *a, **kw: False), \
+                patch.object(R, "_set_last_winner",
+                             lambda *a, **kw: None), \
+                patch.object(song_cache, "schedule_download",
+                             lambda *a, **kw: False):
+            R._resolved_cache.clear()
+            status, body = asyncio.run(R._resolve_track_inner(
+                req, 1, background=False))
+            self.assertEqual((status, body["quality"]), (200, "320k"))
+            R._resolved_cache.clear()
+            status, body = asyncio.run(R._resolve_track_inner(
+                req, 1, background=True))
+            self.assertEqual((status, body["quality"]), (200, "flac"))
+        R._resolved_cache.clear()
+
+    def test_upgrade_identity_platform_without_flac_researches(self):
+        # Identity pick lands on kg (320k only); upgrade must
+        # search the remaining platforms and race kw flac.
+        req = R.ResolveRequest(title="no-flac-platform-song",
+                               artists=["a"], duration_ms=240000,
+                               platform="qs", platform_id="1")
+        sources = [{"id": 601, "name": "s601", "script_hash": "h601",
+                    "capabilities": {
+                        "kg": {"actions": ["musicUrl"],
+                               "qualitys": ["320k"]},
+                        "kw": {"actions": ["musicUrl"],
+                               "qualitys": ["flac"]}}}]
+        searches = []
+
+        async def fake_search(req_, sources_, caps, platforms,
+                              timeout, background=False):
+            searches.append(list(platforms))
+            if len(searches) == 1:
+                return {"platform": "kg", "id": "kg1", "extra": {}}
+            return {"platform": "kw", "id": "kw1", "extra": {}}
+
+        async def fake_race(buckets, req_, budget_end, attempts,
+                            background=False, **kw):
+            cands = [c for b in buckets.values() for c in b]
+            cand = min(cands, key=lambda c: c.rank)
+            return cand, f"https://cdn.example/{cand.token}", True, 10
+
+        async def fake_warm(source):
+            return None
+
+        pool = type("P", (), {
+            "peek": staticmethod(lambda sid: None),
+            "worker_for": staticmethod(fake_warm)})()
+        with patch.object(R, "_load_sources", lambda: sources), \
+                patch.object(R, "_search_identity", fake_search), \
+                patch.object(R, "_race_buckets", fake_race), \
+                patch.object(R, "pool", pool), \
+                patch.object(R, "_set_last_winner",
+                             lambda *a, **kw: None), \
+                patch.object(song_cache, "schedule_download",
+                             lambda *a, **kw: False):
+            R._resolved_cache.clear()
+            status, body = asyncio.run(R._resolve_track_inner(
+                req, 1, background=True, upgrade=True))
+        self.assertEqual((status, body["quality"]), (200, "flac"))
+        self.assertEqual(len(searches), 2)
+        self.assertNotIn("kg", searches[1])
+        R._resolved_cache.clear()
+
+    def test_prefetch_one_no_duplicate_cached_scan_in_slot(self):
+        req = R.ResolveRequest(title="cold-prefetch-song",
+                               artists=["a"], duration_ms=240000,
+                               platform="qs", platform_id="9")
+        cached_calls = []
+        resolve_calls = []
+
+        async def fake_cached(r):
+            cached_calls.append(r.title)
+            return False
+
+        async def fake_resolve(r, user_id, log=True, background=False):
+            resolve_calls.append(r.title)
+            return 200, {}
+
+        R._resolved_cache.clear()
+        R._prefetch_inflight.add(R._prefetch_key(req, 7))
+        with patch.object(R, "_already_cached", fake_cached), \
+                patch.object(R, "_resolve_track", fake_resolve):
+            asyncio.run(R._prefetch_one(req, 7, 0))
+        self.assertEqual(cached_calls, [])
+        self.assertEqual(resolve_calls, ["cold-prefetch-song"])
+
+    def test_cancel_queued_downloads_keeps_upgrade(self):
+        class FakeFuture:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel(self):
+                self.cancelled = True
+                return True
+
+            def done(self):
+                return False
+
+        normal = FakeFuture()
+        upgrade = FakeFuture()
+        saved = dict(song_cache._download_futures)
+        saved_inflight = set(song_cache._inflight)
+        try:
+            song_cache._download_futures.clear()
+            song_cache._download_futures[("_download", "a" * 16)] = (
+                normal, time.monotonic(),
+                song_cache.DOWNLOAD_PRIORITY_NORMAL)
+            song_cache._download_futures[("_download", "b" * 16)] = (
+                upgrade, time.monotonic(),
+                song_cache.DOWNLOAD_PRIORITY_UPGRADE)
+            cancelled = song_cache.cancel_queued_downloads(set())
+        finally:
+            song_cache._download_futures.clear()
+            song_cache._download_futures.update(saved)
+            song_cache._inflight.clear()
+            song_cache._inflight.update(saved_inflight)
+        self.assertEqual(cancelled, 1)
+        self.assertTrue(normal.cancelled)
+        self.assertFalse(upgrade.cancelled)
+
+    def test_resolved_peek_better_than_320k_file(self):
+        req = R.ResolveRequest(title="peek-better-song",
+                               artists=["a"], duration_ms=240000,
+                               platform="qs", platform_id="3")
+        R._resolved_cache.clear()
+        self.assertFalse(R._resolved_peek_better(req, "320k"))
+        cand = R._Candidate({"id": 701, "name": "s701"}, "kw",
+                            "flac", {"songmid": "kw1"})
+        R._store_resolved(req, cand, "https://cdn.example/x.flac",
+                          confirmed=True)
+        self.assertTrue(R._resolved_peek_better(req, "320k"))
+        self.assertFalse(R._resolved_peek_better(req, "flac"))
+        R._resolved_cache.clear()
 
 
 if __name__ == "__main__":

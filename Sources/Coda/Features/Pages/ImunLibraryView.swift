@@ -726,7 +726,16 @@ struct ImunPersonalLists: View {
                         // check itself fails, do not add blind.
                         let existing = try await api.personalSongs(selected.id)
                         guard revision == api.tokenRevision else { return }
-                        if existing.contains(where: { $0.provider == song.provider && $0.id == song.id }) {
+                        // Compare normalized ids: a stored "123"
+                        // already holds this song when it arrives
+                        // as the "0123" variant (server merges).
+                        if existing.contains(where: {
+                            $0.provider == song.provider
+                                && ImunServerAPI.normalizedRemoteID(
+                                    provider: $0.provider, id: $0.id)
+                                    == ImunServerAPI.normalizedRemoteID(
+                                        provider: song.provider, id: song.id)
+                        }) {
                             report("「\(selected.title)」已包含这首歌")
                             dismiss()
                             return

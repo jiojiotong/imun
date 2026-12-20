@@ -1971,10 +1971,12 @@ send(EVENT_NAMES.inited, {sources: {
                 stale_req, 999001, generation=4))
             assert not resolve_calls
             # Same window, older generation: still wanted, runs
-            # (cached-skip here) instead of stale-dropping.
+            # instead of stale-dropping. No in-slot _already_cached
+            # duplicate scan any more: the resolve's own file_hit
+            # serves a landed file without racing sources.
             _asyncio.run(resolve_module._prefetch_one(
                 _req('新窗口歌'), 999001, generation=4))
-            assert not resolve_calls  # cached-skip, no race
+            assert resolve_calls == ['新窗口歌']
         finally:
             resolve_module._already_cached = real_cached
             resolve_module._resolve_track = real_resolve_track

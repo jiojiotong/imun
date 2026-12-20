@@ -77,12 +77,37 @@ UPGRADE_HIGHER_TIER_GRACE = 4.0            # tier-upgrade race: a playable
                                 # usually re-win the same low tier,
                                 # then burn the full retry spell
 WAVE_DELAY = 1.0                  # second wave only if first wave has not won by then
+BACKGROUND_WAVE_DELAY = 0.35      # prefetch/upgrade: a second-wave flac
+                                # source (index>=4 or demoted) launching
+                                # at +1.0s answered at 1.4-2.5s, after
+                                # the background grace from a ~0.75s
+                                # 320k win had already ended (~1.95s);
+                                # no listener waits, so launch it
+                                # sooner and let the grace judge it
+UPGRADE_TIER_LAUNCH_DELAYS = [0.0, 0.15, 1.2, 1.6]
+                                # upgrade race only, relative to the
+                                # best tier present: low tiers launch
+                                # late so their live hit cannot start
+                                # the grace clock before flac has had
+                                # a fair run (320k at +0.35s winning at
+                                # ~0.75s was the clock flac kept losing
+                                # to). No flac present -> best rank is
+                                # low and the delays collapse as usual
 FIRST_WAVE = 4
 TOTAL_BUDGET = 9.0
 BACKGROUND_TOTAL_BUDGET = 12.0  # prefetch: identity search (6s) plus the
                                 # alternate race must both fit; sharing the
                                 # 9s tap budget left the pick arriving with
                                 # no budget left to race
+UPGRADE_TOTAL_BUDGET = 20.0     # upgrade: file lookup (2s) + identity
+                                # search (6s) + a 4s tier grace after a
+                                # low win never fit the 12s prefetch
+                                # budget when the search was slow, so
+                                # budget_end -- not the grace -- cut
+                                # the flac candidate and the upgrade
+                                # landed the same 320k it was meant to
+                                # replace (production 2026-12-20).
+                                # No listener, no prefetch slot held
 LOAD_DEADLINE = 1.5                        # only for sources with no declared capabilities
 CANDIDATE_TIMEOUT = 5.0                    # server upstreams are slower than phone-local
 PROBE_TIMEOUT = 1.0
@@ -133,6 +158,17 @@ UPGRADE_RETRY_SECONDS_320K = 6 * 3600  # auto+320k upgrade spell: 320k is
                               # already good, re-racing it every half
                               # hour for a flac that may not exist
                               # burns source calls for little gain
+UPGRADE_INCONCLUSIVE_RETRY_SECONDS = 900
+                              # upgrade landed low again but flac was
+                              # never proven absent (grace-cut, busy,
+                              # unconfirmed, or no flac candidate on
+                              # the identity platform at all): the
+                              # full spell above used to burn on that
+                              # inconclusive race, so the song sat at
+                              # 320k for 6h on one cut candidate.
+                              # Re-race on a later play after this;
+                              # only an all-dead flac field earns
+                              # the long spell
 RESOLVED_FRESH_SECONDS = 180  # verified this recently: serve, no re-probe
 RESOLVED_PROBE_BUDGET = 1.5   # total stale-entry re-probe budget on a
                               # foreground tap, across every tier/alias
@@ -258,7 +294,34 @@ SEARCH_SLOW_FAIR_WINDOW_SECONDS = 2.0  # abandonment only benches when
                                    # (past the 1.3-1.5s healthy answer
                                    # time): a hedge launched into a
                                    # short cap window was set up to be
-                                   # abandoned by us, not by its speed
+                                   # abandoned by us, not by its speed.
+                                   # The clock is the PLATFORM's, not
+                                   # just the task's: a hedge launched
+                                   # late and cut by the soft cap still
+                                   # benches when its platform has run
+                                   # this long without ever answering
+SEARCH_CALL_TIMEOUT_SECONDS = 3.5  # one pool.call never eats the whole
+                                   # 6s identity deadline: a hung
+                                   # searcher used to hold its worker
+                                   # (and the absence proof) to the
+                                   # deadline, leaving no window for
+                                   # the hedge or the next keyword.
+                                   # Healthy search answers in
+                                   # 1.3-1.5s; 3.5s is generous
+SEARCH_ERROR_BENCH_SECONDS = 180   # a searcher that times out, or
+                                   # errors repeatedly (below), is
+                                   # benched for BACKGROUND searches
+                                   # this long: prefetch re-asked the
+                                   # same dead searcher on every batch
+                                   # and its platform blocked every
+                                   # absence proof. Short, because an
+                                   # error may be transient; a tap
+                                   # still asks it
+SEARCH_ERROR_REPEAT_THRESHOLD = 2  # consecutive generic errors before
+                                   # the short bench above (a timeout
+                                   # benches at once); one error may
+                                   # be a blip, two in a row is a
+                                   # pattern. An answer resets it
 DEAD_ENDPOINT_BENCH_SECONDS = 1800  # a source+platform whose returned
                                    # address host is NXDOMAIN (域名不存在)
                                    # races second-wave for this long and
@@ -322,10 +385,18 @@ _last_winner_platform = None  # winner boost is same-platform only: a
 _resolved_cache = {}
 _resolved_probe_inflight = {}  # id(entry) -> Task[verdict]
 _retired_sources = {}   # (source_id, script_hash) -> monotonic expiry
-_search_unsupported_until = {}  # (source_id, script_hash, platform)
-                               # -> monotonic expiry
-_search_slow_until = {}    # same key -> monotonic expiry (background
+_search_unsupported_until = {}  # (source_id, script_hash, platform,
+                               # action) -> monotonic expiry: the
+                               # bench is per SPELLING, so a source
+                               # whose "search" is unsupported but
+                               # whose "musicSearch" was never tried
+                               # is not benched whole
+_search_slow_until = {}    # (source_id, script_hash, platform)
+                               # -> monotonic expiry (background
                                # searches only, see SEARCH_SLOW_BENCH)
+_search_error_until = {}   # same key -> monotonic expiry (background
+                               # only, see SEARCH_ERROR_BENCH_SECONDS)
+_search_error_streak = {}  # same key -> consecutive generic errors
 _dead_endpoints = {}       # (source_id, script_hash, platform)
                                # -> (monotonic expiry, host): returned
                                # address host proven NXDOMAIN
@@ -858,17 +929,92 @@ def _is_search_unsupported(exc):
     return bool(_SEARCH_UNSUPPORTED_RE.search(str(exc)))
 
 
-def _note_search_unsupported(source, platform):
+def _search_effective_actions(actions):
+    """Spellings to try for one declared searcher, best first.
+
+    Declaring "search" also earns the "musicSearch" spelling:
+    some scripts declare one and only answer the other, and the
+    retry in _search_identity_inner has always tried it. Making
+    it part of the effective set is what lets the unsupported
+    bench be per-action -- "search" benched, "musicSearch" still
+    askable next round instead of the whole source benched for
+    a spelling that was never tried."""
+    if "search" in actions:
+        return ("search", "musicSearch")
+    if "musicSearch" in actions:
+        return ("musicSearch",)
+    return ()
+
+
+def _search_unsupported_benched(source, platform, action, now=None):
+    if now is None:
+        now = time.monotonic()
+    return _search_unsupported_until.get(
+        (source["id"], source.get("script_hash"), platform,
+         action), 0) > now
+
+
+def _note_search_unsupported(source, platform, action):
     now = time.monotonic()
     for key in [k for k, until in _search_unsupported_until.items()
                 if until <= now]:
         del _search_unsupported_until[key]
     _search_unsupported_until[
-        (source["id"], source.get("script_hash"), platform)] = (
-        now + SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
-    log.info("identity searcher unsupported source=%s platform=%s; "
-             "benched %ds", source.get("name"), platform,
-             SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
+        (source["id"], source.get("script_hash"), platform,
+         action)] = now + SEARCH_UNSUPPORTED_COOLDOWN_SECONDS
+    log.info("identity searcher unsupported source=%s platform=%s "
+             "action=%s; benched %ds", source.get("name"), platform,
+             action, SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
+
+
+def _search_error_category(exc):
+    """busy / unsupported / timeout / error for one LXError."""
+    if _is_busy(exc):
+        return "busy"
+    if _is_search_unsupported(exc):
+        return "unsupported"
+    if isinstance(exc, LXTimeout) or re.search(
+            r"timeout|timed out|超时", str(exc), re.I):
+        return "timeout"
+    return "error"
+
+
+def _note_search_error(source, platform, category):
+    """Count a generic search error; bench short when warranted.
+
+    Returns True when this error benched the searcher (timeout
+    at once, generic errors at SEARCH_ERROR_REPEAT_THRESHOLD
+    consecutive). The bench filters BACKGROUND searches only;
+    recording it from a foreground tap too is deliberate -- a
+    searcher proven dead on a tap should not be re-asked by the
+    next prefetch batch either."""
+    now = time.monotonic()
+    for key in [k for k, until in _search_error_until.items()
+                if until <= now]:
+        del _search_error_until[key]
+    key = (source["id"], source.get("script_hash"), platform)
+    streak = _search_error_streak.get(key, 0) + 1
+    _search_error_streak[key] = streak
+    if category != "timeout" \
+            and streak < SEARCH_ERROR_REPEAT_THRESHOLD:
+        return False
+    fresh = _search_error_until.get(key, 0) <= now
+    _search_error_until[key] = now + SEARCH_ERROR_BENCH_SECONDS
+    if fresh:
+        log.info("identity searcher error-benched source=%s "
+                 "platform=%s category=%s streak=%d; benched %ds "
+                 "for prefetch", source.get("name"), platform,
+                 category, streak, SEARCH_ERROR_BENCH_SECONDS)
+    return True
+
+
+def _clear_search_error(source, platform):
+    """An answer proves the searcher works: reset the error
+    streak and lift any background error bench (a foreground
+    answer while prefetch-benched is exactly that proof)."""
+    key = (source["id"], source.get("script_hash"), platform)
+    _search_error_streak.pop(key, None)
+    _search_error_until.pop(key, None)
 
 
 def _note_search_slow(source, platform):
@@ -1684,7 +1830,8 @@ def _cancel_background(tasks):
         _spawn(asyncio.gather(*tasks, return_exceptions=True))
 
 
-def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
+def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
+                   wave_delay=None, tier_delays=None):
     """rank -> candidates (source x platform x quality), health-ordered."""
     buckets = {}
     for source in sources:
@@ -1720,8 +1867,8 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
             # does not exist.
             - (DEMOTE_PENALTY if _dead_endpoint_benched(
                 c.source, c.platform) else 0)))
-        launch = TIER_LAUNCH_DELAYS[min(
-            rank - best_rank, len(TIER_LAUNCH_DELAYS) - 1)]
+        delays = tier_delays or TIER_LAUNCH_DELAYS
+        launch = delays[min(rank - best_rank, len(delays) - 1)]
         demoted = [_is_demoted(c.source["id"],
                                 script_hash=c.source.get("script_hash"))
                    or _dead_endpoint_benched(c.source, c.platform)
@@ -1743,7 +1890,9 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None):
                  and not demoted[index])
                 or (index < 2 and (not demoted[index] or not any_healthy))
                 or (index < FIRST_WAVE and not demoted[index]))
-            candidate.delay = launch + (0.0 if first_wave else WAVE_DELAY)
+            candidate.delay = launch + (
+                0.0 if first_wave
+                else WAVE_DELAY if wave_delay is None else wave_delay)
     return buckets
 
 
@@ -2043,8 +2192,21 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             elif fallback is not None:
                 # An unconfirmed (probe-timeout) address is probably
                 # playable on the phone; do not wait out every slow
-                # candidate hoping for a confirmed one.
-                wait_until = min(budget_end, fallback_at + FALLBACK_GRACE)
+                # candidate hoping for a confirmed one. But when a
+                # HIGHER tier is still in flight, the fallback clock
+                # must not undercut the tier grace: an unconfirmed
+                # 320k landing first used to end a background race
+                # 0.7s later (upgrade: despite its 4s grace and
+                # prefer-tier rule, which only judged candidates
+                # already in hand), cutting the flac candidate the
+                # race existed to wait for. Foreground tier_grace
+                # (0.3s) stays under FALLBACK_GRACE, so a tap is
+                # unchanged.
+                wait = FALLBACK_GRACE
+                if any(c.rank < fallback[0].rank
+                       for c in pending.values()):
+                    wait = max(wait, tier_grace)
+                wait_until = min(budget_end, fallback_at + wait)
             else:
                 wait_until = budget_end
             remaining = wait_until - now
@@ -2145,18 +2307,30 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     budget_end - candidate.called_at >= 1.0):
                 failed_sources.add((candidate.source["id"],
                                     candidate.source.get("script_hash")))
-    if outcome is not None and pending:
+    winner = outcome if outcome is not None else fallback
+    if winner is not None and pending:
         # Grace-cut higher-tier candidates used to vanish with no
-        # attempt row and no log, so production data could not say
-        # how often flac loses to the grace clock rather than to a
-        # real failure. One line per cut race makes it countable.
-        cut = [c for c in pending.values() if c.rank < outcome[0].rank]
+        # attempt row, so production data could not say how often
+        # flac loses to the grace clock rather than to a real
+        # failure -- and an upgrade race landing 320k looked
+        # exactly like "flac does not exist", burning the long
+        # retry spell (see _schedule_upgrade). One log line plus
+        # a non-verdict attempt row per cut candidate makes it
+        # countable and keeps the spell honest. This also covers
+        # an unconfirmed fallback winner cutting a higher tier,
+        # which the old live-only check never reported.
+        cut = [c for c in pending.values() if c.rank < winner[0].rank]
         if cut:
             log.info("tier grace cut title=%s winner=%s cut=%d "
                      "best_cut=%s grace=%.1fs background=%s",
-                     req.title[:64], outcome[0].token, len(cut),
+                     req.title[:64], winner[0].token, len(cut),
                      min(cut, key=lambda c: c.rank).token,
                      tier_grace, background)
+            for candidate in cut:
+                attempts.append(candidate.attempt(
+                    "fail", "高档等待超时",
+                    int((time.monotonic() - (
+                        candidate.called_at or race_started)) * 1000)))
     _cancel_background(pending)
     if outcome is not None:
         if fallback is not None \
@@ -2478,6 +2652,22 @@ def _prune_identity_caches_locked():
         _identity_cache.pop(next(iter(_identity_cache)), None)
     while len(_identity_miss_cache) > CACHE_LIMIT:
         _identity_miss_cache.pop(next(iter(_identity_miss_cache)), None)
+
+
+def _write_identity_retry_cooldown(cache_key):
+    """Back prefetch off briefly without claiming absence.
+
+    Written from foreground searches too: the cooldown is only
+    consulted by background searches, and a tap that just proved
+    every searcher benched/incapable should spare the next
+    prefetch batch the same empty round."""
+    _prune_identity_caches_locked()
+    _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
+    while len(_identity_miss_cache) >= CACHE_LIMIT:
+        _identity_miss_cache.pop(
+            next(iter(_identity_miss_cache)), None)
+    _identity_miss_cache[_identity_retry_key(cache_key)] = (
+        time.monotonic() + IDENTITY_RETRY_COOLDOWN_SECONDS)
 
 
 def _identity_key_prefix(req):
@@ -2829,45 +3019,93 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                  ",".join(platforms), background)
         return None
     searchers = []
+    # Filter accounting for the log line: "no searchers" used to
+    # conflate nobody-declares-search with everybody-benched,
+    # and the benches could filter the set EMPTY -- every
+    # prefetch batch then re-entered, found nobody, and (the
+    # branch writing no cache at all) re-entered again next
+    # batch, forever, with no search ever running.
+    declared = 0
+    unsupported_benched = 0
+    # Restorable benches (slow/error, background-only): if they
+    # would empty the set, the earliest-expiring one is put back
+    # -- a bench must never bench the last searcher. Unsupported
+    # is NOT restorable: that searcher proved it cannot search.
+    restorable = []  # (until, kind, source, platform, action, effective)
     now = time.monotonic()
     for source in sources:
         caps = capabilities.get(source["id"]) or {}
         for platform in platforms:
             actions = (caps.get(platform) or {}).get("actions", [])
-            if "search" in actions or "musicSearch" in actions:
-                # Declared search, proven incapable (see
-                # _note_search_unsupported): do not ask again
-                # until the bench expires or the script changes
-                # (hash is part of the key). Excluding it here
-                # also excludes its platform from the absence
-                # proof below when no other searcher covers it,
-                # so a proven kw miss can negative-cache instead
-                # of re-searching every prefetch round.
-                if _search_unsupported_until.get(
-                        (source["id"], source.get("script_hash"),
-                         platform), 0) > now:
-                    continue
-                # Proven too slow to answer inside the cap (see
-                # _note_search_slow): prefetch does not re-ask it
-                # until the bench expires, and its platform leaves
-                # the absence proof with it, so a miss the answering
-                # platforms proved can finally negative-cache. A
-                # foreground tap still asks: one song, full budget.
-                if background and _search_slow_until.get(
-                        (source["id"], source.get("script_hash"),
-                         platform), 0) > now:
-                    continue
-                searchers.append((source, platform,
-                                  "search" if "search" in actions else "musicSearch"))
+            effective = _search_effective_actions(actions)
+            if not effective:
+                continue
+            declared += 1
+            # Declared search, proven incapable (see
+            # _note_search_unsupported): do not ask that SPELLING
+            # again until the bench expires or the script changes
+            # (hash is part of the key). Only when every spelling
+            # is benched does the searcher leave, and with it its
+            # platform leaves the absence proof below when no
+            # other searcher covers it, so a proven kw miss can
+            # negative-cache instead of re-searching every round.
+            available = [a for a in effective
+                         if not _search_unsupported_benched(
+                             source, platform, a, now)]
+            if not available:
+                unsupported_benched += 1
+                continue
+            action = available[0]
+            key = (source["id"], source.get("script_hash"), platform)
+            # Proven too slow to answer inside the cap (see
+            # _note_search_slow) or error/timeout-benched (see
+            # _note_search_error): prefetch does not re-ask it
+            # until the bench expires, and its platform leaves
+            # the absence proof with it. A foreground tap still
+            # asks: one song, full budget.
+            if background and _search_slow_until.get(key, 0) > now:
+                restorable.append((_search_slow_until[key], "slow",
+                                   source, platform, action,
+                                   effective))
+                continue
+            if background and _search_error_until.get(key, 0) > now:
+                restorable.append((_search_error_until[key], "error",
+                                   source, platform, action,
+                                   effective))
+                continue
+            searchers.append((source, platform, action, effective))
+    slow_benched = sum(1 for item in restorable if item[1] == "slow")
+    error_benched = len(restorable) - slow_benched
+    restored = None
+    if not searchers and restorable:
+        restorable.sort(key=lambda item: item[0])
+        _until, kind, source, platform, action, effective = \
+            restorable[0]
+        searchers.append((source, platform, action, effective))
+        restored = f"{source.get('name')}/{platform}/{kind}"
+    if slow_benched or unsupported_benched or error_benched:
+        log.info("identity searchers declared=%d searchers=%d "
+                 "slow_benched=%d unsupported_benched=%d "
+                 "error_benched=%d restored=%s background=%s",
+                 declared, len(searchers), slow_benched,
+                 unsupported_benched, error_benched,
+                 restored or "-", background)
     if not searchers:
-        # No source declares search on these platforms: the
-        # alternate chain cannot run at all. That used to be
-        # indistinguishable from "searched, not found".
+        # Nobody declares search, or every declared searcher is
+        # unsupported-benched: the alternate chain cannot run.
+        # Write the retry-cooldown so prefetch does not re-enter
+        # this empty round on every batch (it wrote nothing
+        # before); a tap ignores the cooldown and re-checks.
+        _write_identity_retry_cooldown(cache_key)
         log.info("identity miss title=%s platforms=%s background=%s "
                  "ms=%d answered=0 busy=0 error=0 abandoned=0 "
-                 "reason=no-searchers",
+                 "declared=%d slow_benched=%d "
+                 "unsupported_benched=%d error_benched=%d "
+                 "reason=no-searchers retry_cooldown=True",
                  req.title[:64], ",".join(platforms), background,
-                 int((time.monotonic() - search_started) * 1000))
+                 int((time.monotonic() - search_started) * 1000),
+                 declared, slow_benched, unsupported_benched,
+                 error_benched)
         return None
     searchers.sort(key=lambda item: -_search_health_score(
         item[0]["id"], item[0].get("script_hash")))
@@ -2897,9 +3135,25 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     # was never negative-cached and prefetch re-searched the
     # same miss every round.
     counts = {"answered": 0, "busy": 0, "error": 0, "abandoned": 0}
+    # Searchers benched DURING this search (unsupported spellings
+    # exhausted, error/timeout short bench; the keyword loop adds
+    # slow benches). A bench takes effect in the round it lands:
+    # its platform leaves this round's absence proof, so
+    # answered=1 abandoned=1 negative-caches NOW instead of
+    # after a retry-cooldown round that only re-proves it.
+    benched_round = set()  # (source_id, platform)
 
-    async def one(source, platform, action, keyword):
+    async def one(source, platform, action, keyword, effective):
         """(hits, status) for one searcher call."""
+        if _search_unsupported_benched(source, platform, action):
+            # This spelling was benched under an earlier keyword
+            # of this same search (the queue tuple still carries
+            # it): go straight to a spelling still askable.
+            available = [a for a in effective
+                         if not _search_unsupported_benched(
+                             source, platform, a)]
+            if available:
+                action = available[0]
         remaining = deadline_at - time.monotonic()
         if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
             # Barely-asked launch (next keyword at the deadline,
@@ -2915,64 +3169,131 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             # land between keywords.
             return background and not (
                 entry and entry.get("promoted"))
-        try:
+
+        def mark_benched_if_exhausted():
+            # Every spelling benched: the searcher as a whole is
+            # out, this round. One spelling benched with the
+            # other untried is NOT -- that spelling gets its
+            # chance next round, and the platform keeps blocking
+            # the absence proof until it has had it.
+            if all(_search_unsupported_benched(source, platform, a)
+                   for a in effective):
+                benched_round.add((source["id"], platform))
+
+        def note_error_bench(category):
+            if _note_search_error(source, platform, category):
+                benched_round.add((source["id"], platform))
+
+        async def attempt(act):
             # yield_wait=False: the background yield wait ate
             # the keyword budget before the search was asked.
             # Search is one call per platform and background
             # searches are globally capped below, so it takes
             # its own priority instead of yielding; the worker
             # pending reserve still protects playback slots.
-            reply = await pool.call(
-                source, platform, action,
-                {"keyword": keyword, "page": 1, "limit": 20},
-                timeout=remaining, background=call_background(),
-                yield_wait=False)
+            # The call timeout is capped well under the identity
+            # deadline (SEARCH_CALL_TIMEOUT_SECONDS): one hung
+            # searcher must not eat the whole 6s.
+            started = time.monotonic()
+            try:
+                return await pool.call(
+                    source, platform, act,
+                    {"keyword": keyword, "page": 1, "limit": 20},
+                    timeout=min(deadline_at - started,
+                                SEARCH_CALL_TIMEOUT_SECONDS),
+                    background=call_background(), yield_wait=False)
+            except LXError as exc:
+                # Every LXError lands in the log with its
+                # category: error=2 on a miss line used to say
+                # nothing about which source, which spelling, or
+                # why, so dead searchers were invisible.
+                category = _search_error_category(exc)
+                log.log(
+                    logging.INFO if category == "busy"
+                    else logging.WARNING,
+                    "identity search error source=%s platform=%s "
+                    "action=%s ms=%d category=%s reason=%s",
+                    source.get("name"), platform, act,
+                    int((time.monotonic() - started) * 1000),
+                    category, str(exc)[:160])
+                raise
+
+        try:
+            reply = await attempt(action)
         except LXError as exc:
             # Identity search counts toward SEARCH health (a
             # source whose search always dies should not keep
             # winning first-wave search slots), never toward
             # the musicUrl streak, and busy refusals never
             # asked it at all.
-            # Some scripts declare search but only answer musicSearch.
-            if action == "search" and re.search(
-                    r"不支持|not support|unsupported", str(exc), re.I):
-                remaining = deadline_at - time.monotonic()
-                if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
-                    # No time to try the other spelling; the
-                    # declared action is unsupported either way,
-                    # so bench it instead of re-asking per song.
-                    _note_search_unsupported(source, platform)
-                    note_search(source, False)
-                    return [], "error"
-                try:
-                    reply = await pool.call(
-                        source, platform, "musicSearch",
-                        {"keyword": keyword, "page": 1, "limit": 20},
-                        timeout=remaining,
-                        background=call_background(),
-                        yield_wait=False)
-                except LXError as retry_exc:
-                    if _is_busy(retry_exc):
-                        return [], "busy"
-                    if _is_search_unsupported(retry_exc):
-                        _note_search_unsupported(source, platform)
-                    note_search(source, False)
-                    return [], "error"
-            elif _is_busy(exc):
+            category = _search_error_category(exc)
+            if category == "busy":
                 return [], "busy"
+            if category == "unsupported":
+                # Bench this SPELLING only. Some scripts declare
+                # search but only answer musicSearch.
+                _note_search_unsupported(source, platform, action)
+                if action == "search" and "musicSearch" in effective:
+                    if deadline_at - time.monotonic() \
+                            < SEARCH_LAUNCH_FLOOR_SECONDS:
+                        # No time to try the other spelling: it
+                        # stays un-benched and askable next round
+                        # instead of the whole source benched for
+                        # a spelling never tried.
+                        note_search(source, False)
+                        return [], "error"
+                    try:
+                        reply = await attempt("musicSearch")
+                    except LXError as retry_exc:
+                        retry_category = _search_error_category(
+                            retry_exc)
+                        if retry_category == "busy":
+                            return [], "busy"
+                        if retry_category == "unsupported":
+                            _note_search_unsupported(
+                                source, platform, "musicSearch")
+                            mark_benched_if_exhausted()
+                        else:
+                            note_error_bench(retry_category)
+                        note_search(source, False)
+                        return [], "error"
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as retry_exc:
+                        log.warning("identity search failed source=%s "
+                                    "platform=%s action=musicSearch: %s",
+                                    source["name"], platform,
+                                    type(retry_exc).__name__)
+                        note_error_bench("error")
+                        note_search(source, False)
+                        return [], "error"
+                else:
+                    mark_benched_if_exhausted()
+                    note_search(source, False)
+                    return [], "error"
             else:
-                if _is_search_unsupported(exc):
-                    _note_search_unsupported(source, platform)
+                # Timeout benches at once, repeated generic
+                # errors bench short (background filter; the
+                # restore-if-empty rule keeps it from benching
+                # the last searcher).
+                note_error_bench(category)
                 note_search(source, False)
                 return [], "error"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("identity search failed source=%s "
-                        "platform=%s: %s", source["name"],
-                        platform, type(exc).__name__)
+                        "platform=%s action=%s: %s", source["name"],
+                        platform, action, type(exc).__name__)
+            note_error_bench("error")
             note_search(source, False)
             return [], "error"
+        _clear_search_error(source, platform)
+        # An answer inside the cap also lifts a slow bench (the
+        # restored-earliest searcher answering is that proof).
+        _search_slow_until.pop(
+            (source["id"], source.get("script_hash"), platform),
+            None)
         hits = []
         for hit in reply.get("results") or []:
             if not isinstance(hit, dict):
@@ -3100,7 +3421,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         return await _identity_keyword_search(
             req, searchers, deadline_at, background, one,
             is_exact, sort_key, counts, search_started,
-            cache_key, platforms)
+            cache_key, platforms, benched_round)
     finally:
         if slot_counted:
             _background_identity_active -= 1
@@ -3109,7 +3430,8 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
 async def _identity_keyword_search(req, searchers, deadline_at,
                                    background, one, is_exact,
                                    sort_key, counts, search_started,
-                                   cache_key, platforms):
+                                   cache_key, platforms,
+                                   benched_round=None):
     """Keyword rounds of one identity search (slot already held).
 
     Per keyword and platform only the healthiest searcher
@@ -3130,9 +3452,23 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     proving every keyword is negative-cached, so an abandoned
     hedge or a busy platform never masquerades as absence,
     and one abandoned straggler no longer blocks the cache
-    when its platform already answered."""
+    when its platform already answered or was benched this
+    search."""
     keywords = _identity_keywords(req)
-    search_platforms = {platform for _s, platform, _a in searchers}
+    if benched_round is None:
+        benched_round = set()
+    search_platforms = {platform for _s, platform, _a, _e in searchers}
+    platform_searchers = {}
+    for source, platform, _a, _e in searchers:
+        platform_searchers.setdefault(platform, set()).add(
+            (source["id"], platform))
+    # Platform-level slow clock: first launch per platform across
+    # keyword rounds, and whether it EVER answered. A hedge
+    # launched late and cut by the soft cap benches when its
+    # platform has run a fair window without answering, even
+    # though the hedge task itself only ran a sliver.
+    platform_started_at = {}
+    platform_answered_ever = set()
     # Searchers that errored or were abandoned under one keyword
     # are not relaunched under the next: an error is keyword-
     # independent (production error=2 per song was the same two
@@ -3142,10 +3478,11 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     # abandoned counts (abandoned=9 on one foreground miss) and
     # contended with the searcher that does answer. Busy is NOT
     # excluded: the worker reserve can clear between keywords.
-    # Exclusion never proves absence: search_platforms above still
-    # requires an answer from every platform for negative-cache.
+    # Exclusion alone never proves absence: a platform leaves
+    # the proof only when every searcher of it was benched this
+    # search (benched_round, applied at the end).
     excluded = set()  # (source_id, platform)
-    proven_keywords = 0
+    answered_by_keyword = []  # answered platforms per keyword round
     skipped_keywords = 0  # trailing keywords never launched: less
     # than a search latency remained (KEYWORD_LAUNCH_FLOOR_SECONDS)
     duration_gated_exact = False  # exact hit rejected only by a
@@ -3164,10 +3501,11 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             skipped_keywords = len(keywords) - keyword_index
             break
         queues = {}
-        for source, platform, action in searchers:
+        for source, platform, action, effective in searchers:
             if (source["id"], platform) in excluded:
                 continue
-            queues.setdefault(platform, []).append((source, action))
+            queues.setdefault(platform, []).append(
+                (source, action, effective))
         pending = {}      # task -> platform
         task_meta = {}    # task -> (source_id, platform)
         task_source = {}  # task -> source dict (slow bench)
@@ -3192,13 +3530,15 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         def launch(platform):
             if not queues.get(platform):
                 return False
-            source, action = queues[platform].pop(0)
+            source, action, effective = queues[platform].pop(0)
             task = asyncio.create_task(
-                one(source, platform, action, keyword))
+                one(source, platform, action, keyword, effective))
             pending[task] = platform
             task_meta[task] = (source["id"], platform)
             task_source[task] = source
             launched_at[task] = time.monotonic()
+            platform_started_at.setdefault(
+                platform, launched_at[task])
             return True
 
         def has_acceptable_exact():
@@ -3212,12 +3552,29 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                 end = min(end, grace_end)
             return end
 
+        def hedge_cap_end(now):
+            # The window a hedge launched NOW would actually get:
+            # the soft cap applies the moment ANY platform
+            # answers, so before the soft deadline the hedge
+            # must fit inside the PROSPECTIVE soft cap, not the
+            # full deadline -- launching against the deadline
+            # put hedges in flight that the first answer's soft
+            # cap then cut unanswered. Past the soft deadline
+            # with zero answers the keyword is exempt and the
+            # deadline is the real cap.
+            end = deadline_at
+            if keyword_answered or now < soft_deadline:
+                end = min(end, soft_deadline)
+            if grace_end is not None:
+                end = min(end, grace_end)
+            return end
+
         def hedge_due(now):
             """Platforms whose pending searcher has outwaited
             the hedging window with a second searcher queued."""
             if has_acceptable_exact():
                 return []
-            if cap_end() - now < HEDGE_MIN_WINDOW_SECONDS:
+            if hedge_cap_end(now) - now < HEDGE_MIN_WINDOW_SECONDS:
                 # The hedge would be cancelled at the cap before
                 # it could answer; launching it only burns a
                 # worker slot and an abandoned count.
@@ -3231,29 +3588,35 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         try:
             while pending:
                 now = time.monotonic()
-                wait_end = deadline_at
-                if keyword_answered:
-                    wait_end = min(wait_end, soft_deadline)
-                if grace_end is not None:
-                    wait_end = min(wait_end, grace_end)
+                wait_end = cap_end()
                 if not has_acceptable_exact():
                     for task, platform in pending.items():
                         if queues.get(platform):
-                            wait_end = min(
-                                wait_end, launched_at[task]
-                                + SEARCHER_HEDGE_SECONDS)
+                            due = launched_at[task] \
+                                + SEARCHER_HEDGE_SECONDS
+                            # Wake for a hedge only if it would
+                            # actually launch then (prospective
+                            # soft-cap window): waking for a
+                            # hedge that cannot launch used to
+                            # break the keyword and abandon every
+                            # searcher still in flight.
+                            if hedge_cap_end(due) - due \
+                                    >= HEDGE_MIN_WINDOW_SECONDS:
+                                wait_end = min(wait_end, due)
                 remaining = wait_end - now
                 if remaining <= 0:
                     # A hedge falling due at the same instant a
-                    # cap expires does not launch past the cap.
+                    # cap expires does not launch past the cap;
+                    # a hedge that does not launch does not end
+                    # the keyword while searchers still run
+                    # inside the cap.
                     if now < deadline_at and (
                             not keyword_answered
                             or now < soft_deadline) and (
                             grace_end is None or now < grace_end):
-                        launched = False
                         for platform in hedge_due(now):
-                            launched = launch(platform) or launched
-                        if launched:
+                            launch(platform)
+                        if now < cap_end():
                             continue
                     break
                 done, _pending = await asyncio.wait(
@@ -3265,10 +3628,9 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                             not keyword_answered
                             or now < soft_deadline) and (
                             grace_end is None or now < grace_end):
-                        launched = False
                         for platform in hedge_due(now):
-                            launched = launch(platform) or launched
-                        if launched:
+                            launch(platform)
+                        if now < cap_end():
                             continue
                     break
                 confident_found = False
@@ -3287,6 +3649,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     if status == "answered":
                         keyword_answered += 1
                         answered_platforms.add(platform)
+                        platform_answered_ever.add(platform)
                     exact = [h for h in hits if is_exact(h)]
                     if any(_identity_confident(req, h) for h in exact):
                         confident_found = True
@@ -3306,7 +3669,8 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     # was delivering and stops the contention.
                     if not has_acceptable_exact() \
                             and queues.get(platform) and (
-                                cap_end() - time.monotonic()
+                                hedge_cap_end(time.monotonic())
+                                - time.monotonic()
                                 >= HEDGE_MIN_WINDOW_SECONDS) and (
                                 status != "answered"
                                 or not any(
@@ -3328,6 +3692,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                 # Classify by what actually happened: a task
                 # that already answered in the same wait batch
                 # as the confident pick was counted abandoned.
+                still_pending = []
                 for task in pending:
                     if task.done() and not task.cancelled():
                         if task.exception() is not None:
@@ -3336,23 +3701,41 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                         else:
                             status = task.result()[1]
                             counts[status] += 1
+                            if status == "answered":
+                                platform_answered_ever.add(
+                                    pending[task])
                             if status in ("error", "abandoned"):
                                 excluded.add(task_meta[task])
                     else:
-                        counts["abandoned"] += 1
-                        excluded.add(task_meta[task])
-                        if background and time.monotonic() \
-                                - launched_at[task] \
-                                >= SEARCH_SLOW_FAIR_WINDOW_SECONDS:
-                            # Had a fair window and never answered:
-                            # bench it for prefetch so its platform
-                            # stops blocking every absence proof.
-                            _note_search_slow(
-                                task_source[task], pending[task])
+                        still_pending.append(task)
+                now = time.monotonic()
+                for task in still_pending:
+                    counts["abandoned"] += 1
+                    excluded.add(task_meta[task])
+                    platform = pending[task]
+                    # Bench on the task's fair window OR the
+                    # platform's: a hedge launched late (first
+                    # searcher errored/answered-empty, hedge due
+                    # late) and cut by the soft cap ran only a
+                    # sliver itself, but its platform has run a
+                    # fair window without ever answering -- that
+                    # platform is slow, and leaving it un-benched
+                    # blocked every absence proof. A platform
+                    # that DID answer keeps its hedge un-benched:
+                    # the hedge was set up to be cut by us.
+                    if background and (
+                            now - launched_at[task]
+                            >= SEARCH_SLOW_FAIR_WINDOW_SECONDS
+                            or (platform
+                                not in platform_answered_ever
+                                and now - platform_started_at.get(
+                                    platform, launched_at[task])
+                                >= SEARCH_SLOW_FAIR_WINDOW_SECONDS)):
+                        _note_search_slow(task_source[task], platform)
+                        benched_round.add(task_meta[task])
                 _cancel_background(list(pending))
                 pending.clear()
-        if answered_platforms >= search_platforms:
-            proven_keywords += 1
+        answered_by_keyword.append(set(answered_platforms))
         for h in exact:
             if h["duration_ms"] and req.duration_ms and abs(
                     h["duration_ms"] - req.duration_ms) > 15000 \
@@ -3413,6 +3796,21 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     # could not have answered anyway, and without this the same
     # miss re-paid a full search after every retry-cooldown. The
     # cache is background-only and short; a tap searches fresh.
+    # A platform whose every searcher was benched THIS search
+    # (slow/error/unsupported) leaves the absence proof in the
+    # same search the bench lands -- retroactively for earlier
+    # keywords too: a hedge benched under keyword 2 was never
+    # going to answer keyword 1 for prefetch either, and
+    # answered=1 abandoned=1 negative-caches now instead of
+    # after a cooldown round re-proving it. Required must stay
+    # non-empty: nobody answering at all proves nothing, that
+    # search takes the retry-cooldown instead.
+    required_platforms = {
+        platform for platform in search_platforms
+        if not platform_searchers[platform] <= benched_round}
+    proven_keywords = sum(
+        1 for answered in answered_by_keyword
+        if required_platforms and answered >= required_platforms)
     negative_cached = bool(keywords) \
         and proven_keywords == len(keywords) - skipped_keywords \
         and (not skipped_keywords or proven_keywords >= 2) \
@@ -3434,13 +3832,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         # never the negative cache, but prefetch still backs
         # off briefly instead of storming the same searchers
         # on every batch. A tap ignores the cooldown.
-        _prune_identity_caches_locked()
-        _identity_miss_cache.pop(_identity_retry_key(cache_key), None)
-        while len(_identity_miss_cache) >= CACHE_LIMIT:
-            _identity_miss_cache.pop(
-                next(iter(_identity_miss_cache)), None)
-        _identity_miss_cache[_identity_retry_key(cache_key)] = (
-            time.monotonic() + IDENTITY_RETRY_COOLDOWN_SECONDS)
+        _write_identity_retry_cooldown(cache_key)
     log.info("identity miss title=%s platforms=%s background=%s ms=%d "
              "answered=%d busy=%d error=%d abandoned=%d "
              "negative_cached=%s",
@@ -3712,6 +4104,42 @@ UPGRADE_SCHEDULE_DELAY_SECONDS = 10.0  # upgrade race starts this
                                 # candidate starved past the win)
 
 
+def _below_desired(req, token):
+    """Token settles below what the request wants upgraded:
+    auto wants lossless (128k/320k are below), an explicit tier
+    wants itself."""
+    if token not in TOKEN_ORDER:
+        return False
+    if req.quality == "auto":
+        return token in ("128k", "320k")
+    return TOKEN_ORDER.index(token) < TOKEN_ORDER.index(req.quality)
+
+
+# Attempt reasons that prove nothing about a higher tier existing.
+_INCONCLUSIVE_REASONS = ("音源繁忙", "验活未确认", "高档等待超时",
+                         "超时未响应", "音源请求超时")
+
+
+def _upgrade_inconclusive(req, body):
+    """An upgrade race landed below desired without proving the
+    higher tier absent: no higher-tier attempt row at all (the
+    raced platform declares no flac), or any higher-tier row is
+    a non-verdict (cut/busy/unconfirmed/timeout)."""
+    won = body.get("quality")
+    if won not in TOKEN_ORDER:
+        return True
+    order = AUTO_ORDER if req.quality == "auto" else \
+        list(reversed(TOKEN_ORDER))
+    higher = [a for a in body.get("attempts") or []
+              if a.get("quality") in order
+              and order.index(a["quality"]) < order.index(won)
+              and a.get("result") != "success"]
+    if not higher:
+        return True
+    return any(a.get("reason") in _INCONCLUSIVE_REASONS
+               for a in higher)
+
+
 def _schedule_upgrade(req, user_id, digest,
                       retry_seconds=UPGRADE_RETRY_SECONDS,
                       delay_seconds=UPGRADE_SCHEDULE_DELAY_SECONDS):
@@ -3728,12 +4156,13 @@ def _schedule_upgrade(req, user_id, digest,
     if last is not None:
         last_attempt, last_spell = last if isinstance(last, tuple) \
             else (last, UPGRADE_RETRY_SECONDS)
-        # The longer spell wins: a 320k upgrade attempt must not
-        # be re-raced on the 128k spell just because a later
-        # caller asked with the shorter one, and vice versa a
-        # fresh low-tier discovery may shorten only after the
-        # recorded spell has run.
-        if now - last_attempt < max(last_spell, retry_seconds):
+        # The recorded spell is authoritative: it reflects what
+        # the last upgrade race actually proved (a 320k attempt
+        # records the long spell, an inconclusive one records
+        # the short retry below). Taking max() with the caller's
+        # spell let a later 320k file-hit caller re-impose 6h on
+        # an inconclusive race that had earned a 15-minute retry.
+        if now - last_attempt < last_spell:
             return False
     if len(_upgrade_inflight) + len(_prefetch_inflight) \
             >= PREFETCH_QUEUE_LIMIT:
@@ -3747,7 +4176,7 @@ def _schedule_upgrade(req, user_id, digest,
         try:
             if delay_seconds:
                 await asyncio.sleep(delay_seconds)
-            status, _body = await _resolve_track(
+            status, body = await _resolve_track(
                 req, user_id, log=False, background=True,
                 upgrade=True)
             if status != 200:
@@ -3755,11 +4184,29 @@ def _schedule_upgrade(req, user_id, digest,
                 # to burn the full 30-minute throttle, so every
                 # re-prefetch in that spell reported the song warm
                 # at 128k and never re-raced. Retry in 5 minutes.
-                _upgrade_attempts[digest] = (
-                    time.monotonic() - (retry_seconds - 300),
-                    retry_seconds)
+                _upgrade_attempts[digest] = (time.monotonic(), 300)
                 log.info("upgrade race failed title=%s status=%d",
                          req.title[:64], status)
+            elif _below_desired(req, body.get("quality")):
+                # Landed low again. That only earns the long spell
+                # when every higher-tier candidate definitively
+                # failed; grace-cut / busy / unconfirmed / timeout
+                # rows -- or no higher-tier row at all (the identity
+                # platform declares no flac) -- prove nothing about
+                # flac existing, yet used to burn 6h at 320k.
+                if _upgrade_inconclusive(req, body):
+                    _upgrade_attempts[digest] = (
+                        time.monotonic(),
+                        UPGRADE_INCONCLUSIVE_RETRY_SECONDS)
+                    log.info("upgrade landed %s inconclusive, "
+                             "retry in %ds title=%s",
+                             body.get("quality"),
+                             UPGRADE_INCONCLUSIVE_RETRY_SECONDS,
+                             req.title[:64])
+                else:
+                    log.info("upgrade landed %s, higher tier "
+                             "proven absent title=%s",
+                             body.get("quality"), req.title[:64])
         except Exception:
             log.warning("upgrade race failed title=%s",
                         req.title[:64], exc_info=True)
@@ -3946,7 +4393,9 @@ async def _resolve_track_inner(req, user_id, background=False,
     the dedupe wrapper, per caller."""
     _load_health()
     started = time.monotonic()
-    budget = BACKGROUND_TOTAL_BUDGET if background else TOTAL_BUDGET
+    budget = (UPGRADE_TOTAL_BUDGET if upgrade
+              else BACKGROUND_TOTAL_BUDGET if background
+              else TOTAL_BUDGET)
     if budget_seconds is not None:
         # Follower-capped race (joined a slow leader): never
         # exceed the caller's remaining budget.
@@ -3983,22 +4432,31 @@ async def _resolve_track_inner(req, user_id, background=False,
         # it fails outright the resolved-address hit on the next
         # play re-ensures the low download. Throttled by the
         # same per-song spell as the low-file-hit path.
-        # Fresh races only: a cached low-tier hit keeps
-        # re-ensuring its file download, and the low-file-hit
-        # path above already schedules its upgrade.
+        # Fresh races skip the low download when the upgrade is
+        # accepted (above). A cached low-tier ADDRESS hit also
+        # schedules the upgrade -- it used not to, so when the
+        # fresh-win schedule had been refused (spell/queue) or
+        # the low download kept failing, every tap/prefetch hit
+        # the warm 320k address, reported satisfied, and no
+        # upgrade race ever ran again. The low-file-hit path
+        # (source id None) already schedules its own. A cached
+        # hit still re-ensures its download either way: the file
+        # may be exactly what never landed.
         below_desired = (
-            not cached and not upgrade
+            not upgrade
             and candidate.source["id"] is not None
-            and (candidate.token in ("128k", "320k")
-                 if req.quality == "auto"
-                 else TOKEN_ORDER.index(candidate.token)
-                 < TOKEN_ORDER.index(req.quality)))
+            # An unconfirmed cached hit already has its confirm
+            # re-probe running; scheduling an upgrade race beside
+            # it duplicates the source calls. Once confirmed, the
+            # next hit schedules the upgrade.
+            and (not cached or confirmed)
+            and _below_desired(req, candidate.token))
         upgrade_scheduled = below_desired and _schedule_upgrade(
             req, user_id, _song_digest(req),
             retry_seconds=UPGRADE_RETRY_SECONDS
             if candidate.token == "128k"
             else UPGRADE_RETRY_SECONDS_320K)
-        if upgrade_scheduled:
+        if upgrade_scheduled and not cached:
             log.info("low-tier win %s: upgrade race scheduled, "
                      "low download skipped title=%s",
                      candidate.token, req.title[:64])
@@ -4238,14 +4696,17 @@ async def _resolve_track_inner(req, user_id, background=False,
         if low_hit is None:
             cached_outcome = await resolved_task
         elif low_hit[0]["quality"] == "320k" \
-                and req.quality == "auto":
+                and req.quality == "auto" \
+                and not _resolved_peek_better(req, "320k"):
             # 320k in hand is good playback for auto: do not hold
             # it for a resolved-address re-probe grace on every
             # play. A warm address already in hand
             # (cached_outcome set above) still beats it; the
             # upgrade race handles the rest in the background.
             # An explicit flac request asked for better than
-            # 320k, so it takes the grace below instead.
+            # 320k, so it takes the grace below instead -- as
+            # does a warm better-than-320k address (peek above):
+            # serving it also re-ensures its file download.
             resolved_task.cancel()
         else:
             # A playable low file is in hand; a warm better address
@@ -4327,11 +4788,17 @@ async def _resolve_track_inner(req, user_id, background=False,
         identity_timeout = max(identity_timeout,
                                BACKGROUND_IDENTITY_TIMEOUT)
 
-    carried_buckets = (_build_buckets(req, sources, capabilities, carried)
-                       if carried else {})
-    # Only upgrade races override the grace/preference defaults;
-    # passing them unconditionally would break race test doubles
-    # with the historical signature for no behavioural gain.
+    # Only background/upgrade races override launch defaults;
+    # passing them unconditionally would break build/race test
+    # doubles with the historical signature for no gain.
+    build_kwargs = {}
+    if background:
+        build_kwargs["wave_delay"] = BACKGROUND_WAVE_DELAY
+    if upgrade:
+        build_kwargs["tier_delays"] = UPGRADE_TIER_LAUNCH_DELAYS
+    carried_buckets = (_build_buckets(
+        req, sources, capabilities, carried, **build_kwargs)
+        if carried else {})
     race_kwargs = ({"tier_grace": UPGRADE_HIGHER_TIER_GRACE,
                     "prefer_tier_over_confirmed": True}
                    if upgrade else {})
@@ -4362,7 +4829,8 @@ async def _resolve_track_inner(req, user_id, background=False,
             return None
         buckets = _build_buckets(
             req, sources, capabilities, {pick["platform"]: pick["id"]},
-            extra_by_platform={pick["platform"]: pick["extra"]})
+            extra_by_platform={pick["platform"]: pick["extra"]},
+            **build_kwargs)
         # Own attempts list: the shared one also collects the
         # carried phase's failures concurrently, which would
         # pollute the all-busy check below.
@@ -4385,24 +4853,98 @@ async def _resolve_track_inner(req, user_id, background=False,
                     attempt["reason"] == "音源繁忙"
                     for attempt in identity_attempts):
                 _evict_identity_pick(req, search_platforms, pick)
+        if not upgrade or outcome is None \
+                or not _below_desired(req, outcome[0].token) \
+                or any(rank < outcome[0].rank for rank in buckets) \
+                or any(rank < outcome[0].rank
+                       for rank in carried_buckets):
+            return outcome
+        # Upgrade landed low and NO higher-tier candidate ever
+        # raced: the identity pick's platform declares no flac
+        # (the pick is chosen by title/duration, never by tier
+        # capability, and is cached 24h, so every upgrade replayed
+        # the same platform and landed the same 320k). Search the
+        # remaining platforms once for a pick that can race a
+        # higher tier. Upgrade only: no listener, no slot held,
+        # and the longer upgrade budget pays for the search.
+        remaining_platforms = [p for p in search_platforms
+                               if p != pick["platform"]]
+        order = AUTO_ORDER if req.quality == "auto" else \
+            list(reversed(TOKEN_ORDER))
+        capable = any(
+            token in order
+            and order.index(token) < order.index(outcome[0].token)
+            for source in sources
+            for platform in remaining_platforms
+            for token in ((capabilities.get(source["id"]) or {})
+                          .get(platform) or {}).get("qualitys", []))
+        search_left = budget_end - time.monotonic() - 1.0
+        if not remaining_platforms or not capable \
+                or search_left < 1.6:
+            return outcome
+        log.info("upgrade identity platform %s has no higher "
+                 "tier than %s, searching %s title=%s",
+                 pick["platform"], outcome[0].token,
+                 ",".join(remaining_platforms), req.title[:64])
+        pick2 = await _search_identity(
+            req, sources, capabilities, remaining_platforms,
+            min(identity_timeout, search_left), background=background)
+        if pick2 is None or time.monotonic() >= budget_end:
+            return outcome
+        buckets2 = _build_buckets(
+            req, sources, capabilities,
+            {pick2["platform"]: pick2["id"]},
+            extra_by_platform={pick2["platform"]: pick2["extra"]},
+            **build_kwargs)
+        if not any(rank < outcome[0].rank for rank in buckets2):
+            return outcome
+        attempts2 = []
+        try:
+            outcome2 = await _race_buckets(
+                buckets2, req, budget_end, attempts2,
+                background=background, **race_kwargs)
+        finally:
+            attempts.extend(attempts2)
+        if outcome2 is None:
+            if attempts2 and not all(
+                    attempt["reason"] == "音源繁忙"
+                    for attempt in attempts2):
+                _evict_identity_pick(req, remaining_platforms, pick2)
+            return outcome
+        if (outcome2[0].rank, not outcome2[2]) < \
+                (outcome[0].rank, not outcome[2]):
+            return outcome2
         return outcome
 
     # Both phases race concurrently (identity briefly delayed only
     # when a carried race exists, see identity_phase): a qs track
     # with no qs-capable source never waits out a carried phase
     # before the identity search starts, and a slow carried race
-    # cannot block a fast alternate. First confirmed outcome
-    # cancels the sibling phase.
+    # cannot block a fast alternate. Foreground: first confirmed
+    # outcome cancels the sibling (latency). Background/upgrade:
+    # a confirmed BELOW-desired outcome does not -- the tier
+    # grace inside _race_buckets only judges candidates within
+    # one phase, so a carried 320k confirming at 0.7s used to
+    # cancel the identity phase whose flac would have landed at
+    # 1.5s, and the upgrade landed 320k with its 4s grace never
+    # consulted across phases. The sibling gets the same tier
+    # grace the race itself would have given a higher tier.
     phase_tasks = {asyncio.create_task(carried_phase()): "carried",
                    asyncio.create_task(identity_phase()): "identity"}
     outcomes = {}
     pending = set(phase_tasks)
     fallback_deadline = None
+    phase_grace = (UPGRADE_HIGHER_TIER_GRACE if upgrade
+                   else BACKGROUND_HIGHER_TIER_GRACE if background
+                   else None)
     while pending:
         # Once one phase holds an unconfirmed (probe-timeout)
-        # fallback, the sibling gets only PHASE_FALLBACK_GRACE to confirm
-        # something better -- it used to hold playback for the full
-        # 9s budget even though a playable address was in hand.
+        # fallback, the sibling gets only PHASE_FALLBACK_GRACE to
+        # confirm something better -- it used to hold playback
+        # for the full 9s budget even though a playable address
+        # was in hand. Background/upgrade below-desired fallbacks
+        # get the tier grace instead, for the same reason as
+        # confirmed outcomes above.
         wait_end = budget_end if fallback_deadline is None \
             else min(budget_end, fallback_deadline)
         remaining = wait_end - time.monotonic()
@@ -4418,12 +4960,30 @@ async def _resolve_track_inner(req, user_id, background=False,
                 outcomes[phase_tasks[task]] = None
             else:
                 outcomes[phase_tasks[task]] = task.result()
-        confirmed = [o for o in outcomes.values() if o is not None and o[2]]
+        confirmed = [o for o in outcomes.values()
+                     if o is not None and o[2]]
         if confirmed:
-            break
+            best = min(confirmed, key=lambda o: o[0].rank)
+            if not pending or phase_grace is None \
+                    or not _below_desired(req, best[0].token):
+                break
+            if fallback_deadline is None:
+                fallback_deadline = time.monotonic() + phase_grace
+            elif time.monotonic() >= fallback_deadline:
+                break
+            continue
         if fallback_deadline is None and any(
-                o is not None and not o[2] for o in outcomes.values()):
-            fallback_deadline = time.monotonic() + PHASE_FALLBACK_GRACE
+                o is not None and not o[2]
+                for o in outcomes.values()):
+            fallback = min(
+                (o for o in outcomes.values()
+                 if o is not None and not o[2]),
+                key=lambda o: o[0].rank)
+            wait = PHASE_FALLBACK_GRACE
+            if phase_grace is not None and _below_desired(
+                    req, fallback[0].token):
+                wait = max(wait, phase_grace)
+            fallback_deadline = time.monotonic() + wait
     _cancel_background(pending)
     # First confirmed phase wins (latency); when both confirm
     # in the same wait batch, the better tier wins instead of
@@ -4432,11 +4992,23 @@ async def _resolve_track_inner(req, user_id, background=False,
                           if o is not None and o[2]]
     outcome = min(confirmed_outcomes, key=lambda o: o[0].rank) \
         if confirmed_outcomes else None
+    fallbacks = [o for o in outcomes.values()
+                 if o is not None and not o[2]]
+    if outcome is not None and upgrade and fallbacks:
+        # Same rule as inside an upgrade race, across phases: an
+        # unconfirmed higher tier beats a confirmed low one (the
+        # playable low copy exists; the download verifies).
+        best_fallback = min(fallbacks, key=lambda o: o[0].rank)
+        if best_fallback[0].rank < outcome[0].rank:
+            log.info("upgrade prefers unconfirmed %s over "
+                     "confirmed %s across phases title=%s",
+                     best_fallback[0].token, outcome[0].token,
+                     req.title[:64])
+            outcome = best_fallback
     if outcome is None:
         # Unconfirmed fallbacks from both phases: best tier
         # wins, not whichever phase is listed first (a carried
         # 128k used to beat an identity flac, both unconfirmed).
-        fallbacks = [o for o in outcomes.values() if o is not None]
         outcome = min(fallbacks, key=lambda o: o[0].rank) \
             if fallbacks else None
     if outcome is not None:
@@ -4962,6 +5534,42 @@ def _resolved_peek_warm(req):
     return False
 
 
+def _resolved_peek_better(req, token):
+    """Synchronous peek: a warm (no re-probe needed) resolved
+    entry strictly better than token. A 320k file hit used to
+    cancel the resolved task unread, so a flac address an
+    upgrade race had just won -- whose download was then
+    cancelled/evicted in the queue -- was never served or
+    re-downloaded, and the spell blocked re-racing it."""
+    order = AUTO_ORDER if req.quality == "auto" else \
+        list(reversed(TOKEN_ORDER))
+    if token not in order:
+        return False
+    now = time.monotonic()
+    primary_prefix = _identity_key(req) + "|"
+    for key in _resolved_probe_keys(req):
+        cached = _resolved_cache.get(key)
+        if not cached or cached["expires"] <= now:
+            continue
+        quality = cached.get("quality")
+        if quality not in order or \
+                order.index(quality) >= order.index(token):
+            continue
+        if not key.startswith(primary_prefix):
+            cached_duration = cached.get("duration_ms") or 0
+            if cached_duration and req.duration_ms and abs(
+                    cached_duration - req.duration_ms) > 15000:
+                continue
+        if not _resolved_entry_acceptable(req, cached):
+            continue
+        if not cached.get("confirmed", True):
+            return True
+        if now - cached.get("verified_at", -1e18) \
+                < RESOLVED_FRESH_SECONDS:
+            return True
+    return False
+
+
 def _prefetch_satisfied_key(req):
     # Global (no user): the address/file caches it guards are
     # global, and the server warm-up (user 0) satisfying a song
@@ -5072,7 +5680,10 @@ async def _prefetch_one(req, user_id, generation=0):
 
     try:
         status = None
+        queue_ms = 0
+        attempts_used = 0
         for attempt in range(2):
+            attempts_used = attempt + 1
             if attempt:
                 # One delayed retry: the first attempt may have
                 # lost to a foreground race hogging every head
@@ -5103,7 +5714,11 @@ async def _prefetch_one(req, user_id, generation=0):
                     break
                 # Address died between peek and resolve: fall
                 # through to the normal slotted race below.
+            slot_wait_started = time.monotonic()
             async with _prefetch_semaphore:
+                if attempt == 0:
+                    queue_ms = int(
+                        (time.monotonic() - slot_wait_started) * 1000)
                 # A newer batch supersedes queued stale songs:
                 # rapid skipping used to leave the queue warming
                 # songs already skipped past while the actual next
@@ -5114,12 +5729,16 @@ async def _prefetch_one(req, user_id, generation=0):
                     log.info("prefetch stale-drop title=%s",
                              req.title[:64])
                     return
-                if await _already_cached(req):
-                    if attempt == 0:
-                        log.info("prefetch cached-skip title=%s",
-                                 req.title[:64])
-                    _note_prefetch_satisfied(req)
-                    return
+                # No _already_cached re-check inside the slot: the
+                # batch check already ran it before queueing, and
+                # the resolve's own file_hit repeats the same
+                # multi-digest lookup (up to the 2s background
+                # budget on a slow NAS relay) and serves a landed
+                # desired-tier file without racing. The duplicate
+                # scan sat serially inside one of three prefetch
+                # slots in front of every cold race -- up to ~4s
+                # of lookup before identity search even started,
+                # and it delayed the songs queued behind it too.
                 status, _body = await _resolve_track(
                     req, user_id, log=False, background=True)
             if status == 200:
@@ -5128,10 +5747,17 @@ async def _prefetch_one(req, user_id, generation=0):
         # status=200 means the address is warm and the file
         # download is scheduled; song_cache logs the landing (or
         # failure) separately, so the two lines together show
-        # whether a switch will be a file hit.
-        log.info("prefetch done title=%s status=%d ms=%d",
+        # whether a switch will be a file hit. queue_ms/attempts
+        # split the cold tail: ms alone could not distinguish a
+        # song that queued behind two waves of a 10-item batch
+        # (3 slots) or paid the 3s retry sleep + a second race
+        # from one whose own identity+race was slow
+        # (production 2026-12-20 cold prefetch 3.4-15.8s).
+        log.info("prefetch done title=%s status=%d ms=%d "
+                 "queue_ms=%d attempts=%d",
                  req.title[:64], status,
-                 int((time.monotonic() - started) * 1000))
+                 int((time.monotonic() - started) * 1000),
+                 queue_ms, attempts_used)
     except Exception:
         # Best-effort, but not silent: a prefetch that died here
         # used to leave no trace at all (production 天地龙鳞:

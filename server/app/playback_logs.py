@@ -145,7 +145,8 @@ DEDUPE_WINDOW_SECONDS = 120
 # not is unknown, neither success nor failure). They stay in the
 # raw log rows and the recent list; only source_health excludes
 # them.
-NON_VERDICT_REASONS = ("音源繁忙", "缓存命中", "验活未确认")
+NON_VERDICT_REASONS = ("音源繁忙", "缓存命中", "验活未确认",
+                       "高档等待超时")
 
 
 def source_health(db: Session) -> list[dict]:

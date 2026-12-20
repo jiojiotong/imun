@@ -1191,9 +1191,20 @@ def cancel_queued_downloads(keep_digests=()):
     keep = set(keep_digests or ())
     cancelled = 0
     with _lock:
-        for key, (future, _at, _prio) in list(_download_futures.items()):
+        for key, (future, _at, prio) in list(_download_futures.items()):
             digest = key[1].split("|", 1)[0]
             if digest in keep:
+                continue
+            if prio >= DOWNLOAD_PRIORITY_UPGRADE:
+                # Tier-upgrade downloads already queue behind
+                # every normal download; they are not warming a
+                # skipped window, they are the flac copy a low
+                # file is waiting on. Cancelling them here (the
+                # song is by definition not in the next-track
+                # batch, and the foreground-digest keep expires)
+                # left the song at 320k with the upgrade spell
+                # already burned -- production 2026-12-20
+                # upgrade races landing 320k.
                 continue
             if future.cancel():
                 _download_futures.pop(key, None)

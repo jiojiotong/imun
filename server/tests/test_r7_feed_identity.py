@@ -191,6 +191,9 @@ class IdentityWasteTest(unittest.IsolatedAsyncioTestCase):
         R._identity_miss_cache.clear()
         R._identity_inflight.clear()
         R._search_unsupported_until.clear()
+        R._search_slow_until.clear()
+        R._search_error_until.clear()
+        R._search_error_streak.clear()
         R._background_identity_active = 0
         R._health[101] = {
             "s": 0, "f": 0, "streak": 0, "last_fail": 0.0,
@@ -213,6 +216,9 @@ class IdentityWasteTest(unittest.IsolatedAsyncioTestCase):
         R._identity_inflight.update(inflight)
         R._search_unsupported_until.clear()
         R._search_unsupported_until.update(unsupported)
+        R._search_slow_until.clear()
+        R._search_error_until.clear()
+        R._search_error_streak.clear()
         R._background_identity_active = active
         settings.song_cache_dir = cache_dir
         settings.song_cache_nas_dir = nas_dir

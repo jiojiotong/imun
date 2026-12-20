@@ -66,6 +66,9 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
         R._identity_inflight.clear()
         R._resolved_cache.clear()
         R._search_slow_until.clear()
+        R._search_unsupported_until.clear()
+        R._search_error_until.clear()
+        R._search_error_streak.clear()
         R._dead_endpoints.clear()
         R._dead_hosts.clear()
         R._prefetch_satisfied.clear()
@@ -96,6 +99,9 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
         R._resolved_cache.clear(); R._resolved_cache.update(resolved)
         R._search_slow_until.clear()
         R._search_slow_until.update(slow)
+        R._search_unsupported_until.clear()
+        R._search_error_until.clear()
+        R._search_error_streak.clear()
         R._dead_endpoints.clear(); R._dead_endpoints.update(dead_ep)
         R._dead_hosts.clear(); R._dead_hosts.update(dead_hosts)
         R._prefetch_satisfied.clear()
@@ -138,9 +144,11 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_searcher_benched_and_miss_negative_caches(self):
         # Prod shape: kw answers empty fast, tx searcher hangs past
-        # the soft cap. Round 1 cannot prove absence (tx never
-        # answered) but benches tx for prefetch; round 2 does not
-        # ask tx and the proven kw miss negative-caches.
+        # the soft cap and is benched for prefetch. The bench
+        # takes effect in the SAME round's absence proof, so the
+        # proven kw miss negative-caches in round 1 (it used to
+        # wait for a retry-cooldown round that only re-proved
+        # it); round 2 hits the negative cache and asks nobody.
         calls = []
 
         async def fake(source, platform, action, info,
@@ -162,17 +170,14 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(pick)
             self.assertIn((103, "h103", "tx"), R._search_slow_until)
             key = R._identity_cache_key(song, ["tx", "kg", "kw"])
-            self.assertNotIn(key, R._identity_miss_cache)
-            # Retry-cooldown lapses; the next batch re-searches.
-            for k in list(R._identity_miss_cache):
-                R._identity_miss_cache[k] = time.monotonic() - 1
+            self.assertIn(key, R._identity_miss_cache)
             calls.clear()
             pick = await R._search_identity(
                 song, sources(101, 103),
                 caps({101: "kw", 103: "tx"}),
                 ["tx", "kg", "kw"], 2.0, background=True)
         self.assertIsNone(pick)
-        self.assertEqual([c for c in calls if c[1] == "tx"], [])
+        self.assertEqual(calls, [])
         self.assertIn(key, R._identity_miss_cache)
 
     async def test_trailing_keyword_skipped_still_negative_caches(self):

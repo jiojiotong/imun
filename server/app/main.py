@@ -1017,6 +1017,12 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
         db.rollback()
         raise HTTPException(404, "收藏不存在")
     db.refresh(existing)
+    # A re-add that merged into the existing row used to leave no
+    # log line at all, so "favorite added" missing from the log
+    # could not tell a lost write from a deduped one.
+    log.info("favorite refreshed user=%s id=%s provider=%s kind=%s",
+             existing.user_id, existing.id, existing.provider,
+             existing.kind)
     return _favorite_response(existing)
 
 
@@ -1309,6 +1315,12 @@ def create_playlist_with_song(value: PlaylistWithSongCreate,
         replay = _idempotent_replay(user, db, idempotency_key,
                                     fingerprint, response)
         if replay is not None:
+            # The fingerprint names the song, so a replay is the
+            # same create-with-song intent: make sure the song is
+            # actually in the list (it may have been removed since
+            # the first attempt) instead of reporting success for
+            # a list that no longer holds it. Adding is idempotent.
+            _add_playlist_song(value.song, replay, db)
             return replay
         if idempotency_key is None:
             recent = _recent_same_title(user, db, value.title)
@@ -1473,6 +1485,11 @@ def _add_playlist_song(value, playlist, db):
         _remote_id_match(PlaylistSong.remote_id, value.provider,
                          value.id)))
     if existing is not None:
+        # Adding to a playlist used to log nothing on either path,
+        # so a landed add and a deduped re-add were both invisible
+        # in production logs (unlike favorite added / song deleted).
+        log.info("playlist song already present playlist=%s provider=%s",
+                 playlist.id, value.provider)
         return _merge_song(existing, value, db)
     count = db.scalar(select(func.count(PlaylistSong.id))
                       .where(PlaylistSong.playlist_id == playlist.id))
@@ -1492,7 +1509,11 @@ def _add_playlist_song(value, playlist, db):
             # process) is the unified 404, not a bare 500.
             _fresh_playlist(db, playlist.id)
             raise HTTPException(409, "歌单歌曲冲突，请重试")
+        log.info("playlist song already present playlist=%s provider=%s",
+                 playlist.id, value.provider)
         return _merge_song(existing, value, db)
+    log.info("playlist song added playlist=%s provider=%s",
+             playlist.id, value.provider)
     return value
 
 
