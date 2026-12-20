@@ -252,6 +252,41 @@ struct QueuePrefetchTests {
         #expect(log.resolved.sorted() == [2, 3])
     }
 
+    @Test func suspendHoldsTheWindowAndResumeRetriesTheInterruptedSong() async throws {
+        // The playing stream buffering holds the fill: the
+        // interrupted song must be retried on resume, not
+        // skipped as visited for the rest of the window, and
+        // settled accounting must not restart the window.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = QueuePrefetcher(
+            cache: cache, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                if log.resolved.count == 1 {
+                    // Held until the suspend cancels it.
+                    try await Task.sleep(for: .seconds(30))
+                }
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) })
+
+        prefetcher.update(try request([1, 2]))
+        try await waitForPrefetch { log.resolved == [2] }
+        prefetcher.suspend()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(prefetcher.completedTrackIDs.isEmpty)
+        #expect(log.resolved == [2])
+
+        // Sound returns: the same request resumes the window.
+        prefetcher.update(try request([1, 2]))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
+        #expect(log.resolved == [2, 2])
+        #expect(try await cache.entry(for: 2, requestedQuality: "exhigh") != nil)
+    }
+
     @Test func skipsDownloadedCachedAndPendingSongsAndRevisitsAfterCancellation() async throws {
         let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
         let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)

@@ -121,4 +121,35 @@ struct ImunCatalogTests {
         #expect(ImunFavoritesStore.sameSongIdentity(item(durationMS: nil), row))
         #expect(!ImunFavoritesStore.sameSongIdentity(item(durationMS: nil, album: "别的专辑"), row))
     }
+
+    @Test func degradedNoticeDedupesPerPlatformNotPerHeaderValue() {
+        // "qishui" then "netease,qishui" is one qishui outage,
+        // not two: only the newly degraded platform notifies.
+        #expect(ImunServerAPI.degradedPlatforms(
+            headerValue: " Qishui , netease,qishui,,") == ["qishui", "netease"])
+        #expect(ImunServerAPI.degradedPlatforms(headerValue: nil).isEmpty)
+        #expect(ImunServerAPI.degradedPlatforms(headerValue: " , ").isEmpty)
+        let now = Date(timeIntervalSince1970: 100_000)
+        let notified = ["qishui": now.addingTimeInterval(-60)]
+        #expect(ImunServerAPI.platformsToNotify(
+            ["netease", "qishui"], lastNotified: notified, now: now) == ["netease"])
+        // Half an hour later the same platform re-arms; a clock
+        // moved back re-arms instead of muting indefinitely.
+        #expect(ImunServerAPI.platformsToNotify(
+            ["qishui"],
+            lastNotified: ["qishui": now.addingTimeInterval(-1800)],
+            now: now) == ["qishui"])
+        #expect(ImunServerAPI.platformsToNotify(
+            ["qishui"],
+            lastNotified: ["qishui": now.addingTimeInterval(60)],
+            now: now) == ["qishui"])
+    }
+
+    @Test func catalogTimeoutsSitJustPastTheServerBudgets() {
+        // Server: 18s shelf/modes/detail, 25s radio/mode feed.
+        // The client used to spin 28-32s, past the last moment
+        // the server could still answer.
+        #expect(ImunServerAPI.catalogTimeout == 23)
+        #expect(ImunServerAPI.feedTimeout == 30)
+    }
 }

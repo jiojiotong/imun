@@ -20,16 +20,30 @@ import Foundation
 // reference the isolated property.
 @MainActor
 enum ImunCatalogSnapshotStore {
-    private struct Snapshot: Codable {
+    private struct Snapshot: Codable, Equatable, Sendable {
         var modes: [Mode] = []
         var shelves: [String: [ImunCatalogItem]] = [:]
         var playlists: [String: [ImunCatalogItem]] = [:]
 
-        struct Mode: Codable {
+        struct Mode: Codable, Equatable, Sendable {
             let id: String
             let title: String
         }
     }
+
+    /// Decoded snapshot per scope, kept for the launch. Every
+    /// seed and every save used to re-read and re-decode the
+    /// whole file (up to 12 playlists of 500 items plus the
+    /// shelves) synchronously on the main actor -- the home page
+    /// alone did it four times on appear and again per section
+    /// as each load landed, hitching scroll and playback UI.
+    private static var cache: [String: Snapshot] = [:]
+    /// Encode + atomic write run here, in submission order, off
+    /// the main actor. A clear enqueues behind pending writes,
+    /// so a snapshot saved just before an account switch cannot
+    /// land after the clear and resurrect the old catalog.
+    private static let writeQueue = DispatchQueue(
+        label: "top.anyther.imun.catalog-snapshot", qos: .utility)
 
     /// Bounds: shelves are tens of items; playlists keep the most
     /// recent handful so the file cannot grow with browsing.
@@ -49,9 +63,15 @@ enum ImunCatalogSnapshotStore {
     }
 
     private static func load(scope: String) -> Snapshot {
-        guard let data = try? Data(contentsOf: file(scope: scope)),
-              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
-        else { return Snapshot() }
+        if let cached = cache[scope] { return cached }
+        let snapshot: Snapshot
+        if let data = try? Data(contentsOf: file(scope: scope)),
+           let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            snapshot = decoded
+        } else {
+            snapshot = Snapshot()
+        }
+        cache[scope] = snapshot
         return snapshot
     }
 
@@ -65,10 +85,19 @@ enum ImunCatalogSnapshotStore {
             snapshot.playlists = Dictionary(
                 uniqueKeysWithValues: Array(snapshot.playlists.prefix(maximumPlaylists)))
         }
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        try? data.write(to: file(scope: scope), options: .atomic)
+        // A refresh that changed nothing rewrote the whole file
+        // on the main actor every time; the common case is the
+        // same shelf landing again.
+        guard cache[scope] != snapshot else { return }
+        cache[scope] = snapshot
+        let directoryURL = directory
+        let fileURL = file(scope: scope)
+        writeQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? FileManager.default.createDirectory(
+                at: directoryURL, withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
     }
 
     static func modes(scope: String) -> [ImunServerAPI.Mode] {
@@ -114,6 +143,10 @@ enum ImunCatalogSnapshotStore {
     /// Login, logout and account switch: the next account must not
     /// inherit this catalog, on disk or seeded into a view.
     static func clearAll() {
-        try? FileManager.default.removeItem(at: directory)
+        cache.removeAll()
+        let directoryURL = directory
+        writeQueue.async {
+            try? FileManager.default.removeItem(at: directoryURL)
+        }
     }
 }

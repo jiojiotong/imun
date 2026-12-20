@@ -131,7 +131,16 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
-                secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
+                secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1,
+                // After an underrun the initializer's default
+                // resumed on 1s of audio: on a marginal link the
+                // stream played that second, starved, and repeated
+                // (播一下卡一下) instead of taking one longer
+                // pause and recovering a real cushion. Require a
+                // third of the buffer, capped so a local file's
+                // floor stays snappy; first start stays at 0.3s.
+                secondsRequiredToStartPlayingAfterBufferUnderrun:
+                    min(5, max(2, Int(max(bufferDuration, 8) / 3)))),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
         player.applyEqualizer(EqualizerSettings.shared.configuration)

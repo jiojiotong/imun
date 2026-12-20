@@ -43,12 +43,55 @@ QUALITY_RANK = {"flac": 0, "flac24bit": 1, "320k": 2, "128k": 3}
 # while the race tokens and resolved-address cache both refuse
 # above-tier -- three calibers for one rule.
 TOKEN_RANK = {"128k": 0, "320k": 1, "flac": 2, "flac24bit": 3}
-DOWNLOAD_DEADLINE_SECONDS = 300.0   # whole-song download cap: a
+DOWNLOAD_DEADLINE_SECONDS = 180.0   # whole-song download cap: a
                               # drip-feeding CDN used to pin a
                               # download worker (read timeout only
-                              # bounds silence between chunks)
+                              # bounds silence between chunks).
+                              # 42MB at the slow single-connection
+                              # median (1.18MB/s, below) is ~36s;
+                              # 180s is 5x that, and bounds how
+                              # long one dead-slow host can hold
+                              # one of only four workers.
 DOWNLOAD_MIN_RATE_BYTES = 64 * 1024  # average floor after grace
-DOWNLOAD_MIN_RATE_GRACE_SECONDS = 30.0
+DOWNLOAD_MIN_RATE_GRACE_SECONDS = 15.0
+# Per-request timeouts for the download fetch. Production
+# 2026-12-20: sf6-cdn-tos.douyinstatic.com ConnectTimeout /
+# ReadTimeout across many songs, "song download failed
+# ms=30008 queue_ms=17508" -- the 30s read timeout WAS the
+# failure time, and with four workers a stalled CDN held every
+# worker while the next track's prefetch download queued
+# 8-17s and never landed before the switch. Read timeout is
+# silence between chunks, not transfer time: at the measured
+# 1.18MB/s per connection a 256KiB chunk lands every ~0.2s, so
+# 10s of silence is a dead/drip host, not a slow one. Pool was
+# implicit: httpx.Timeout(120, connect=5, read=30) left pool
+# (and write) at 120s, so waiting for a connection from the
+# shared probe pool could pin a worker two minutes; it is
+# explicit and short now. Connect stays 5s (TCP to a CDN that
+# needs longer is distress; the probe that confirmed the
+# address used the same bound).
+DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 5.0
+DOWNLOAD_READ_TIMEOUT_SECONDS = 10.0
+DOWNLOAD_POOL_TIMEOUT_SECONDS = 5.0
+# Per-host timeout circuit breaker. Failure backoff was per
+# (digest, url) only, so a CDN host timing out song after song
+# (sf6-cdn-tos, above) re-paid the full read timeout on every
+# new song and could pin all four workers at once; the queue
+# behind it was the actual next track. Two timeout-class
+# failures to one host inside the window open the breaker for
+# a spell: downloads to that host refuse fast (no queue slot,
+# no worker), other hosts proceed, and the address itself
+# still plays from the phone -- only cache warming degrades.
+# The window outlasts the spell so the first retry after
+# expiry re-opens the breaker at once if the host is still
+# dead, instead of four queued same-host downloads all
+# re-paying the timeout together. A landed download clears
+# the host's record.
+_HOST_TIMEOUT_WINDOW_SECONDS = 180.0
+_HOST_TIMEOUT_THRESHOLD = 2
+_HOST_BREAKER_SECONDS = 60.0
+_host_timeout_failures = {}  # host -> [monotonic, ...]
+_host_breaker_until = {}     # host -> monotonic
 # Parallel Range segments. Production 2026-12-20 (36 landed
 # downloads, sf6-cdn-tos): segments=1 median 1.18MB/s
 # (n=17, 2.0-7.7MB files, 2.4-7.4s -- every 128k/320k song
@@ -306,7 +349,15 @@ _download_futures = {}       # key -> (Future, queued_at, priority)
 # whole-song occupies a worker ahead of the actual next track for
 # a song nobody is about to hear. Dropped at start, no failure
 # backoff -- a tap / prefetch rewarm re-ensures it if still wanted.
-_DOWNLOAD_QUEUE_STALE_SECONDS = 240.0
+# 60s, not the old 240s: a healthy queue (<=12 pending, 4 workers,
+# 2-7s a song) drains in ~20s, so a normal download still queued
+# at 60s queued behind stalls, and by then its switch has usually
+# happened -- running it only delays the current window. Tier
+# upgrades keep the long bound: they queue behind every normal
+# download by design and a dropped upgrade is not re-ensured until
+# the next play (the spell is already burned).
+_DOWNLOAD_QUEUE_STALE_SECONDS = 60.0
+_DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS = 240.0
 _MAX_PENDING_SYNCS = 64
 # Syncs refused only because the sync queue was full used to be
 # dropped for good (healed only by a later play of that song or a
@@ -1280,8 +1331,12 @@ def _schedule(fn, *args, executor=None, max_pending=None):
     queued_at = time.monotonic()
 
     def run():
+        stale_seconds = (
+            _DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
+            if priority >= DOWNLOAD_PRIORITY_UPGRADE
+            else _DOWNLOAD_QUEUE_STALE_SECONDS)
         if fn.__name__ == "_download" and time.monotonic() \
-                - queued_at > _DOWNLOAD_QUEUE_STALE_SECONDS:
+                - queued_at > stale_seconds:
             # Still queued minutes after scheduling: the prefetch
             # window slid past this song while workers were busy.
             # Downloading it whole now only delays the actual
@@ -1565,6 +1620,58 @@ def _actual_already_on_disk(digest, url):
         return False
 
 
+def _download_host(url):
+    return (urlsplit(url or "").hostname or "").lower()
+
+
+def _host_breaker_open(host):
+    if not host:
+        return False
+    with _lock:
+        return _host_breaker_until.get(host, 0.0) > time.monotonic()
+
+
+def _record_host_timeout(host):
+    """Count one timeout-class failure; open the breaker at the
+    threshold. Returns True when this failure opened/extended
+    it (for the log line at the call site)."""
+    if not host:
+        return False
+    now = time.monotonic()
+    with _lock:
+        if len(_host_timeout_failures) >= 256 \
+                and host not in _host_timeout_failures:
+            _host_timeout_failures.clear()
+            _host_breaker_until.clear()
+        recent = [at for at in _host_timeout_failures.get(host, [])
+                  if now - at < _HOST_TIMEOUT_WINDOW_SECONDS]
+        recent.append(now)
+        _host_timeout_failures[host] = recent
+        if len(recent) >= _HOST_TIMEOUT_THRESHOLD:
+            _host_breaker_until[host] = max(
+                _host_breaker_until.get(host, 0.0),
+                now + _HOST_BREAKER_SECONDS)
+            return True
+    return False
+
+
+def _clear_host_timeouts(host):
+    if not host:
+        return
+    with _lock:
+        _host_timeout_failures.pop(host, None)
+        _host_breaker_until.pop(host, None)
+
+
+def _is_host_timeout_failure(exc):
+    """Timeout-class transport failure attributable to the CDN
+    host. PoolTimeout is our own shared-pool contention, not
+    the host's fault, and must not trip its breaker."""
+    httpx = audio_sources.httpx
+    return isinstance(exc, httpx.TimeoutException) \
+        and not isinstance(exc, httpx.PoolTimeout)
+
+
 def schedule_download(url, digest, platform, song_id, quality,
                       title, artist, duration_ms, source_name,
                       priority=DOWNLOAD_PRIORITY_NORMAL):
@@ -1601,6 +1708,15 @@ def schedule_download(url, digest, platform, song_id, quality,
         if retry_after > time.monotonic():
             return False
     if _actual_already_on_disk(digest, url):
+        return False
+    if _host_breaker_open(_download_host(url)):
+        # Host is timing out song after song (see the breaker
+        # constants): queueing this only parks it ahead of
+        # downloads other hosts could land. No backoff is
+        # recorded against the song -- the next tap/prefetch
+        # after the spell re-ensures it.
+        log.info("song download host-breaker skip host=%s title=%s",
+                 _download_host(url), str(title or "")[:64])
         return False
     # No queue-full pre-check: _schedule evicts a queued download
     # to admit this newer one, dropping only when every pending
@@ -1904,7 +2020,10 @@ def _fetch_song_file(meta, part, started, title):
                     {"User-Agent": "Mozilla/5.0"},
                     {"Range": range_value} if range_value else None),
                 timeout=audio_sources.httpx.Timeout(
-                    120.0, connect=5.0, read=30.0))
+                    connect=DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+                    read=DOWNLOAD_READ_TIMEOUT_SECONDS,
+                    write=DOWNLOAD_READ_TIMEOUT_SECONDS,
+                    pool=DOWNLOAD_POOL_TIMEOUT_SECONDS))
             response = ctx.__enter__()
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location")
@@ -2153,6 +2272,23 @@ def _fetch_song_file(meta, part, started, title):
         for error in errors:
             if isinstance(error, _DownloadFail):
                 raise error
+        for error in errors:
+            if isinstance(
+                    error, audio_sources.httpx.TransportError):
+                # A segment that timed out / could not connect
+                # proved the HOST is stalling, not that it
+                # refuses concurrency. The old code wrapped
+                # every segment error in _SegmentFallback, so a
+                # 30s read-timeout stall was followed by a full
+                # single-stream retry against the same dead
+                # host -- another 30s with the worker pinned
+                # (production ms=30008 failures queueing the
+                # next track behind them). Refusals/shortfalls
+                # below still fall back; transport failures
+                # fail fast into the per-url backoff and the
+                # per-host breaker, and a later race can win a
+                # different source/host.
+                raise error
         if errors:
             raise _SegmentFallback(
                 f"{type(errors[0]).__name__}:{errors[0]}"[:96])
@@ -2317,6 +2453,13 @@ def _download(meta):
                      candidate["filename"], alias_name)
             schedule_sync(candidate["filename"])
             return True
+    if _host_breaker_open(_download_host(meta["url"])):
+        # Queued before the breaker opened (schedule_download
+        # refuses new ones): fail fast at pickup instead of
+        # re-paying the host's timeout with a worker the next
+        # track's download is queued behind. No per-url
+        # backoff -- the song is not at fault.
+        return fail("host-breaker", backoff=False)
     # Prune BEFORE writing when free space is tight: prune only
     # ran after a landing, so a disk filled by the cache itself
     # made every download fail ENOSPC, nothing ever landed, and
@@ -2344,6 +2487,14 @@ def _download(meta):
         try:
             fetched = _fetch_song_file(meta, part, started, title)
         except _DownloadFail as exc:
+            # download-too-slow / download-deadline deliberately
+            # do NOT count toward the host breaker: they are
+            # already bounded per download by the min-rate /
+            # deadline caps, and counting them let two drip
+            # failures block a recovered host's upgrade
+            # downloads for the whole breaker spell. The
+            # breaker is for transport timeouts, the failure
+            # that re-pays full price on every new song.
             return fail(exc.reason, backoff=exc.backoff)
         total = fetched["total"]
         ext = fetched["ext"]
@@ -2441,6 +2592,7 @@ def _download(meta):
             except (TypeError, ValueError):
                 cached_at = 0
             if not cached_at or cached_at >= wall_started - 60:
+                _clear_host_timeouts(_download_host(meta["url"]))
                 _index_add(local, filename)
                 schedule_sync(filename)
                 log.info("song download kept first landing "
@@ -2519,6 +2671,9 @@ def _download(meta):
                  total / elapsed_ms / 1000, host, segments,
                  int(meta.get("_priority",
                               DOWNLOAD_PRIORITY_NORMAL)))
+        # The host just served a whole song: its timeout record
+        # (and any open breaker from sibling failures) clears.
+        _clear_host_timeouts(_download_host(meta["url"]))
         # NAS sync on its own pool: the download worker is free
         # for the next prefetched song as soon as the file lands.
         schedule_sync(filename)
@@ -2534,6 +2689,13 @@ def _download(meta):
             return fail("disk-full", backoff=False)
         return fail(f"{type(exc).__name__}:{exc}"[:96])
     except Exception as exc:
+        if _is_host_timeout_failure(exc) \
+                and _record_host_timeout(
+                    _download_host(meta["url"])):
+            log.warning(
+                "song download host breaker open host=%s "
+                "reason=%s", _download_host(meta["url"]),
+                type(exc).__name__)
         # Name alone ("ScriptError") hid why every download of a
         # dead-host address failed instantly (2026-12-19).
         return fail(f"{type(exc).__name__}:{exc}"[:96])

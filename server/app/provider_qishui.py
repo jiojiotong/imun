@@ -98,6 +98,16 @@ class QishuiCatalog(CatalogProvider):
     # collected, so an outer timeout cancelling mid-assembly burns
     # them unheard and 502s away the fresh batch already gathered.
     _FEED_DEADLINE = 20.0
+    # Playlist detail / shelf / radio-list assemblies run inside
+    # catalog.py's 16s indexed / 18s cached caps. At the measured
+    # ~2s upstream page, a >8-page playlist detail (50/page) was
+    # cancelled by that cap mid-pagination and 502'd away every
+    # song already collected; the client then retried the 502
+    # inside its 28s budget and spun the full 28s. Assemblies
+    # therefore budget themselves below the cap and serve what
+    # they have (degraded) instead of being cancelled empty.
+    _DETAIL_DEADLINE = 12.0
+    _SHELF_DEADLINE = 13.0
     # Sessions idle longer than this restart: played_media/seen from
     # a previous listening day (or a previous account) must not keep
     # filtering today's familiar stream.
@@ -160,6 +170,7 @@ class QishuiCatalog(CatalogProvider):
             self, limit: int = 30) -> tuple[list[CatalogItem], bool]:
         limit = max(1, min(int(limit), 100))
         self._check_account_flag()
+        shelf_deadline = time.monotonic() + self._SHELF_DEADLINE
         # 推荐歌单 shelf: logged-in account first. The anonymous
         # beta-luna page cannot attribute the request to anyone, and
         # sending the account cookie to that host is worse — upstream
@@ -168,7 +179,12 @@ class QishuiCatalog(CatalogProvider):
         # api.qishui.com shape that carries the session.
         try:
             from . import account_qishui
-            async with asyncio.timeout(10):
+            # Reserve time for the anonymous fallback: an account
+            # draw eating its full 10s left the anon rerolls to be
+            # cancelled by catalog's 16s cap, 502ing the shelf.
+            async with asyncio.timeout(max(
+                    1.0, min(10.0, shelf_deadline
+                             - time.monotonic() - 4.0))):
                 # Draw a wider pool on repeat shelves so the refresh
                 # can prefer playlists the last shelf did not show:
                 # the upstream draw is random with heavy overlap
@@ -227,10 +243,20 @@ class QishuiCatalog(CatalogProvider):
         # Rerolls are independent draws; three at a time instead of
         # six serial RTTs in front of the shelf.
         for _ in range(2):
-            pages = await asyncio.gather(*(
-                self._read('https://beta-luna.douyin.com/luna/discover/mix',
-                           json={'count': min(50, max(1, limit))})
-                for _ in range(3)), return_exceptions=True)
+            remaining = shelf_deadline - time.monotonic()
+            if found and remaining <= 1.0:
+                break
+            try:
+                async with asyncio.timeout(max(0.5, remaining)):
+                    pages = await asyncio.gather(*(
+                        self._read(
+                            'https://beta-luna.douyin.com/luna/discover/mix',
+                            json={'count': min(50, max(1, limit))})
+                        for _ in range(3)), return_exceptions=True)
+            except TimeoutError:
+                if found:
+                    break
+                raise
             before = len(found)
             errors = []
             for page in pages:
@@ -264,9 +290,16 @@ class QishuiCatalog(CatalogProvider):
         summary = None
         degraded = False
         account_expected = None
+        detail_deadline = time.monotonic() + self._DETAIL_DEADLINE
 
         async def anon_page():
-            return await self._read(
+            # Cap the anonymous page (transport retries it twice,
+            # each attempt budgeted 18s) at the detail deadline:
+            # uncapped, one slow page held the request until
+            # catalog's 16s cap cancelled the whole detail.
+            async with asyncio.timeout(max(
+                    0.5, detail_deadline - time.monotonic())):
+                return await self._read(
                 'https://api.qishui.com/luna/pc/playlist/detail',
                 params={'aid': '386088', 'playlist_id': remote_id,
                         'cursor': cursor, 'count': 50,
@@ -275,6 +308,15 @@ class QishuiCatalog(CatalogProvider):
                         'version_code': '30030000'})
 
         for _ in range(40):
+            if songs and time.monotonic() >= detail_deadline:
+                # Partial detail beats a cancelled one: serve the
+                # pages collected, marked degraded (short TTL, so
+                # a later open re-draws the full list).
+                log.warning('qishui playlist detail deadline '
+                            'playlist=%s songs=%d',
+                            remote_id, len(songs))
+                degraded = True
+                break
             # Account-cookie page first: anonymous detail cannot
             # see account-only tracks and shells some playlists.
             # Once the account path fails, stay anonymous for the
@@ -293,7 +335,9 @@ class QishuiCatalog(CatalogProvider):
                         account_expected = bool(
                             account_qishui.account_identity()
                             or account_qishui.STATE.exists())
-                    async with asyncio.timeout(8):
+                    async with asyncio.timeout(max(
+                            0.5, min(8.0, detail_deadline
+                                     - time.monotonic()))):
                         data = await account_qishui.playlist_detail(
                             remote_id, cursor, 50)
                     from_account = data is not None
@@ -309,7 +353,18 @@ class QishuiCatalog(CatalogProvider):
                     log.warning('qishui playlist detail anonymous '
                                 'fallback playlist=%s', remote_id)
             if data is None:
-                data = await anon_page()
+                try:
+                    data = await anon_page()
+                except Exception:
+                    if not songs:
+                        raise
+                    # Later page failed/timed out: serve the
+                    # partial detail instead of discarding it.
+                    log.warning('qishui playlist later page failed '
+                                'playlist=%s songs=%d',
+                                remote_id, len(songs), exc_info=True)
+                    degraded = True
+                    break
                 from_account = False
             for attempt in range(2):
                 item = (qishui_playlist(as_dict(data['playlist']))
@@ -358,7 +413,17 @@ class QishuiCatalog(CatalogProvider):
                     degraded = True
                     from . import account_qishui
                     account_qishui.note_degraded()
-                    data = await anon_page()
+                    try:
+                        data = await anon_page()
+                    except Exception:
+                        if not songs:
+                            raise
+                        log.warning('qishui playlist shell fallback '
+                                    'failed playlist=%s songs=%d',
+                                    remote_id, len(songs),
+                                    exc_info=True)
+                        data = None
+                        break
                     from_account = False
                     continue
                 break
@@ -689,9 +754,12 @@ class QishuiCatalog(CatalogProvider):
         # generic draw (anon-vs-anon overlap 19/30 vs anon-vs-cookie
         # 9/30, 2026-12-19).
         result = None
+        radios_deadline = time.monotonic() + self._SHELF_DEADLINE
         try:
             from . import account_qishui
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(max(
+                    1.0, min(8.0, radios_deadline
+                             - time.monotonic() - 4.0))):
                 result = await account_qishui.discover_mix(-2)
         except Exception:
             log.warning('qishui radios account page failed', exc_info=True)
@@ -708,9 +776,14 @@ class QishuiCatalog(CatalogProvider):
         from . import account_qishui
         account_qishui.note_degraded()
         log.warning('qishui radios anonymous fallback')
-        result = await self._read('https://api.qishui.com/luna/pc/discover/mix', params=self._params,
-                                  json={'block_type': 'discover_playlist_mix', 'sub_channel_id': -2,
-                                        'exposure_radio_list': []})
+        async with asyncio.timeout(max(
+                0.5, radios_deadline - time.monotonic())):
+            result = await self._read(
+                'https://api.qishui.com/luna/pc/discover/mix',
+                params=self._params,
+                json={'block_type': 'discover_playlist_mix',
+                      'sub_channel_id': -2,
+                      'exposure_radio_list': []})
         stations = self._parse_radios(result)
         if not stations:
             raise UpstreamProviderError(self.name, 'Radio metadata unavailable')
@@ -1027,6 +1100,12 @@ class QishuiCatalog(CatalogProvider):
             # and discarding the cursor for a second round that
             # had no time left to run.
             deadline_hit = False
+            # An account page that answers empty (shell) will do so
+            # for every page of this assembly: re-asking it per
+            # page paid account (~2s) + anonymous (~2s) serially
+            # per page. Skip it for the rest of this assembly
+            # only; the next request re-tries the account.
+            account_empty_seen = False
             cursor_snapshot = (state['cursor'],
                                state.get('cursor_source'))
             try:
@@ -1064,8 +1143,11 @@ class QishuiCatalog(CatalogProvider):
                                     'played_media': self._played(seen)}
                         page = None
                         page_source = None
-                        account_empty = False
-                        if time.monotonic() - self._radio_failed_at >= 60:
+                        account_empty = account_empty_seen
+                        account_cursor = ''
+                        if not account_empty_seen and \
+                                time.monotonic() \
+                                - self._radio_failed_at >= 60:
                             try:
                                 from . import account_qishui
                                 async with asyncio.timeout(min(8, remaining)):
@@ -1094,6 +1176,7 @@ class QishuiCatalog(CatalogProvider):
                                 # they must not filter the account stream
                                 # once it recovers.
                                 account_empty = True
+                                account_empty_seen = True
                                 account_cursor = _cursor_text(page[1])
                                 page = None
                             if not degraded:
@@ -1498,6 +1581,7 @@ class QishuiCatalog(CatalogProvider):
         # a recycle round with no time left, then return the
         # empty page as healthy (degraded=False).
         deadline_hit = False
+        account_empty_seen = False
         try:
             for recycle_round in range(2):
                 for _ in range(self._FEED_MAX_PAGES):
@@ -1527,12 +1611,18 @@ class QishuiCatalog(CatalogProvider):
                                        work['request_count']},
                                'played_media': self._played(seen),
                                **self._mode_preference(mode)}
-                    account_empty = False
+                    account_empty = account_empty_seen
                     page_source = 'account'
                     try:
-                        page = await self.account_feed_page(
-                            mode, payload, timeout=min(8, remaining))
+                        # Empty account page: skip it for the rest
+                        # of this assembly (see _radio_feed); the
+                        # next request still re-tries the account.
+                        page = None if account_empty_seen else \
+                            await self.account_feed_page(
+                                mode, payload,
+                                timeout=min(8, remaining))
                         if page is not None and not page:
+                            account_empty_seen = True
                             # Account page succeeded but empty: the
                             # anonymous fill below keeps the mode
                             # playable, but its generic songs are not

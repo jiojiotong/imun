@@ -64,6 +64,16 @@ final class QueuePrefetcher {
     private var pendingDownloadTrackIDs: Set<Int> = []
     private var windowBytes: Int64 = 0
     private var visitedTrackIDs: Set<Int> = []
+    /// Tracks whose window outcome is final (stored, cached,
+    /// downloaded, unavailable, over the entry ceiling). A suspend
+    /// rewinds `visitedTrackIDs` to this set, so the song whose
+    /// transfer was interrupted is retried on resume while settled
+    /// songs are not resolved or downloaded again.
+    private var settledTrackIDs: Set<Int> = []
+    /// The window is held because the playing stream is buffering
+    /// or resolving: its transfers must yield the whole link to
+    /// the song the listener is actually hearing.
+    private var suspended = false
     private var retriedTrackIDs: Set<Int> = []
     private let retryDelay: Duration
     private var windowStopped = false
@@ -99,14 +109,20 @@ final class QueuePrefetcher {
         pendingDownloadTrackIDs = pending
         if next == request {
             // An active worker rechecks eligibility after its current song.
-            // An idle window resumes with its original byte/track accounting.
-            if pendingChanged, let next, worker == nil, !windowStopped { startWorker(next) }
+            // An idle window resumes with its original byte/track accounting:
+            // after a pending download leaves, and after a buffering
+            // suspend once the playing stream sounds again.
+            if (pendingChanged || suspended), let next, worker == nil, !windowStopped {
+                suspended = false
+                startWorker(next)
+            }
             return
         }
         cancel()
         request = next
         completedTrackIDs = []
         windowBytes = 0
+        settledTrackIDs = []
         retriedTrackIDs = []
         // Not seeded with the current id: when the next occurrence
         // is the same song (repeat / duplicate), it still needs its
@@ -120,8 +136,28 @@ final class QueuePrefetcher {
     func cancel() {
         generation += 1
         request = nil
+        suspended = false
         worker?.cancel()
         worker = nil
+    }
+
+    /// Holds the window while the current song buffers or resolves.
+    /// The fill used to keep downloading through a stall -- the
+    /// next three lossless files competing with the stream that
+    /// was already starving, at a task priority that is only a
+    /// scheduling hint and throttles nothing. The request and its
+    /// byte/track accounting survive; the interrupted song is
+    /// un-visited so the resume retries it instead of skipping it
+    /// for the rest of the window. `update` with the same request
+    /// (the buffering publisher re-runs it when sound returns)
+    /// resumes the worker.
+    func suspend() {
+        guard request != nil, !suspended else { return }
+        suspended = true
+        generation += 1
+        worker?.cancel()
+        worker = nil
+        visitedTrackIDs = settledTrackIDs
     }
 
     /// The window currently filling, so the player can tell a
@@ -177,6 +213,13 @@ final class QueuePrefetcher {
         while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
             guard isCurrent(ticket) else { return }
             visitedTrackIDs.insert(track.id)
+            // Settled unless the iteration is cut short (suspend /
+            // replaced window: ticket no longer current) or it is
+            // the one-retry path below, which re-queues the track.
+            var settled = true
+            defer {
+                if settled, isCurrent(ticket) { settledTrackIDs.insert(track.id) }
+            }
             if isDownloaded(track.id) { continue }
             do {
                 if try await cache.entry(for: track.id, requestedQuality: request.quality) != nil {
@@ -203,7 +246,11 @@ final class QueuePrefetcher {
                 }
                 guard let source else { continue }
                 guard isCurrent(ticket) else { return }
-                guard !pendingDownloadTrackIDs.contains(track.id) else { visitedTrackIDs.remove(track.id); continue }
+                guard !pendingDownloadTrackIDs.contains(track.id) else {
+                    settled = false
+                    visitedTrackIDs.remove(track.id)
+                    continue
+                }
                 let limitMB = await cacheLimitMB()
                 guard isCurrent(ticket) else { return }
                 // A song the cache could never hold is skipped; one the window
@@ -256,6 +303,7 @@ final class QueuePrefetcher {
                         return
                     }
                     retriedTrackIDs.insert(track.id)
+                    settled = false
                     visitedTrackIDs.remove(track.id)
                     try? await Task.sleep(for: retryDelay)
                     guard isCurrent(ticket) else { return }
@@ -314,6 +362,12 @@ final class QueuePrefetcher {
         // a stalled CDN (URLSession's default resource timeout is
         // days), so the rest of the window never prefetched.
         urlRequest.timeoutInterval = 30
+        // Background service type, not just low task priority:
+        // priority only orders tasks inside one session and
+        // throttles nothing, so a lossless fill still saturated
+        // the link next to the playing stream's avStreaming
+        // traffic. The system yields background transfers to it.
+        urlRequest.networkServiceType = .background
         urlRequest.allowsExpensiveNetworkAccess = false
         urlRequest.allowsConstrainedNetworkAccess = false
         // Cap the transfer at this song's remaining window budget

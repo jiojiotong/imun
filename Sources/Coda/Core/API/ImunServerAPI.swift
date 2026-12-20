@@ -500,9 +500,14 @@ final class ImunServerAPI: ObservableObject {
     @Published private(set) var tokenRevision = UUID()
     private var loginAttempt = UUID()
     private var refreshInFlight = false
-    /// Last platform-degraded notice shown (header value + time), so
-    /// a degraded platform toasts once instead of on every request.
-    private var degradedNotice: (value: String, date: Date)?
+    /// Last platform-degraded notice shown per platform, so a
+    /// degraded platform toasts once instead of on every request.
+    private var degradedNotice: [String: Date] = [:]
+    /// Server catalog budget (shelf/modes/detail) is 18s and the
+    /// feed budget (radio/mode) 25s; client caps sit five seconds
+    /// past them for the response trip.
+    nonisolated static let catalogTimeout: TimeInterval = 23
+    nonisolated static let feedTimeout: TimeInterval = 30
     private var lastRefreshAttempt: Date?
     /// In-memory catalog cache: home/search/playlist views used to
     /// refetch everything on every appearance (4 requests, 0 hits).
@@ -529,14 +534,35 @@ final class ImunServerAPI: ObservableObject {
     /// the generic draw long after the platform account recovered.
     private func isDegraded(_ response: HTTPURLResponse,
                             provider: String? = nil) -> Bool {
-        guard let value = response.value(
-            forHTTPHeaderField: "X-Imun-Platform-Degraded") else {
-            return false
-        }
-        let names = value.split(separator: ",").map {
-            $0.trimmingCharacters(in: .whitespaces).lowercased()
-        }
+        let names = Self.degradedPlatforms(
+            headerValue: response.value(
+                forHTTPHeaderField: "X-Imun-Platform-Degraded"))
         return provider.map { names.contains($0) } ?? !names.isEmpty
+    }
+
+    /// Normalized platform list from the degraded header:
+    /// trimmed, lowercased, de-duplicated, order preserved.
+    nonisolated static func degradedPlatforms(headerValue: String?) -> [String] {
+        guard let headerValue else { return [] }
+        var seen = Set<String>()
+        return headerValue.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    /// Platforms worth a fresh notice: never notified, or last
+    /// notified at least half an hour ago (a clock moved back
+    /// re-arms instead of muting until wall time catches up).
+    /// Per platform, not per header value: "qishui" followed by
+    /// "netease,qishui" used to toast twice for the same outage.
+    nonisolated static func platformsToNotify(
+        _ platforms: [String], lastNotified: [String: Date],
+        now: Date) -> [String] {
+        platforms.filter { platform in
+            guard let last = lastNotified[platform] else { return true }
+            let age = now.timeIntervalSince(last)
+            return age < 0 || age >= 1800
+        }
     }
     var email: String? { loginState?.email }
     var userID: Int? { loginState?.userID }
@@ -660,7 +686,7 @@ final class ImunServerAPI: ObservableObject {
         // for the same account keeps the cache.
         if loginState?.userID != value.userID {
             catalogCache.removeAll()
-            degradedNotice = nil
+            degradedNotice = [:]
         }
         loginState = value
     }
@@ -853,7 +879,7 @@ final class ImunServerAPI: ObservableObject {
         avatarData = nil
         tokenRevision = UUID()
         catalogCache.removeAll()
-        degradedNotice = nil
+        degradedNotice = [:]
         ImunFavoritesStore.shared.clear()
         AccountStore.shared.imunSessionChanged()
         // Revoke the token server-side too, so a copied token dies
@@ -921,7 +947,8 @@ final class ImunServerAPI: ObservableObject {
     func modes(force: Bool = false) async throws -> [Mode] {
         if !force, let hit: [Mode] = cached("modes", ttl: 900) { return hit }
         let (data, response) = try await send("v1/catalog/modes",
-            query: force ? [.init(name: "refresh", value: "true")] : [])
+            query: force ? [.init(name: "refresh", value: "true")] : [],
+            timeout: Self.catalogTimeout, surfaceDegraded: true)
         let decoded: [Mode] = try decode(data)
         // Duplicate ids glitch the tile row's ForEach identity and
         // a blank title renders an empty tile; first sighting wins.
@@ -943,10 +970,11 @@ final class ImunServerAPI: ObservableObject {
                   || $0 == 95 }) else {
             throw ImunAPIError.decoding
         }
-        // Server budget for list+feed is 25s; the default 28s cap
-        // left almost no margin for the response trip on mobile.
+        // Server budget for list+feed is 25s; five seconds of
+        // margin covers the response trip on mobile without
+        // spinning past the last answerable moment.
         let (data, _) = try await send("v1/catalog/modes/\(mode.id)",
-                                       timeout: 32)
+                                       timeout: Self.feedTimeout)
         return try decode(data)
     }
 
@@ -954,7 +982,8 @@ final class ImunServerAPI: ObservableObject {
         if !force, let hit: [ImunCatalogItem] = cached("playlists:\(provider)", ttl: 300) { return hit }
         if provider == "radio" {
             let (data, response) = try await send("v1/catalog/radios",
-                query: force ? [.init(name: "refresh", value: "true")] : [])
+                query: force ? [.init(name: "refresh", value: "true")] : [],
+                timeout: Self.catalogTimeout, surfaceDegraded: true)
             let items: [ImunCatalogItem] = try decode(data)
             // The playlist shelf filters kind/provider; the radio
             // shelf did not, so a malformed row rendered as a
@@ -968,7 +997,9 @@ final class ImunServerAPI: ObservableObject {
         }
         var query: [URLQueryItem] = [.init(name: "provider", value: provider)]
         if force { query.append(.init(name: "refresh", value: "true")) }
-        let (data, response) = try await send("v1/catalog/playlists", query: query)
+        let (data, response) = try await send("v1/catalog/playlists", query: query,
+                                              timeout: Self.catalogTimeout,
+                                              surfaceDegraded: true)
         let items: [ImunCatalogItem] = try decode(data)
         let shelf = items.filter {
             $0.provider == provider
@@ -993,10 +1024,11 @@ final class ImunServerAPI: ObservableObject {
         ]
         if force { queryItems.append(.init(name: "refresh", value: "true")) }
         // Server search budget is 26s (serial account+corpus legs);
-        // 32s here keeps the partial page reachable on weak networks
-        // instead of timing out at the same instant it answers.
+        // five seconds of margin keeps the partial page reachable
+        // on weak networks instead of timing out as it answers.
         let (data, response) = try await send("v1/catalog/search/songs",
-                                              query: queryItems, timeout: 32)
+                                              query: queryItems, timeout: 31,
+                                              surfaceDegraded: true)
         let items: [ImunCatalogItem] = try decode(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
         let page = ImunSongPage(items: items.filter {
@@ -1030,10 +1062,12 @@ final class ImunServerAPI: ObservableObject {
         let query: [URLQueryItem] = force && item.kind != "radio"
             ? [.init(name: "refresh", value: "true")] : []
         // Radio feeds draw for up to 25s server-side; playlist
-        // details cap at 18s and keep the default timeout.
+        // details cap at 18s. Both get five seconds of trip
+        // margin, not ten seconds of dead spinner.
         let (data, response) = try await send(
             "v1/catalog/" + route, query: query,
-            timeout: item.kind == "radio" ? 32 : 28)
+            timeout: item.kind == "radio" ? Self.feedTimeout : Self.catalogTimeout,
+            surfaceDegraded: true)
         let value: ImunCatalogDetail = try decode(data)
         guard value.provider == item.provider, value.id == item.id, value.kind == item.kind else { throw ImunAPIError.decoding }
         // Radio details are feed batches, not immutable playlists:
@@ -1178,27 +1212,31 @@ final class ImunServerAPI: ObservableObject {
 
     /// The server flags answers served while a platform is degraded
     /// (`X-Imun-Platform-Degraded: netease,qishui`). Surface it once
-    /// per distinct value (re-arming after half an hour) instead of
-    /// silently showing a thinner catalog.
+    /// per platform (re-arming after half an hour) instead of
+    /// silently showing a thinner catalog. Only catalog browsing
+    /// surfaces it: the same header rides resolve/prefetch answers,
+    /// where the toast popped over playback claiming other sources
+    /// were shown when none were.
     private func notePlatformDegraded(_ response: HTTPURLResponse) {
-        guard let value = response.value(forHTTPHeaderField: "X-Imun-Platform-Degraded"),
-              !value.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        if let notice = degradedNotice, notice.value == value {
-            let since = Date().timeIntervalSince(notice.date)
-            if since >= 0, since < 1800 { return }
-        }
-        degradedNotice = (value, Date())
-        let names = value.split(separator: ",").map { raw -> String in
-            switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+        let platforms = Self.degradedPlatforms(
+            headerValue: response.value(
+                forHTTPHeaderField: "X-Imun-Platform-Degraded"))
+        let now = Date()
+        let fresh = Self.platformsToNotify(
+            platforms, lastNotified: degradedNotice, now: now)
+        guard !fresh.isEmpty else { return }
+        for platform in fresh { degradedNotice[platform] = now }
+        let names = fresh.map { platform -> String in
+            switch platform {
             case "netease": return "网易云"
             case "qishui": return "汽水音乐"
             case "qq": return "QQ音乐"
             case "kugou": return "酷狗音乐"
             case "bodian": return "波点音乐"
-            default: return String(raw)
+            default: return platform
             }
         }
-        ToastCenter.shared.show("\(names.joined(separator: "、"))暂时不可用，已显示其他来源结果")
+        ToastCenter.shared.show("\(names.joined(separator: "、"))暂时不可用，显示内容可能不完整")
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -1237,6 +1275,7 @@ final class ImunServerAPI: ObservableObject {
                       timeout: TimeInterval = 28,
                       extraHeaders: [String: String] = [:],
                       bearerOverride: String? = nil,
+                      surfaceDegraded: Bool = false,
                       attempt: Int = 0,
                       deadline: Date? = nil) async throws -> (Data, HTTPURLResponse) {
         // Total budget across the retry: a GET that timed out at
@@ -1295,6 +1334,7 @@ final class ImunServerAPI: ObservableObject {
                                       timeout: timeout,
                                       extraHeaders: extraHeaders,
                                       bearerOverride: bearerOverride,
+                                      surfaceDegraded: surfaceDegraded,
                                       attempt: attempt + 1,
                                       deadline: deadline)
             }
@@ -1306,7 +1346,7 @@ final class ImunServerAPI: ObservableObject {
         if authenticated && bearerOverride == nil && response.statusCode == 401 {
             logout(); throw ImunAPIError.unauthorized
         }
-        notePlatformDegraded(response)
+        if surfaceDegraded { notePlatformDegraded(response) }
         guard (200..<300).contains(response.statusCode) else {
             struct Message: Decodable { let detail: String }
             let detail = (try? JSONDecoder().decode(Message.self, from: data))?.detail
@@ -1340,8 +1380,21 @@ final class ImunServerAPI: ObservableObject {
                 let hinted = response.value(
                     forHTTPHeaderField: "Retry-After")
                     .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-                let wait = min(max(hinted ?? 1, 1), 3)
-                guard deadline.timeIntervalSinceNow > Double(wait) + 3 else {
+                // A long Retry-After (platform backoff, up to a
+                // minute) is the server saying do not come back
+                // yet; clamping it to 3s retried into the same
+                // 503 and only lengthened the spinner. A gateway
+                // answer that itself took most of the budget must
+                // not retry either: the server redoes the whole
+                // upstream assembly, so the retry only spins until
+                // the client deadline. Fast 502s still retry.
+                guard (hinted ?? 1) <= 3 else {
+                    throw ImunAPIError.serverStatus(
+                        response.statusCode, detail ?? fallback)
+                }
+                let wait = max(hinted ?? 1, 1)
+                guard deadline.timeIntervalSinceNow > timeout / 2,
+                      deadline.timeIntervalSinceNow > Double(wait) + 3 else {
                     throw ImunAPIError.serverStatus(
                         response.statusCode, detail ?? fallback)
                 }
@@ -1351,6 +1404,7 @@ final class ImunServerAPI: ObservableObject {
                                       timeout: timeout,
                                       extraHeaders: extraHeaders,
                                       bearerOverride: bearerOverride,
+                                      surfaceDegraded: surfaceDegraded,
                                       attempt: attempt + 1,
                                       deadline: deadline)
             }

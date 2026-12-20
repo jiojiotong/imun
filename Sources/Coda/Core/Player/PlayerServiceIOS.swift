@@ -2922,8 +2922,15 @@ final class PlayerService: ObservableObject {
         // and must still land on the seek target, not resumeAt.
         let initialPosition = max(0, length > 0.1 ? min(wantedPosition, length - 0.1) : wantedPosition)
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
+        // Remote streams get a deep buffer whatever tier was
+        // served (an unknown tier used to fall to the 8s floor
+        // even when the bytes were lossless): with the cache fill
+        // opening 20s into the song, an 8s cushion is what a
+        // marginal CDN drains between underruns. Local files
+        // cannot underrun on the network and keep the floor.
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
+        let bufferDuration: TimeInterval = asset.url.isFileURL ? 8 : (extendedBuffer ? 16 : 12)
         // Autoplay follows the intent recorded for this generation,
         // not the live `isPlaying` flag: an unrelated asynchronous
         // callback flipping the flag during the resolve/install
@@ -2934,7 +2941,7 @@ final class PlayerService: ObservableObject {
         let wantsPlayback = (isPlaying || playbackIntentGeneration == generation)
             && !interruptionActive
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: wantsPlayback, bufferDuration: extendedBuffer ? 16 : 8)
+                                       autoplay: wantsPlayback, bufferDuration: bufferDuration)
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if !loaded {
             // Single failure path: release what this install took
@@ -3505,14 +3512,23 @@ final class PlayerService: ObservableObject {
     }
 
     private func updatePrefetch() {
-        // Buffering / still resolving the current song: keep the existing
-        // window instead of cancelling its downloads and restarting them
-        // (re-resolving every address) when playback settles. The
-        // isBuffering publisher re-runs this with the fresh queue then.
+        // Buffering / still resolving the current song: hold the
+        // existing window instead of letting its downloads compete
+        // with the stream that is already starving (or with the
+        // foreground resolve). Keeping them running through a
+        // stall is what turned one underrun into 播一下卡一下:
+        // the fill saturated the link, the stream recovered a
+        // second of audio, played it, and starved again. The
+        // window and its accounting survive the hold; the
+        // isBuffering publisher re-runs this when sound returns
+        // and the same request resumes the fill.
         if isPlaying, isBuffering || trackResolution != nil,
            SettingsManager.shared.enableAudioCache,
            QueuePrefetcher.permits(network: networkState,
-                                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) { return }
+                                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            queuePrefetcher.suspend()
+            return
+        }
         guard SettingsManager.shared.enableAudioCache,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
