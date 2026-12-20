@@ -18,7 +18,8 @@ struct ListeningModeTile: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel)
-        let iconTint = isSelected ? Color.white : Theme.LikedMusic.accent(colorScheme)
+        let selectedForeground = colorScheme == .dark ? Theme.accentDeep : Color.white
+        let iconTint = isSelected ? selectedForeground : Theme.LikedMusic.accent(colorScheme)
 
         Button(action: action) {
             Color.clear
@@ -41,7 +42,7 @@ struct ListeningModeTile: View {
 
                         Text(title)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isSelected ? Color.white : .primary)
+                            .foregroundStyle(isSelected ? selectedForeground : Color.primary)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
                     }
@@ -65,7 +66,11 @@ struct ListeningModeTile: View {
     /// Warm quiet fill on the paper background; selected is ink.
     @ViewBuilder
     private func background(_ shape: RoundedRectangle) -> some View {
-        shape.fill(isSelected ? Theme.accentDeep : Theme.Mono.fill(colorScheme))
+        // accentDeep on the dark paper was darker than the
+        // unselected fill, so selection read as deselection.
+        shape.fill(isSelected
+                   ? (colorScheme == .dark ? Color.white : Theme.accentDeep)
+                   : Theme.Mono.fill(colorScheme))
             .overlay(shape.strokeBorder(
                 isSelected ? Color.clear : Theme.Mono.hairline(colorScheme), lineWidth: 0.5))
     }

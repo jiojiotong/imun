@@ -358,10 +358,49 @@ struct QueuePrefetchTests {
             completion: { track, scope in log.kept(track.id, scope: scope) },
             retryDelay: .milliseconds(10))
         prefetcher.update(try request([1, 2]))
-        try await waitForPrefetch { caps.recorded.count >= 2 }
-        #expect(caps.recorded.allSatisfy { $0 == limits.bytes })
+        try await waitForPrefetch { caps.recorded.count >= 1 }
+        // Over the remaining window budget is deterministic: no
+        // delayed retry re-downloading up to the same cap, and the
+        // window ends like a known over-budget byteCount.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(caps.recorded == [limits.bytes])
         #expect(prefetcher.completedTrackIDs.isEmpty)
         #expect(log.kept.isEmpty)
+    }
+
+    @Test func aSongOverTheEntryCeilingIsSkippedNotWindowEnding() async throws {
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // Default limits leave far more window budget than the
+        // per-entry ceiling, so the cap that bound track 2 was the
+        // ceiling: track 3 behind it must still fill.
+        let prefetcher = QueuePrefetcher(
+            cache: cache, limits: PrefetchLimits(), cacheLimitMB: { 500 },
+            isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                return .init(url: URL(string: "https://example.invalid/\(track.id).mp3")!,
+                             servedQuality: "exhigh", byteCount: 0, fileExtension: "mp3")
+            },
+            download: { request, _ in
+                if request.url?.lastPathComponent == "2.mp3" {
+                    throw URLError(.dataLengthExceedsMaximum)
+                }
+                let temporary = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("prefetch-skip-\(UUID().uuidString).mp3")
+                try fixture.data.write(to: temporary)
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "audio/mpeg",
+                                   "Content-Length": "\(fixture.data.count)"])!
+                return (temporary, response)
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) },
+            retryDelay: .milliseconds(10))
+        prefetcher.update(try request([2, 3]))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [3] }
+        #expect(log.resolved.sorted() == [2, 3])
+        #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") != nil)
     }
 
     @Test func anAlreadyCachedSongDoesNotConsumeTheWindowBudget() async throws {

@@ -26,6 +26,9 @@ struct ImunLibraryView: View {
     @State private var renameTitle = ""
     @State private var renameBusy = false
     @State private var listsLoading = false
+    /// Lists whose play load is in flight; a second tap used to
+    /// start a second load and restart playback from the top.
+    @State private var playingListIDs: Set<Int> = []
     @State private var listsGeneration = 0
     /// Renames landed here that an in-flight list load may not
     /// contain yet; merging the load honors them instead of
@@ -123,6 +126,7 @@ struct ImunLibraryView: View {
                 if let list = renamingList { renameList(list, to: renameTitle) }
                 renamingList = nil
             }
+            .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { renamingList = nil }
         }
     }
@@ -240,7 +244,7 @@ struct ImunLibraryView: View {
             sectionHeader("我喜欢的音乐") {
                 if !songs.isEmpty {
                     Button { ImunSongQueue(songs).play() } label: {
-                        Text("播放全部").padding(.vertical, 10).contentShape(Rectangle())
+                        Text("播放全部").frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .font(.subheadline).foregroundStyle(.secondary)
                     .buttonStyle(.plain)
@@ -299,7 +303,7 @@ struct ImunLibraryView: View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader("我的歌单") {
                 Button { showLists = true } label: {
-                    Text("管理").padding(.vertical, 10).contentShape(Rectangle())
+                    Text("管理").frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
                 .buttonStyle(.plain)
@@ -307,14 +311,14 @@ struct ImunLibraryView: View {
             if let listsError, personalLists.isEmpty {
                 notice(listsError) {
                     Button { Task { await loadPersonalLists() } } label: {
-                        Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                        Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .font(.subheadline)
                 }
             } else if let listsError {
                 notice(listsError) {
                     Button { Task { await loadPersonalLists() } } label: {
-                        Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                        Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                     }
                     .font(.subheadline)
                 }
@@ -366,15 +370,22 @@ struct ImunLibraryView: View {
             .disabled(renameBusy)
             .accessibilityLabel("重命名歌单\(list.title)")
             Button { playPersonalList(list) } label: {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 14))
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-                    .overlay(Circle().strokeBorder(
-                        Theme.Mono.hairline(colorScheme), lineWidth: 1))
-                    .contentShape(Circle())
+                Group {
+                    if playingListIDs.contains(list.id) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .overlay(Circle().strokeBorder(
+                    Theme.Mono.hairline(colorScheme), lineWidth: 1))
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .disabled(playingListIDs.contains(list.id))
             .accessibilityLabel("播放歌单\(list.title)")
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -384,13 +395,18 @@ struct ImunLibraryView: View {
                 renameTitle = list.title
                 renamingList = list
             }
+            .disabled(renameBusy)
             Button("播放全部") { playPersonalList(list) }
+                .disabled(playingListIDs.contains(list.id))
         }
     }
 
     private func playPersonalList(_ list: ImunPersonalList) {
+        guard !playingListIDs.contains(list.id) else { return }
+        playingListIDs.insert(list.id)
         let revision = api.tokenRevision
         Task { @MainActor in
+            defer { playingListIDs.remove(list.id) }
             do {
                 let songs = try await api.personalSongs(list.id)
                 guard revision == api.tokenRevision else { return }
@@ -414,7 +430,7 @@ struct ImunLibraryView: View {
         if let error = store.errorMessage {
             notice(error) {
                 Button { Task { await store.refresh() } } label: {
-                    Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                    Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .font(.subheadline)
             }
@@ -649,6 +665,7 @@ struct ImunPersonalLists: View {
                 if let list = renamingList { rename(list, to: renameTitle) }
                 renamingList = nil
             }
+            .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { renamingList = nil }
         }
         .task(id: api.tokenRevision) {
@@ -982,6 +999,7 @@ struct ImunPersonalListDetail: View {
                     }
                 }
             Button("保存") { rename(to: renameTitle) }
+                .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
         }
         .task { await load() }
@@ -1104,7 +1122,7 @@ struct ImunPersonalListDetail: View {
             HStack(spacing: 12) {
                 Text(message).font(.subheadline).foregroundStyle(.secondary)
                 Button { Task { await load() } } label: {
-                    Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                    Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .font(.subheadline)
                 Spacer(minLength: 0)
@@ -1363,7 +1381,7 @@ struct ImunLikedSongsDetail: View {
                     dismiss()
                 } label: {
                     Label("播放全部", systemImage: "play.fill")
-                        .padding(.vertical, 10).contentShape(Rectangle())
+                        .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .disabled(songs.isEmpty)
                 Button {
@@ -1371,7 +1389,7 @@ struct ImunLikedSongsDetail: View {
                     dismiss()
                 } label: {
                     Label("随机播放", systemImage: "shuffle")
-                        .padding(.vertical, 10).contentShape(Rectangle())
+                        .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .disabled(songs.isEmpty)
                 Spacer()

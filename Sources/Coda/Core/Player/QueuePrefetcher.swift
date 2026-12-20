@@ -199,6 +199,21 @@ final class QueuePrefetcher {
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
                 guard isCurrent(ticket) else { return }
+                // Over the transfer cap is deterministic, not network
+                // trouble: retrying re-downloads up to the same cap
+                // after a delay and then stops the window. Which cap
+                // bound decides: a song over the cache's per-entry
+                // ceiling is skipped so smaller songs behind it still
+                // fill; a song over the remaining window budget ends
+                // the window, exactly like a known byteCount over it.
+                if (error as? URLError)?.code == .dataLengthExceedsMaximum {
+                    if limits.bytes - windowBytes
+                        > AudioCache.automaticPlaybackEntryMaximumBytes {
+                        continue
+                    }
+                    windowStopped = true
+                    return
+                }
                 // One delayed retry per track on network trouble:
                 // a transient URLError used to stop the whole
                 // window for the rest of the current song, with
@@ -357,7 +372,13 @@ final class QueuePrefetcher {
                 let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
                 delegate.session = session
                 box.delegate = delegate
-                if box.cancelled { delegate.cancelTransfer() }
+                // Cancelled before the delegate existed: the session
+                // is already invalidated, so creating/resuming a task
+                // on it must not happen.
+                if box.cancelled {
+                    delegate.cancelTransfer()
+                    return
+                }
                 session.dataTask(with: request).resume()
             }
         } onCancel: {
@@ -458,12 +479,16 @@ private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @
     }
 
     private func finish(_ result: Result<(URL, URLResponse), Error>) {
+        // The close runs under the same lock as the writes below:
+        // cancelTransfer finishes from the caller's thread while a
+        // data callback may be mid-write on the delegate queue, and
+        // closing the handle under that write raced it.
         lock.lock()
         guard let continuation else { lock.unlock(); return }
         self.continuation = nil
-        lock.unlock()
         try? handle?.close()
         handle = nil
+        lock.unlock()
         session?.invalidateAndCancel()
         session = nil
         if case .failure = result { try? FileManager.default.removeItem(at: fileURL) }
@@ -491,13 +516,20 @@ private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @
         }
         // A failed write (disk full, missing handle) used to be
         // swallowed, leaving a truncated file that committed as
-        // the complete song.
+        // the complete song. The write holds the lock `finish`
+        // closes under; the failure finish runs after unlocking.
+        var writeError: Error?
+        lock.lock()
         do {
             guard let handle else { throw URLError(.cannotWriteToFile) }
             try handle.write(contentsOf: data)
         } catch {
+            writeError = error
+        }
+        lock.unlock()
+        if let writeError {
             dataTask.cancel()
-            finish(.failure(error))
+            finish(.failure(writeError))
         }
     }
 

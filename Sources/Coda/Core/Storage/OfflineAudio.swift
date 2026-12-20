@@ -16,16 +16,19 @@ enum OfflineAudioFormat: String, Codable, CaseIterable {
     }
 
     func accepts(mimeType: String?) -> Bool {
-        guard let mimeType else { return false }
-        switch mimeType.lowercased().split(separator: ";").first.map(String.init) {
-        case "application/octet-stream": return true
+        // No Content-Type is not evidence against the file: byte
+        // count, MD5 and a full decode still gate publishing.
+        guard let mimeType else { return true }
+        switch mimeType.lowercased().split(separator: ";").first
+            .map({ $0.trimmingCharacters(in: .whitespaces) }) {
+        case "application/octet-stream", "binary/octet-stream": return true
         // NetEase's CDN also labels full FLAC responses as audio/mpeg.
         // This is only a transport hint: size, MD5 and decoding still have
         // to match the API descriptor before the file can be published.
         case "audio/mpeg": return self == .mp3 || self == .flac
-        case "audio/mp3": return self == .mp3
-        case "audio/mp4", "audio/x-m4a", "video/mp4": return self == .m4a
-        case "audio/flac", "audio/x-flac": return self == .flac
+        case "audio/mp3", "audio/x-mp3", "audio/mpeg3", "audio/x-mpeg-3": return self == .mp3
+        case "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/mp4a-latm", "video/mp4": return self == .m4a
+        case "audio/flac", "audio/x-flac", "application/flac", "application/x-flac": return self == .flac
         default: return false
         }
     }

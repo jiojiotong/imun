@@ -35,6 +35,18 @@ def clean_url(value: str) -> str:
 # all (an empty remote id, a provider/kind mismatch) -- with a reason.
 import re as _re
 
+# Beyond C0/DEL controls: invisible format characters and bidi
+# overrides. A display name or playlist title made only of
+# zero-width spaces stored as an invisible name (profile rename
+# accepted it as non-empty), U+202E reversed the rendering of
+# everything after it in lists, and a remote id carrying U+200B
+# stored as a second favorite beside the same id without it.
+# ZWJ/ZWNJ stay: emoji sequences and Indic/Persian text need them.
+# Format characters vanish outright (a space in their place would
+# split CJK titles); real controls become a space, as before.
+_FORMAT_CHARS = _re.compile(
+    r"[\u00ad\u061c\u180e\u200b\u200e\u200f"
+    r"\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+")
 _CONTROL_CHARS = _re.compile(r"[\x00-\x1f\x7f]+")
 METADATA_KEYS = {'artist', 'artists', 'album', 'artist_id', 'album_id',
                  'duration_ms', 'track_count', 'play_count',
@@ -43,7 +55,12 @@ METADATA_KEYS = {'artist', 'artists', 'album', 'artist_id', 'album_id',
 
 
 def clean_text(value: str, limit: int) -> str:
-    return _CONTROL_CHARS.sub(" ", value).strip()[:limit]
+    # Truncation can land right after a joiner (emoji ZWJ sequence
+    # cut at the cap); a trailing joiner renders as nothing and
+    # can glue the next UI element's text onto this field.
+    return _CONTROL_CHARS.sub(
+        " ", _FORMAT_CHARS.sub("", value)).strip()[:limit] \
+        .rstrip("\u200c\u200d")
 
 
 def clean_remote_id(value: str) -> str:
@@ -52,7 +69,10 @@ def clean_remote_id(value: str) -> str:
     # Overlong ids are rejected, never truncated: two distinct ids
     # sharing a 256-character prefix used to truncate to the same
     # stored id and silently merge into one favorite/playlist song.
-    cleaned = _CONTROL_CHARS.sub("", value).strip()
+    # No platform id contains whitespace or format/bidi chars;
+    # internal spaces from a paste stored a second copy.
+    cleaned = "".join(
+        _CONTROL_CHARS.sub("", _FORMAT_CHARS.sub("", value)).split())
     if not cleaned:
         raise ValueError("歌曲编号不能为空")
     if len(cleaned) > 256:
@@ -68,14 +88,38 @@ def clean_subtitle(value: str) -> str:
     return clean_text(value, 1024)
 
 
+_HANDLE_KEYS = {'qq_mid', 'qq_media_mid', 'kugou_hash',
+                'kugou_album_audio_id', 'bodian_music_id'}
+
+
 def clean_metadata(data: dict) -> dict:
     # Unknown keys drop. A known key sent empty is kept as an
     # explicit clear signal: the favorite merge deletes that key
     # instead of the old value living forever because empty values
     # were filtered out before the merge ever saw them. Callers
     # storing a fresh row strip the empty entries again.
-    return {k: clean_text(v, 1024) for k, v in data.items()
-            if k in METADATA_KEYS and isinstance(v, str)}
+    cleaned = {}
+    for k, v in data.items():
+        if k not in METADATA_KEYS or not isinstance(v, str):
+            continue
+        if k in _HANDLE_KEYS:
+            # Playback handles never contain whitespace: the
+            # generic clean turned a pasted tab into a space
+            # inside the handle, which resolve then sent
+            # upstream verbatim and missed. Strip it all.
+            # Case is preserved (QQ mids / KuGou hashes are
+            # case-sensitive identities).
+            v = "".join(v.split())
+            if k == 'bodian_music_id' and v.isascii() \
+                    and v.isdigit():
+                # Same leading-zero variant rule as the remote
+                # id itself, or the handle and the row identity
+                # disagree about which song this is.
+                v = v.lstrip('0') or '0'
+            cleaned[k] = v[:1024]
+        else:
+            cleaned[k] = clean_text(v, 1024)
+    return cleaned
 
 
 def clean_payload(data: dict) -> dict:
@@ -204,8 +248,12 @@ class CatalogItem(BaseModel):
         if isinstance(value, float) and not value == value:
             return empty
         if value in (float("inf"), float("-inf")):
-            return 10 ** 15 if value > 0 else 0
-        return min(10 ** 15, max(0, int(value)))
+            return 10 ** 15 if value > 0 else empty
+        bounded = min(10 ** 15, max(0, int(value)))
+        # duration_ms=0 is "unknown" on every provider surface
+        # (they all emit `or None`); a licensed export carrying
+        # 0 served a zero-length song instead.
+        return empty if bounded == 0 else bounded
 
 
 class CatalogDetail(BaseModel):
@@ -216,6 +264,10 @@ class CatalogDetail(BaseModel):
     subtitle: str = ""
     cover_url: str = ""
     track_count: int = 0
+    # Detail dropped the summary's play_count on every provider
+    # (and licensed exports could not even carry one): the
+    # shelf showed 播放数, the opened playlist showed none.
+    play_count: int = 0
     items: list[CatalogItem] = Field(default_factory=list)
     metadata: dict[str, str] = Field(default_factory=dict)
 
@@ -231,7 +283,7 @@ class CatalogDetail(BaseModel):
     def _truncate_metadata(cls, value):
         return CatalogItem._truncate_metadata.__func__(cls, value)
 
-    @field_validator("track_count", mode="before")
+    @field_validator("track_count", "play_count", mode="before")
     @classmethod
     def _bound_counts(cls, value, info):
         return CatalogItem._bound_counts.__func__(cls, value, info)

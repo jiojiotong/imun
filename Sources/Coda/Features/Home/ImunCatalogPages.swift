@@ -67,7 +67,7 @@ struct ImunRecommendationSection: View {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
                     if !loading {
                         Button { forceRefresh = true; request = UUID() } label: {
-                            Text("重试").padding(.vertical, 10).contentShape(Rectangle())
+                            Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                         }
                         .font(.subheadline)
                     }
@@ -150,17 +150,17 @@ struct ImunCardRow: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(kindLabel(item))：\(item.title)")
-                    .accessibilityHint(favorites.contains(item) ? "已收藏" : "")
+                    .accessibilityHint(favorites.contains(item) ? "已收藏，长按可取消收藏" : "长按可收藏到 imun")
                     .contextMenu {
                         Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
                             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
-                            guard !favorites.isLoading else { return }
                             Task {
                                 do { try await favorites.toggle(item) }
                                 catch is CancellationError { return }
                                 catch { ToastCenter.shared.show(error.localizedDescription) }
                             }
                         }
+                        .disabled(favorites.isLoading)
                     }
                 }
             }
@@ -314,12 +314,14 @@ struct ImunSongRows: View {
     private func saveRelated(_ item: ImunCatalogItem, label: String) -> some View {
         Button((favorites.contains(item) ? "取消收藏" : "收藏") + label + " · " + item.title) {
             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+            guard !favorites.isLoading else { return }
             Task {
                 do { try await favorites.toggle(item) }
                 catch is CancellationError { return }
                 catch { ToastCenter.shared.show(error.localizedDescription) }
             }
         }
+        .disabled(favorites.isLoading)
     }
 }
 
@@ -332,13 +334,17 @@ struct ImunPlaylistView: View {
     @State private var request = UUID()
     @State private var forceRefresh = false
     @State private var filter = ""
+    @FocusState private var filterFocused: Bool
     @ObservedObject private var api = ImunServerAPI.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var loadedScope: String?
+    private var filterTerm: String {
+        filter.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var visible: ImunSongQueue {
-        guard !filter.isEmpty else { return queue }
+        guard !filterTerm.isEmpty else { return queue }
         return ImunSongQueue(queue.songs.filter {
-            $0.title.localizedCaseInsensitiveContains(filter) || $0.subtitle.localizedCaseInsensitiveContains(filter)
+            $0.title.localizedCaseInsensitiveContains(filterTerm) || $0.subtitle.localizedCaseInsensitiveContains(filterTerm)
         })
     }
     var body: some View {
@@ -360,42 +366,71 @@ struct ImunPlaylistView: View {
                 else if queue.songs.isEmpty, let error {
                     Text(error).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
+                        .frame(minHeight: 44).disabled(loading)
                 } else if queue.songs.isEmpty {
                     Text("当前暂无可读取的公开曲目，仍可收藏歌单。")
                         .font(.subheadline).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
+                        .frame(minHeight: 44).disabled(loading)
                 } else {
                     if let error {
                         HStack(spacing: 12) {
                             Text(error).font(.subheadline).foregroundStyle(.secondary)
                             if !loading {
                                 Button("重试") { forceRefresh = true; request = UUID() }
-                                    .font(.subheadline)
+                                    .font(.subheadline).frame(minHeight: 44)
                             }
                         }.padding(.horizontal, Theme.Layout.contentInset)
                     } else if loading {
                         ProgressView().padding(.top, 4)
                     }
                     HStack(spacing: 12) {
-                        Button { queue.play() } label: {
-                            Label("播放全部", systemImage: "play.fill")
+                        // With a filter active the buttons act on the
+                        // rows on screen, not the whole playlist
+                        // behind them; the label says which.
+                        Button { visible.play() } label: {
+                            Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Theme.Mono.background(colorScheme))
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                        }.buttonStyle(.borderedProminent).tint(Theme.accentDeep)
-                        Button { ImunSongQueue(queue.songs.shuffled()).play() } label: {
+                                .background(Color.primary, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(visible.songs.isEmpty)
+                        .opacity(visible.songs.isEmpty ? 0.35 : 1)
+                        Button { ImunSongQueue(visible.songs.shuffled()).play() } label: {
                             Label("随机播放", systemImage: "shuffle")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                        }.buttonStyle(.bordered)
+                                .overlay(Capsule().strokeBorder(
+                                    Theme.Mono.hairline(colorScheme), lineWidth: 1))
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(visible.songs.isEmpty)
+                        .opacity(visible.songs.isEmpty ? 0.35 : 1)
                     }.padding(.horizontal, Theme.Layout.contentInset)
                     // A loaded playlist needs a refresh entry too:
                     // songs added on the platform were invisible
                     // until every cache layer expired on its own.
                     Button(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单") {
                         forceRefresh = true; request = UUID()
-                    }.padding(.top, 10)
+                    }
+                    .frame(minHeight: 44).disabled(loading)
+                    .padding(.top, 2)
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
                             .textFieldStyle(.plain).autocorrectionDisabled()
+                            .submitLabel(.search)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .focused($filterFocused)
+                            .onSubmit { filterFocused = false }
+                            .accessibilityLabel(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索")
                         if !filter.isEmpty {
                             Button { filter = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -420,6 +455,7 @@ struct ImunPlaylistView: View {
                 PlayerClearanceSpacer()
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .monoPageBackground()
         .navigationTitle(item.kind == "radio" ? "电台" : "歌单")
         #if os(iOS)

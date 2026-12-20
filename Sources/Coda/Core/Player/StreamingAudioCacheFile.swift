@@ -46,10 +46,18 @@ final class StreamingAudioCacheFile: @unchecked Sendable {
             return
         }
         if let totalLength {
-            guard totalLength == chunk.totalLength, validator == chunk.validator else {
+            // Same length and no validator is not the same
+            // representation if the media type changed mid-stream;
+            // splicing two encodings produced a corrupt cache file.
+            guard totalLength == chunk.totalLength,
+                  validator == nil || chunk.validator == nil || validator == chunk.validator,
+                  contentType == nil || chunk.contentType == nil
+                    || contentType == chunk.contentType else {
                 finish(.failure(URLError(.resourceUnavailable)))
                 return
             }
+            if validator == nil { validator = chunk.validator }
+            if contentType == nil { contentType = chunk.contentType }
         } else {
             totalLength = chunk.totalLength
             validator = chunk.validator

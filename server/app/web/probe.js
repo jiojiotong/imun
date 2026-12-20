@@ -55,7 +55,13 @@
     return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200);
   }
   function durationMS(hit) {
-    if (hit.duration_ms) return hit.duration_ms;
+    // Script-supplied: an object/string/huge duration_ms used
+    // to ride to the server and 422 the media check into a
+    // skipped verdict for a playable address.
+    const declared = Number(hit.duration_ms);
+    if (Number.isFinite(declared) && declared > 0) {
+      return Math.min(Math.round(declared), 86400000);
+    }
     const parts = String(hit.interval || '').split(':').map(Number);
     if (parts.length === 2 && parts.every(Number.isFinite)) return (parts[0] * 60 + parts[1]) * 1000;
     if (parts.length === 3 && parts.every(Number.isFinite)) return ((parts[0] * 60 + parts[1]) * 60 + parts[2]) * 1000;
@@ -131,15 +137,25 @@
       const waiter = waiters.get(key);
       if (waiter) { waiters.delete(key); waiter(value); }
     };
+    let proxyInFlight = 0;
     worker.onmessage = async (event) => {
       const msg = event.data || {};
       if (msg.type === 'request') {
+        // Host-side cap too: the script shares the worker
+        // global and can postMessage forged request envelopes
+        // around lx.request's own pending cap.
+        if (proxyInFlight >= 64) {
+          worker.postMessage({ type: 'response', id: msg.id,
+            error: 'Too many pending requests' });
+          return;
+        }
+        proxyInFlight++;
         try {
           const response = await trackedDeps.proxy(msg);
           worker.postMessage({ type: 'response', id: msg.id, response });
         } catch (err) {
           worker.postMessage({ type: 'response', id: msg.id, error: oneLine(err.message) || 'request failed' });
-        }
+        } finally { proxyInFlight--; }
         return;
       }
       if (msg.type === 'inited') {
@@ -167,10 +183,16 @@
       waiters.set(key, (value) => { clearTimeout(timer); resolve(value); });
     });
     const call = async (source, action, callInfo) => {
-      const budget = Math.min(15000, remaining());
+      const left = remaining();
+      const budget = Math.min(15000, left);
       if (budget <= 0) throw new Error('探活总时长已用完');
       const id = String(++seq);
-      const replyPromise = waitFor('call:' + id, budget);
+      // When the call deadline IS the total deadline, wait a
+      // beat past it so the total-budget verdict wins the race
+      // instead of a same-instant 取地址超时 (the worker is
+      // terminated either way).
+      const replyPromise = waitFor('call:' + id,
+        budget >= left ? budget + 1000 : budget);
       worker.postMessage({ type: 'call', id, source, action, info: callInfo });
       const reply = await replyPromise;
       if (!reply) throw new Error(action === 'musicUrl' ? '取地址超时' : '搜索超时');
@@ -182,7 +204,9 @@
     let verifyAttempts = 0, unconfirmedAttempts = 0;
 
     const run = async () => {
-      const loadedPromise = waitFor('inited', Math.min(initTimeoutMs, remaining()));
+      const initLeft = remaining();
+      const loadedPromise = waitFor('inited',
+        initTimeoutMs >= initLeft ? initLeft + 1000 : initTimeoutMs);
       worker.postMessage({ type: 'load', script, info: info || {} });
       const loaded = await loadedPromise;
       if (!loaded) {
@@ -446,7 +470,8 @@
      receives a fresh summary after every completion. */
   async function runBatch(items, task, options) {
     const opts = options || {};
-    const concurrency = Math.max(1, Math.min(opts.concurrency || 3, items.length || 1));
+    const wanted = Number.isFinite(opts.concurrency) ? opts.concurrency : 3;
+    const concurrency = Math.max(1, Math.min(wanted, items.length || 1));
     const summary = { total: items.length, done: 0, ok: 0, failed: 0, skipped: 0, stopped: false };
     let next = 0;
     const runner = async (slot) => {

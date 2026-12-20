@@ -12,7 +12,7 @@ struct StorageCapacityBar: View {
             ProgressView(value: Double(capacity.used), total: Double(max(1, capacity.total)))
                 .progressViewStyle(SegmentedStorageProgressStyle(fractions: capacity.fractions(appBytes: appBytes), height: height))
                 .accessibilityLabel("设备存储占用")
-                .accessibilityValue(Text("已用 \(format(capacity.used))，共 \(format(capacity.total))"))
+                .accessibilityValue(Text("已用 \(format(capacity.used))，共 \(format(capacity.total))，其中 imun \(format(appBytes))"))
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: Theme.Spacing.component) { legend }
                 VStack(alignment: .leading, spacing: Theme.Spacing.small) { legend }
@@ -24,7 +24,7 @@ struct StorageCapacityBar: View {
     @ViewBuilder
     private var legend: some View {
         item("imun", color: .primary)
-        item("其他已用", color: .gray.opacity(0.55))
+        item("其他已用", color: .gray.opacity(0.45))
         item("可用", color: .primary.opacity(0.12))
     }
 
@@ -41,7 +41,7 @@ struct StorageCapacityBar: View {
 private struct SegmentedStorageProgressStyle: ProgressViewStyle {
     let fractions: [Double]
     let height: CGFloat
-    private let colors: [Color] = [.primary, .gray.opacity(0.45), .primary.opacity(0.04)]
+    private let colors: [Color] = [.primary, .gray.opacity(0.45), .primary.opacity(0.12)]
 
     func makeBody(configuration: Configuration) -> some View {
         GeometryReader { geometry in

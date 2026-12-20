@@ -127,7 +127,8 @@ struct AudioEffectsView: View {
             return soundEffects.configuration.presetID != SoundEffectPreset.offID
                 || abs(soundEffects.configuration.intensity - 1) > 0.001
         case .equalizer:
-            return equalizer.selectedPresetID != EqualizerPreset.flat.id
+            return equalizer.configuration.enabled
+                || equalizer.selectedPresetID != EqualizerPreset.flat.id
                 || equalizer.configuration.gains.contains { $0 != 0 }
                 || equalizer.configuration.preamp != 0
         }

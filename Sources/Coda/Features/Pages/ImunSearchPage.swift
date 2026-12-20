@@ -48,7 +48,7 @@ struct ImunSearchPage: View {
                         }
                         .accessibilityLabel("搜索歌曲、歌手或专辑名")
                     if !query.isEmpty {
-                        Button { query = "" } label: {
+                        Button { query = ""; focused = true } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                                 .frame(width: 44, height: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityLabel("清除搜索")
@@ -73,17 +73,22 @@ struct ImunSearchPage: View {
                             // forced reload proves the missing source
                             // is back instead of replaying the cache.
                             Button { Task { await load(reset: true, force: true) } } label: {
-                                Text("重新搜索").padding(.vertical, 10).contentShape(Rectangle())
+                                Text("重新搜索").frame(minHeight: 44).contentShape(Rectangle())
                             }
                             .font(.caption).disabled(loading)
                         }.padding(.horizontal, Theme.Layout.contentInset)
                     }
                     ImunSongRows(queue: queue)
-                    if loading { ProgressView().frame(maxWidth: .infinity).padding() }
+                    if loading {
+                        ProgressView().frame(maxWidth: .infinity).padding()
+                            .accessibilityLabel("正在搜索")
+                    }
                     else if let error {
                         Text(error).font(.subheadline).foregroundStyle(.secondary)
                             .padding(.horizontal, Theme.Layout.contentInset)
-                        Button("重试") { Task { await load(reset: offset == 0, force: true) } }
+                        Button(offset == 0 ? "重试" : "重试加载更多") {
+                            Task { await load(reset: offset == 0, force: true) }
+                        }
                             .frame(maxWidth: .infinity, minHeight: 44)
                     } else if queue.songs.isEmpty {
                         Text("没有找到相关歌曲").frame(maxWidth: .infinity).foregroundStyle(.secondary).padding()

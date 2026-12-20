@@ -48,6 +48,11 @@ class CatalogProvider(ABC):
                                     max_keepalive_connections=16))
             self._shared_client = client
             self._shared_client_loop = loop
+        elif client.timeout != httpx.Timeout(timeout):
+            # A later caller's timeout was silently ignored once
+            # the pool existed (settings change / tighter budget
+            # never took effect for the process lifetime).
+            client.timeout = httpx.Timeout(timeout)
         return client
 
     @abstractmethod

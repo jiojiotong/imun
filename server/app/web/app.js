@@ -31,7 +31,8 @@ function restoreUI(){
   if(saved.tab==='music'){state.tab='settings';state.scrollPlatform=true}
   else if(names[saved.tab])state.tab=saved.tab;
   if(typeof saved.repoAddress==='string'&&saved.repoAddress)state.repoAddress=saved.repoAddress;
-  if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems;
+  if(Array.isArray(saved.repoItems))state.repoItems=saved.repoItems.filter(item=>
+   item&&typeof item==='object'&&typeof item.name==='string'&&typeof item.url==='string');
   if(saved.repoProbeLogs&&typeof saved.repoProbeLogs==='object')state.repoProbeLogs=saved.repoProbeLogs;
   if(saved.repoProbeRun&&typeof saved.repoProbeRun==='object')state.repoProbeRun=saved.repoProbeRun;
   if(saved.ownedProbeRun&&typeof saved.ownedProbeRun==='object')state.ownedProbeRun=saved.ownedProbeRun;
@@ -154,18 +155,24 @@ $('login').onsubmit=async e=>{
 };
 $('logout').onclick=async()=>{try{await api('logout',{});showLogin(true,true)}catch(err){notify(err.message)}};
 async function enter(){$('auth').hidden=$('starting').hidden=true;$('shell').hidden=false;await refresh()}
-let confirmAction;
+let confirmAction,modalBusy=false;
 function modal(title,description,action,fields='',label='确认'){
  $('opTitle').textContent=title;$('opDescription').textContent=description;$('fields').innerHTML=fields;
  $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;$('modal').showModal();
 }
 $('modal').onclose=()=>{$('fields').replaceChildren();$('modal').classList.remove('wide');confirmAction=null};
-$('cancel').onclick=()=>$('modal').close();
+// Esc during an in-flight operation used to close the dialog
+// and clear the form while the action still applied -- the
+// admin believed it was cancelled. Refuse to close until it
+// settles (the buttons are already disabled the same way).
+$('modal').oncancel=e=>{if(modalBusy)e.preventDefault()};
+$('cancel').onclick=()=>{if(!modalBusy)$('modal').close()};
 $('operation').onsubmit=async e=>{
- e.preventDefault();if(!confirmAction)return;
+ e.preventDefault();if(!confirmAction||modalBusy)return;
+ modalBusy=true;
  $('confirmOp').disabled=$('cancel').disabled=true;
  try{const done=await confirmAction();$('modal').close();notify(typeof done==='string'&&done?done:'操作已完成');await refresh()}
- catch(err){$('opError').textContent=err.message}finally{$('confirmOp').disabled=$('cancel').disabled=false}
+ catch(err){$('opError').textContent=err.message}finally{modalBusy=false;$('confirmOp').disabled=$('cancel').disabled=false}
 };
 const passwordField=(id,text,min=10,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="128" placeholder="${current?'请输入原密码':'至少 10 位'}"></label>`;
 const pair=min=>passwordField('newPass','新密码',min)+passwordField('repeat','确认新密码',min);
@@ -210,7 +217,7 @@ function fold(key,title,summary,body,attrs=''){
 }
 function settings(d){
  const s=d.settings;
- const number=(key,name,min,max)=>`<label class="row"><div>${name}<small>${min} 到 ${max}</small></div><input type="number" required min="${min}" max="${max}" name="${key}" value="${s[key]}"></label>`;
+ const number=(key,name,min,max)=>`<label class="row"><div>${name}<small>${min} 到 ${max}</small></div><input type="number" required step="1" min="${min}" max="${max}" name="${key}" value="${s[key]}"></label>`;
  return fold('accounts','平台账户',accountsSummary(),'<div class="account-grid"></div>','id="platformAccounts"')
  +fold('config','服务设置',s.registration?'开放注册':'关闭注册',`<form id="config">
  <label class="row"><div>开放注册<small>${d.registration_locked?'已在服务器锁定':'关闭后已注册用户仍可登录'}</small></div><input type="checkbox" name="registration" ${s.registration?'checked':''} ${d.registration_locked?'disabled':''}></label>
@@ -748,7 +755,12 @@ function repoItemDone(item){
   ||(item.sha&&s.git_blob_sha===item.sha)
   ||(item.version&&s.version===item.version
      &&((s.source_url||'').includes('/'+item.name+'/')
-        ||s.name.toLowerCase().includes(item.name.toLowerCase()))));
+        ||s.name.toLowerCase()===item.name.toLowerCase()
+        // Separator boundary, like the server preview: item
+        // "fish" must not read as imported because "fish_music"
+        // at the same version is in the library.
+        ||(s.name.toLowerCase().startsWith(item.name.toLowerCase())
+           &&'_-. '.includes(s.name[item.name.length]||'')))));
 }
 function probeClock(at){
  return new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
@@ -926,7 +938,7 @@ function probeDeps(signal){
   }
  };
  return {
-  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,form:req.form,form_data:req.formData,binary:req.binary,timeout_ms:req.timeout}),
+  proxy:req=>call('audio-sources/probe-request',{url:req.url,method:req.method,headers:req.headers,body:req.body,body_base64:req.bodyBase64||null,form:req.form,form_data:req.formData,binary:req.binary,timeout_ms:req.timeout}),
   media:(url,durationMs)=>call('audio-sources/probe-media',{url,duration_ms:durationMs||0}),
   catalog:async(keyword)=>{
    const r=await fetch('../v1/catalog/search/songs?q='+encodeURIComponent(keyword||'晴天')+'&provider=netease&limit=5',{credentials:'same-origin',cache:'no-store',signal});
@@ -973,7 +985,16 @@ async function probeAndImport(prepareBody,enabled,out){
  modal('探活'+(verdict.status==='skipped'?'未完成':'未通过'),
   label+'：'+verdict.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
   async()=>{
-   const saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
+   let saved;
+   try{
+    saved=await api('audio-sources/probe-confirm',{token:prepared.token,enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null});
+   }catch(err){
+    // The one-time token lives 10 minutes; a modal left open
+    // past that used to fail with a bare 探活已过期 and no
+    // next step.
+    if(err.status===404)throw Error('探活结果已过期（超过 10 分钟），请重新点导入探活');
+    throw err;
+   }
    return (saved.updated?`已强制更新音源「${prepared.name}」`:`已强制导入音源「${prepared.name}」`)
     +(saved.updated&&saved.enabled===false?'（原为停用状态，保持停用）':'')
     +(saved.warning?'；'+saved.warning:'');
@@ -1137,8 +1158,10 @@ async function probeOwnedSource(source,signal){
   const verdict=await window.ImunProbe.probeScript(prepared.script,probeDeps(signal),info,{signal});
   await api('audio-sources/probe-confirm',{token:prepared.token,enabled:source.enabled,status:verdict.status,force:true,capabilities:verdict.capabilities||null},signal);
   // Write the verdict back locally too, so the capability chip updates
-  // in place without waiting for the end-of-batch refresh.
-  if(verdict.capabilities)source.capabilities=verdict.capabilities;
+  // in place without waiting for the end-of-batch refresh. Only
+  // a passed probe stores the label server-side; mirroring a
+  // failed run's declaration showed a chip the server never kept.
+  if(verdict.status==='ok'&&verdict.capabilities)source.capabilities=verdict.capabilities;
   log={status:verdict.status,message:verdict.message,at:Date.now(),durationMs:Date.now()-started,capabilities:verdict.capabilities||null};
  }catch(err){
   log=err.aborted||signal?.aborted

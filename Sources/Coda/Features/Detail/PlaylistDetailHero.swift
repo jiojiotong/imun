@@ -283,6 +283,7 @@ struct PlaylistPrimaryActions<More: View>: View {
                         .contentShape(Circle())
                 }
                 .disabled(!canSave || isSaving)
+                .opacity(!canSave || isSaving ? 0.45 : 1)
                 .accessibilityLabel(saveAccessibilityLabel
                     ?? (isSaved ? String(localized: "取消收藏歌单") : String(localized: "收藏歌单")))
                 .accessibilityIdentifier(saveAccessibilityIdentifier)
@@ -303,6 +304,7 @@ struct PlaylistPrimaryActions<More: View>: View {
                     .background(colorScheme == .dark ? Color.white : Color.black, in: Capsule())
             }
             .disabled(!canPlay)
+            .opacity(canPlay ? 1 : 0.35)
 
             more()
                 #if os(macOS)

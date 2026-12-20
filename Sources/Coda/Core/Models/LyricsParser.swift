@@ -169,12 +169,20 @@ enum LyricsParser {
         // Netease writes only credit lines as JSON inside YRC.
         let yrc = (response.yrc?.lyric ?? "").components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }.joined(separator: "\n")
+        // Secondary tracks carry their own credit blocks; left in,
+        // a translated "作词：X" line timed near the first sung
+        // line attached to it as its translation.
+        func withoutJSONCredits(_ source: String?) -> String {
+            (source ?? "").components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }
+                .joined(separator: "\n")
+        }
         var native = TimedLyricParser.parse(
             yrc: yrc, lrc: lrc,
-            translatedYRC: response.ytlrc?.lyric ?? "",
-            translatedLRC: response.tlyric?.lyric ?? "",
-            romanizedYRC: response.yromalrc?.lyric ?? "",
-            romanizedLRC: response.romalrc?.lyric ?? "")
+            translatedYRC: withoutJSONCredits(response.ytlrc?.lyric),
+            translatedLRC: removingCredits(fromLRC: response.tlyric?.lyric ?? ""),
+            romanizedYRC: withoutJSONCredits(response.yromalrc?.lyric),
+            romanizedLRC: removingCredits(fromLRC: response.romalrc?.lyric ?? ""))
         var result = ParsedLyrics()
         result.isInstrumental = response.pureMusic == true
         result.contributor = response.lyricUser?.nickname

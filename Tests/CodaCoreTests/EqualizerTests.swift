@@ -133,6 +133,24 @@ struct EqualizerTests {
         #expect(settings.selectedPresetID == EqualizerPreset.flat.id)
     }
 
+    @Test func selectingHiddenBuiltInRestoresItAndSaveBasedOnUsesThatCurve() {
+        let suite = "equalizer.hidden.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = EqualizerSettings(defaults: defaults)
+        settings.deletePreset(id: EqualizerPreset.airpods4.id)
+        #expect(!settings.allPresets.contains { $0.id == EqualizerPreset.airpods4.id })
+        // The AirPods recommendation selects it directly.
+        settings.select(.airpods4)
+        #expect(settings.allPresets.contains { $0.id == EqualizerPreset.airpods4.id })
+        #expect(EqualizerSettings(defaults: defaults).selectedPresetID == EqualizerPreset.airpods4.id)
+        // "以此为基础保存" on rock while airpods4 is loaded saves rock.
+        #expect(settings.saveCustomPreset(named: "摇滚副本", basedOn: .rock))
+        #expect(settings.customPresets.first?.gains == EqualizerPreset.rock.gains)
+        #expect(settings.customPresets.first?.preamp == EqualizerPreset.rock.preamp)
+    }
+
     @Test func resetDisablesAndDuplicateCustomIDsLoadOnce() throws {
         let suite = "equalizer.reset.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

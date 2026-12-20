@@ -370,7 +370,10 @@ final class PlayerService: ObservableObject {
     /// exact track needs a network fetch first: a Qishui recommendation
     /// continuation page or a Personal FM refill.
     var hasUpNextPage: Bool {
-        if upNextTrackPreview != nil { return true }
+        // A known next song from another platform cannot start:
+        // next() only toasts, so the swipe must not slide a full
+        // preview page out and bounce back to the same song.
+        if let preview = upNextTrackPreview { return canStartPlaying(preview) }
         if usesOfflineQueue, !nextCandidates().isEmpty { return true }
         if isFMMode { return true }
         if let feed = source.qishuiFeed, feed.hasMore || feed.isScene { return true }
@@ -507,6 +510,8 @@ final class PlayerService: ObservableObject {
     /// next-track warm-up above.
     private var headWarmTask: Task<Void, Never>?
     private var headWarmAttempt: (ids: [Int], quality: String, at: Date, succeeded: Bool)?
+    /// Latest playlist head asked for while a warm was in flight.
+    private var pendingHeadWarmTracks: [Track]?
     /// The queue cache-fill window opens once per current track;
     /// the warm-up check above is the one that may repeat.
     private var queuePrefetchWindowTrackID: Int?
@@ -548,8 +553,11 @@ final class PlayerService: ObservableObject {
 
         #if os(iOS)
         do {
+            // Category only: activating here interrupted whatever
+            // else was playing the moment the app opened, before
+            // the listener pressed play. The deck activates the
+            // session when playback actually starts.
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-            try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to activate audio session: \(error)")
         }
@@ -595,7 +603,16 @@ final class PlayerService: ObservableObject {
 
         clockSampling = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
+                // 30 Hz only while something can move: paused/idle
+                // sampling re-ran the lyrics cursor, reporting and
+                // warm-up checks forever for a static position. The
+                // watchdogs and EOF fallback all require playing
+                // (or a resolution on its way there), and the slow
+                // tick still catches their state changes.
+                let active = self.map {
+                    $0.isPlaying || $0.isBuffering || $0.trackResolution != nil
+                } ?? false
+                try? await Task.sleep(for: .milliseconds(active ? 33 : 500))
                 guard !Task.isCancelled else { return }
                 self?.samplePlaybackClock()
             }
@@ -886,6 +903,13 @@ final class PlayerService: ObservableObject {
         // silently never play and then be cleared by the next queue.
         guard !isFMMode else {
             ToastCenter.shared.show(String(localized: "私人漫游中不能添加下一首"))
+            return
+        }
+        // A wrong-platform entry at the head blocks every manual
+        // next (toast, entry kept) until it is removed by hand;
+        // refuse it at insertion like play() does.
+        guard canStartPlaying(track) else {
+            ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
         // "Play now" means this song, not the head of an earlier
@@ -1694,7 +1718,7 @@ final class PlayerService: ObservableObject {
     private func removeUpcomingCandidate(_ candidate: PlaybackQueueCandidate) {
         switch candidate.origin {
         case .inserted(let offset): playNextList.remove(at: offset)
-        case .queue(let offset): removeQueueRow(at: offset, trackID: candidate.track.id)
+        case .queue(let offset): removeQueueRow(at: offset, track: candidate.track)
         case .fm(let offset): fmUpcoming.remove(at: offset)
         }
     }
@@ -1765,13 +1789,23 @@ final class PlayerService: ObservableObject {
 
     /// The row sits after the current index in the active order; the other
     /// order drops one copy of the same song so both stay the same length.
-    private func removeQueueRow(at offset: Int, trackID: Int) {
+    private func removeQueueRow(at offset: Int, track: Track) {
+        // The other order drops the same occurrence: an exact
+        // match first, since duplicate ids can carry different
+        // metadata and removing the first id match could drop a
+        // different copy than the row the listener chose.
+        func dropCopy(from order: inout [Track]) {
+            if let idx = order.firstIndex(of: track)
+                ?? order.firstIndex(where: { $0.id == track.id }) {
+                order.remove(at: idx)
+            }
+        }
         if shuffleEnabled {
             shuffledQueue.remove(at: offset)
-            if let idx = queue.firstIndex(where: { $0.id == trackID }) { queue.remove(at: idx) }
+            dropCopy(from: &queue)
         } else {
             queue.remove(at: offset)
-            if let idx = shuffledQueue.firstIndex(where: { $0.id == trackID }) { shuffledQueue.remove(at: idx) }
+            dropCopy(from: &shuffledQueue)
         }
         // A repeat-all wrap row sits before the playhead in the active
         // order; removing it shifts the current occurrence down one.
@@ -3361,8 +3395,11 @@ final class PlayerService: ObservableObject {
     /// shape as the next-track warm: accepted repeats after
     /// 3 minutes, failures retry after 30s.
     func warmPlaylistHead(_ tracks: [Track]) {
-        guard headWarmTask == nil,
-              networkState.connected,
+        // A head asked for while a warm is in flight is not
+        // dropped: the latest one warms when it lands (the
+        // next-track warm already re-checks this way).
+        if headWarmTask != nil { pendingHeadWarmTracks = tracks; return }
+        guard networkState.connected,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         var seen: Set<Int> = []
         let head = tracks.filter { seen.insert($0.id).inserted }.prefix(6)
@@ -3391,6 +3428,10 @@ final class PlayerService: ObservableObject {
                   self.headWarmAttempt?.at == attemptAt else { return }
             self.headWarmTask = nil
             self.headWarmAttempt = (ids, quality.rawValue, Date(), accepted)
+            if let pending = self.pendingHeadWarmTracks {
+                self.pendingHeadWarmTracks = nil
+                self.warmPlaylistHead(pending)
+            }
         }
     }
 
@@ -3884,6 +3925,7 @@ final class PlayerService: ObservableObject {
         warmAttempt = nil
         headWarmTask?.cancel(); headWarmTask = nil
         headWarmAttempt = nil
+        pendingHeadWarmTracks = nil
         queuePrefetchWindowTrackID = nil
         queuePrefetcher.update(nil)
         showNowPlaying = false

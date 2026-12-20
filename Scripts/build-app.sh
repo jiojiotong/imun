@@ -8,7 +8,19 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
 
 CONF="${1:-debug}"
+case "$CONF" in
+  debug|release) ;;
+  *) echo "usage: $(basename "$0") [debug|release]" >&2; exit 2 ;;
+esac
 source "$ROOT/Scripts/app-identity.sh"
+# The SwiftPM executable product keeps its historical name
+# (Package.swift: .executable(name: "Coda")); the bundle and
+# the executable inside it carry the app name. Building
+# Building the app-named product (imun) named a product
+# that does not exist, so this script -- and CI/release
+# with it -- failed.
+SWIFT_PRODUCT="$(sed -n 's/.*\.executable(name: "\([^"]*\)".*/\1/p' "$ROOT/Package.swift" | head -n1)"
+[ -n "$SWIFT_PRODUCT" ] || { echo "ERROR: no executable product in Package.swift" >&2; exit 1; }
 BUNDLE_ID="${CODA_BUILD_BUNDLE_ID:-$BUNDLE_ID}"
 # Version resolution: environment > version.env > defaults.
 ENV_MARKETING_VERSION="${MARKETING_VERSION:-}"
@@ -19,6 +31,19 @@ BUILD_NUMBER="1"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
 [ -n "$ENV_BUILD_NUMBER" ] && BUILD_NUMBER="$ENV_BUILD_NUMBER"
 
+case "$MARKETING_VERSION" in
+  *[!0-9.]*|'') echo "ERROR: MARKETING_VERSION '$MARKETING_VERSION' is not a dotted version" >&2; exit 1 ;;
+esac
+case "$BUILD_NUMBER" in
+  *[!0-9]*|'') echo "ERROR: BUILD_NUMBER '$BUILD_NUMBER' is not a number" >&2; exit 1 ;;
+esac
+# Values interpolated into Info.plist below are XML-escaped:
+# an app name/version carrying & or < used to corrupt the plist.
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+APP_NAME_XML="$(xml_escape "$APP_NAME")"
+BUNDLE_ID_XML="$(xml_escape "$BUNDLE_ID")"
+REPO_XML="$(xml_escape "$REPO")"
+DEVELOPER_NAME_XML="$(xml_escape "$DEVELOPER_NAME")"
 SPARKLE_FEED_URL="https://github.com/$REPO/releases/latest/download/appcast.xml"
 SPARKLE_PUBLIC_ED_KEY="${CODA_SPARKLE_PUBLIC_ED_KEY:-}"
 
@@ -54,7 +79,7 @@ build_slice() { # [triple] — prints nothing; sets SLICE_BIN_PATH
   local triple_flags=()
   [ -n "${1:-}" ] && triple_flags=(--triple "$1")
   swift build -c "$CONF" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
-    ${triple_flags[@]+"${triple_flags[@]}"} --product "$APP_NAME"
+    ${triple_flags[@]+"${triple_flags[@]}"} --product "$SWIFT_PRODUCT"
   SLICE_BIN_PATH="$(swift build -c "$CONF" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
     ${triple_flags[@]+"${triple_flags[@]}"} --show-bin-path)"
 }
@@ -63,7 +88,7 @@ SLICE_BINARIES=()
 if [ -n "${ARCHES:-}" ]; then
   for arch in $ARCHES; do
     build_slice "$arch-apple-macosx"
-    SLICE_BINARIES+=("$SLICE_BIN_PATH/$APP_NAME")
+    SLICE_BINARIES+=("$SLICE_BIN_PATH/$SWIFT_PRODUCT")
     # Resources below use the first slice's tree;
     # every slice carries the same resources.
     BIN_PATH="${BIN_PATH:-$SLICE_BIN_PATH}"
@@ -71,7 +96,7 @@ if [ -n "${ARCHES:-}" ]; then
 else
   build_slice ""
   BIN_PATH="$SLICE_BIN_PATH"
-  SLICE_BINARIES+=("$BIN_PATH/$APP_NAME")
+  SLICE_BINARIES+=("$BIN_PATH/$SWIFT_PRODUCT")
 fi
 
 rm -rf "$BUILD_DIR"
@@ -149,7 +174,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
         <string>zh-Hans</string>
         <string>en</string>
     </array>
-    <key>CFBundleExecutable</key><string>$APP_NAME</string>
+    <key>CFBundleExecutable</key><string>$APP_NAME_XML</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIcons</key>
     <dict>
@@ -158,10 +183,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
             <key>CFBundleIconName</key><string>AppIcon</string>
         </dict>
     </dict>
-    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+    <key>CFBundleIdentifier</key><string>$BUNDLE_ID_XML</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>$APP_NAME</string>
-    <key>CFBundleDisplayName</key><string>$APP_NAME</string>
+    <key>CFBundleName</key><string>$APP_NAME_XML</string>
+    <key>CFBundleDisplayName</key><string>$APP_NAME_XML</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$MARKETING_VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
@@ -178,8 +203,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>SUFeedURL</key><string>$SPARKLE_FEED_URL</string>
     <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_ED_KEY</string>
     <key>SUEnableAutomaticChecks</key><false/>
-    <key>CodaReleaseRepository</key><string>$REPO</string>
-    <key>CodaDeveloperName</key><string>$DEVELOPER_NAME</string>
+    <key>CodaReleaseRepository</key><string>$REPO_XML</string>
+    <key>CodaDeveloperName</key><string>$DEVELOPER_NAME_XML</string>
 </dict>
 </plist>
 PLIST
@@ -197,6 +222,8 @@ fi
 cp "$ROOT/LICENSE" "$ROOT/COPYING" "$APP_BUNDLE/Contents/Resources/"
 cp -R "$ROOT/ThirdPartyNotices" "$APP_BUNDLE/Contents/Resources/"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-codesign --force --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# A failed ad-hoc signature is a failed build: swallowing it
+# reported "Built" for a bundle macOS would refuse to launch.
+codesign --force --sign - "$APP_BUNDLE" >/dev/null
 
 echo "Built $APP_BUNDLE ($CONF, $GIT_COMMIT)"

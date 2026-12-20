@@ -472,6 +472,13 @@ actor AudioCache {
         for entry in entries {
             if leases.values.contains(entry.fileURL) {
                 clearAfterRelease.insert(entry.fileURL)
+                // Metadata goes now (as in evict): leaving it made
+                // the cleared song still count as cached and stay
+                // playable until its lease happened to release.
+                let metadataURL = metadataURL(for: entry.metadata.trackID)
+                if fileManager.fileExists(atPath: metadataURL.path) {
+                    try fileManager.removeItem(at: metadataURL)
+                }
             } else {
                 try removeEntry(entry)
             }
@@ -566,7 +573,15 @@ actor AudioCache {
         }
         let entry = AudioCacheEntry(fileURL: fileURL, metadata: metadata)
         guard try fileSize(of: fileURL) == metadata.byteCount else {
-            try removeEntry(entry)
+            if leases.values.contains(fileURL) {
+                // Never delete a file out from under its reader
+                // (completedEntries already exempts leased files);
+                // drop the metadata and delete on release.
+                clearAfterRelease.insert(fileURL)
+                try fileManager.removeItem(at: metadataURL)
+            } else {
+                try removeEntry(entry)
+            }
             print("Audio cache removed an incomplete file for track \(trackID).")
             return nil
         }
@@ -642,8 +657,11 @@ actor AudioCache {
 
     private func sanitizedFileExtension(_ value: String) throws -> String {
         let allowed = CharacterSet.alphanumerics
+        // "json"/"part" would make the audio file indistinguishable
+        // from metadata/partial files in directory sweeps.
         guard !value.isEmpty,
               value.count <= 10,
+              !["json", "part"].contains(value.lowercased()),
               value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
             throw AudioCacheError.invalidFileName
         }
@@ -689,8 +707,13 @@ actor AudioCache {
             includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "json" }
         for metadataFile in metadataFiles {
-            let metadata = try JSONDecoder().decode(AudioCacheMetadata.self, from: Data(contentsOf: metadataFile))
-            if try completedFileURL(for: metadata) == fileURL {
+            // One corrupt metadata file must not abort the scan
+            // (and the release that triggered it) before the
+            // matching entry is found.
+            guard let metadata = try? JSONDecoder().decode(
+                AudioCacheMetadata.self, from: Data(contentsOf: metadataFile)),
+                  let candidate = try? completedFileURL(for: metadata) else { continue }
+            if candidate == fileURL {
                 try fileManager.removeItem(at: metadataFile)
                 return
             }

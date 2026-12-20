@@ -150,13 +150,16 @@ enum TimedLyricParser {
     private static func parseLRCLines(_ rawLine: Substring, offset: TimeInterval = 0) -> [TimedLyricLine] {
         let line = String(rawLine)
         let storage = line as NSString
-        let matches = lrcTimestampExpression.matches(
-            in: line,
-            range: NSRange(line.startIndex..., in: line)
-        )
-        guard let lastMatch = matches.last else { return [] }
+        // Only the leading run of timestamps is timing. Matching
+        // anywhere dropped sung text before a bracketed time
+        // mentioned in the lyric itself and treated the mention
+        // as a repeat stamp.
+        guard let prefix = lrcPrefixExpression.firstMatch(
+            in: line, range: NSRange(line.startIndex..., in: line)) else { return [] }
+        let matches = lrcTimestampExpression.matches(in: line, range: prefix.range)
+        guard !matches.isEmpty else { return [] }
 
-        let textStart = NSMaxRange(lastMatch.range)
+        let textStart = NSMaxRange(prefix.range)
         // Enhanced LRC embeds per-word `<mm:ss.xx>` tags in the
         // text; shown literally they read as garbage between words.
         let text = storage.substring(from: textStart)
@@ -547,6 +550,11 @@ enum TimedLyricParser {
 
     private static let lrcTimestampExpression = try! NSRegularExpression(
         pattern: #"\[(\d+):(\d+(?:[\.:]\d+)?)\]"#
+    )
+
+    /// The leading run of LRC timestamps (repeat stamps included).
+    private static let lrcPrefixExpression = try! NSRegularExpression(
+        pattern: #"^\s*(?:\[\d+:\d+(?:[\.:]\d+)?\]\s*)+"#
     )
 
     private static let lrcOffsetExpression = try! NSRegularExpression(

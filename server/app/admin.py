@@ -265,7 +265,8 @@ _SONG_CACHE_FILE = re.compile(
 _SONG_CACHE_TTL = 300
 _song_cache_usage_lock = threading.Lock()
 _song_cache_usage_cache = {'key': None, 'at': 0.0, 'value': None,
-                           'seq': 0, 'next_seq': 0, 'inflight': None}
+                           'seq': 0, 'next_seq': 0, 'inflight': None,
+                           'inflight_explicit': False}
 
 
 def _scan_song_cache_dir(path):
@@ -333,17 +334,24 @@ def _refresh_song_cache_usage_bg(done):
         with _song_cache_usage_lock:
             if _song_cache_usage_cache['inflight'] is done:
                 _song_cache_usage_cache['inflight'] = None
+                _song_cache_usage_cache['inflight_explicit'] = False
         done.set()
 
 
 def song_cache_usage(refresh=False):
     key = (settings.song_cache_dir, settings.song_cache_nas_dir,
            settings.song_cache_max_bytes)
+    waited_explicit = False
     while True:
         spawn = wait_for = None
         with _song_cache_usage_lock:
             cached = _song_cache_usage_cache
             same_key = cached['key'] == key and cached['value'] is not None
+            if waited_explicit and same_key:
+                # The explicit scan we waited on just landed;
+                # returning it is the coalescing, rescanning
+                # here would defeat it.
+                return cached['value']
             if (not refresh and same_key
                     and time.monotonic() - cached['at'] < _SONG_CACHE_TTL):
                 return cached['value']
@@ -365,10 +373,15 @@ def song_cache_usage(refresh=False):
                     cached['inflight'] = spawn
                 if spawn is None:
                     return stale
-            elif not refresh and cached['inflight'] is not None:
-                # Cold cache, scan already running: share it
-                # instead of stampeding the NAS with a second walk.
+            elif cached['inflight'] is not None and (
+                    not refresh or cached['inflight_explicit']):
+                # Cold cache, or a second explicit refresh while
+                # one is already walking the NAS: share that
+                # scan instead of stampeding the relay mount
+                # with a parallel walk per click/window.
                 wait_for = cached['inflight']
+                waited_explicit = bool(
+                    refresh and cached['inflight_explicit'])
             else:
                 wait_for = None
                 # Generation of this scan: a slow older scan
@@ -382,6 +395,7 @@ def song_cache_usage(refresh=False):
                 seq = cached['next_seq']
                 mine = threading.Event()
                 cached['inflight'] = mine
+                cached['inflight_explicit'] = bool(refresh)
         if spawn is not None:
             try:
                 threading.Thread(
@@ -391,6 +405,7 @@ def song_cache_usage(refresh=False):
                 with _song_cache_usage_lock:
                     if _song_cache_usage_cache['inflight'] is spawn:
                         _song_cache_usage_cache['inflight'] = None
+                        _song_cache_usage_cache['inflight_explicit'] = False
                 spawn.set()
                 log.warning('song-cache usage refresh thread failed',
                             exc_info=True)
@@ -408,8 +423,20 @@ def song_cache_usage(refresh=False):
         local['cap_bytes'] = cap
         local['used_percent'] = (round(100 * local['bytes'] / cap, 1)
                                  if cap > 0 and local['bytes'] is not None else None)
+        # NAS dir aliasing the local dir (song_cache treats it
+        # as unconfigured there): scanning it again reported the
+        # same files as a healthy archive copy that does not
+        # exist -- exactly the misconfiguration prune spares.
+        nas_dir = settings.song_cache_nas_dir
+        if nas_dir and nas_dir.strip():
+            try:
+                if os.path.realpath(nas_dir) == os.path.realpath(
+                        settings.song_cache_dir):
+                    nas_dir = ''
+            except OSError:
+                pass
         value = {'local': local,
-                 'nas': _scan_song_cache_dir(settings.song_cache_nas_dir),
+                 'nas': _scan_song_cache_dir(nas_dir),
                  'at': int(time.time())}
         with _song_cache_usage_lock:
             if seq >= _song_cache_usage_cache['seq']:
@@ -422,6 +449,7 @@ def song_cache_usage(refresh=False):
         with _song_cache_usage_lock:
             if _song_cache_usage_cache['inflight'] is mine:
                 _song_cache_usage_cache['inflight'] = None
+                _song_cache_usage_cache['inflight_explicit'] = False
         mine.set()
 
 
@@ -620,6 +648,14 @@ def _save_settings(patch,db):
         changed=[name for name in PROVIDERS if any(
             getattr(stored,k)!=getattr(runtime.controls,k)
             for k in (name,name+'_licensed'))]
+        # Adoption is a provider-mode change like a real save:
+        # the stored probe verdict described the old mode, and
+        # popping only the in-memory copy let boot reload it
+        # from the table after the next restart.
+        for name in changed:
+            db.execute(delete(ProbeRecord).where(ProbeRecord.name==name))
+        if changed:
+            db.commit()
         runtime.controls=stored
         runtime.version+=1
         catalog._cache.clear()
@@ -746,9 +782,16 @@ def _backup(db):
         raise HTTPException(429,'每分钟可执行一次备份',headers={
             'Retry-After':str(max(1,int(60-(time.time()-files[0]['at']))+1))})
     folder.mkdir(mode=0o700,exist_ok=True)
-    label='imun-'+datetime.now(LOCAL).strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3)+'.db'
-    tmp=folder/(label+'.tmp')
-    tmp.touch(mode=0o600,exist_ok=False)
+    for _ in range(5):
+        label='imun-'+datetime.now(LOCAL).strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(3)+'.db'
+        tmp=folder/(label+'.tmp')
+        try:
+            tmp.touch(mode=0o600,exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise HTTPException(409,'备份文件名冲突，请重试')
     try:
         with sqlite3.connect(engine.url.database) as source, sqlite3.connect(tmp) as dest:
             source.backup(dest)
@@ -836,6 +879,10 @@ class AudioSourceProbeRequest(BaseModel, extra='forbid'):
     method: str = Field(default='GET', max_length=16)
     headers: dict = Field(default_factory=dict)
     body: object | None = None
+    # Binary lx.request bodies from the browser sandbox: a
+    # Uint8Array JSON-serializes to {"0":...}, so the worker
+    # sends base64 and the server decodes to real bytes.
+    body_base64: str | None = Field(default=None, max_length=400_000)
     form: dict | None = None
     form_data: object | None = None
     binary: bool = False
@@ -925,11 +972,12 @@ def _reject_duplicate(db, script, name, version, exclude_id=None):
     Importing it again would sync two copies to the App; updating an
     existing source goes through its edit action instead. The edit
     action passes exclude_id so a source never duplicates itself."""
-    digest = audio_sources.script_sha256(script)
     for row in db.scalars(select(AudioSource)):
         if row.id == exclude_id:
             continue
-        if audio_sources.script_sha256(row.script) == digest:
+        # Byte equality, not a sha256 of every stored script
+        # (up to 5MB each) on every create/edit/import.
+        if row.script == script:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
         if row.name == name:
             # Import upgrades a same-name source in place, so the
@@ -985,10 +1033,9 @@ def _store_imported(db, script, name, version, source_url, enabled,
     back to unknown, exactly like editing the script; freshly
     observed capabilities replace it. Anything else creates a
     new row."""
-    digest = audio_sources.script_sha256(script)
     same_name = None
     for row in db.scalars(select(AudioSource).order_by(AudioSource.id)):
-        if audio_sources.script_sha256(row.script) == digest:
+        if row.script == script:
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
         if same_name is None and row.name == name:
             same_name = row
@@ -1305,7 +1352,7 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
                 raise HTTPException(409, '脚本已变更，探活结果作废，请重新探活')
         else:
             for row in db.scalars(select(AudioSource)):
-                if audio_sources.script_sha256(row.script) == peeked['sha256']:
+                if row.script == peeked['script']:
                     raise HTTPException(
                         409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
     pending = audio_sources.take_pending_probe(value.token)
@@ -1351,9 +1398,18 @@ def confirm_audio_source_probe(value: AudioSourceProbeConfirm,
 @router.post('/audio-sources/probe-request')
 def proxy_audio_source_probe_request(value: AudioSourceProbeRequest):
     # lx.request from the browser sandbox, forwarded behind SSRF guards.
+    body = value.body
+    if value.body_base64 is not None:
+        import base64 as _base64
+        try:
+            body = _base64.b64decode(value.body_base64, validate=True)
+        except ValueError:
+            raise HTTPException(422, '请求体无效')
+        if len(body) > audio_sources.PROBE_BODY_MAX_BYTES:
+            raise HTTPException(422, '请求体过大')
     try:
         return audio_sources.probe_request(
-            value.url, value.method, value.headers, value.body, value.form,
+            value.url, value.method, value.headers, body, value.form,
             form_data=value.form_data, binary=value.binary,
             timeout_ms=value.timeout_ms)
     except ScriptError as exc:
@@ -1379,6 +1435,9 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
     source = get_source(db, source_id)
     _check_source_fresh(source, value.expected_updated_at)
     fields = value.model_fields_set
+    before = (source.name, source.script, source.version,
+              bool(source.enabled), source.source_url or '',
+              source.capabilities)
     # Addresses resolved by the old script (or while enabled) must
     # not outlive a script change / disable; a rename, an enable,
     # or re-saving identical bytes keeps the warm cache.
@@ -1421,6 +1480,13 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
         if source.enabled and not value.enabled:
             drop_resolved = True
         source.enabled = value.enabled
+    if before == (source.name, source.script, source.version,
+                  bool(source.enabled), source.source_url or '',
+                  source.capabilities):
+        # Saving the edit dialog untouched used to bump
+        # updated_at and write an audit event, invalidating
+        # every other open dialog for a change that never was.
+        return audio_sources.serialize(source, admin=True)
     source.updated_at = datetime.utcnow()
     _source_event(db, '更新音源', source)
     db.commit()

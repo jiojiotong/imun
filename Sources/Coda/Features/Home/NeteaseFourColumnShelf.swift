@@ -10,6 +10,9 @@ struct CompactPlaylistShelf: View {
     let onPlay: (PlaylistSummary) -> Void
 
     private let spacing: CGFloat = 10
+    /// Title allowance under the cover; scales with Dynamic Type
+    /// instead of clipping two caption lines at large sizes.
+    @ScaledMetric(relativeTo: .caption) private var titleAllowance: CGFloat = 58
 
     var body: some View {
         GeometryReader { proxy in
@@ -39,7 +42,7 @@ struct CompactPlaylistShelf: View {
                     HorizontalCardLoadingColumn(rows: 1, width: cardWidth, cornerRadius: 10)
                 }
                 .compatScrollClipDisabled()
-                .frame(height: cardWidth + 58)
+                .frame(height: cardWidth + titleAllowance)
         }
         .frame(minHeight: 142)
     }

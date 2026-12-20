@@ -42,8 +42,13 @@ def default_udid() -> "str | None":
     if env.exists():
         for line in env.read_text().splitlines():
             key, _, value = line.partition('=')
-            if key.strip() == 'CODA_IPAD_UDID' and value.strip():
-                return value.strip()
+            key = key.strip().removeprefix('export ').strip()
+            # Quoted values are how shell env files are usually
+            # written; passing the quotes through as part of the
+            # UDID made the device lookup fail as "unavailable".
+            value = value.strip().strip('"').strip("'")
+            if key == 'CODA_IPAD_UDID' and value:
+                return value
     return None
 
 
@@ -55,6 +60,8 @@ def main() -> None:
     args = parser.parse_args()
     if not args.device:
         parser.error('set CODA_IPAD_UDID in .env.local or pass --device')
+    if not (args.app / 'Info.plist').is_file():
+        parser.error(f'no app bundle at {args.app}')
     asyncio.run(asyncio.wait_for(deploy(args.app, args.device), timeout=240))
 
 

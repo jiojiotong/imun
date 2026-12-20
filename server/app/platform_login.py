@@ -122,6 +122,9 @@ def _diagnose(p, action, module, status, started, exc=None):
         # First line only, with anything credential-shaped scrubbed: the
         # exception class alone (e.g. playwright 'Error') is undiagnosable.
         message = str(exc).splitlines()[0][:300] if str(exc) else ''
+        # "cookie: <value>" / "token <value>": the old pattern
+        # stopped at the separator and left the value in the log.
+        message = re.sub(r'(?i)(cookie|token|sessionid|authorization)(\s*[:=]\s*|\s+)[^\s,;]+', r'\1=<redacted>', message)
         message = re.sub(r'(?i)(cookie|token|sessionid|authorization)[^\s]*', r'\1=<redacted>', message)
         message = re.sub(r'[A-Za-z0-9_\-]{32,}', '<redacted>', message)
         message = re.sub(r'\?[^\s]*', '', message)
@@ -130,6 +133,7 @@ def _diagnose(p, action, module, status, started, exc=None):
     if not message:
         # Upstream business message (e.g. NetEase 8821 wording), scrubbed.
         message = str(getattr(owner, 'last_message', '') or '')[:200]
+        message = re.sub(r'(?i)(cookie|token|sessionid|authorization)(\s*[:=]\s*|\s+)[^\s,;]+', r'\1=<redacted>', message)
         message = re.sub(r'[A-Za-z0-9_\-]{32,}', '<redacted>', message)
     # Level by outcome, not by action alone: a routine check that
     # finds the account connected (the console re-checks on every

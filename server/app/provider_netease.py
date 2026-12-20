@@ -90,9 +90,11 @@ def _code(value: object) -> int | None:
     if isinstance(value, float) and value.is_integer():
         return int(value)
     text = string(value)
-    if text.isascii() and text.removeprefix("-").isdigit() \
-            and len(text) <= 9:
-        return int(text)
+    # "+200" / "200.0" spellings of the same code (a proxy that
+    # re-serialized the body): strict digit check degraded the
+    # whole chain on a healthy answer, like the string form did.
+    if re.fullmatch(r"[+-]?[0-9]{1,9}([.]0+)?", text):
+        return int(text.split(".")[0])
     return None
 
 
@@ -124,10 +126,18 @@ def _song(row: dict) -> CatalogItem | None:
         return None
 
     def named_artists(value):
-        if isinstance(value, dict):
+        # Bare-string spellings (ar="周杰伦", ar=["周杰伦"]) carry
+        # the same singer identity as the dict form; dropping
+        # them lost the artist for identity matching.
+        if isinstance(value, (dict, str)):
             value = [value]
-        return [a for a in as_list(value)[:32]
-                if isinstance(a, dict) and string(a.get("name"))]
+        artists = []
+        for entry in as_list(value)[:32]:
+            if isinstance(entry, str) and string(entry):
+                artists.append({"name": string(entry)})
+            elif isinstance(entry, dict) and string(entry.get("name")):
+                artists.append(entry)
+        return artists
 
     # ar=[null, {name: null}] is truthy, so `ar or artists` never
     # reached a valid artists list beside it — the song lost its
@@ -163,7 +173,12 @@ def _summary(row: dict) -> CatalogItem | None:
         return None
     return CatalogItem(
         id=pid, provider="netease", kind="playlist", title=title,
-        subtitle=string(as_dict(row.get("creator")).get("nickname")),
+        # creator as a bare nickname string is the same spelling
+        # variant as the dict form, not a missing subtitle.
+        subtitle=(string(row.get("creator"))
+                  if isinstance(row.get("creator"), str)
+                  else string(as_dict(row.get("creator"))
+                              .get("nickname"))),
         cover_url=_covers(row.get("coverImgUrl"), row.get("picUrl")),
         play_count=_first_positive(row.get("playCount"),
                                    row.get("play_count")),
@@ -342,6 +357,16 @@ class NeteaseCatalog(CatalogProvider):
             for row in songs[:1000]:
                 if (item := _song(as_dict(row))):
                     found.setdefault(item.id, item)
+            if not found:
+                # songs=[] with a songCount past this offset is
+                # the same malformed shell as songs=null: caching
+                # it as a healthy zero-result hid every match
+                # for the long TTL instead of falling back.
+                count = _code(result.get("songCount"))
+                if count is not None and count > offset:
+                    raise UpstreamProviderError(
+                        self.name,
+                        "Missing public catalogue results")
             return list(found.values())[:limit]
 
         try:
@@ -542,4 +567,5 @@ class NeteaseCatalog(CatalogProvider):
             account_netease.note_degraded()
         return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
+                             play_count=summary.play_count,
                              track_count=len(items), items=items), degraded

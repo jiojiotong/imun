@@ -16,6 +16,7 @@ final class NowPlayingManager {
     /// copy, a re-tagged upload), and keying on the id alone kept
     /// the previous song's cover on the lock screen.
     private var metadataIdentity: String?
+    private var likeInFlight = false
 
     private init() {}
 
@@ -33,6 +34,15 @@ final class NowPlayingManager {
                         center.changeShuffleModeCommand,
                         center.changeRepeatModeCommand, center.likeCommand] {
             command.removeTarget(nil)
+        }
+        // Explicitly off, not merely unregistered: a command left
+        // enabled by an earlier build/session replaces prev/next
+        // with ±15s on the lock screen (see note below).
+        for command in [center.skipForwardCommand, center.skipBackwardCommand,
+                        center.dislikeCommand, center.ratingCommand,
+                        center.bookmarkCommand, center.changePlaybackRateCommand] {
+            command.removeTarget(nil)
+            command.isEnabled = false
         }
 
         // Explicit intent, not toggle: during an interruption or a
@@ -89,8 +99,13 @@ final class NowPlayingManager {
         center.likeCommand.localizedShortTitle = String(localized: "喜欢")
         center.likeCommand.addTarget { [weak player] _ in
             guard let track = player?.currentTrack else { return .noActionableNowPlayingItem }
+            // A double-tap raced two toggles and cancelled itself
+            // out while the heart showed the first one's result.
+            guard !NowPlayingManager.shared.likeInFlight else { return .success }
+            NowPlayingManager.shared.likeInFlight = true
             Task { @MainActor in
                 await AccountStore.shared.toggleLike(trackID: track.id)
+                NowPlayingManager.shared.likeInFlight = false
                 NowPlayingManager.shared.refreshLikeState()
             }
             return .success
@@ -193,10 +208,18 @@ final class NowPlayingManager {
         let sameTrack = metadataIdentity == identity
         // Not the preserved info value: republishing it would restart the
         // system's extrapolation from a stale position.
-        let elapsed = player?.progress ?? 0
-        let rate = sameTrack
+        // A bogus measured duration (0/NaN from a broken stream)
+        // published verbatim left the lock screen with no scrubber
+        // or a NaN elapsed the system extrapolates forever.
+        let safeDuration = duration.isFinite && duration > 0 ? duration : 0
+        let rawElapsed = player?.progress ?? 0
+        let elapsed = rawElapsed.isFinite
+            ? min(max(rawElapsed, 0), safeDuration > 0 ? safeDuration : max(rawElapsed, 0))
+            : 0
+        let rawRate = sameTrack
             ? (info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? (player?.isPlaying == true ? 1.0 : 0.0))
             : (player?.isPlaying == true ? 1.0 : 0.0)
+        let rate = rawRate.isFinite ? min(max(rawRate, 0), 4) : 0
         // Same track: keep the artwork already published instead of
         // dropping it and re-downloading on every duration refresh
         // (the lock screen flickered to a placeholder each time).
@@ -206,7 +229,7 @@ final class NowPlayingManager {
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
             MPMediaItemPropertyAlbumTitle: track.album.name,
-            MPMediaItemPropertyPlaybackDuration: duration,
+            MPMediaItemPropertyPlaybackDuration: safeDuration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: rate,
             // Declare the session as audio so system surfaces treat it as a
@@ -248,10 +271,14 @@ final class NowPlayingManager {
         // No metadata published (cleared / never started): publishing
         // an elapsed-only dict resurrects a blank lock-screen item.
         guard metadataIdentity != nil, !info.isEmpty else { return }
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
-        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        let duration = info[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0
+        let safeElapsed = elapsed.isFinite
+            ? min(max(elapsed, 0), duration > 0 ? duration : max(elapsed, 0)) : 0
+        let safeRate = rate.isFinite ? min(max(rate, 0), 4) : 0
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = safeElapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = safeRate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        MPNowPlayingInfoCenter.default().playbackState = safeRate > 0 ? .playing : .paused
     }
 
     func clear() {

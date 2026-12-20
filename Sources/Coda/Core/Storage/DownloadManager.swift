@@ -734,16 +734,19 @@ final class DownloadManager: ObservableObject {
     private func handle(_ event: DownloadTransportEvent) async {
         switch event {
         case let .progress(token, received, expected):
-            guard let i = index(token: token), catalog.jobs[i].accountScope == accountScope else { return }
-            progress.values[catalog.jobs[i].id] = .init(received: received, expected: expected)
-            catalog.jobs[i].receivedBytes = received
+            guard let i = index(token: token), catalog.jobs[i].accountScope == accountScope,
+                  ![.complete, .paused, .cancelled, .failed, .unavailable].contains(catalog.jobs[i].status)
+            else { return }
+            let safeReceived = max(0, received)
+            progress.values[catalog.jobs[i].id] = .init(received: safeReceived, expected: expected)
+            catalog.jobs[i].receivedBytes = safeReceived
             if catalog.jobs[i].status == .waitingNetwork, network.permits(catalog.jobs[i]) {
                 catalog.jobs[i].status = .downloading; publish()
             }
             // Only this track's ring, so a transfer cannot redraw the whole list.
             trackStates[catalog.jobs[i].track.id]?.state?.progress.apply(progress.fraction(for: catalog.jobs[i]))
             let total = max(expected, catalog.jobs[i].descriptor?.byteCount ?? catalog.jobs[i].expectedBytes)
-            await store.updateDownloadReservation(token: token, remainingBytes: max(0, total - received))
+            await store.updateDownloadReservation(token: token, remainingBytes: max(0, total - safeReceived))
         case let .waiting(token):
             guard let i = index(token: token), [.downloading, .waitingNetwork].contains(catalog.jobs[i].status) else { return }
             catalog.jobs[i].status = .waitingNetwork

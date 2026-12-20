@@ -58,8 +58,16 @@ struct NeteaseRecommendationShelf: View {
     private func play(_ playlist: PlaylistSummary) async {
         do {
             let detail = try await PlatformMusicAPI.shared.playlistDetail(id: playlist.id)
-            guard !detail.playlist.tracks.isEmpty else { return }
-            PlayerService.shared.playSourcedTracks(detail.playlist.tracks)
+            var tracks = detail.playlist.tracks
+            if tracks.isEmpty {
+                tracks = try await NeteaseAPI.songDetails(
+                    ids: Array(detail.playlist.trackIds.prefix(500).map(\.id))).songs
+            }
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show(String(localized: "歌单暂无可播放歌曲"))
+                return
+            }
+            PlayerService.shared.playSourcedTracks(tracks)
         } catch {
             ToastCenter.shared.show(error.localizedDescription)
         }

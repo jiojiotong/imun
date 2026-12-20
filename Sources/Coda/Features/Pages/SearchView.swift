@@ -324,9 +324,9 @@ struct SearchView: View {
             model.setQuery(newValue)
         }
         .monoPageBackground()
-        .appRootNavigationTitle(searchText.isEmpty
+        .appRootNavigationTitle(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? String(localized: "探索")
-                                : String(localized: "搜索：\(searchText)"))
+                                : String(localized: "搜索：\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))"))
         .task(id: "\(model.tab.rawValue):\(searchText)") {
             do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
             await model.load(tab: model.tab)
@@ -445,7 +445,7 @@ struct SearchView: View {
                         .accessibilityIdentifier("searchKeywordChips")
                         .accessibilityLabel(searchText.isEmpty ? "热搜" : "搜索建议")
                 }
-                if !searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     tabPicker
 
                     Group {
@@ -480,7 +480,7 @@ struct SearchView: View {
             HStack(spacing: 12) {
                 ForEach(searchKeywords, id: \.self) { keyword in
                     Button { applyKeyword(keyword) } label: {
-                        Text(keyword).frame(minWidth: 52)
+                        Text(keyword).frame(minWidth: 52, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -504,14 +504,16 @@ struct SearchView: View {
             }
         }
         .pickerStyle(.segmented)
+        .tint(Theme.accent)
         .labelsHidden()
+        .accessibilityLabel("搜索类型")
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.top, Theme.Spacing.control)
     }
 
     private var currentEmpty: Bool {
         switch model.tab {
-        case .all: return model.songs.isEmpty && model.artists.isEmpty
+        case .all: return model.songs.isEmpty && model.artists.isEmpty && model.albums.isEmpty && model.playlists.isEmpty
         case .songs: return model.songs.isEmpty
         case .artists: return model.artists.isEmpty
         case .albums: return model.albums.isEmpty
@@ -597,23 +599,43 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         case .songs:
-            songResults(model.songs)
-            songPageFooter
+            if model.songs.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "music.note", title: "没有找到相关歌曲")
+                    .frame(minHeight: 300)
+            } else {
+                songResults(model.songs)
+                songPageFooter
+            }
         case .artists:
-            CardGrid(minWidth: 140, fixedColumnWidth: false) {
-                artistCards(model.artists)
+            if model.artists.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "person.crop.circle", title: "没有找到相关歌手")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid(minWidth: 140, fixedColumnWidth: false) {
+                    artistCards(model.artists)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         case .albums:
-            CardGrid {
-                albumCards(model.albums)
+            if model.albums.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "square.stack", title: "没有找到相关专辑")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    albumCards(model.albums)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         case .playlists:
-            CardGrid {
-                playlistCards(model.playlists)
+            if model.playlists.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    playlistCards(model.playlists)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 

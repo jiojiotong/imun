@@ -1,0 +1,13 @@
+# Build context hygiene: only app/ + requirements.txt enter the
+# image (see Dockerfile COPY), but everything here was still
+# sent to the Docker daemon on every build -- including any
+# local data/ or env files a developer left in server/.
+**/__pycache__/
+**/*.py[cod]
+tests/
+tools/
+data/
+*.db
+*.env
+.env*
+backups/

@@ -48,6 +48,7 @@ struct HomeDiscoverySections: View {
                         Button("重试") {
                             Task { await model.load(loggedIn: account.isLoggedIn, force: true) }
                         }
+                        .frame(minHeight: 44)
                     }
                     .font(Theme.Typography.secondary)
                     .frame(maxWidth: .infinity, minHeight: 64)
@@ -114,6 +115,10 @@ struct HomeDiscoverySections: View {
                 tracks = try await NeteaseAPI.songDetails(ids: Array(detail.playlist.trackIds.prefix(500).map(\.id))).songs
             }
             guard !Task.isCancelled else { return }
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show(String(localized: "歌单暂无可播放歌曲"))
+                return
+            }
             PlayerService.shared.play(tracks: tracks, source: .playlist(playlist.id),
                                       context: .playlist(id: playlist.id, name: playlist.name))
         } catch {

@@ -149,6 +149,9 @@ final class BackgroundDownloadTransport: DownloadTransport {
         for task in existing {
             guard let download = task as? URLSessionDownloadTask, let token = task.taskDescription,
                   DownloadSessionDelegate.validToken(token) else { task.cancel(); continue }
+            // Two live tasks sharing a token raced writing the same
+            // inbox file; only the first stays tracked.
+            guard tasks[token] == nil else { task.cancel(); continue }
             tasks[token] = download
             received[token] = max(0, download.countOfBytesReceived)
         }
@@ -176,6 +179,10 @@ final class BackgroundDownloadTransport: DownloadTransport {
         request.allowsExpensiveNetworkAccess = allowsMetered
         request.allowsConstrainedNetworkAccess = allowsMetered
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        // A second start for the same token orphaned the first
+        // task: pause/cancel then only reached the replacement
+        // while the original kept downloading to the same inbox.
+        tasks.removeValue(forKey: token)?.cancel()
         let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
         task.taskDescription = token
         tasks[token] = task
@@ -192,6 +199,9 @@ final class BackgroundDownloadTransport: DownloadTransport {
     func cancel(token: String) { tasks.removeValue(forKey: token)?.cancel() }
 
     func acknowledge(_ receipt: CompletedDownload) {
+        // Never let a receipt name delete outside the inbox.
+        guard DownloadSessionDelegate.validToken(receipt.token),
+              receipt.fileName == "\(receipt.token).audio" else { return }
         tasks[receipt.token] = nil
         try? FileManager.default.removeItem(at: inbox.appendingPathComponent(receipt.fileName))
         try? FileManager.default.removeItem(at: inbox.appendingPathComponent("\(receipt.token).json"))

@@ -300,16 +300,21 @@ struct SoundEffectPreset: Identifiable, Equatable, Sendable {
         tone: [Float] = Array(repeating: 0, count: EqualizerConfiguration.bandCount),
         preamp: Float = 0, panDepth: Float = 0, panRateHz: Float = 0
     ) -> SoundEffectProfile {
-        SoundEffectProfile(
+        // max/min pass NaN through on some paths; a NaN wet mix
+        // reaching AVAudioUnitReverb silences the chain.
+        func clamped(_ value: Float, _ range: ClosedRange<Float>) -> Float {
+            value.isFinite ? max(range.lowerBound, min(range.upperBound, value)) : 0
+        }
+        return SoundEffectProfile(
             reverb: reverb,
-            reverbWetDryMix: max(0, min(100, reverbWet)),
-            delayTime: max(0, min(2, delayTime)),
-            delayFeedback: max(-100, min(100, feedback)),
-            delayWetDryMix: max(0, min(100, delayWet)),
+            reverbWetDryMix: clamped(reverbWet, 0...100),
+            delayTime: clamped(delayTime, 0...2),
+            delayFeedback: clamped(feedback, -100...100),
+            delayWetDryMix: clamped(delayWet, 0...100),
             toneGains: EqualizerConfiguration.normalizedGains(tone),
             tonePreamp: EqualizerConfiguration.clampedPreamp(preamp),
-            panDepth: max(0, min(1, panDepth)),
-            panRateHz: max(0, min(0.2, panRateHz)))
+            panDepth: clamped(panDepth, 0...1),
+            panRateHz: clamped(panRateHz, 0...0.2))
     }
 }
 

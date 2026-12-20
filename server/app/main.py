@@ -90,8 +90,20 @@ _NUMERIC_ID_PROVIDERS = frozenset({"netease", "qishui", "bodian"})
 
 
 def _normalize_remote_id(provider: str, remote_id: str) -> str:
-    if provider in _NUMERIC_ID_PROVIDERS and remote_id.isdigit():
-        return remote_id.lstrip("0") or "0"
+    if provider in _NUMERIC_ID_PROVIDERS:
+        # Unicode digit spellings (fullwidth １２３, Arabic-Indic
+        # ١٢٣) of the same numeric id stored as a second
+        # favorite/song beside the ASCII copy.
+        import unicodedata
+        digits = []
+        for ch in remote_id:
+            try:
+                digits.append(str(unicodedata.digit(ch)))
+            except ValueError:
+                digits = None
+                break
+        if digits:
+            return "".join(digits).lstrip("0") or "0"
     return remote_id
 
 
@@ -101,7 +113,7 @@ def _remote_id_match(column, provider: str, normalized: str):
     so those rows still merge/delete instead of becoming
     undeletable duplicates beside the normalized copy."""
     if provider not in _NUMERIC_ID_PROVIDERS \
-            or not normalized.isdigit():
+            or not normalized.isascii() or not normalized.isdigit():
         return column == normalized
     stripped = func.ltrim(column, "0")
     return or_(column == normalized, stripped == normalized,
@@ -776,7 +788,14 @@ def login(request: Request, credentials: LoginCredentials,
           db: Session = Depends(db_session)):
     user = db.scalar(select(User).where(User.email == credentials.email.lower()))
     encoded = user.password_hash if user is not None and user.is_active else _DUMMY_HASH
-    if user is None or not user.is_active or not verify_password(credentials.password, encoded):
+    # Verify unconditionally, before the existence/active check:
+    # `user is None or not user.is_active or not verify(...)`
+    # short-circuited, so unknown and disabled emails answered in
+    # ~7ms while a wrong password took the full pbkdf2 ~270ms --
+    # the dummy hash never ran and login latency enumerated
+    # accounts despite the generic 401.
+    verified = verify_password(credentials.password, encoded)
+    if user is None or not user.is_active or not verified:
         log.warning("login failed user=%s client=%s",
                     user.id if user is not None else "unknown",
                     request.client.host if request.client else "unknown")
@@ -801,6 +820,16 @@ def refresh_token(request: Request, user: User = Depends(current_user),
     # recording existed anchor at their own iat.
     token = _presented_token(request)
     session = db.get(TokenSession, _token_digest(token)) if token else None
+    if session is not None and session.user_id != user.id:
+        # The row does not belong to this token's account (a
+        # restore that mixed tables, a hand-edited row): adopting
+        # its chain/origin would let the other account's logout
+        # revoke this device and anchor the absolute cap on a
+        # stranger's login. Ignore the row and anchor at iat,
+        # like a pre-recording token.
+        log.warning("refresh session row user mismatch user=%s",
+                    user.id)
+        session = None
     claims = _token_claims(token)
     origin = session.origin if session is not None else int(
         claims.get("iat") or _time.time())
@@ -847,9 +876,17 @@ def logout(request: Request, db: Session = Depends(db_session)):
     with AUTH_WRITE_LOCK:
         session = db.get(TokenSession, digest, populate_existing=True)
         now = int(_time.time())
-        if session is not None:
-            if session.user_id != user_id:
-                raise HTTPException(401, "登录已失效，请重新登录")
+        if session is not None and session.user_id != user_id:
+            # Row mislabelled with another account (mixed restore,
+            # hand edit): possession of the signed token is proven,
+            # so revoke this exact digest -- but not the chain,
+            # which may hold the other account's live tokens.
+            # Answering 401 here left the presented token
+            # unrevocable by its owner.
+            log.warning("logout session row user mismatch user=%s",
+                        user_id)
+            rows = [session]
+        elif session is not None:
             rows = list(db.scalars(select(TokenSession).where(
                 TokenSession.chain == session.chain)))
         else:
@@ -972,22 +1009,10 @@ _AVATAR_TYPES = ((b"\xff\xd8\xff", b"\xff\xd9", "image/jpeg"),
                   "image/png"))
 
 
-@app.put("/v1/me/avatar", response_model=ProfileResponse)
-async def upload_avatar(request: Request,
-                        user: User = Depends(current_user),
-                        db: Session = Depends(db_session)):
-    data = await request.body()
-    if not data:
-        raise HTTPException(422, "头像图片为空，请换一张")
-    if len(data) > _AVATAR_MAX_BYTES:
-        raise HTTPException(422, "头像图片过大，请换一张")
-    content_type = next(
-        (kind for magic, trailer, kind in _AVATAR_TYPES
-         if data.startswith(magic) and data.endswith(trailer)), None)
-    if content_type is None:
-        raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
-    with _write_lock:
-        fresh = db.get(User, user.id, populate_existing=True)
+def _store_avatar(user_id: int, data: bytes,
+                  content_type: str) -> ProfileResponse:
+    with _write_lock, SessionLocal() as db:
+        fresh = db.get(User, user_id, populate_existing=True)
         if fresh is None or not fresh.is_active:
             raise HTTPException(401, "账号不可用，请重新登录")
         fresh.avatar_data = data
@@ -999,6 +1024,28 @@ async def upload_avatar(request: Request,
         db.commit()
         log.info("avatar updated user=%s bytes=%d", fresh.id, len(data))
         return _profile_response(fresh)
+
+
+@app.put("/v1/me/avatar", response_model=ProfileResponse)
+async def upload_avatar(request: Request,
+                        user: User = Depends(current_user)):
+    data = await request.body()
+    if not data:
+        raise HTTPException(422, "头像图片为空，请换一张")
+    if len(data) > _AVATAR_MAX_BYTES:
+        raise HTTPException(422, "头像图片过大，请换一张")
+    content_type = next(
+        (kind for magic, trailer, kind in _AVATAR_TYPES
+         if data.startswith(magic) and data.endswith(trailer)), None)
+    if content_type is None:
+        raise HTTPException(422, "头像只支持 JPG 或 PNG 图片")
+    # The DB write runs in a thread: this handler is async, and
+    # taking _write_lock + committing inline blocked the event
+    # loop for every concurrent request whenever a sync route
+    # held the lock (or SQLite was busy), stalling the whole
+    # service behind one avatar upload.
+    return await asyncio.to_thread(
+        _store_avatar, user.id, data, content_type)
 
 
 @app.delete("/v1/me/avatar", response_model=ProfileResponse)
@@ -1025,9 +1072,14 @@ def my_avatar(user: User = Depends(current_user),
     fresh = db.get(User, user.id, populate_existing=True)
     if fresh is None or not fresh.avatar_data:
         raise HTTPException(404, "还没有设置头像")
+    # No Cache-Control here: the controls middleware stamps
+    # private/no-store on every reply, and a day-long private
+    # cache would serve the previous avatar after another device
+    # changed it (the client's version check triggers a fetch,
+    # the HTTP cache would answer it stale). The route used to
+    # set max-age=86400 that the middleware silently overwrote.
     return Response(content=fresh.avatar_data,
-                    media_type=fresh.avatar_content_type or "image/jpeg",
-                    headers={"Cache-Control": "private, max-age=86400"})
+                    media_type=fresh.avatar_content_type or "image/jpeg")
 
 
 def _favorite_response(row: Favorite) -> FavoriteResponse:
@@ -1655,7 +1707,18 @@ def _add_playlist_song(value, playlist, db):
     count = db.scalar(select(func.count(PlaylistSong.id))
                       .where(PlaylistSong.playlist_id == playlist.id))
     if count >= settings.max_songs_per_playlist:
-        raise HTTPException(413, "歌单歌曲数量已达到上限")
+        # Rows the read path skips (unusable identity, undecodable
+        # payload) are invisible and, for identity-broken rows,
+        # undeletable through the API: counting them left a
+        # playlist stuck at the cap with far fewer visible songs
+        # and no way to free a slot. Recount what actually reads
+        # back; the decode pass only runs at the cap. The rows
+        # themselves stay (a newer build may read them again).
+        rows = db.scalars(select(PlaylistSong)
+                          .where(PlaylistSong.playlist_id
+                                 == playlist.id))
+        if len(_decode_rows(rows)) >= settings.max_songs_per_playlist:
+            raise HTTPException(413, "歌单歌曲数量已达到上限")
     tail = db.scalar(select(func.max(PlaylistSong.position))
                      .where(PlaylistSong.playlist_id == playlist.id))
     db.add(PlaylistSong(**key, payload=_stored_song(value).model_dump_json(),

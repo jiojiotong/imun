@@ -14,14 +14,16 @@ test -s /opt/imun/server.env || python3 -c 'import secrets; print("JWT_SECRET="+
 install -d -m 750 -o 0 -g 10001 /opt/imun/partners
 docker build -t imun-catalog:admin server
 gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-docker run -d --name imun-catalog --restart unless-stopped \
+docker run -d --name imun-catalog --restart unless-stopped --init \
   --read-only --group-add 10001 --cap-drop ALL --security-opt no-new-privileges \
-  --memory 512m --pids-limit 128 --log-opt max-size=10m --log-opt max-file=3 \
+  --memory 2g --pids-limit 512 --log-opt max-size=10m --log-opt max-file=3 \
   --env-file /opt/imun/server.env -v /opt/imun/data:/data -v /opt/imun/partners:/partners:ro \
-  -p 127.0.0.1:18123:8080 imun-catalog:admin uvicorn app.main:app --host 0.0.0.0 \
-  --port 8080 --no-access-log --proxy-headers --forwarded-allow-ips "$gateway,127.0.0.1"
+  -p 127.0.0.1:18123:18123 imun-catalog:admin uvicorn app.main:app --host 0.0.0.0 \
+  --port 18123 --no-access-log --proxy-headers --forwarded-allow-ips "$gateway,127.0.0.1"
 curl -fsS http://127.0.0.1:18123/healthz
 ```
+
+容器内端口须与 Dockerfile 的 HEALTHCHECK 一致（18123），改成其他端口会让健康检查永远失败。`--init` 回收 Chromium 的孤儿进程；LX 音源 worker（最多 32 个 Node 进程）与 Chromium 都吃内存和进程数，512m/128 pids 的旧示例会在音源较多时 OOM 或起不来 worker。
 
 使用 HTTPS 反向代理。路径 `/imun/` 对应 `proxy_pass http://127.0.0.1:18123/`，保留结尾斜杠。关闭此路径的访问日志，禁用共享 HTTP 缓存，请求体上限与服务端一致：通用接口 64 KiB、头像 1 MiB、歌单排序约 4 MiB（随歌单歌曲上限缩放），不要在反代层用更小的统一上限截断头像/排序；给登录注册和通用请求分别限流。禁止转发平台 Cookie。先检查 Nginx 配置再平滑加载。iOS 的 `IMUN_SERVER_URL` 在 `Sources/iOS&iPadOS/Config/Info.plist` 配置，包含 `/imun` 前缀。
 
@@ -65,7 +67,7 @@ python3 -m unittest discover -s tests -v
 
 ## 管理中心
 
-使用 `https://api.anyther.top/imun/admin/`。普通 App 用户不能登录后台。首次使用需要服务器管理员生成一次性激活码并在页面设置独立密码，6 到 12 位。服务器只保留激活码的摘要，7 天内可用一次。管理员会话最长 8 小时，退出登录会撤销当前会话。更改管理员密码会使其他设备退出。
+使用 `https://api.anyther.top/imun/admin/`。普通 App 用户不能登录后台。首次使用需要服务器管理员生成一次性激活码并在页面设置独立密码，10 到 128 位。服务器只保留激活码的摘要，7 天内可用一次。管理员会话最长 8 小时，退出登录会撤销当前会话。更改管理员密码会使其他设备退出。
 
 新部署或激活码过期且尚未激活时，在受控的服务器终端一次性执行以下命令。激活成功后删除临时文件。若已经设置了管理员密码，工具拒绝覆盖。
 
@@ -75,7 +77,7 @@ codefile=$(mktemp /opt/imun/first-use.XXXXXX)
 python3 -c 'import secrets,hashlib,sys; code=secrets.token_urlsafe(24); open(sys.argv[1],"w").write(code); print(hashlib.sha256(code.encode()).hexdigest())' "$codefile" | docker exec -i imun-catalog python -m app.activate
 ```
 
-音源管理在「音源」页：可粘贴 LX 脚本（最大 5 MB）、编辑、启停、删除、静态测试（服务器不执行脚本），或在「从仓库导入」填任意 GitHub 公开仓库地址（如预填的 `https://github.com/pdone/lx-music-source`）列出仓库内音源逐个导入，也可「一键探活」全部未导入音源（并发 2 错峰启动、可立即停止并中断在途请求，结果日志写在每行下方、不自动入库，再选择性导入，探活通过的行复用探活令牌直接入库）（列表经 GitHub API 读取默认分支并按仓库缓存 10 分钟；也可折叠展开后用任意仓库的 .js Raw 地址导入，不跟随重定向）。粘贴、Raw 与仓库导入都先探活再入库：服务器抓取脚本后以一次性令牌暂存，脚本在管理员浏览器 Web Worker 沙箱里运行（轮试几首常见歌搜歌、调 musicUrl，播放型源用预置测试曲目），其 lx.request 经服务器 SSRF 防护代理转发、播放地址经服务器 Range 严格验活（2xx、iOS 可播格式、非试听/占位）；单源探活有 60 秒总预算（超时判未检测、队列继续）；只有在手机上也会失败的证据（地址 410/404、试听占位、.ogg、脚本明确报错）才判检测失败，探活服务器出口连不上后端（上游 4xx/5xx、超时、搜不到歌、初始化超时）判未检测并写明原因。探活通过才入库，失败/未检测不入库、管理员可强制导入；同脚本或同名同版本已在库时拒绝重复导入（更新走编辑），仓库列表按 URL/脚本哈希/同名同版本标记已导入。启用的音源经 `GET /v1/me/audio-sources` 同步给已登录 App，禁用音源不对普通用户可见。因此管理路径的请求体上限需放宽到 16m（5 MB 脚本 JSON 转义后的信封，见下）。
+音源管理在「音源」页：可粘贴 LX 脚本（最大 5 MB）、编辑、启停、删除、静态测试（导入探活在管理员浏览器沙箱执行；播放解析时服务器在隔离的 Node worker 里执行已启用音源，脚本的网络请求经服务器 SSRF 防护转发），或在「从仓库导入」填任意 GitHub 公开仓库地址（如预填的 `https://github.com/pdone/lx-music-source`）列出仓库内音源逐个导入，也可「一键探活」全部未导入音源（并发 2 错峰启动、可立即停止并中断在途请求，结果日志写在每行下方、不自动入库，再选择性导入，探活通过的行复用探活令牌直接入库）（列表经 GitHub API 读取默认分支并按仓库缓存 10 分钟；也可折叠展开后用任意仓库的 .js Raw 地址导入，不跟随重定向）。粘贴、Raw 与仓库导入都先探活再入库：服务器抓取脚本后以一次性令牌暂存，脚本在管理员浏览器 Web Worker 沙箱里运行（轮试几首常见歌搜歌、调 musicUrl，播放型源用预置测试曲目），其 lx.request 经服务器 SSRF 防护代理转发、播放地址经服务器 Range 严格验活（2xx、iOS 可播格式、非试听/占位）；单源探活有 60 秒总预算（超时判未检测、队列继续）；只有在手机上也会失败的证据（地址 410/404、试听占位、.ogg、脚本明确报错）才判检测失败，探活服务器出口连不上后端（上游 4xx/5xx、超时、搜不到歌、初始化超时）判未检测并写明原因。探活通过才入库，失败/未检测不入库、管理员可强制导入；同脚本或同名同版本已在库时拒绝重复导入（更新走编辑），仓库列表按 URL/脚本哈希/同名同版本标记已导入。`GET /v1/me/audio-sources` 只向已登录 App 返回已启用音源的元数据（不含脚本），禁用音源不对普通用户可见；播放地址由服务器解析后返回。因此管理路径的请求体上限需放宽到 16m（5 MB 脚本 JSON 转义后的信封，见下）。
 
 Nginx 需要为管理页面单独保留管理员会话，App API 仍需清除 Cookie。示例配置片段应放在目标域名的 HTTPS server 块内。
 
@@ -91,7 +93,7 @@ location ^~ /imun/admin/ {
     proxy_set_header Cookie "imun_admin_session=$cookie_imun_admin_session";
     proxy_cookie_path /admin/ /imun/admin/;
     proxy_set_header Authorization "";
-    proxy_read_timeout 40s;  # probe-request forwards script timeouts up to 30s total
+    proxy_read_timeout 130s;  # repo-list single-flight can take ~50s, backup longer; 40s cut both into 504s
 }
 ```
 

@@ -848,6 +848,8 @@ class ResolveRequest(BaseModel):
     @field_validator("artists", mode="before")
     @classmethod
     def _clean_artists(cls, value):
+        if value is None:
+            return []  # absent spelling, like the handles
         if not isinstance(value, list):
             return value
         # Blank billings carry no identity (and polluted the LX
@@ -862,6 +864,11 @@ class ResolveRequest(BaseModel):
     def _duration_is_a_number(cls, value):
         # Pydantic's lax int would read JSON true as 1ms and "123"
         # as 123; neither is a duration a client meant to send.
+        # Null is the client's absent spelling (like the handles
+        # above): unknown duration, not a 422 that makes the
+        # song unplayable.
+        if value is None:
+            return 0
         if isinstance(value, (bool, str)):
             raise ValueError("时长格式不正确")
         return value
@@ -999,6 +1006,15 @@ def _title_core_raw(raw, legacy=False):
                       "", text)
         text = re.sub(r"^\s*(?:现场|演唱会)[\s\-\u2013\u2014:：]+",
                       "", text)
+        # English version word + 版 prefix ("Live版 晴天") is the
+        # same claim as 现场版晴天; it kept both core and (the
+        # marker sitting in the first suffix token, outside the
+        # version context) tag, splitting one take in two.
+        text = re.sub(
+            r"^\s*(?:live|remix|acoustic|demo|instrumental|cover|"
+            r"piano|guitar|violin|karaoke|ktv|unplugged|nightcore|"
+            r"reverb|remaster(?:ed)?)版[\s\-\u2013\u2014:：]*",
+            "", text, flags=re.I)
     text = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", text)
     # Leading boundary required: without it "Defeat"/"Gift"/"Soft"
     # lost their tails to the feat/ft inside the word (De/Gi/So),
@@ -1033,9 +1049,22 @@ def _title_core_raw(raw, legacy=False):
     # ("晴天 现场版 2024版").
     ban = "|".join(re.escape(s) for s in _CN_VERSION_BAN_SUFFIXES)
     bare = "|".join(re.escape(s) for s in _CN_VERSION_BARE_SUFFIXES)
+    # English version word + 版 suffix ("晴天 Live版" /
+    # "晴天Live版" / "晴天 - Remix版"): the parenthetical form
+    # strips with its brackets and the bare English suffix
+    # strips above, but the 版 form stayed in the core, so it
+    # never exact-matched the "(Live)" hit in identity search
+    # and filed under a different cache identity. The ASCII
+    # lookbehind keeps "Alive版" whole.
+    en_ban = (r"(?<![a-z0-9])(?:live|remix|acoustic|demo|"
+              r"instrumental|cover|piano|guitar|violin|karaoke|"
+              r"ktv|explicit|clean|intro|outro|interlude|extended|"
+              r"unplugged|nightcore|reverb|remaster(?:ed)?|"
+              r"radio edit|sped up|slowed)版")
     for _ in range(3):
         stripped = re.sub(
-            r"[\s\-\u2013\u2014]*(?:(?:" + ban + r")|(?:19|20)\d{2}版)\s*$",
+            r"[\s\-\u2013\u2014]*(?:(?:" + ban + r")|(?:19|20)\d{2}版|"
+            + en_ban + r")\s*$",
             "", text, flags=re.I)
         stripped = re.sub(
             r"[\s\-\u2013\u2014]+(?:" + bare + r")\s*$", "", stripped)
@@ -1771,15 +1800,33 @@ def _music_info(req, platform, song_id, extra=None):
         "id": song_id,
     }
     extra = extra or {}
+    # Request-carried handles belong to the carried ID only.
+    # An identity pick on the same platform is a DIFFERENT
+    # platform recording of the song: borrowing the carried
+    # strMediaMid/songId/albumAudioId built a musicInfo whose
+    # songmid named the pick while its media handles named
+    # the old recording, and sources fetching by those handles
+    # returned the wrong take.
+    carried = _carried_ids(req)
     if platform == "tx":
-        info["strMediaMid"] = extra.get("strMediaMid") or req.qq_media_mid or song_id
+        own = song_id in {carried.get("tx"), req.qq_mid,
+                          req.platform_id
+                          if req.platform == "tx" else ""} - {""}
+        info["strMediaMid"] = str(extra.get("strMediaMid") or "") \
+            or (req.qq_media_mid if own else "") or song_id
         extra_song_id = str(extra.get("songId") or "")
-        info["songId"] = int(extra_song_id) if extra_song_id.isdigit() \
+        info["songId"] = int(extra_song_id) \
+            if extra_song_id.isdigit() \
             else int(req.platform_id) if (
-                req.platform == "tx" and req.platform_id.isdigit()) else 0
+                own and req.platform == "tx"
+                and req.platform_id.isdigit()) else 0
     elif platform == "kg":
-        song_hash = (extra.get("hash") or song_id).upper()
-        album_audio_id = extra.get("albumAudioId") or req.kugou_album_audio_id
+        song_hash = str(extra.get("hash") or song_id).upper()
+        own = song_hash in {
+            (carried.get("kg") or "").upper(),
+            (req.kugou_hash or "").upper()} - {""}
+        album_audio_id = str(extra.get("albumAudioId") or "") \
+            or (req.kugou_album_audio_id if own else "")
         info["hash"] = song_hash
         info["songmid"] = album_audio_id or song_hash
         info["albumAudioId"] = album_audio_id or ""
@@ -1956,9 +2003,15 @@ def _version_tag(title, legacy=False):
             # their actual version takes in every cache. Suffix
             # tokens and parentheticals still count ("Song -
             # Live", "Song Live版", "Song (Live)").
+            # Marker + 版 anywhere ("晴天Live版", "Live版 晴天")
+            # is an unambiguous version claim even glued to the
+            # core or leading it, where the context window (suffix
+            # tokens after the first) never sees it.
             return re.search(
                 r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])",
-                context) is not None
+                context) is not None or re.search(
+                r"(?<![a-z0-9])" + re.escape(marker) + r"版",
+                folded) is not None
         if marker.endswith("版") or marker in _VERSION_ANYWHERE:
             return marker in folded
         return marker in context
@@ -1969,7 +2022,9 @@ def _version_tag(title, legacy=False):
         def present_r6(marker):
             return re.search(
                 r"(?<![a-z0-9])" + re.escape(marker) + r"(?![a-z0-9])",
-                context) is not None
+                context) is not None or re.search(
+                r"(?<![a-z0-9])" + re.escape(marker) + r"版",
+                folded) is not None
         for tag, markers in _VERSION_MARKERS_R6:
             if tag not in tags and any(
                     present_r6(marker) for marker in markers):
@@ -2025,9 +2080,10 @@ def _artist_key(artists, table=None):
 # Trailing version words that can ride after a bare title feat
 # ("晴天 feat. 蔡依林 现场版"): not part of the guest's name.
 _FEAT_TAIL = re.compile(
-    r"[\s\-\u2013\u2014]+(?:现场版|现场|演唱会版|live|remix|acoustic|"
-    r"demo|instrumental|cover|remaster(?:ed)?(?:\s+(?:19|20)\d{2})?|"
-    r"piano|guitar|karaoke|version|版)\s*$", re.I)
+    r"[\s\-\u2013\u2014]+(?:现场版|现场|演唱会版|"
+    r"(?:live|remix|acoustic|demo|instrumental|cover|"
+    r"remaster(?:ed)?(?:\s+(?:19|20)\d{2})?|"
+    r"piano|guitar|karaoke|version)版?|版)\s*$", re.I)
 
 
 def _title_feat_artists(title):
@@ -2040,6 +2096,19 @@ def _title_feat_artists(title):
     column-feat now unify."""
     folded = unicodedata.normalize("NFKC", title or "")
     guests = []
+
+    def add_segment(segment):
+        segment = re.split(r"\s+-\s+", segment)[0]
+        for part in re.split(r"[/、,&]|\band\b", segment, flags=re.I):
+            part = part.strip()
+            while True:
+                stripped = _FEAT_TAIL.sub("", part).strip()
+                if stripped == part:
+                    break
+                part = stripped
+            if part and part not in guests:
+                guests.append(part)
+
     for match in re.finditer(
             # "feat.蔡依林" (no space) is the common Chinese
             # catalogue spelling; requiring \s+ dropped the guest
@@ -2050,19 +2119,21 @@ def _title_feat_artists(title):
             r"(?<![a-z0-9])(?:(?:feat|ft)\.\s*"
             r"|(?:feat|ft|featuring)\s+)"
             r"([^)\]）】\[\(（【]+)", folded, flags=re.I):
-        segment = match.group(1)
-        # A bare feat runs to the end / a " - " version tail.
-        segment = re.split(r"\s+-\s+", segment)[0]
-        for part in re.split(r"[/、,&]|\band\b", segment, flags=re.I):
-            part = _FEAT_TAIL.sub("", part.strip()).strip()
-            # "(feat. 蔡依林 Live)" style tails, repeated.
-            while True:
-                stripped = _FEAT_TAIL.sub("", part).strip()
-                if stripped == part:
-                    break
-                part = stripped
-            if part:
-                guests.append(part)
+        add_segment(match.group(1))
+    # Other guest spellings catalogues use in the title:
+    # "(with 蔡依林)", "(duet with 蔡依林)", "(合唱：蔡依林)".
+    # The parenthetical strips from the core like feat does, so
+    # unparsed they merged with the studio cut whole -- and
+    # 合唱：蔡依林 merged with 合唱：林俊杰 under the choir tag.
+    # Parenthetical/bracketed context only: a bare "with" is
+    # ordinary title words ("Song with No Name").
+    for match in re.finditer(
+            r"[\(\[（【]\s*(?:duet\s+with|with)\s+"
+            r"([^)\]）】\[\(（【]+)[\)\]）】]", folded, flags=re.I):
+        add_segment(match.group(1))
+    for match in re.finditer(
+            r"合唱\s*[:：]\s*([^)\]）】\[\(（【]+)", folded):
+        add_segment(match.group(1))
     return guests
 
 
@@ -2318,15 +2389,21 @@ async def _unwrap_endpoint(url, timeout, source_name="",
             status = result["status"]
             if 200 <= status <= 299:
                 # fetch_public follows redirects; a landed URL is
-                # the answer, and a direct audio content-type needs
-                # no GET at all (the old code always paid a second
-                # request even when HEAD had already answered).
-                if result["url"] != url:
-                    return result["url"]
+                # the answer only when it landed on audio. A
+                # redirect to ANOTHER envelope endpoint (JSON
+                # content-type at a different URL) used to return
+                # that endpoint as the address, and the probe then
+                # killed a playable candidate on the JSON page.
+                # A direct audio content-type needs no GET at all
+                # (the old code always paid a second request even
+                # when HEAD had already answered).
                 content_type = (result["headers"].get(
                     "content-type") or "").lower()
                 if "audio/" in content_type or \
                         "application/octet-stream" in content_type:
+                    return result["url"]
+                if result["url"] != url and \
+                        "json" not in content_type:
                     return result["url"]
                 # JSON (or unlabelled) envelope: GET below reads it.
             elif status in (404, 410):
@@ -2384,10 +2461,24 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                 return url
             if isinstance(data, dict):
                 nested = data.get("data")
+                if isinstance(nested, list) and nested \
+                        and isinstance(nested[0], dict):
+                    nested = nested[0]
+                result_obj = data.get("result")
+                if isinstance(result_obj, list) and result_obj \
+                        and isinstance(result_obj[0], dict):
+                    result_obj = result_obj[0]
                 for value in (data.get("url"),
                               nested.get("url")
                               if isinstance(nested, dict) else None,
+                              result_obj.get("url")
+                              if isinstance(result_obj, dict) else None,
                               data.get("audio_url"),
+                              data.get("play_url"),
+                              data.get("music_url"),
+                              data.get("download_url"),
+                              nested.get("play_url")
+                              if isinstance(nested, dict) else None,
                               data.get("link"), data.get("src")):
                     if not isinstance(value, str) or not value.strip():
                         continue
@@ -2735,8 +2826,10 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     # hand, budget not exhausted) did not fail -- we stopped
     # waiting. Only a truly exhausted budget counts as timeout.
     grace_cut = fallback is not None and time.monotonic() < budget_end
+    timed_out = set()  # candidates already carrying a timeout row
     for task, candidate in list(pending.items()):
         if candidate.called and not won and not grace_cut:
+            timed_out.add(id(candidate))
             attempts.append(candidate.attempt(
                 "fail", "超时未响应",
                 int((time.monotonic()
@@ -2770,6 +2863,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                      min(cut, key=lambda c: c.rank).token,
                      tier_grace, background)
             for candidate in cut:
+                # A fallback winner at budget end already rowed
+                # these as 超时未响应 above; a second
+                # 高档等待超时 row for the same candidate
+                # double-counted it in the playback log.
+                if id(candidate) in timed_out:
+                    continue
                 attempts.append(candidate.attempt(
                     "fail", "高档等待超时",
                     int((time.monotonic() - (
@@ -2881,9 +2980,13 @@ def _hit_duration_ms(hit):
     def bare(value):
         if not math.isfinite(value) or value <= 0:
             return 0
-        # Bare milliseconds for a song are five-plus digits;
-        # bare seconds stay under a few thousand.
-        ms = value if value >= 20000 else value * 1000
+        # Bare milliseconds vs bare seconds: five digits cannot
+        # be seconds for a song (10000s is 2.7 hours, past the
+        # request duration cap), so a 10-20s interlude answered
+        # as 15000ms is milliseconds -- the old 20000 threshold
+        # read it as 15000 seconds and capped it at 4 hours,
+        # failing every duration gate for the short track.
+        ms = value if value >= 10000 else value * 1000
         return cap_ms if ms > cap_ms else int(ms)
 
     raw = hit.get("interval")
@@ -2894,6 +2997,20 @@ def _hit_duration_ms(hit):
     interval = str(raw or "").strip()
     if not interval:
         return 0
+    # Chinese clock spelling some catalogues answer with
+    # ("4分29秒" / "4分29" / "29秒"): unknown duration lost
+    # the gate exactly like a missing interval.
+    cn = re.fullmatch(
+        r"(?:(\d+(?:\.\d+)?)\s*分)?\s*(?:(\d+(?:\.\d+)?)\s*秒?)?",
+        interval)
+    if cn and ("分" in interval or "秒" in interval) \
+            and (cn.group(1) or cn.group(2)):
+        minutes = float(cn.group(1) or 0)
+        seconds = float(cn.group(2) or 0)
+        if seconds >= 60 and cn.group(1):
+            return 0
+        total_ms = int((minutes * 60 + seconds) * 1000)
+        return cap_ms if total_ms > cap_ms else total_ms
     if ":" not in interval:
         try:
             return bare(float(interval))
@@ -3145,6 +3262,30 @@ def _identity_key_prefix(req):
     return _identity_cache_key(req, []).rsplit("|", 1)[0] + "|"
 
 
+# Attempt reasons that prove nothing about the pick itself:
+# never asked (busy), cut off by our own budget sliver
+# (truncated / pending at budget end / grace cut), or an
+# address the server probe could not confirm either way.
+_PICK_NON_VERDICT_REASONS = frozenset({
+    "音源繁忙", "音源请求超时", "超时未响应", "高档等待超时",
+    "验活未确认", "后端无响应（超时）", "网络错误",
+    "无法确认音频大小，疑似试听/占位音频",
+})
+
+
+def _identity_pick_proven_dead(attempts):
+    """A pick race failed with at least one definitive verdict.
+
+    Only busy used to exempt the pick from eviction, so a race
+    that started late (identity search ate the budget) and
+    truncated every candidate at a sliver evicted a healthy
+    24h pick that was never fairly asked, forcing a re-search
+    on the next tap."""
+    return bool(attempts) and any(
+        attempt.get("reason") not in _PICK_NON_VERDICT_REASONS
+        for attempt in attempts)
+
+
 def _evict_identity_pick(req, platforms, pick):
     """Drop a cached pick whose race just failed on every
     candidate: it is dead (or the ID rotted), and keeping it
@@ -3390,6 +3531,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         entry = {"task": None, "waiters": 0, "fg_waiters": 0,
                  "background": background, "promoted": False,
                  "platforms": list(platforms),
+                 "duration_ms": req.duration_ms,
                  "deadline": time.monotonic() + timeout}
         task = asyncio.create_task(_run_identity_search(
             req, sources, capabilities, platforms, timeout,
@@ -3474,6 +3616,17 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         # follower does not): its miss proves nothing about the
         # uncovered platforms, so search them ourselves instead
         # of inheriting the miss.
+        return await _search_identity(
+            req, sources, capabilities, platforms, timeout,
+            background, _retried=_retried + 1)
+    leader_duration = entry.get("duration_ms") or 0
+    if pick is None and _retried < 2 and leader_duration \
+            and req.duration_ms and abs(
+                leader_duration - req.duration_ms) > 15000:
+        # The leader's miss may be duration-gated (an exact hit
+        # far from the LEADER's duration, acceptable for ours):
+        # inheriting it failed a follower whose take the search
+        # never judged. Search once for our own duration.
         return await _search_identity(
             req, sources, capabilities, platforms, timeout,
             background, _retried=_retried + 1)
@@ -3861,6 +4014,18 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             note_error_bench("error")
             note_search(source, False)
             return [], "error"
+        if not isinstance(reply, dict) \
+                or not isinstance(reply.get("results"), list):
+            # A non-dict / non-list reply crashed the whole
+            # identity search on .get, or counted as an answered
+            # empty search toward the absence proof; it is this
+            # searcher's error, nobody else's. Validated BEFORE
+            # the bench clears below: garbage used to lift its
+            # own error/slow/unsupported benches and reset the
+            # error streak, so it could never be benched.
+            note_error_bench("error")
+            note_search(source, False)
+            return [], "error"
         _clear_search_error(source, platform)
         # An answer inside the cap also lifts a slow bench and
         # the answering spelling's unsupported bench (a probed
@@ -3869,15 +4034,9 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         _clear_search_slow(source, platform)
         _clear_search_unsupported(source, platform,
                                   answered_action)
-        if not isinstance(reply, dict):
-            # A non-dict reply crashed the whole identity search
-            # on .get; it is this searcher's error, nobody else's.
-            note_error_bench("error")
-            note_search(source, False)
-            return [], "error"
         hits = []
         results = reply.get("results")
-        for hit in results if isinstance(results, list) else []:
+        for hit in results:
             if not isinstance(hit, dict):
                 continue
             song_id = _hit_id(platform, hit)
@@ -3931,7 +4090,13 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         # the health term: tx picks raced dead sources).
         duration_tier = (0 if duration_gap <= 15000
                          else 1 if duration_gap >= 10 ** 9 else 2)
-        return (0 if artist_ok else 1, duration_tier,
+        # Raceable first: a platform no source declares musicUrl
+        # on (platform_health has no entry) cannot race at all,
+        # yet an exact-duration pick there used to beat a
+        # raceable pick, build zero buckets, and fail the whole
+        # identity phase -- then cache that pick for 24h.
+        raceable = 0 if hit["platform"] in platform_health else 1
+        return (raceable, 0 if artist_ok else 1, duration_tier,
                 -platform_health.get(hit["platform"], -10 ** 9),
                 platform_pref.get(hit["platform"], 9), duration_gap)
 
@@ -4766,7 +4931,13 @@ def _upgrade_inconclusive(req, body):
               and a.get("result") != "success"]
     if not higher:
         return True
+    # 后端错误（HTTP 403/429/5xx）: the higher-tier address
+    # existed but its CDN refused/throttled/errored this once;
+    # that proves nothing about the tier existing, yet it read
+    # as a definitive failure and burned the long spell.
+    # (404/410 carry 播放地址已失效 instead and stay definitive.)
     return any(a.get("reason") in _INCONCLUSIVE_REASONS
+               or str(a.get("reason") or "").startswith("后端错误")
                for a in higher)
 
 
@@ -4883,7 +5054,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
     if entry is None:
         task = asyncio.create_task(
             _resolve_track_inner(req, user_id, background, upgrade))
-        entry = (task, background, started)
+        entry = (task, background, started, _carried_ids(req))
         _inflight[key] = entry
         _inflight_durations[key] = req.duration_ms
 
@@ -4897,6 +5068,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
     task, leader_background, leader_started = entry[:3]
     leader_duration = _inflight_durations.get(key, 0)
     own_task = None
+    own_raced = False  # this caller already ran its own race
     status, body = None, None
     if not leader and leader_duration and req.duration_ms \
             and abs(leader_duration - req.duration_ms) > 15000:
@@ -4907,6 +5079,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
         # the wrong take; race our own resolve instead. The
         # caches inside still gate on duration.
         leader_background = background
+        own_raced = True
         status, body = await _resolve_track_inner(
             req, user_id, background, upgrade)
     elif leader_background and not background and not task.done():
@@ -4975,7 +5148,8 @@ async def _resolve_track(req, user_id, log=True, background=False,
             status, body = 404, {
                 "detail": "全部音源都没有返回可播地址",
                 "attempts": []}
-    if status != 200 and not background and own_task is None:
+    if status != 200 and not background and own_task is None \
+            and not own_raced:
         # A tap that joined a losing leader (background leader
         # starved by foreground races, or a foreground leader
         # joined late in its budget) inherited that losing race
@@ -4984,8 +5158,18 @@ async def _resolve_track(req, user_id, log=True, background=False,
         # the follower's remaining budget so the client timeout
         # is honoured; the caches the leader filled still count.
         remaining = started + TOTAL_BUDGET - time.monotonic()
+        # Carried IDs the leader never raced (the dedupe key
+        # carries none): a follower holding a tx ID joining a
+        # qs leader inherited its failure even though its own
+        # carried race was never run.
+        leader_carried = entry[3] if len(entry) > 3 else {}
+        carried_unraced = any(
+            leader_carried.get(platform) != song_id
+            for platform, song_id in _carried_ids(req).items())
         if remaining > 1.0 and (leader_background
-                                or started - leader_started > 1.0):
+                                or started - leader_started > 1.0
+                                or (not leader and not own_raced
+                                    and carried_unraced)):
             if _inflight.get(key) is entry:
                 _inflight.pop(key, None)
                 _inflight_durations.pop(key, None)
@@ -5515,9 +5699,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             # merely busy (never asked) proves nothing about
             # the pick and keeps it. Cancellation (sibling won)
             # never reaches here.
-            if identity_attempts and not all(
-                    attempt["reason"] == "音源繁忙"
-                    for attempt in identity_attempts):
+            if _identity_pick_proven_dead(identity_attempts):
                 _evict_identity_pick(req, search_platforms, pick)
         if not upgrade or outcome is None \
                 or not _below_desired(req, outcome[0].token) \
@@ -5537,13 +5719,21 @@ async def _resolve_track_inner(req, user_id, background=False,
                                if p != pick["platform"]]
         order = AUTO_ORDER if req.quality == "auto" else \
             list(reversed(TOKEN_ORDER))
+        # Capable means a source that can actually RACE the
+        # higher tier on a remaining platform: musicUrl declared
+        # (a search-only source's qualitys list raced nothing,
+        # yet counted and burned the second search), token
+        # normalised like _tokens does.
         capable = any(
-            token in order
+            "musicUrl" in declared.get("actions", [])
+            and token in order
             and order.index(token) < order.index(outcome[0].token)
             for source in sources
             for platform in remaining_platforms
-            for token in ((capabilities.get(source["id"]) or {})
-                          .get(platform) or {}).get("qualitys", []))
+            for declared in [((capabilities.get(source["id"]) or {})
+                              .get(platform) or {})]
+            for token in (str(t).strip().lower()
+                          for t in declared.get("qualitys", [])))
         search_left = budget_end - time.monotonic() - 1.0
         if not remaining_platforms or not capable \
                 or search_left < 1.6:
@@ -5577,9 +5767,7 @@ async def _resolve_track_inner(req, user_id, background=False,
         finally:
             attempts.extend(attempts2)
         if outcome2 is None:
-            if attempts2 and not all(
-                    attempt["reason"] == "音源繁忙"
-                    for attempt in attempts2):
+            if _identity_pick_proven_dead(attempts2):
                 _evict_identity_pick(req, remaining_platforms, pick2)
             return outcome
         if (outcome2[0].rank, not outcome2[2]) < \

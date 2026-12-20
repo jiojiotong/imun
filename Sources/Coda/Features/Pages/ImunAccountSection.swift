@@ -24,6 +24,7 @@ struct ImunAccountSection: View {
             if api.isLoggedIn {
                 Label(api.email ?? "imun", systemImage: "person.crop.circle.fill")
                 Button("修改密码") { showChangePassword = true }
+                    .disabled(changingPassword)
                     .alert("修改 imun 密码", isPresented: $showChangePassword) {
                         SecureField("原密码", text: $currentPassword)
                         SecureField("新密码（至少 10 位）", text: $newPassword)
@@ -38,6 +39,7 @@ struct ImunAccountSection: View {
                     }
                 if let error { Text(error).font(.caption).foregroundStyle(Theme.danger) }
                 Button("退出登录", role: .destructive) { confirmLogout = true }
+                    .disabled(changingPassword || busy)
                     .confirmationDialog("退出登录？", isPresented: $confirmLogout,
                                         titleVisibility: .visible) {
                         Button("退出登录", role: .destructive) { api.logout() }
@@ -72,9 +74,10 @@ struct ImunAccountSection: View {
                     }.frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Theme.accentDeep)
+                .tint(Theme.accent)
                 .disabled(busy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
-                          || (registering && displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                          || (registering && (password.count < 10
+                              || displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)))
                 Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
                     registering.toggle()
                     error = nil
@@ -178,6 +181,8 @@ struct ImunAccountPanel: View {
     @State private var renameBusy = false
     @State private var showAvatarMenu = false
     @State private var avatarBusy = false
+    private enum LoginField { case name, email, password }
+    @FocusState private var loginField: LoginField?
     #if os(iOS)
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
@@ -308,8 +313,11 @@ struct ImunAccountPanel: View {
                             Text(api.displayName ?? displayName(email))
                                 .font(.title.bold()).lineLimit(1)
                                 .foregroundStyle(.primary)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(renameBusy)
                         .accessibilityLabel("修改名字")
                         syncButton
                     }
@@ -344,8 +352,8 @@ struct ImunAccountPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .allowsHitTesting(!isSyncing)
-        .accessibilityLabel("同步收藏")
+        .disabled(isSyncing)
+        .accessibilityLabel(isSyncing ? "正在同步收藏" : "同步收藏")
     }
 
     /// Custom avatar when set, otherwise the imun icon.
@@ -481,16 +489,20 @@ struct ImunAccountPanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Button("修改密码") { showChangePassword = true }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .contentShape(Rectangle())
+                    .disabled(changingPassword)
                 Rectangle().fill(Theme.Mono.hairline(colorScheme))
                     .frame(width: 0.5, height: 20)
                 Button("退出登录") { confirmLogout = true }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .contentShape(Rectangle())
+                    .disabled(changingPassword || renameBusy || avatarBusy)
             }
             .font(.subheadline)
             .foregroundStyle(.primary)
             .buttonStyle(.plain)
-            .padding(.vertical, 14)
+            .padding(.vertical, 2)
             Rectangle().fill(Theme.Mono.hairline(colorScheme)).frame(height: 0.5)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -502,12 +514,18 @@ struct ImunAccountPanel: View {
                 field {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
+                        .submitLabel(.next)
+                        .focused($loginField, equals: .name)
+                        .onSubmit { loginField = .email }
                 }
             }
             field {
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused($loginField, equals: .email)
+                    .onSubmit { loginField = .password }
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
@@ -517,6 +535,7 @@ struct ImunAccountPanel: View {
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
                     .submitLabel(.go)
+                    .focused($loginField, equals: .password)
                     .onSubmit {
                         guard canSubmit else { return }
                         busy = true
@@ -532,16 +551,16 @@ struct ImunAccountPanel: View {
                 submitTask = Task { await submit() }
             } label: {
                 HStack(spacing: Theme.Spacing.small) {
-                    if busy { ProgressView().tint(.white) }
+                    if busy { ProgressView().tint(Theme.Mono.background(colorScheme)) }
                     Text(registering ? "注册并登录" : "登录")
                         .font(.subheadline.weight(.semibold))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.Mono.background(colorScheme))
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
                 .background {
                     RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
-                        .fill(Theme.accentDeep)
+                        .fill(Color.primary)
                 }
                 .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
             }
@@ -554,6 +573,8 @@ struct ImunAccountPanel: View {
             }
             .font(.subheadline.weight(.medium))
             .foregroundStyle(.primary)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             .buttonStyle(.plain)
             .disabled(busy)
         }

@@ -153,8 +153,10 @@ final class EqualizerSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        // Map, not compactMap: dropping a non-number entry shifted
+        // every later band one slot left.
         let storedGains: [Float] = (defaults.array(forKey: Keys.gains) ?? [])
-            .compactMap { ($0 as? NSNumber)?.floatValue }
+            .map { ($0 as? NSNumber)?.floatValue ?? 0 }
         let storedPreamp = (defaults.object(forKey: Keys.preamp) as? NSNumber)?.floatValue ?? 0
         self.configuration = EqualizerConfiguration(
             enabled: defaults.bool(forKey: Keys.enabled),
@@ -224,13 +226,34 @@ final class EqualizerSettings: ObservableObject {
 
     @discardableResult
     func saveCustomPreset(named name: String) -> Bool {
+        saveCustomPreset(named: name, gains: configuration.gains,
+                         preamp: configuration.preamp)
+    }
+
+    /// Saves another preset's curve (the chip context menu's
+    /// "以此为基础保存"): that used to save whatever curve was
+    /// currently loaded, not the preset the menu was opened on.
+    @discardableResult
+    func saveCustomPreset(named name: String, basedOn base: EqualizerPreset) -> Bool {
+        // Load the base curve too: the saved preset becomes the
+        // selection, so leaving the old curve loaded made the
+        // first slider edit overwrite the copy with the old sound.
+        var next = configuration
+        next.gains = EqualizerConfiguration.normalizedGains(base.gains)
+        next.preamp = EqualizerConfiguration.clampedPreamp(base.preamp)
+        next.enabled = true
+        configuration = next
+        return saveCustomPreset(named: name, gains: next.gains, preamp: next.preamp)
+    }
+
+    private func saveCustomPreset(named name: String, gains: [Float], preamp: Float) -> Bool {
         let clean = normalizedPresetName(name)
         guard !clean.isEmpty, canSaveCustomPreset else { return false }
         let preset = EqualizerPreset(
             id: "\(Self.customPresetID).\(UUID().uuidString)",
             name: clean,
-            gains: configuration.gains,
-            preamp: configuration.preamp)
+            gains: gains,
+            preamp: preamp)
         customPresets.append(preset)
         persistCustomPresets()
         selectedPresetID = preset.id
@@ -318,6 +341,14 @@ final class EqualizerSettings: ObservableObject {
     }
 
     func select(_ preset: EqualizerPreset) {
+        // Selecting a hidden built-in (e.g. the AirPods 4
+        // recommendation after the user deleted that chip) left
+        // selectedPresetID pointing at a preset no chip shows, and
+        // the next launch silently fell back to flat with the
+        // hidden curve still loaded.
+        if hiddenBuiltInPresetIDs.remove(preset.id) != nil {
+            persistHiddenBuiltIns()
+        }
         var next = configuration
         next.gains = EqualizerConfiguration.normalizedGains(preset.gains)
         next.preamp = EqualizerConfiguration.clampedPreamp(preset.preamp)

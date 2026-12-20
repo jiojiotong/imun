@@ -153,6 +153,7 @@ async def request_json(
     provider: str,
     method: str,
     url: str,
+    retry: bool = True,
     **kwargs: object,
 ) -> dict:
     """Make a JSON request with bounded retries for transient errors.
@@ -184,7 +185,12 @@ async def request_json(
         raise UpstreamProviderError(
             provider, f"{provider} upstream returned HTTP {status}",
             status, retry_after=remaining)
-    retries = 2 if provider == "qishui" and path.endswith("/playlist/detail") else _RETRIES
+    # retry=False for stateful draws (qishui feed pages): the
+    # identical payload re-sent after a timeout is a second
+    # upstream draw, not a replay of the first.
+    retries = (2 if provider == "qishui"
+               and path.endswith("/playlist/detail")
+               else _RETRIES) if retry else 0
     budget = _attempt_budget(client, kwargs)
     for attempt in range(retries + 1):
         try:

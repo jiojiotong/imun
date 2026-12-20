@@ -10,6 +10,8 @@ Environment=QISHUI_BDMS_PATH=Z:\opt\imun\qishui-signer\app.asar.unpacked\bdms.no
 ExecStart=/usr/bin/wine /opt/imun/qishui-signer/node.exe signer-service.mjs
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

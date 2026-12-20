@@ -22,6 +22,11 @@ struct OfflineStoreTests {
     @Test func flacWithMPEGTransportTypeStillRequiresValidAudio() async throws {
         #expect(OfflineAudioFormat.flac.accepts(mimeType: "audio/mpeg"))
         #expect(!OfflineAudioFormat.flac.accepts(mimeType: "text/html"))
+        // Missing/odd transport types defer to MD5 + decode.
+        #expect(OfflineAudioFormat.mp3.accepts(mimeType: nil))
+        #expect(OfflineAudioFormat.m4a.accepts(mimeType: "audio/mp4a-latm"))
+        #expect(OfflineAudioFormat.flac.accepts(mimeType: "application/x-flac"))
+        #expect(!OfflineAudioFormat.mp3.accepts(mimeType: "audio/flac"))
         let fixture = try OfflineAudioFixture(.flac)
         let store = fixture.store()
         defer { try? FileManager.default.removeItem(at: store.directory) }

@@ -27,7 +27,12 @@ enum NowPlayingPresentationMetrics {
         translation: CGFloat,
         predictedTranslation: CGFloat
     ) -> Bool {
-        translation > dismissDistance || predictedTranslation > dismissPrediction
+        // The prediction only counts when the drag itself is
+        // already heading that way: a drag ending above its start
+        // with a downward flick velocity predicted past the bound
+        // and dismissed against the finger's net movement.
+        translation > dismissDistance
+            || (translation > 0 && predictedTranslation > dismissPrediction)
     }
 
     static func shouldExpandFromMiniPlayer(
@@ -35,7 +40,7 @@ enum NowPlayingPresentationMetrics {
         predictedTranslation: CGFloat
     ) -> Bool {
         translation < -miniPlayerExpandDistance
-            || predictedTranslation < -miniPlayerExpandPrediction
+            || (translation < 0 && predictedTranslation < -miniPlayerExpandPrediction)
     }
 
     /// The system can briefly report no accessory placement while it reparents

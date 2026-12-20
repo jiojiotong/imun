@@ -681,9 +681,16 @@ private struct StandardHomeView: View {
                 cornerRadius: HomeLayout.coverCornerRadius
             ) {
                 Task {
-                    if let detail = try? await NeteaseAPI.album(id: album.id) {
+                    do {
+                        let detail = try await NeteaseAPI.album(id: album.id)
+                        guard !detail.songs.isEmpty else {
+                            ToastCenter.shared.show(String(localized: "专辑暂无可播放歌曲"))
+                            return
+                        }
                         player.play(tracks: detail.songs, source: .album(album.id),
                                     context: .album(id: album.id, name: album.name))
+                    } catch {
+                        ToastCenter.shared.show(error.localizedDescription)
                     }
                 }
             }
@@ -710,14 +717,22 @@ private struct StandardHomeView: View {
 
     private func playPlaylist(_ id: Int) {
         Task {
-            guard let detail = try? await NeteaseAPI.playlistDetail(id: id) else { return }
-            var tracks = detail.playlist.tracks
-            if tracks.isEmpty {
-                let ids = detail.playlist.trackIds.map(\.id)
-                tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
+            do {
+                let detail = try await NeteaseAPI.playlistDetail(id: id)
+                var tracks = detail.playlist.tracks
+                if tracks.isEmpty {
+                    let ids = detail.playlist.trackIds.map(\.id)
+                    tracks = try await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))).songs
+                }
+                guard !tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "歌单暂无可播放歌曲"))
+                    return
+                }
+                player.play(tracks: tracks, source: .playlist(id),
+                            context: .playlist(id: id, name: detail.playlist.name))
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
             }
-            player.play(tracks: tracks, source: .playlist(id),
-                        context: .playlist(id: id, name: detail.playlist.name))
         }
     }
 }

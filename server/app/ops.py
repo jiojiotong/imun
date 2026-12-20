@@ -157,7 +157,11 @@ def sanitize_controls(value, registration_default=True):
             elif isinstance(item, float) and item.is_integer():
                 number = int(item)
             elif isinstance(item, str) and item.strip().lstrip('-').isdigit():
-                number = int(item.strip())
+                # int() refuses strings past Python's digit limit
+                # (4300): a hand-edited stored value crashed boot
+                # in the function whose contract is never raising.
+                digits = item.strip().lstrip('-')
+                number = int(item.strip()) if len(digits) <= 18 else None
             low, high = _INT_RANGES[key]
             if number is None or not low <= number <= high:
                 log.warning('controls.%s=%r unusable; default %r',

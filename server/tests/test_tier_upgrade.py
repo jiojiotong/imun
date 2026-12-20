@@ -149,12 +149,23 @@ class TierGraceTest(unittest.TestCase):
         # Unknown bitrate still caps a lossy container.
         self.assertEqual(audio_sources.probe_actual_quality(
             mp3, None, 20000), "320k")
-        flac24 = bytearray(64)
-        flac24[:4] = b"fLaC"
-        flac24[18] = 0x01
-        flac24[19] = 0x70
+        # Real STREAMINFO: 44.1kHz/2ch, bps in bytes 20/21.
+        # (The old fixture wrote the bps bits into the sample-
+        # rate bytes 18/19, matching a parser that read them
+        # from there: 44.1k/24-bit parsed as 13, 48k/16-bit
+        # as 28.)
+        def flac_head(bps, sample_rate=44100):
+            packed = (sample_rate << 44) | (1 << 41) | ((bps - 1) << 36)
+            return (b"fLaC" + bytes([0x80, 0, 0, 34]) + b"\x00" * 10
+                    + packed.to_bytes(8, "big") + b"\x00" * 22)
+        self.assertEqual(audio_sources.flac_bits_per_sample(
+            flac_head(24)), 24)
+        self.assertEqual(audio_sources.flac_bits_per_sample(
+            flac_head(16, 48000)), 16)
         self.assertEqual(audio_sources.probe_actual_quality(
-            bytes(flac24), 1000000, 20000), "flac24bit")
+            flac_head(24), 1000000, 20000), "flac24bit")
+        self.assertEqual(audio_sources.probe_actual_quality(
+            flac_head(16, 48000), 1000000, 20000), "flac")
         self.assertEqual(audio_sources.probe_actual_quality(
             b"fLaC" + b"\x00" * 60, 1000000, 20000), "flac")
         m4a = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 52

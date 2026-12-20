@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import threading
 import time
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -19,6 +20,15 @@ router = APIRouter(prefix='/admin')
 ASSETS = Path(__file__).parent / 'web'
 COOKIE = 'imun_admin_session'
 TTL = 8*3600
+
+# Serializes operator password transitions with session issuance:
+# verification/hashing stay outside, the recheck-and-commit runs
+# inside. Without it two concurrent password changes both
+# returned ok while only the last password survived (the first
+# admin's new password was dead on arrival), and a login that
+# verified the old password could mint its session after a
+# change had deleted every session, surviving the change.
+_ADMIN_WRITE_LOCK = threading.RLock()
 
 
 def digest(value):
@@ -180,27 +190,44 @@ def activate(values: Activation,request: Request,response: Response,db: Session=
 @router.post('/api/login', dependencies=[Depends(write_request)])
 def login(values: Login,request: Request,response: Response,db: Session=Depends(db_session)):
     op = db.get(Operator,1)
-    if not op or not op.password_hash or not verify_password(values.password.get_secret_value(),op.password_hash):
+    snapshot = op.password_hash if op else ''
+    if not snapshot or not verify_password(values.password.get_secret_value(),snapshot):
         log.warning('admin login failed client=%s',
                     request.client.host if request.client else 'unknown')
         raise HTTPException(401,'管理员密码不正确')
-    log.info('admin login ok client=%s',
-             request.client.host if request.client else 'unknown')
-    return sign_in(request,response,db,'管理员登录')
+    with _ADMIN_WRITE_LOCK:
+        fresh = db.get(Operator,1,populate_existing=True)
+        if not fresh or fresh.password_hash != snapshot:
+            # Password changed while pbkdf2 ran: this login
+            # verified the old password and must not mint a
+            # session that survives the change.
+            raise HTTPException(401,'管理员密码不正确')
+        log.info('admin login ok client=%s',
+                 request.client.host if request.client else 'unknown')
+        return sign_in(request,response,db,'管理员登录')
 
 
 @router.post('/api/password',dependencies=[Depends(admin_only)])
 def change(values: Change,request: Request,response: Response,db: Session=Depends(db_session)):
     op = db.get(Operator,1)
-    if not op or not verify_password(values.current.get_secret_value(),op.password_hash):
+    snapshot = op.password_hash if op else ''
+    if not snapshot or not verify_password(values.current.get_secret_value(),snapshot):
         log.warning('admin password change rejected: bad current client=%s',
                     request.client.host if request.client else 'unknown')
         raise HTTPException(403,'原密码不正确')
     if values.password.get_secret_value() != values.password.get_secret_value().strip() or not 10 <= len(values.password.get_secret_value()) <= 128 or values.password == values.current:
         raise HTTPException(422,'新密码须为 10 到 128 位、不要带首尾空格且须与原密码不同')
-    op.password_hash = hash_password(values.password.get_secret_value())
-    db.execute(delete(AdminSession))
-    return sign_in(request,response,db,'更改管理员密码，已注销其他设备')
+    new_hash = hash_password(values.password.get_secret_value())
+    with _ADMIN_WRITE_LOCK:
+        fresh = db.get(Operator,1,populate_existing=True)
+        if not fresh or fresh.password_hash != snapshot:
+            # Another window changed it first: that password is
+            # the live one, and this caller must hear so instead
+            # of an ok for a password that no longer works.
+            raise HTTPException(403,'原密码不正确')
+        fresh.password_hash = new_hash
+        db.execute(delete(AdminSession))
+        return sign_in(request,response,db,'更改管理员密码，已注销其他设备')
 
 
 @router.post('/api/logout')

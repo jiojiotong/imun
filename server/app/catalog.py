@@ -457,6 +457,7 @@ async def search(response: Response, q: str = Query(min_length=1),
                                 exc_info=True)
                     rows = None
                 if rows is not None:
+                    rows = list({x.id: x for x in rows}.values())
                     # [] is a legitimate zero-result / past-the-end
                     # page, not a failure: corpus substring matches
                     # must not resurrect songs upstream ruled out.
@@ -577,7 +578,7 @@ async def radios(response: Response,
 
 @router.get('/radios/{remote_id}', response_model=CatalogDetail)
 async def radio(response: Response, remote_id: str):
-    if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20:
+    if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
         raise HTTPException(422, '电台编号无效')
     # No shared cache: the 120s cache handed the identical radio batch
     # to the first tap, the refresh button and every refill inside the

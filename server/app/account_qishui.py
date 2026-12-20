@@ -102,6 +102,8 @@ async ({decision, general}) => {
 """
 
 def _expiry(raw, now):
+    if isinstance(raw, bool):
+        raw = None
     try:
         ttl = float(raw)
     except (ValueError, TypeError):
@@ -121,11 +123,16 @@ def _business_code(obj, data):
     for raw in (data.get('error_code'), obj.get('error_code'), obj.get('status_code')):
         if raw is None or raw == '':
             continue
-        text = str(raw)
-        if not text.isascii() or len(text) > 9 or not text.removeprefix('-').isdigit():
+        # 0.0 / " 7 " / "7.0" are the same code re-serialized;
+        # raising failed the whole login on a healthy answer.
+        # Bool stays invalid (True is not a status).
+        if isinstance(raw, bool):
             raise ValueError('invalid platform code')
-        if int(text):
-            return int(text)
+        text = str(raw).strip()
+        if not re.fullmatch(r'[+-]?[0-9]{1,9}([.]0+)?', text):
+            raise ValueError('invalid platform code')
+        if int(text.split('.')[0]):
+            return int(text.split('.')[0])
     return 0
 
 
@@ -293,13 +300,18 @@ class QishuiAccount:
                 if sep:
                     pairs[name.strip()] = value.strip()
         elif isinstance(raw, dict):
-            pairs = {str(k): str(v) for k, v in raw.items()}
+            pairs = {str(k): v for k, v in raw.items()
+                     if isinstance(v, str)}
         cookies = [{'name': name, 'value': value, 'domain': '.qishui.com',
                     'path': '/', 'secure': True}
                    for name, value in pairs.items()
                    if name in self.SESSION_COOKIES and value
                    and len(value) <= 4096
-                   and not any(c.isspace() or ord(c) < 32 for c in value)]
+                   # ';' would inject a second cookie when the
+                   # jar is later joined into one Cookie header.
+                   and not any(c == ';' or c.isspace()
+                               or ord(c) < 32 or ord(c) == 127
+                               for c in value)]
         self.has_session_cookie = any(
             c['name'] in ('sessionid', 'sessionid_ss') for c in cookies)
         if cookies and self.context:
@@ -940,7 +952,16 @@ class QishuiAccount:
         self.last_error_code = _business_code(profile, profile.get('data') if isinstance(profile.get('data'), dict) else {}) or None
         info = profile.get('my_info') or profile.get('user') or profile
         uid = info.get('id') if isinstance(info, dict) else None
-        if self.last_error_code or type(uid) not in (str, int) or str(uid).strip() in ('', '0', '-1'):
+        if isinstance(uid, float) and uid.is_integer() \
+                and 0 < uid < 10 ** 20:
+            uid = int(uid)
+        uid_text = str(uid).strip() if type(uid) in (str, int) else ''
+        # A non-numeric/negative/huge uid is not an account
+        # identity to key feed/shelf state (and A->B detection)
+        # on; only ''/'0'/'-1' were excluded before.
+        if self.last_error_code or not uid_text.isascii() \
+                or not uid_text.isdigit() or len(uid_text) > 20 \
+                or int(uid_text) <= 0:
             self._logged_in = False
             self._account_id = None
             if restoring:
@@ -951,7 +972,7 @@ class QishuiAccount:
             if self.profile_attempts >= 4:
                 return _result('failed', message='手机已确认，但汽水账号资料校验未通过。')
             return _result('processing', message='手机已确认，正在核实汽水账号。')
-        self._account_id = str(uid).strip()
+        self._account_id = uid_text
         self.last_stage = 'persist'
         # Persist on restore too: /luna/pc/me rotates session cookies
         # into the browser jar, and only saving at QR login left the
@@ -974,7 +995,11 @@ class QishuiAccount:
             self.token = None
         self._logged_in = True
         _note_healthy()
-        return _result('connected', nickname=str(info.get('nickname') or info.get('name') or '汽水音乐用户'))
+        nickname = info.get('nickname') or info.get('name')
+        return _result('connected', nickname=(
+            nickname.strip()[:128]
+            if isinstance(nickname, str) and nickname.strip()
+            else '汽水音乐用户'))
 
     async def restore(self) -> dict[str, Any]:
         self.restoring = True

@@ -34,9 +34,12 @@ final class LyricsCursor: ObservableObject {
     func synchronize(lyrics: ParsedLyrics?, at time: TimeInterval, playing: Bool,
                      rate: Double = 1, duration: TimeInterval = 0,
                      advanceTime: TimeInterval = 0, timeOffset: TimeInterval = 0, sampledAt date: Date = Date()) {
-        guard time.isFinite, timeOffset.isFinite else { return }
+        // A NaN advance/duration made every transition delay NaN
+        // and the scheduling loop below spun on Task.yield().
+        guard time.isFinite, timeOffset.isFinite,
+              advanceTime.isFinite, duration.isFinite else { return }
         let changed = self.lyrics != lyrics
-        let nextRate = playing && rate.isFinite ? max(rate, 0) : 0
+        let nextRate = playing && rate.isFinite ? min(max(rate, 0), 4) : 0
         let stateChanged = nextRate != self.rate || advanceTime != self.advanceTime || timeOffset != self.timeOffset
         let previous = LyricPlaybackTimeline.position(
             at: clock.position(at: date, duration: self.duration) + self.timeOffset + self.advanceTime, in: lines)
@@ -88,7 +91,9 @@ final class LyricsCursor: ObservableObject {
             while !Task.isCancelled {
                 guard let remaining = self?.nextTransitionDelay() else { return }
                 guard remaining > 0 else {
-                    await Task.yield()
+                    // Boundary already reached; a bare yield spun
+                    // the main actor until the clock moved.
+                    try? await Task.sleep(for: .milliseconds(1))
                     continue
                 }
                 do { try await Task.sleep(for: .seconds(remaining)) }

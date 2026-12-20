@@ -19,7 +19,9 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from qrcode import make as make_qr
 
-from .provider_base import as_dict, as_list, bounded_int, cover_url, is_private_row, string
+from .provider_base import string
+from .provider_netease import _song as _catalog_song
+from .provider_netease import _summary as _catalog_summary
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
 
@@ -93,8 +95,14 @@ def _read():
     if not isinstance(cookies, dict):
         return None
     cred = dict(cred)
+    # A cookie value carrying ';' or whitespace/control would
+    # inject extra cookies (or split the header) when catalog
+    # calls join the saved jar into one Cookie header.
     cred['cookies'] = {str(k): v for k, v in cookies.items()
-                       if isinstance(k, str) and isinstance(v, str)}
+                       if isinstance(k, str) and isinstance(v, str)
+                       and v and not any(c == ';' or c.isspace()
+                                         or ord(c) < 32 or ord(c) == 127
+                                         for c in v)}
     if not isinstance(cred.get('user_id'), (str, int)) \
             or isinstance(cred.get('user_id'), bool):
         cred.pop('user_id', None)
@@ -151,7 +159,10 @@ def absorb_cookies(cookies) -> bool:
         merged = dict(cred.get('cookies') or {})
         changed = False
         for name, value in dict(cookies).items():
-            if name in _ROTATING_COOKIES and value \
+            if name in _ROTATING_COOKIES and isinstance(value, str) \
+                    and value and not any(
+                        c == ';' or c.isspace() or ord(c) < 32
+                        or ord(c) == 127 for c in value) \
                     and merged.get(name) != value:
                 merged[name] = value
                 changed = True
@@ -213,9 +224,12 @@ def _code(raw):
     if isinstance(raw, float) and raw.is_integer():
         return int(raw)
     text = str(raw).strip()
-    if not text.removeprefix('-').isascii() or not text.removeprefix('-').isdigit() or len(text) > 9:
+    # "+200" / "200.0" are the same code re-serialized; raising
+    # here failed the whole login check on a healthy answer.
+    import re as _re
+    if not _re.fullmatch(r'[+-]?[0-9]{1,9}([.]0+)?', text):
         raise ValueError('invalid response code')
-    return int(text)
+    return int(text.split('.')[0])
 
 
 def _code_is(raw, expected):
@@ -353,7 +367,7 @@ async def check() -> dict:
                 return _result('unverified', message='未能验证已保存的网易云账号。')
             absorb_cookies(rotated)
             _mark_verified()
-            return _result('connected', nickname=user.get('nickname', ''))
+            return _result('connected', nickname=string(user.get('nickname')))
 
         f, now = _flow, time.monotonic()
         if now - f['created'] >= 300:
@@ -400,9 +414,9 @@ async def check() -> dict:
             return _result('processing', message='手机已确认，正在核实网易云账号。')
         last_stage = 'persist'
         _save({'cookies': _extract_cookies(f['client']), 'user_id': person['userId'],
-               'nickname': person.get('nickname', '')})
+               'nickname': string(person.get('nickname'))})
         _mark_verified()
-        return await _finish('connected', nickname=person.get('nickname', ''))
+        return await _finish('connected', nickname=string(person.get('nickname')))
 
 
 async def logout() -> dict:
@@ -437,33 +451,12 @@ async def logout() -> dict:
 
 
 def _song(row):
-    # Same identity bar as provider_netease._song: a daily row with a
-    # non-numeric id or no title is not a playable song, and metadata
-    # artist is the first artist (artists carries the joined names) —
-    # the joined string in `artist` broke identity matching keyed on
-    # the primary singer. Shapes go through string()/as_list like
-    # the catalog parser: ar=123 raised TypeError, name={} became
-    # the literal title "{'a': 1}", and ids had no length cap.
-    if not isinstance(row, dict): return None
-    sid = string(row.get("id"))
-    title = string(row.get("name"))
-    if (not sid.isascii() or not sid.isdigit() or len(sid) > 20
-            or sid.startswith("0") or not title):
-        return None
-    album = as_dict(row.get("al") or row.get("album"))
-    artists = [x for x in as_list(row.get("ar") or row.get("artists"))[:32]
-               if isinstance(x, dict) and string(x.get("name"))]
-    names = " / ".join(string(x["name"]) for x in artists)
-    first = artists[0] if artists else {}
-    metadata = {"artist": string(first.get("name")),
-                "artist_id": string(first.get("id")) if string(first.get("id")).isascii() and string(first.get("id")).isdigit() and len(string(first.get("id"))) <= 20 else "",
-                "artists": names,
-                "album": string(album.get("name")),
-                "album_id": string(album.get("id")) if string(album.get("id")).isascii() and string(album.get("id")).isdigit() and len(string(album.get("id"))) <= 20 else ""}
-    return CatalogItem(id=sid, provider="netease", kind="song", title=title, subtitle=names,
-        cover_url=cover_url(album.get("picUrl"), row.get("picUrl")),
-        duration_ms=bounded_int(row.get("dt") or row.get("duration")) or None,
-        metadata={k: v for k, v in metadata.items() if v})
+    # One parser for both surfaces: the account copy had drifted
+    # from the catalog one (float ids dropped, shell ar/al
+    # shadowing valid spellings, dt="-5" shadowing duration,
+    # protocol-relative covers blanked), so a daily song could
+    # lose its singer/artwork that the same song kept in search.
+    return _catalog_song(row) if isinstance(row, dict) else None
 
 
 def saved_cookies() -> dict:
@@ -530,6 +523,8 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     # out of the fallback contract: callers expect None, not a crash.
     body = data.get("data")
     songs = body.get("dailySongs") if isinstance(body, dict) else None
+    if isinstance(songs, dict):
+        songs = list(songs.values())
     if not isinstance(songs, list):
         songs = []
     # Parse/dedupe before slicing: slicing first let invalid or
@@ -543,23 +538,10 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
 
 
 def _playlist(row):
-    if not isinstance(row, dict):
-        return None
-    pid = string(row.get("id"))
-    # isdigit() alone accepts Unicode digits (e.g. Arabic-Indic)
-    # that no detail endpoint can open.
-    if not pid.isascii() or not pid.isdigit() or len(pid) > 20 or pid.startswith("0"):
-        return None
-    if is_private_row(row):
-        return None
-    creator = as_dict(row.get("creator"))
-    return CatalogItem(
-        id=pid, provider="netease", kind="playlist",
-        title=string(row.get("name")),
-        subtitle=string(creator.get("nickname")),
-        cover_url=cover_url(row.get("coverImgUrl"), row.get("picUrl")),
-        play_count=bounded_int(row.get("playCount")),
-        track_count=bounded_int(row.get("trackCount")))
+    # Same delegation as _song: playCount="abc" shadowing a
+    # valid play_count and protocol-relative covers blanking
+    # were account-shelf-only losses.
+    return _catalog_summary(row) if isinstance(row, dict) else None
 
 
 async def personalized_playlists(count: int) -> list[CatalogItem] | None:
@@ -592,6 +574,8 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
         return None
     found = {}
     rows = data.get("result")
+    if isinstance(rows, dict):
+        rows = list(rows.values())
     for row in (rows[:1000] if isinstance(rows, list) else []):
         if (item := _playlist(row)) and item.title:
             found.setdefault(item.id, item)

@@ -44,7 +44,9 @@ function lxWorkerMain() {
   };
   // Compact MD5 (RFC 1321), enough for lx.utils.crypto.md5.
   const md5 = (input) => {
-    const bytes = Array.from(new TextEncoder().encode(String(input)));
+    if (typeof input !== 'string') throw new Error('param required a string');
+    if (input.length > 4 * 1024 * 1024) throw new Error('Input too long');
+    const bytes = Array.from(new TextEncoder().encode(input));
     const bitLen = bytes.length * 8;
     bytes.push(0x80);
     while (bytes.length % 64 !== 56) bytes.push(0);
@@ -225,14 +227,37 @@ function lxWorkerMain() {
     currentScriptInfo: {},
     request(url, options, callback) {
       if (typeof options === 'function') { callback = options; options = {}; }
+      if (typeof callback !== 'function') throw new Error('callback required a function');
       const opts = options || {};
+      const failSoon = (message) => {
+        setTimeout(() => callback(new Error(message), null, null), 0);
+        return () => {};
+      };
+      // Same pending cap as the server worker: an interval
+      // flooding lx.request used to queue unbounded proxy
+      // fetches in the admin page for the whole probe budget.
+      if (pending.size >= 64) return failSoon('Too many pending requests');
+      let body = opts.body === undefined ? null : opts.body;
+      let bodyBase64 = null;
+      if (body !== null && typeof body === 'object' &&
+          (ArrayBuffer.isView(body) || body instanceof ArrayBuffer)) {
+        // A Uint8Array JSON-serializes to {"0":...} on the way
+        // to the proxy; send real bytes as base64 instead.
+        const bytes = toBytes(body);
+        if (bytes.length > 256 * 1024) return failSoon('Request body too large');
+        bodyBase64 = b64Encode(bytes);
+        body = null;
+      } else if (body !== null && typeof body !== 'string' &&
+                 typeof body !== 'object') {
+        return failSoon('Unsupported request body type');
+      }
       const id = String(requestSeq++);
       pending.set(id, callback);
       self.postMessage({
         type: 'request', id, url: String(url),
         method: String(opts.method || 'get').toUpperCase(),
         headers: opts.headers || {},
-        body: opts.body === undefined ? null : opts.body,
+        body, bodyBase64,
         form: opts.form || null,
         formData: opts.formData === undefined ? null : opts.formData,
         binary: opts.binary === true,
@@ -272,7 +297,9 @@ function lxWorkerMain() {
       crypto: {
         md5,
         randomBytes(size) {
-          const bytes = new Uint8Array(size);
+          const n = Math.floor(Number(size));
+          if (!(n >= 0) || n > 1024 * 1024) throw new Error('Invalid size');
+          const bytes = new Uint8Array(n);
           crypto.getRandomValues(bytes);
           return bytes;
         },

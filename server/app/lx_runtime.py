@@ -101,6 +101,8 @@ def _node_binary():
 
 
 _permission_flags = None
+_permission_flags_until = 0.0
+_PROBE_CACHE_SECONDS = 300.0
 _permission_lock = threading.Lock()
 
 
@@ -112,12 +114,18 @@ def _node_permission_flags(node):
     child-process access to the worker; it does not restrict network,
     which is why lx.request is still parent-forwarded.
     """
-    global _permission_flags
+    global _permission_flags, _permission_flags_until
     with _permission_lock:
-        if _permission_flags is not None:
+        if (_permission_flags is not None
+                and time.monotonic() < _permission_flags_until):
             return _permission_flags
         flags = _probe_permission_flags(node)
+        # Cache with a TTL, not forever: one probe that timed
+        # out under load (or ran before Node was installed)
+        # used to leave every worker unsandboxed until the
+        # server restarted, with only the first warning logged.
         _permission_flags = flags
+        _permission_flags_until = time.monotonic() + _PROBE_CACHE_SECONDS
         return flags
 
 
@@ -157,7 +165,7 @@ def _probe_permission_flags(node):
 # cap and the log says so instead of every source dying.
 _MEMORY_LIMIT_CANDIDATES = (1536, 2048, 3072)  # MiB of address space
 _memory_limit = None
-_memory_limit_probed = False
+_memory_limit_until = 0.0
 
 
 def _apply_worker_limits(limit_bytes):
@@ -177,11 +185,12 @@ def _apply_worker_limits(limit_bytes):
 
 def _node_memory_limit(node):
     """Address-space cap (bytes) this Node starts under, or None."""
-    global _memory_limit, _memory_limit_probed
+    global _memory_limit, _memory_limit_until
     with _permission_lock:
-        if _memory_limit_probed:
+        if time.monotonic() < _memory_limit_until:
             return _memory_limit
-        _memory_limit_probed = True
+        _memory_limit_until = time.monotonic() + _PROBE_CACHE_SECONDS
+        _memory_limit = None
         if resource is None:
             return None
         for mib in _MEMORY_LIMIT_CANDIDATES:
@@ -276,6 +285,7 @@ class _Worker:
         self._checking_alive = False
         self._forward_error_sends = 0
         self._wire_error_logged = False
+        self._death_noted = False
         self._pool = None
         self._reader = None
         self._stderr_drain = None
@@ -383,6 +393,10 @@ class _Worker:
                     pass
             except asyncio.CancelledError:
                 proc.kill()
+                for task in (self._reader, self._stderr_drain):
+                    if task is not None \
+                            and task is not asyncio.current_task():
+                        task.cancel()
                 raise
         for task in (self._reader, self._stderr_drain):
             if task is not None and task is not asyncio.current_task():
@@ -410,8 +424,14 @@ class _Worker:
 
     async def _drain_stderr(self):
         # Discard: script stderr must never reach logs or clients.
+        # Capture the process: kill() nulls self.proc, possibly
+        # before this task first runs, and the resulting
+        # AttributeError escaped as an unretrieved task error.
+        proc = self.proc
+        if proc is None or proc.stderr is None:
+            return
         try:
-            while await self.proc.stderr.read(65536):
+            while await proc.stderr.read(65536):
                 pass
         except (asyncio.CancelledError, OSError, ValueError):
             pass
@@ -425,13 +445,19 @@ class _Worker:
         # resolve paid a respawn. An oversized line is now
         # discarded up to its newline and the worker lives;
         # the call that sent it times out / errors on its own.
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            if not self.dead:
+                self._note_unexpected_death()
+                asyncio.create_task(self.kill())
+            return
         buffer = bytearray()
         discarding = False
         scan_from = 0   # newline search resume point: rescanning
         # a multi-MB partial line per 64KB chunk is quadratic
         try:
             while True:
-                chunk = await self.proc.stdout.read(65536)
+                chunk = await proc.stdout.read(65536)
                 if not chunk:
                     break
                 buffer.extend(chunk)
@@ -861,6 +887,13 @@ class _Worker:
         asyncio.create_task(self._check_alive())
 
     def _note_unexpected_death(self):
+        # Once per worker: reader EOF and a failed ping can
+        # both report the same death, and double-counting
+        # tripped the 3-death crash-loop pause after only two
+        # real deaths.
+        if self._death_noted:
+            return
+        self._death_noted = True
         if self._pool is not None:
             self._pool._note_death(self)
 
@@ -957,7 +990,15 @@ class LXPool:
                 # script edit (hash change) retries immediately.
                 raise LXError(failed[2])
             worker = self._workers.get(source_id)
-            if worker is not None and (worker.dead or worker.script_hash != script_hash):
+            if worker is not None and (worker.dead
+                                       or worker.script_hash != script_hash
+                                       or worker.name != source["name"]
+                                       or worker.version
+                                       != (source.get("version") or "")):
+                # Name/version ride in the frozen
+                # currentScriptInfo sent at load: reusing the
+                # worker after a rename-only edit left scripts
+                # reading the old name/version indefinitely.
                 self._forget(worker)
                 asyncio.create_task(worker.kill())
                 worker = None

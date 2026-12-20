@@ -128,6 +128,8 @@ struct SectionHeader: View {
                         DisclosureChevron()
                             .offset(x: isHovering ? 2 : 0)
                     }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .scrollAwareHover { hovering in
@@ -189,13 +191,16 @@ struct PlayOverlayButton: View {
     var visible: Bool
     var size: CGFloat = 40
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         #if os(macOS)
         Button(action: action) {
             Image(systemName: "play.fill")
                 .font(.system(size: size * 0.38, weight: .bold))
-                .foregroundStyle(.white)
+                // Theme.accent is near-white in dark mode; a white
+                // glyph on it vanished on hover.
+                .foregroundStyle(colorScheme == .dark ? Theme.accentDeep : Color.white)
                 .frame(width: size, height: size)
                 .background(Theme.accent.opacity(0.92), in: Circle())
                 .shadow(color: .black.opacity(0.3), radius: 8, y: 3)

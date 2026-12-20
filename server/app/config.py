@@ -78,12 +78,19 @@ class Settings(BaseSettings):
         # An empty cache dir is Path('') == '.', so health/
         # identity/cache files silently landed in the process cwd
         # (/app in the container) instead of the mounted cache.
-        for name, value in (('SONG_CACHE_DIR', self.song_cache_dir),
-                            ('SONG_CACHE_NAS_DIR',
-                             self.song_cache_nas_dir)):
-            if not value.strip() or not Path(value).is_absolute():
-                raise RuntimeError(
-                    f'Set {name} to an absolute path')
+        # The NAS dir alone may be empty: that is the documented
+        # "no archive" configuration song_cache/admin already
+        # handle, and rejecting it here made local-only operation
+        # unbootable instead of merely unarchived.
+        if not self.song_cache_dir.strip() \
+                or not Path(self.song_cache_dir).is_absolute():
+            raise RuntimeError(
+                'Set SONG_CACHE_DIR to an absolute path')
+        if self.song_cache_nas_dir.strip() \
+                and not Path(self.song_cache_nas_dir).is_absolute():
+            raise RuntimeError(
+                'Set SONG_CACHE_NAS_DIR to an absolute path '
+                '(or empty for no NAS archive)')
 
 
 def secret_value(value: SecretStr) -> str:

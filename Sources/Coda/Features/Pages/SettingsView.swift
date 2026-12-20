@@ -84,6 +84,9 @@ struct SettingsView: View {
             .pageFormRows()
         }
         .pageFormStyle()
+        // Sheet-hosted settings must not inherit a chromatic tint:
+        // toggles and pickers stay ink like the rest of the chrome.
+        .tint(Theme.accent)
         .nativeTabBarScrolling()
         // Host presentations on the Form, never on a Section: iOS dismisses them when the List re-renders.
         #if os(macOS)

@@ -78,6 +78,7 @@ struct PressableButtonStyle: ButtonStyle {
 /// Filter chips (category pickers).
 struct ChipButtonStyle: ButtonStyle {
     var isSelected: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     #if os(macOS)
     @State private var isHovering = false
@@ -89,6 +90,7 @@ struct ChipButtonStyle: ButtonStyle {
             .font(Theme.Typography.secondary.weight(isSelected ? .semibold : .medium))
             .padding(.horizontal, Theme.Spacing.control)
             .padding(.vertical, Theme.Spacing.small)
+            .frame(minHeight: 44)
             .background(
                 Capsule().fill(
                     isSelected
@@ -96,7 +98,7 @@ struct ChipButtonStyle: ButtonStyle {
                         : AnyShapeStyle(.primary.opacity(isHovering ? 0.1 : 0.06))
                 )
             )
-            .foregroundStyle(isSelected ? .white : .primary)
+            .foregroundStyle(isSelected ? (colorScheme == .dark ? Theme.accentDeep : Color.white) : Color.primary)
             .scaleEffect(configuration.isPressed ? 0.95 : (isHovering ? 1.03 : 1.0))
             .animation(AppAnimation.spring, value: configuration.isPressed)
             .animation(AppAnimation.spring, value: isHovering)
@@ -106,6 +108,7 @@ struct ChipButtonStyle: ButtonStyle {
             .font(Theme.Typography.secondary.weight(isSelected ? .semibold : .medium))
             .padding(.horizontal, Theme.Spacing.control)
             .padding(.vertical, Theme.Spacing.small)
+            .frame(minHeight: 44)
             .background(
                 Capsule().fill(
                     isSelected
@@ -113,7 +116,7 @@ struct ChipButtonStyle: ButtonStyle {
                         : AnyShapeStyle(.primary.opacity(0.06))
                 )
             )
-            .foregroundStyle(isSelected ? .white : .primary)
+            .foregroundStyle(isSelected ? (colorScheme == .dark ? Theme.accentDeep : Color.white) : Color.primary)
             .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
             .animation(AppAnimation.spring, value: configuration.isPressed)
         #endif

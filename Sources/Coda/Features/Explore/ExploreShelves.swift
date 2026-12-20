@@ -43,6 +43,7 @@ private struct ExploreCategoryShelf: View {
                 HStack(spacing: Theme.Spacing.control) {
                     Text(error).foregroundStyle(.secondary).lineLimit(2)
                     Button("重试") { Task { await model.refresh(force: true) } }
+                        .frame(minHeight: 44)
                 }
                 .font(Theme.Typography.secondary)
                 .frame(maxWidth: .infinity, minHeight: 64)
@@ -69,7 +70,7 @@ private struct ExploreCategoryShelf: View {
 
     private var pageLoading: HorizontalPageLoading {
         .init(hasMore: model.hasMore, isLoading: model.isLoading, error: model.errorMessage,
-              loadMore: { await model.loadMore() }, revision: model.playlists.count)
+              loadMore: { await model.loadMore() }, revision: model.pageRevision)
     }
 
     private func play(_ playlist: PlaylistSummary) async {
@@ -88,8 +89,23 @@ struct ExploreCategoryView: View {
     var body: some View {
         ScenePreservingScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                if let error = model.errorMessage {
+                if let error = model.errorMessage, model.playlists.isEmpty {
                     ErrorStateView(message: error) { Task { await model.refresh(force: true) } }
+                } else if let error = model.errorMessage {
+                    // A failed next page must not reset the list the
+                    // user already scrolled through: retry that page.
+                    HStack(spacing: 12) {
+                        Text(error).font(.subheadline).foregroundStyle(.secondary)
+                        Button(model.hasMore ? "重试加载更多" : "重试") {
+                            Task {
+                                if model.hasMore { await model.loadMore() }
+                                else { await model.refresh(force: true) }
+                            }
+                        }
+                            .font(.subheadline).frame(minHeight: 44)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, phoneLayout.contentInset)
                 }
                 CardGrid {
                     ForEach(Array(model.playlists.enumerated()), id: \.element.id) { index, playlist in
@@ -111,6 +127,7 @@ struct ExploreCategoryView: View {
                         .padding(.vertical, Theme.Spacing.phonePage)
                 } else if model.hasMore && model.errorMessage == nil {
                     Color.clear.frame(height: 1)
+                        .id(model.pageRevision)
                         .onAppear { Task { await model.loadMore() } }
                 } else if model.playlists.isEmpty, model.errorMessage == nil, model.selectedCategory == category {
                     EmptyStateView(icon: "music.note.list", title: "暂无歌单")
@@ -122,6 +139,7 @@ struct ExploreCategoryView: View {
         }
         .monoPageBackground()
         .navigationTitle(LocalizedStringKey(category))
+        .refreshable { await model.refresh(force: true) }
         .task {
             if model.selectedCategory != category {
                 model.select(category)
@@ -142,6 +160,10 @@ private enum ExplorePlayback {
                 tracks = try await NeteaseAPI.songDetails(ids: Array(detail.playlist.trackIds.prefix(500).map(\.id))).songs
             }
             guard !Task.isCancelled else { return }
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show(String(localized: "歌单暂无可播放歌曲"))
+                return
+            }
             PlayerService.shared.play(tracks: tracks, source: .playlist(playlist.id),
                                       context: .playlist(id: playlist.id, name: playlist.name))
         } catch {

@@ -140,7 +140,10 @@ def qishui_playlist(raw: dict[str, Any]) -> CatalogItem | None:
     if is_private_row(raw):
         return None
     return CatalogItem(id=remote_id, provider='qishui', kind='playlist', title=title,
-        subtitle=first_text(as_dict(raw.get('owner')).get('nickname'), raw.get('desc'))[:256],
+        subtitle=first_text(
+            raw.get('owner') if isinstance(raw.get('owner'), str)
+            else as_dict(raw.get('owner')).get('nickname'),
+            raw.get('desc'))[:256],
         cover_url=_first_cover(raw.get('url_cover'), raw.get('cover_url')),
         play_count=first_positive(raw.get('count_play'),
                                   raw.get('play_count')),
@@ -229,9 +232,13 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
     # "no artists": as_list dropped it and the song lost its singer
     # for identity matching.
     raw_artists = raw.get('artists')
-    if isinstance(raw_artists, dict):
+    if isinstance(raw_artists, (dict, str)):
         raw_artists = [raw_artists]
     for a in as_list(raw_artists)[:32]:
+        # Bare-string artist entries carry the same singer
+        # identity as the dict form (see provider_netease).
+        if isinstance(a, str):
+            a = {'name': a}
         if not isinstance(a, dict):
             continue
         name = first_text(a.get('name'), a.get('simple_display_name'),
@@ -240,8 +247,14 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
             artists.append(a)
             names.append(name)
     album = as_dict(raw.get('album'))
-    if not album and isinstance(raw.get('album'), list):
-        album = next((a for a in raw['album'] if isinstance(a, dict)), {})
+    if isinstance(raw.get('album'), list):
+        # First *usable* album, not first dict: a shell {} at
+        # the head shadowed the named/covered album beside it.
+        album = next((a for a in raw['album']
+                      if isinstance(a, dict)
+                      and (first_text(a.get('name'))
+                           or a.get('url_cover')
+                           or a.get('cover_url'))), album)
     meta = {'artist': names[0] if names else '', 'artist_id': id_text(artists[0].get('id')) if artists else '',
             'album': first_text(album.get('name'), raw.get('album_name')), 'album_id': id_text(album.get('id'))}
     return CatalogItem(id=sid, provider='qishui', kind='song', title=title,

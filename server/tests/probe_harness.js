@@ -341,5 +341,36 @@ const deps = (media) => ({
     assert.strictEqual(seen.length, 3);
   }
 
+  // Binary lx.request bodies ride as base64, not as a
+  // JSON-serialized Uint8Array ({"0":...}).
+  {
+    const binarySource = header('二进制源') + `
+      const { EVENT_NAMES, on, send, request } = globalThis.lx;
+      on(EVENT_NAMES.request, ({ action }) => {
+        if (action === 'musicUrl') return new Promise((resolve, reject) => {
+          request('https://backend.example/api',
+            { method: 'post', body: new Uint8Array([1, 2, 250]) },
+            (err, resp) => err ? reject(err) : resolve(resp.body.url));
+        });
+        throw new Error('unsupported');
+      });
+      send(EVENT_NAMES.inited, { sources: { wy: { name: 'wy', type: 'music',
+        actions: ['musicUrl'], qualitys: ['128k'] } } });`;
+    let seen = null;
+    verdict = await probeScript(binarySource, {
+      proxy: async (req) => {
+        seen = req;
+        return { status: 200, headers: {},
+                 body: JSON.stringify({ url: 'https://cdn.example/song.mp3' }) };
+      },
+      media: async () => ({ ok: true, message: '地址可播' }),
+      catalog: async () => null,
+    });
+    assert.strictEqual(verdict.status, 'ok', JSON.stringify(verdict));
+    assert.strictEqual(seen.body, null);
+    assert.strictEqual(seen.bodyBase64,
+      Buffer.from([1, 2, 250]).toString('base64'));
+  }
+
   console.log('probe harness OK');
 })().catch((err) => { console.error(err); process.exit(1); });

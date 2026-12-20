@@ -86,6 +86,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
         return duration
     }
+    /// Positions entering the deck: a plain lower-bound clamp
+    /// passes NaN through (every comparison is false) and lets
+    /// infinity reach the decoder's seek; both stall the load
+    /// instead of failing it. Non-finite means the start.
+    static func sanitizedPosition(_ seconds: TimeInterval) -> TimeInterval {
+        seconds.isFinite ? max(seconds, 0) : 0
+    }
     var rate: Float {
         get { state == .playing ? playbackRate : 0 }
         set {
@@ -116,7 +123,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         itemIdentifier = identifier
         self.source = source
         wantsPlayback = autoplay
-        initialSeek = max(startAt, 0)
+        initialSeek = Self.sanitizedPosition(startAt)
         isSeeking = true
         transition(to: .loading)
         let format = await AudioPlaybackFormat.load(from: source)
@@ -242,22 +249,22 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         // when playback starts, instead of seeking a player that has
         // not started (which lost the target or restarted buffering).
         if loadContinuation != nil {
-            initialSeek = max(seconds, 0)
+            initialSeek = Self.sanitizedPosition(seconds)
             return
         }
-        guard let player else { initialSeek = max(seconds, 0); return }
+        guard let player else { initialSeek = Self.sanitizedPosition(seconds); return }
         isSeeking = true
         finishedPosition = nil
         endedNaturally = false
         player.volume = 0
         transition(to: .loading)
         if player.state == .stopped, let source {
-            initialSeek = max(seconds, 0)
+            initialSeek = Self.sanitizedPosition(seconds)
             currentEntryID = nil
             player.play(url: source)
             return
         }
-        player.seek(to: max(seconds, 0))
+        player.seek(to: Self.sanitizedPosition(seconds))
         player.resume()
     }
 

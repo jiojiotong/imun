@@ -45,20 +45,32 @@ class LicensedCatalog:
                 if song.kind!='song' or song.provider!=name or not song.id or not song.title:
                     raise ValueError('incorrect provider')
                 song.metadata={k:v for k,v in song.metadata.items() if k in allowed}
-                self.songs[song.id]=song
+                if song.cover_url and not song.cover_url.startswith('https://'):
+                    song.cover_url=''
+                # First sighting wins: a later playlist's poorer
+                # copy of the same song overwrote the richer one
+                # in search results.
+                self.songs.setdefault(song.id,song)
 
     async def playlists(self,limit):
+        # Clamp + copies + play_count: limit=-1 sliced from the
+        # wrong end, the summary dropped play_count the detail
+        # carried, and shared objects let a caller's mutation
+        # rewrite the export for every later request.
+        limit=max(0,min(int(limit),100))
         return [CatalogItem(id=r.id,provider=self.name,kind='playlist',title=r.title,subtitle=r.subtitle,
-                            track_count=len(r.items),cover_url=r.cover_url) for r in list(self.playlist_map.values())[:limit]]
+                            track_count=len(r.items),play_count=r.play_count,
+                            cover_url=r.cover_url) for r in list(self.playlist_map.values())[:limit]]
 
     async def playlist(self,remote_id):
         if remote_id not in self.playlist_map:
             raise HTTPException(404,'授权目录中无此歌单')
-        return self.playlist_map[remote_id]
+        return self.playlist_map[remote_id].model_copy(deep=True)
 
     async def search_songs(self,query,limit,offset):
+        limit=max(0,min(int(limit),100)); offset=max(0,int(offset))
         term=query.casefold()
-        return [song for song in self.songs.values() if term in
+        return [song.model_copy(deep=True) for song in self.songs.values() if term in
                 ' '.join([song.title,song.subtitle,song.metadata.get('album','')]).casefold()][offset:offset+limit]
 
 

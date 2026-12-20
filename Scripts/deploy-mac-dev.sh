@@ -17,7 +17,7 @@ fi
 source "$ROOT/Scripts/app-identity.sh"
 export CODA_BUILD_BUNDLE_ID="$DEV_BUNDLE_ID"
 bash "$ROOT/Scripts/build-app.sh" "${1:-debug}"
-python3 - "$ROOT" "$IDENTITY" "$DEV_BUNDLE_ID" <<'PY'
+python3 - "$ROOT" "$IDENTITY" "$DEV_BUNDLE_ID" "$APP_NAME" <<'PY'
 import hashlib
 import os
 import plistlib
@@ -28,10 +28,13 @@ import sys
 import tempfile
 import time
 
-root, identity, bundle_id = sys.argv[1:]
-source = root + '/.build/app/Coda.app'
+root, identity, bundle_id, app_name = sys.argv[1:]
+# build-app.sh bundles .build/app/<APP_NAME>.app with the
+# executable named APP_NAME inside; this script hardcoded the
+# pre-rename bundle name and could never find the build.
+source = root + '/.build/app/' + app_name + '.app'
 destination = '/Applications/imun Dev.app'
-process_pattern = '^/Applications/imun Dev.app/Contents/MacOS/Coda$'
+process_pattern = '^/Applications/imun Dev.app/Contents/MacOS/' + app_name + '$'
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
@@ -42,8 +45,8 @@ def running():
 def executable_hash(bundle):
     # Re-signing changes the Mach-O signature, so compare unsigned copies.
     with tempfile.TemporaryDirectory() as temporary:
-        binary = temporary + '/Coda'
-        shutil.copy2(bundle + '/Contents/MacOS/Coda', binary)
+        binary = temporary + '/' + app_name
+        shutil.copy2(bundle + '/Contents/MacOS/' + app_name, binary)
         run('codesign', '--remove-signature', binary)
         with open(binary, 'rb') as stream:
             return hashlib.sha256(normalize_linkedit(bytearray(stream.read()))).hexdigest()

@@ -139,13 +139,18 @@ struct PlaylistDetailView: View {
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $playlistName)
             Button("保存") { renamePlaylist() }
+                .disabled(playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
         }
     }
 
     private func renamePlaylist() {
         guard !isRenaming, !isDeleting, isOwnPlaylist, !isLikedPlaylist else { return }
-        let name = playlistName
+        let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            ToastCenter.shared.show(String(localized: "歌单名称不能为空"))
+            return
+        }
         isRenaming = true
         Task {
             defer { isRenaming = false }
@@ -386,7 +391,13 @@ struct PlaylistDetailView: View {
     }
 
     /// Gray tracks resolve from other sources, so every track is playable.
-    private var playable: [Track] { model.orderedTracks }
+    /// With an in-playlist search active, play-all matches the rows on
+    /// screen instead of silently playing the whole playlist.
+    private var playable: [Track] {
+        guard model.loadedScope == account.offlineScope else { return [] }
+        return model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? model.orderedTracks : model.filteredTracks
+    }
 
     private func startHeartbeat() {
         Task {

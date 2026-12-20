@@ -36,6 +36,12 @@ if [ -z "${BUILD_NUMBER:-}" ]; then
   exit 1
 fi
 
+case "$VERSION" in
+  *[!0-9.]*|'') echo "ERROR: version '$VERSION' is not a dotted version" >&2; exit 1 ;;
+esac
+case "$BUILD_NUMBER" in
+  *[!0-9]*|'') echo "ERROR: BUILD_NUMBER '$BUILD_NUMBER' is not a number" >&2; exit 1 ;;
+esac
 [ -f "$IPA" ] || { echo "ERROR: no IPA at $IPA" >&2; exit 1; }
 [ -s "$NOTES" ] || { echo "ERROR: release notes at $NOTES are missing or empty" >&2; exit 1; }
 
@@ -70,6 +76,7 @@ NOTES_JSON="$(
         else if (c == "\"") out = out "\\\""
         else if (c == "\t") out = out "\\t"
         else if (c == "\r") out = out "\\r"
+        else if (c < " ") { code = index("\001\002\003\004\005\006\007\010\011\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037", c); out = out sprintf("\\u%04x", code >= 10 ? code + 1 : code) }
         else                out = out c
       }
       return out

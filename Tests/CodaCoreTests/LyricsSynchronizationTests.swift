@@ -200,6 +200,23 @@ import Testing
         #expect(cursor.playbackTime == -0.1)
     }
 
+    @Test func bracketedTimeInsideLyricTextIsNotARepeatStamp() {
+        let lines = TimedLyricParser.parseLRC(
+            "[00:12.00]他说[01:30]见\n[00:20.00][01:00.00]副歌")
+        #expect(lines.count == 3)
+        #expect(lines.first?.text == "他说[01:30]见")
+        #expect(lines.filter { $0.text == "副歌" }.map(\.time) == [20, 60])
+    }
+
+    @MainActor @Test func nanAdvanceDoesNotPoisonTheCursor() {
+        let lyrics = ParsedLyrics(lines: [LyricLine(id: 0, time: 10, text: "第一句")])
+        let cursor = LyricsCursor()
+        cursor.synchronize(lyrics: lyrics, at: 10, playing: true, advanceTime: .nan)
+        #expect(cursor.activeIndex == nil)
+        cursor.synchronize(lyrics: lyrics, at: 10, playing: false)
+        #expect(cursor.activeIndex == 0)
+    }
+
     @MainActor @Test func seekAndReplacementCancelThePreviousSongTransition() async throws {
         let first = ParsedLyrics(lines: [LyricLine(id: 0, time: 0.05, text: "旧歌")])
         let replacement = ParsedLyrics(lines: [LyricLine(id: 0, time: 10, text: "新歌")])

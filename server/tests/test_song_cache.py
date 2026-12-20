@@ -449,7 +449,12 @@ def exercise():
             'flac', 'm4a', b'\x00' * 64, 1000000, 0) == '320k'
 
         # A claimed-flac download serving MP3 bytes lands as 128k.
-        mp3_audio = b'ID3' + b'\x00' * (320000 - 3)
+        # Realistic MP3 bytes: ID3v2 tag (100-byte body) then
+        # frame sync -- ID3 + zeros alone is no container at
+        # all and the landing magic now refuses it.
+        mp3_audio = (b'ID3\x04\x00\x00\x00\x00\x00\x64'
+                     + b'\x00' * 100 + b'\xff\xfb'
+                     + b'\x00' * (320000 - 112))
         real_client = audio_sources._shared_probe_client
 
         def mp3_handler(request):

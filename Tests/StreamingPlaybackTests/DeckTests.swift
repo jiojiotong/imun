@@ -18,6 +18,13 @@ final class DeckTests: XCTestCase {
         XCTAssertEqual(AudioPlaybackDeck.validatedDuration(274, referenceDuration: 0), 274)
     }
 
+    func testNonFiniteSeekPositionsMeanTheStart() {
+        XCTAssertEqual(AudioPlaybackDeck.sanitizedPosition(.nan), 0)
+        XCTAssertEqual(AudioPlaybackDeck.sanitizedPosition(.infinity), 0)
+        XCTAssertEqual(AudioPlaybackDeck.sanitizedPosition(-5), 0)
+        XCTAssertEqual(AudioPlaybackDeck.sanitizedPosition(12.5), 12.5)
+    }
+
     private func fixture(_ name: String, _ ext: String) -> URL {
         Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures")!
     }

@@ -231,11 +231,13 @@ def fetch_direct_script(url):
         url, headers={"Accept": "application/javascript, text/plain, */*",
                       "User-Agent": "imun-server audio-source import"},
         max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT, https_only=True)
-    if result["truncated"]:
-        # Never store a cut-off script: over the cap is an error, not a
-        # shorter source.
-        raise ScriptError("脚本超过 5 MB")
     code = result["status"]
+    if result["truncated"] and code == 200:
+        # Never store a cut-off script: over the cap is an error, not a
+        # shorter source. A non-200 keeps its own verdict below: a
+        # 404 page padded past the cap is still "file not found",
+        # not "script too large".
+        raise ScriptError("脚本超过 5 MB")
     if code != 200:
         if code == 404:
             raise ScriptError(
@@ -445,7 +447,11 @@ def repo_items_from_tree(tree, repo, branch):
             "version": "" if latest else filename[:-3],
             # Git blob SHA from the tree: lets the console mark the exact
             # same script as imported even under a different file name.
-            "sha": entry.get("sha") if isinstance(entry.get("sha"), str) else "",
+            # Only a well-formed blob SHA may act as an identity
+            # signal; anything else from the tree is dropped
+            # rather than cached/echoed at arbitrary length.
+            "sha": entry["sha"] if isinstance(entry.get("sha"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", entry["sha"]) else "",
             "_tier": 0 if latest else (1 if root else 2),
         })
     # Latest of each source first, then root-level files, then older versions.
@@ -705,6 +711,14 @@ _dns_slots = threading.Semaphore(8)
 _dns_lock = threading.Lock()
 
 
+class _DnsBusy(OSError):
+    """Resolver pool saturated; the host was never looked up.
+
+    Distinct from a lookup failure: caching this against the
+    hostname (the old behaviour) marked a healthy host failed
+    for 30s because eight unrelated lookups were stuck."""
+
+
 class _DnsDead(OSError):
     """The hostname definitively does not exist (NXDOMAIN).
 
@@ -752,7 +766,7 @@ def _resolve_host(host):
                 raise _DnsDead("cached DNS failure (NXDOMAIN)")
             raise OSError("cached DNS failure")
     if not _dns_slots.acquire(timeout=1.0):
-        raise OSError("DNS resolver busy")
+        raise _DnsBusy("DNS resolver busy")
     outcome = {}
 
     def lookup():
@@ -884,7 +898,10 @@ def _probe_headers(headers, extra=None):
             if (isinstance(name, str) and _PROBE_HEADER.match(name)
                     and name.lower() not in _PROBE_DROP_HEADERS
                     and isinstance(value, (str, int, float))):
-                text = str(value)[:2048]
+                # bool is an int subclass: str(True) is "True",
+                # which no upstream expects as a header value.
+                text = ("true" if value else "false") \
+                    if isinstance(value, bool) else str(value)[:2048]
                 if not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
                     cleaned[name] = text
     # Same default UA the iOS LX host sends; some backends gate on it.
@@ -1212,8 +1229,13 @@ def probe_request(url, method, headers, body, form, form_data=None,
     # make the server POST megabytes upstream (and hold them in
     # memory twice) while str/bytes bodies were capped.
     if form_values:
-        items = [(str(k), str(v))
-                 for k, v in list(form_values.items())[:64]]
+        # Scalar values only, JS-shaped: str(True)="True" and
+        # str({...})="{'a': 1}" used to be POSTed upstream as
+        # form fields no backend could parse.
+        items = [(str(k), "true" if v else "false")
+                 if isinstance(v, bool) else (str(k), str(v))
+                 for k, v in list(form_values.items())[:64]
+                 if isinstance(v, (str, int, float, bool))]
         if sum(len(k) + len(v) for k, v in items) > PROBE_BODY_MAX_BYTES:
             raise ScriptError("请求体过大")
         payload = urlencode(dict(items)).encode()
@@ -1322,13 +1344,56 @@ def _audio_magic(body):
 def flac_bits_per_sample(head):
     """Bits per sample from a FLAC STREAMINFO block, or 0.
     Layout: fLaC + block header (4) + STREAMINFO: block sizes
-    (4) + frame sizes (6), then 20 bits sample rate, 3 bits
-    channels, 5 bits bps-1."""
-    if len(head) < 20 or not head.startswith(b"fLaC"):
+    (4) + frame sizes (6) = 18 bytes, then a 64-bit field of
+    20 bits sample rate, 3 bits channels-1, 5 bits bps-1 and
+    36 bits total samples. bps therefore straddles bytes 20/21;
+    reading bytes 18/19 parsed the sample rate as a bit depth
+    (44.1kHz/24-bit read as 13, 48kHz/16-bit as 28), so real
+    flac24bit was demoted and plain 48kHz flac promoted."""
+    if len(head) < 22 or not head.startswith(b"fLaC"):
         return 0
     if head[4] & 0x7F != 0:  # first block is not STREAMINFO
         return 0
-    return (((head[18] & 0x01) << 4) | (head[19] >> 4)) + 1
+    return (((head[20] & 0x01) << 4) | (head[21] >> 4)) + 1
+
+
+def _pcm_bits_per_sample(head):
+    """Bits per sample from a WAV fmt / AIFF COMM chunk, or 0.
+
+    Both chunks normally sit first, inside the 42-byte probe
+    head (WAV bits at fmt+14, AIFF sampleSize at COMM+6); a
+    24-bit WAV/AIFF used to classify as plain flac, so an
+    explicit flac24bit request demoted its own win and
+    re-raced the upgrade spell for a tier already in hand."""
+    if len(head) < 36:
+        return 0
+    if head[:4] in (b"RIFF", b"RF64", b"BW64") \
+            and head[8:12] == b"WAVE":
+        offset = 12
+        while offset + 24 <= len(head):
+            chunk = head[offset:offset + 4]
+            size = int.from_bytes(
+                head[offset + 4:offset + 8], "little")
+            if chunk == b"fmt ":
+                return int.from_bytes(
+                    head[offset + 22:offset + 24], "little")
+            if size > len(head):
+                return 0
+            offset += 8 + size + (size & 1)
+        return 0
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        offset = 12
+        while offset + 18 <= len(head):
+            chunk = head[offset:offset + 4]
+            size = int.from_bytes(
+                head[offset + 4:offset + 8], "big")
+            if chunk == b"COMM":
+                return int.from_bytes(
+                    head[offset + 14:offset + 16], "big")
+            if size > len(head):
+                return 0
+            offset += 8 + size + (size & 1)
+    return 0
 
 
 def probe_actual_quality(body, total, duration_ms):
@@ -1359,16 +1424,21 @@ def probe_actual_quality(body, total, duration_ms):
     if (head[:4] in (b"RIFF", b"RF64", b"BW64")
             and head[8:12] == b"WAVE") or (
             head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC")):
-        return "flac"  # lossless container, flac-tier equivalent
+        # Lossless container, flac-tier equivalent; the fmt/COMM
+        # chunk decides 24-bit like FLAC STREAMINFO does.
+        return "flac24bit" if _pcm_bits_per_sample(head) > 16 \
+            else "flac"
+    if head.startswith(b"MAC "):
+        return "flac"  # APE is lossless, like the download landing
     if head[4:8] in (b"ftyp", b"free", b"skip", b"wide", b"mdat",
                      b"moov"):
         if bitrate is None:
             return None  # AAC or ALAC: the head cannot say
         if bitrate >= 500_000:
             return "flac"  # ALAC, not AAC
-    elif not (head.startswith((b"ID3", b"ADIF", b"#!AMR"))
+    elif not (head.startswith((b"ID3", b"ADIF", b"#!AMR", _ASF_GUID))
               or (head[0] == 0xFF and head[1] & 0xE0 == 0xE0)):
-        return None  # ape/wma/dsd/...: no tier claim either way
+        return None  # dsd/...: no tier claim either way
     if bitrate is None:
         return "320k"
     if bitrate >= 500_000:

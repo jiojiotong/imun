@@ -118,12 +118,12 @@ struct GlassTabBar: View {
                 .font(.system(size: 23, weight: .semibold))
                 .symbolVariant(.fill)
             Text(item.title)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
         .foregroundStyle(isSelected
                          ? AnyShapeStyle(Theme.accent)
-                         : AnyShapeStyle(Color.primary.opacity(0.5)))
+                         : AnyShapeStyle(Color.primary.opacity(0.62)))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
     }
@@ -284,13 +284,18 @@ struct IOSMiniPlayerBar: View {
     private var expandGesture: some Gesture {
         DragGesture(minimumDistance: 8)
             .onEnded { value in
+                // Vertical-dominant only: a mostly-horizontal drag
+                // across the bar that drifts up used to expand.
+                guard abs(value.translation.height) > abs(value.translation.width) else { return }
                 #if os(iOS)
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
                     predictedTranslation: value.predictedEndTranslation.height
                 ) else { return }
                 #else
-                guard value.translation.height < -24 || value.predictedEndTranslation.height < -60 else { return }
+                guard value.translation.height < -24
+                    || (value.translation.height < 0
+                        && value.predictedEndTranslation.height < -60) else { return }
                 #endif
                 showNowPlaying()
             }

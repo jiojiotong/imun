@@ -123,9 +123,11 @@ class QishuiCatalog(CatalogProvider):
         self.degraded_modes = False
 
     async def _read(self, url: str, **options) -> dict:
+        retry = options.pop('_retry', True)
         root = await request_json(
             self.shared_client(settings.request_timeout_seconds),
-            self.name, 'POST' if 'json' in options else 'GET', url, **options)
+            self.name, 'POST' if 'json' in options else 'GET', url,
+            retry=retry, **options)
         data = unwrap(root)
         for part in (root, data):
             for key in ('status_code', 'error_code'):
@@ -395,6 +397,7 @@ class QishuiCatalog(CatalogProvider):
             self._songs.popitem(last=False)
         return CatalogDetail(id=remote_id, provider=self.name, title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
+                             play_count=summary.play_count,
                              # Items are deduped and may be truncated by
                              # a null/stalled page; the header count
                              # must describe the list actually served,
@@ -626,7 +629,7 @@ class QishuiCatalog(CatalogProvider):
                 entry = as_dict(raw)
                 obj = as_dict(as_dict(entry.get('entity')).get('feed_scene_mode'))
                 key = string(obj.get('sub_queue_type'))
-                title = string(entry.get('text'))
+                title = string(entry.get('text'))[:64]
                 sid = string(obj.get('scene_mode_id'))
                 # A scene entry keyed like a built-in mode must not
                 # overwrite it (熟悉模式 silently becoming a scene).
@@ -648,8 +651,13 @@ class QishuiCatalog(CatalogProvider):
         return list(result.values()), self.degraded_modes
 
     async def _feed_page_full(self, path: str, payload: dict):
+        # No transport retry: a feed page is stateful upstream
+        # (request_count/played_media/cursor advance per draw),
+        # so re-sending the identical payload after a timeout
+        # draws a second, different page and burns it unseen.
         data = await self._read('https://api.qishui.com/luna/pc/feed/' + path,
-                                params=self._params, json=payload)
+                                params=self._params, json=payload,
+                                _retry=False)
         songs = {}
         items = data.get('items')
         if isinstance(items, dict):
@@ -669,7 +677,8 @@ class QishuiCatalog(CatalogProvider):
 
     @staticmethod
     def _mode_preference(mode) -> dict:
-        if mode['scene']:
+        if mode['scene'] and re.fullmatch(
+                '[1-9][0-9]{0,19}', str(mode['scene'])):
             return {'feed_preference': {'scene_mode_id': int(mode['scene'])}}
         if mode['id'] in ('familiar', 'fresh'):
             return {'feed_preference': {'preference_mode': mode['id']}}

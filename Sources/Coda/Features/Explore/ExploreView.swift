@@ -20,6 +20,10 @@ final class ExploreViewModel: ObservableObject {
     @Published var toplists: [ToplistItem] = []
     @Published var isLoading = false
     @Published var hasMore = true
+    /// Bumps on every committed page, including an all-duplicates
+    /// page that leaves playlists.count unchanged: paging sentinels
+    /// keyed on the count alone never re-fired after such a page.
+    @Published private(set) var pageRevision = 0
     @Published private var qqCategories: [ExploreCategoryChip] = []
     @Published private(set) var qqCategoriesFailed = false
     private let qqCategoryRefresh = PanelRefreshGate()
@@ -161,6 +165,7 @@ final class ExploreViewModel: ObservableObject {
             let existing = reset ? Set<Int>() : Set(playlists.map(\.id))
             let additions = fresh.filter { !existing.contains($0.id) }
             playlists = (reset ? [] : playlists) + additions
+            pageRevision += 1
             toplists = charts
             offset = requestedOffset + (qqCategoryID == nil ? 50 : 1); highQualityBefore = before
             exposureIDs = nextExposure
@@ -180,6 +185,7 @@ final class ExploreViewModel: ObservableObject {
 
 struct ToplistGrid: View {
     let toplists: [ToplistItem]
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         LazyVGrid(
@@ -191,15 +197,18 @@ struct ToplistGrid: View {
                     HStack(spacing: Theme.Spacing.component) {
                         CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(256))
                             .frame(width: 110, height: 110)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                             Text(toplist.name)
                                 .font(Theme.Typography.secondary.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Text(toplist.updateFrequency ?? "")
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.tertiary)
+                            if let frequency = toplist.updateFrequency, !frequency.isEmpty {
+                                Text(frequency)
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                                 ForEach(Array(toplist.tracks.prefix(3).enumerated()), id: \.offset) { i, preview in
                                     Text("\(i + 1). \(preview.first) - \(preview.second)")
@@ -212,11 +221,12 @@ struct ToplistGrid: View {
                         Spacer(minLength: 0)
                     }
                     .padding(Theme.Spacing.control)
-                    .background(.primary.opacity(0.04),
+                    .background(Theme.Mono.fill(colorScheme),
                                 in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(toplist.name)
             }
         }
     }
@@ -224,21 +234,58 @@ struct ToplistGrid: View {
 
 struct ToplistsView: View {
     @State private var toplists: [ToplistItem] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var loaded = false
 
     var body: some View {
         ScenePreservingScrollView {
             VStack(spacing: 0) {
-                ToplistGrid(toplists: toplists)
-                    .padding(Theme.Layout.contentInset)
+                if toplists.isEmpty, let errorMessage {
+                    ErrorStateView(message: errorMessage) {
+                        Task { await load(force: true) }
+                    }
+                    .frame(minHeight: 320)
+                } else if toplists.isEmpty, loaded, !isLoading {
+                    EmptyStateView(icon: "chart.bar", title: "暂无排行榜")
+                        .frame(minHeight: 320)
+                } else if toplists.isEmpty {
+                    ProgressView().frame(maxWidth: .infinity, minHeight: 320)
+                        .accessibilityLabel("正在加载排行榜")
+                } else {
+                    if let errorMessage {
+                        HStack(spacing: 12) {
+                            Text(errorMessage).font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Button("重试") { Task { await load(force: true) } }
+                                .frame(minHeight: 44)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                    }
+                    ToplistGrid(toplists: toplists)
+                        .padding(Theme.Layout.contentInset)
+                }
                 PlayerClearanceSpacer()
             }
         }
         .monoPageBackground()
         .navigationTitle("排行榜")
-        .task {
-            if toplists.isEmpty {
-                toplists = (try? await NeteaseAPI.toplists()) ?? []
-            }
+        .refreshable { await load(force: true) }
+        .task { await load() }
+    }
+
+    private func load(force: Bool = false) async {
+        guard force || toplists.isEmpty else { return }
+        guard !isLoading else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            toplists = try await NeteaseAPI.toplists()
+            errorMessage = nil
+            loaded = true
+        } catch {
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
         }
     }
 }

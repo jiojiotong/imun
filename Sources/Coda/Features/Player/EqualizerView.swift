@@ -8,6 +8,7 @@ struct EqualizerPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var equalizer = EqualizerSettings.shared
     @State private var showsSavePreset = false
+    @State private var saveBasePreset: EqualizerPreset?
     @State private var renameTarget: EqualizerPreset?
     @State private var deleteTarget: EqualizerPreset?
 
@@ -24,7 +25,12 @@ struct EqualizerPanel: View {
         }
         .sheet(isPresented: $showsSavePreset) {
             EqualizerPresetNameSheet(title: "保存均衡器预设", initialName: "") { name in
-                equalizer.saveCustomPreset(named: name)
+                if let saveBasePreset {
+                    equalizer.saveCustomPreset(named: name, basedOn: saveBasePreset)
+                } else {
+                    equalizer.saveCustomPreset(named: name)
+                }
+                saveBasePreset = nil
             }
         }
         .sheet(item: $renameTarget) { preset in
@@ -90,7 +96,7 @@ struct EqualizerPanel: View {
                     Button("恢复内置预设") { equalizer.restoreAllBuiltInPresets() }
                         .font(.caption.weight(.semibold))
                 }
-                Button("保存为预设") { showsSavePreset = true }
+                Button("保存为预设") { saveBasePreset = nil; showsSavePreset = true }
                     .font(.caption.weight(.semibold))
                     .disabled(!equalizer.canSaveCustomPreset)
             }
@@ -108,7 +114,7 @@ struct EqualizerPanel: View {
                                 }
                                 Button("重命名") { renameTarget = preset }
                             } else {
-                                Button("以此为基础保存") { showsSavePreset = true }
+                                Button("以此为基础保存") { saveBasePreset = preset; showsSavePreset = true }
                                     .disabled(!equalizer.canSaveCustomPreset)
                             }
                             Button("删除", role: .destructive) { deleteTarget = preset }

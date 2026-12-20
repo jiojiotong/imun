@@ -347,6 +347,23 @@ struct AudioCacheTests {
         #expect(planner.isComplete(contentLength: 150))
     }
 
+    @Test func clearingLeasedEntryRemovesItFromTheIndexImmediately() async throws {
+        let (cache, directory) = makeCache()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await write(trackID: 31, requestedQuality: "exhigh",
+                        servedQuality: "exhigh", source: .netease, into: cache)
+        let entry = try #require(await cache.entry(for: 31, requestedQuality: "exhigh"))
+        let lease = await cache.retain(entry)
+        try await cache.clear()
+        // File survives for its reader, but the cleared song no
+        // longer counts as cached or resolves for a new play.
+        #expect(FileManager.default.fileExists(atPath: entry.fileURL.path))
+        #expect(try await cache.fallbackEntry(for: 31) == nil)
+        #expect(try await cache.cachedTrackIDs().isEmpty)
+        try await cache.release(lease)
+        #expect(!FileManager.default.fileExists(atPath: entry.fileURL.path))
+    }
+
     private func makeCache() -> (AudioCache, URL) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AudioCacheTests-\(UUID().uuidString)", isDirectory: true)

@@ -109,6 +109,9 @@ struct NowPlayingView: View {
     /// Upward displacement of the whole player page while a swipe-up gesture
     /// follows the finger (0 = resting at the current track).
     @State private var pageDragOffset: CGFloat = 0
+    /// The in-flight drag claimed the page (vertical-dominant at
+    /// claim time); it keeps following the finger until it ends.
+    @State private var pageSwipeClaimed = false
     @State private var isCompletingPageSwipe = false
     /// A swipe that lands while the previous page is still sliding out is
     /// queued, not dropped: fast repeated swipes each advance one track.
@@ -227,6 +230,7 @@ struct NowPlayingView: View {
             pageSwipeGeneration += 1
             pendingPageSwipeCount = 0
             isCompletingPageSwipe = false
+            pageSwipeClaimed = false
             pageDragOffset = 0
         }
         #endif
@@ -472,30 +476,42 @@ struct NowPlayingView: View {
                 guard !isCompletingPageSwipe else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                // Follow only an unmistakably vertical upward drag. Horizontal
-                // slider and scrubber gestures keep their own movement.
-                guard dy < 0, abs(dy) > abs(dx) * 1.25 else {
-                    if pageDragOffset != 0 { pageDragOffset = 0 }
+                // Claim only an unmistakably vertical upward drag.
+                // Horizontal slider and scrubber gestures keep their
+                // own movement. Once claimed, the drag is direction-
+                // locked: drifting sideways or back down follows the
+                // finger (clamped at rest) instead of snapping the
+                // page shut mid-gesture and jumping when it reclaims.
+                guard pageSwipeClaimed || (dy < 0 && abs(dy) > abs(dx) * 1.25) else {
                     return
                 }
+                pageSwipeClaimed = true
                 // Quantize to whole points: sub-point updates only re-render
                 // the whole player (fluid backdrop, lyrics) for no visible gain.
-                let offset = min(pageHeight, -dy).rounded()
+                let offset = min(pageHeight, max(0, -dy)).rounded()
                 if offset != pageDragOffset { pageDragOffset = offset }
             }
             .onEnded { value in
                 let predictedUp = -value.predictedEndTranslation.height
+                let wasClaimed = pageSwipeClaimed
+                pageSwipeClaimed = false
                 if isCompletingPageSwipe {
                     // The page is still sliding out; queue this swipe so a
                     // fast second flick is not swallowed by the animation.
+                    // It must still be an upward vertical swipe: a
+                    // horizontal drag that happens to drift up used to
+                    // queue an advance here, where onChanged (which
+                    // checks dominance) never runs.
                     let dragDistance = -value.translation.height
                     if player.hasUpNextPage,
+                       dragDistance > abs(value.translation.width) * 1.25,
                        dragDistance > pageHeight * 0.16
                         || (dragDistance > 48 && predictedUp > pageHeight * 0.3) {
                         pendingPageSwipeCount += 1
                     }
                     return
                 }
+                guard wasClaimed else { return }
                 guard pageDragOffset > 0 else { return }
                 let distance = pageDragOffset
                 let shouldAdvance = player.hasUpNextPage

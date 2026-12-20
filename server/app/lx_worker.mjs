@@ -103,6 +103,7 @@ const bridge = (action, payload) => {
       if (![16, 24, 32].includes(keyBuf.length)) throw new Error('aesEncrypt failed')
       const algorithm = 'aes-' + keyBuf.length * 8 + '-' + (cbc ? 'cbc' : 'ecb')
       const ivBuf = cbc ? (iv ? Buffer.from(iv, 'base64') : Buffer.alloc(16)) : null
+      if (cbc && ivBuf.length !== 16) throw new Error('aesEncrypt failed')
       const cipher = crypto.createCipheriv(algorithm, keyBuf, ivBuf)
       cipher.setAutoPadding(cbc) // client parity: CBC pads, ECB does not
       return Buffer.concat([cipher.update(Buffer.from(data, 'base64')), cipher.final()])
@@ -116,9 +117,9 @@ const bridge = (action, payload) => {
       const keyObject = crypto.createPublicKey(pem)
       const blockSize = Math.ceil(keyObject.asymmetricKeyDetails.modulusLength / 8)
       const input = Buffer.from(data, 'base64')
+      if (input.length > blockSize) throw new Error('rsaEncrypt failed')
       const padded = Buffer.alloc(blockSize) // raw RSA, left-padded like LX
-      input.copy(padded, Math.max(0, blockSize - input.length),
-                 Math.max(0, input.length - blockSize))
+      input.copy(padded, blockSize - input.length)
       return crypto.publicEncrypt(
         { key: keyObject, padding: crypto.constants.RSA_NO_PADDING }, padded)
         .toString('base64')
@@ -171,16 +172,31 @@ globalThis.__lx_setup__ = (key, infoJson) => {
     return bytes
   }
   const utf8Decode = (bytes) => {
+    // Invalid or truncated sequences decode to U+FFFD like
+    // TextDecoder: reading past the end used to fold undefined
+    // into the code point, and an out-of-range result made
+    // String.fromCodePoint throw RangeError at the script.
     let out = ''
     for (let i = 0; i < bytes.length;) {
       const b = bytes[i]
-      let code
-      if (b < 0x80) { code = b; i += 1 }
-      else if (b >= 0xf0) { code = ((b & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63); i += 4 }
-      else if (b >= 0xe0) { code = ((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63); i += 3 }
-      else if (b >= 0xc0) { code = ((b & 31) << 6) | (bytes[i + 1] & 63); i += 2 }
-      else { code = 0xfffd; i += 1 }
-      out += String.fromCodePoint(code)
+      const cont = (j) => bytes[j] !== undefined && (bytes[j] & 0xc0) === 0x80
+      let code = null
+      let width = 1
+      if (b < 0x80) { code = b; width = 1 }
+      else if (b >= 0xc2 && b < 0xe0 && cont(i + 1)) {
+        code = ((b & 31) << 6) | (bytes[i + 1] & 63); width = 2
+      } else if (b >= 0xe0 && b < 0xf0 && cont(i + 1) && cont(i + 2)) {
+        code = ((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)
+        width = 3
+        if (code < 0x800 || (code >= 0xd800 && code < 0xe000)) code = null
+      } else if (b >= 0xf0 && b < 0xf5 && cont(i + 1) && cont(i + 2) && cont(i + 3)) {
+        code = ((b & 7) << 18) | ((bytes[i + 1] & 63) << 12) |
+               ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63)
+        width = 4
+        if (code < 0x10000 || code > 0x10ffff) code = null
+      }
+      out += code === null ? '\ufffd' : String.fromCodePoint(code)
+      i += code === null ? 1 : width
     }
     return out
   }
@@ -209,7 +225,24 @@ globalThis.__lx_setup__ = (key, infoJson) => {
   }
   const toBytes = (data) => {
     if (typeof data === 'string') return utf8Encode(data)
-    if (Array.isArray(data) || ArrayBuffer.isView(data)) return Array.from(data)
+    // DataView is an ArrayBuffer view but Array.from(view) is
+    // [] -- a script signing with a DataView body silently
+    // encrypted/sent zero bytes.
+    if (data instanceof DataView) {
+      return Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+    }
+    if (Array.isArray(data) || ArrayBuffer.isView(data)) {
+      const bytes = Array.from(data)
+      for (const byte of bytes) {
+        // Out-of-range entries used to index the base64 table
+        // negatively and splice the text "undefined" into
+        // encoded output instead of failing.
+        if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+          throw new Error('Invalid byte value')
+        }
+      }
+      return bytes
+    }
     if (data instanceof ArrayBuffer) return Array.from(new Uint8Array(data))
     throw new Error('Unsupported data type: ' + typeof data)
   }
@@ -222,11 +255,17 @@ globalThis.__lx_setup__ = (key, infoJson) => {
     const id = timerSeq++
     const ms = Math.min(Math.max(repeat ? 10 : 0, Number(delay) || 0), 600000)
     timers.set(id, { callback, args, repeat })
-    hostCall('timer', JSON.stringify({ id, delay: ms, repeat }))
+    try {
+      hostCall('timer', JSON.stringify({ id, delay: ms, repeat }))
+    } catch (err) {
+      timers.delete(id) // a leaked entry held a timer slot forever
+      throw err
+    }
     return id
   }
   const clearTimer = (id) => {
-    if (timers.delete(id)) hostCall('clearTimer', String(id))
+    const numeric = Number(id) // clearTimeout('3') must clear timer 3
+    if (timers.delete(numeric)) hostCall('clearTimer', String(numeric))
   }
   const fireTimer = (id) => {
     const timer = timers.get(id)
@@ -242,7 +281,10 @@ globalThis.__lx_setup__ = (key, infoJson) => {
     if (typeof options === 'function') { callback = options; options = {} }
     if (typeof callback !== 'function') throw new Error('callback required a function')
     const failSoon = (message) => {
-      armTimer(() => callback(new Error(message), null, null), 0, false, [])
+      // Not armTimer: at the 1000-timer cap armTimer throws, so
+      // a refusal that should reach the callback instead threw
+      // synchronously out of lx.request.
+      Promise.resolve().then(() => callback(new Error(message), null, null))
       return () => {}
     }
     if (pendingRequests.size >= 64) return failSoon('Too many pending requests')
@@ -298,14 +340,28 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       formData: opts.formData && (typeof opts.formData === 'object' || typeof opts.formData === 'string') ? opts.formData : null,
       binary: opts.binary === true,
     }
+    if ((opts.form !== undefined && opts.form !== null &&
+         (typeof opts.form !== 'object' || Array.isArray(opts.form))) ||
+        (opts.formData !== undefined && opts.formData !== null &&
+         typeof opts.formData !== 'string' &&
+         (typeof opts.formData !== 'object' || Array.isArray(opts.formData)))) {
+      // Arrays/scalars used to be silently dropped by the
+      // parent, so the upstream got a bodyless request.
+      return failSoon('Invalid form data')
+    }
     const body = opts.body
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || (typeof body === 'object' && !ArrayBuffer.isView(body) && !(body instanceof ArrayBuffer))) {
         message.body = body
-      } else {
-        const bytes = toBytes(body)
+      } else if (typeof body === 'object') {
+        let bytes
+        try { bytes = toBytes(body) } catch (e) { return failSoon(e.message) }
         if (bytes.length > 256 * 1024) return failSoon('Request body too large')
         message.bodyBase64 = b64Encode(bytes)
+      } else {
+        // number/boolean bodies threw synchronously from
+        // toBytes instead of failing through the callback.
+        return failSoon('Unsupported request body type')
       }
     }
     // Refuse a cancelled call's chained request BEFORE sending
@@ -450,8 +506,12 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         return b64Decode(hostCall('randomBytes', String(size)))
       },
       aesEncrypt(buffer, mode, keyBytes, iv) {
+        if (typeof mode !== 'string' ||
+            !/cbc|ecb/i.test(mode)) throw new Error('aesEncrypt failed')
+        const data = toBytes(buffer)
+        if (data.length > MAX_TEXT) throw new Error('Input too long')
         const result = hostCall('aes', JSON.stringify({
-          data: b64Encode(toBytes(buffer)),
+          data: b64Encode(data),
           key: b64Encode(toBytes(keyBytes)),
           iv: iv == null ? '' : b64Encode(toBytes(iv)),
           cbc: String(mode).toLowerCase().includes('cbc'),
@@ -459,9 +519,12 @@ globalThis.__lx_setup__ = (key, infoJson) => {
         return b64Decode(result)
       },
       rsaEncrypt(buffer, publicKey) {
-        if (typeof publicKey !== 'string') throw new Error('Invalid RSA key')
+        if (typeof publicKey !== 'string' ||
+            publicKey.length > 65536) throw new Error('Invalid RSA key')
+        const data = toBytes(buffer)
+        if (data.length > MAX_TEXT) throw new Error('Input too long')
         const result = hostCall('rsa', JSON.stringify({
-          data: b64Encode(toBytes(buffer)), key: publicKey,
+          data: b64Encode(data), key: publicKey,
         }))
         return b64Decode(result)
       },
@@ -539,7 +602,33 @@ globalThis.__lx_setup__ = (key, infoJson) => {
   Object.defineProperty(globalThis, 'lx',
     { value: lx, writable: false, configurable: false, enumerable: true })
   const noop = () => {}
-  globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop }
+  globalThis.console = { log: noop, info: noop, warn: noop, error: noop,
+    debug: noop, trace: noop, dir: noop, table: noop, group: noop,
+    groupEnd: noop, groupCollapsed: noop, time: noop, timeEnd: noop,
+    count: noop, assert: noop, clear: noop }
+  // A bare vm context has no TextEncoder/atob/queueMicrotask;
+  // scripts using them died at load on the server while the
+  // browser probe worker (native globals) passed them.
+  globalThis.TextEncoder = class {
+    encode(text) { return new Uint8Array(utf8Encode(String(text ?? ''))) }
+  }
+  globalThis.TextDecoder = class {
+    decode(bytes) { return utf8Decode(toBytes(bytes ?? new Uint8Array())) }
+  }
+  globalThis.btoa = (text) => {
+    const bytes = Array.from(String(text), (ch) => {
+      const code = ch.charCodeAt(0)
+      if (code > 255) throw new Error('Invalid character')
+      return code
+    })
+    return b64Encode(bytes)
+  }
+  globalThis.atob = (text) => Array.from(b64Decode(String(text)),
+    (byte) => String.fromCharCode(byte)).join('')
+  globalThis.queueMicrotask = (callback) => {
+    if (typeof callback !== 'function') throw new Error('callback required a function')
+    Promise.resolve().then(callback)
+  }
   globalThis.setTimeout = (cb, delay, ...args) => armTimer(cb, delay, false, args)
   globalThis.clearTimeout = clearTimer
   globalThis.setInterval = (cb, delay, ...args) => armTimer(cb, delay, true, args)

@@ -158,6 +158,10 @@ open class AudioPlayer {
     private let effectMixer = AVAudioMixerNode()
     private var loadedReverbPreset: SoundEffectReverb?
     private var panTask: Task<Void, Never>?
+    /// 8D pan phase, kept across intensity edits: restarting the
+    /// task used to reset elapsed to 0, snapping the image to
+    /// center on every slider tick.
+    private var panElapsed: Double = 0
     /// Transparent safety limiter at the end of the chain so boosted tone
     /// curves, the user equalizer and reverb tails cannot clip the output.
     private let limiter: AVAudioUnitEffect = {
@@ -275,12 +279,15 @@ open class AudioPlayer {
 
     /// Applies user equalizer values to the live audio chain.
     func applyEqualizer(_ configuration: EqualizerConfiguration) {
-        let gains = configuration.gains
+        // Configuration fields are mutable; clamp at the unit so a
+        // directly-mutated value cannot push a band past the
+        // documented ±12 dB (AVAudioUnitEQ itself allows far more).
+        let gains = EqualizerConfiguration.normalizedGains(configuration.gains)
         for (index, band) in equalizer.bands.enumerated() {
             guard index < gains.count else { break }
             band.gain = gains[index]
         }
-        equalizer.globalGain = configuration.preamp
+        equalizer.globalGain = EqualizerConfiguration.clampedPreamp(configuration.preamp)
         equalizer.bypass = !configuration.enabled
     }
 
@@ -288,7 +295,7 @@ open class AudioPlayer {
     /// scales wet mixes and tone gains together, so 0 is fully transparent.
     func applySoundEffect(_ configuration: SoundEffectConfiguration) {
         let profile = configuration.preset.profile
-        let level = max(0, min(1, configuration.intensity))
+        let level = SoundEffectConfiguration.clampedIntensity(configuration.intensity)
         for (index, band) in effectEqualizer.bands.enumerated() {
             guard index < profile.toneGains.count else { break }
             band.gain = profile.toneGains[index] * level
@@ -301,21 +308,24 @@ open class AudioPlayer {
             loadedReverbPreset = profile.reverb
         }
         reverb.wetDryMix = profile.reverbWetDryMix * level
-        reverb.bypass = profile.reverb == .none || level <= 0.001
+        reverb.bypass = profile.reverb == .none || profile.reverbWetDryMix <= 0.001 || level <= 0.001
         delay.delayTime = Double(max(0, min(2, profile.delayTime)))
         delay.feedback = profile.delayFeedback * level
         delay.wetDryMix = profile.delayWetDryMix * level
-        delay.bypass = profile.delayWetDryMix <= 0.001 || level <= 0.001
+        delay.bypass = profile.delayWetDryMix <= 0.001 || profile.delayTime <= 0.001 || level <= 0.001
         configurePan(depth: profile.panDepth * level, rateHz: profile.panRateHz)
     }
 
     private func configurePan(depth: Float, rateHz: Float) {
         panTask?.cancel()
-        effectMixer.pan = 0
-        guard depth > 0.001, rateHz > 0 else { return }
+        guard depth > 0.001, rateHz > 0, rateHz.isFinite else {
+            panElapsed = 0
+            effectMixer.pan = 0
+            return
+        }
         let interval = UInt64(max(0.02, min(0.08, 1.0 / Double(rateHz * 24))) * 1_000_000_000)
         panTask = Task { @MainActor [weak self] in
-            var elapsed = 0.0
+            var elapsed = self?.panElapsed ?? 0
             var lastTick = ContinuousClock.now
             while !Task.isCancelled {
                 let now = ContinuousClock.now
@@ -326,6 +336,7 @@ open class AudioPlayer {
                 if self?.state == .playing {
                     elapsed += Double(components.seconds)
                         + Double(components.attoseconds) / 1_000_000_000_000_000_000
+                    self?.panElapsed = elapsed
                 }
                 // Paused/stopped: hold position and wake rarely
                 // instead of spinning at render rate forever while
@@ -406,6 +417,11 @@ open class AudioPlayer {
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            #if os(iOS)
+            // First actual playback activates the session (the
+            // player service only sets the category at launch).
+            try? AVAudioSession.sharedInstance().setActive(true)
+            #endif
             clearQueue()
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
