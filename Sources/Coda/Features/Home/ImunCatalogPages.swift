@@ -82,6 +82,7 @@ struct ImunRecommendationSection: View {
         }
         .task(id: "\(request)|\(api.tokenRevision)") {
             let id = request
+            let revision = api.tokenRevision
             let force = forceRefresh
             forceRefresh = false
             let scope = ImunCatalogSnapshotStore.currentScope
@@ -94,7 +95,11 @@ struct ImunRecommendationSection: View {
             }
             loading = true
             error = nil
-            defer { if id == request { loading = false } }
+            // A token change restarts this task with the same
+            // request id: the cancelled run's defer must not
+            // clear the new run's spinner (refresh re-enabled
+            // mid-load, shelf looked settled while drawing).
+            defer { if id == request, revision == api.tokenRevision { loading = false } }
             do {
                 let result = try await ImunServerAPI.shared.playlists(provider: provider, force: force)
                 guard id == request, !Task.isCancelled,
@@ -479,6 +484,7 @@ struct ImunPlaylistView: View {
         #endif
         .task(id: "\(request)|\(api.tokenRevision)") {
             let id = request
+            let revision = api.tokenRevision
             let force = forceRefresh
             forceRefresh = false
             let scope = ImunCatalogSnapshotStore.currentScope
@@ -491,7 +497,9 @@ struct ImunPlaylistView: View {
             }
             error = nil
             loading = true
-            defer { if id == request { loading = false } }
+            // Same-request token restart: see the shelf section;
+            // the cancelled run must not clear the new spinner.
+            defer { if id == request, revision == api.tokenRevision { loading = false } }
             do {
                 let detail = try await ImunServerAPI.shared.playlist(item, force: force)
                 guard id == request, !Task.isCancelled,

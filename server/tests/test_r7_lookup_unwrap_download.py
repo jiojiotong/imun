@@ -356,7 +356,7 @@ class Round7BTest(unittest.TestCase):
         joined = "\n".join(records)
         self.assertIn("segments=4", joined)
         self.assertIn("host=cdn.example", joined)
-        self.assertIn("mbps=", joined)
+        self.assertIn("mb_s=", joined)
         queue_ms = int(re.search(r"queue_ms=(\d+)", joined).group(1))
         self.assertGreaterEqual(queue_ms, 1900)
 

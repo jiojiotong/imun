@@ -184,7 +184,17 @@ final class PlayerService: ObservableObject {
     /// seek/pause/track changes must not cancel it, and a user "next"
     /// that arrives while it runs is remembered, not swallowed.
     private var qishuiBackgroundLoad = false
-    private var pendingUserAdvance = false
+    /// Advances remembered while a Qishui refill loads, counted:
+    /// a bool coalesced fast repeated swipes (each swipe queues in
+    /// the pager and calls next()) into a single advance, so three
+    /// swipes at the tail skipped one song instead of three.
+    private var pendingAdvanceCount = 0
+    private var pendingUserAdvance: Bool { pendingAdvanceCount > 0 }
+    /// A foreground advance deferred by the refill backoff: the
+    /// retry load itself owes that one advance (extras during the
+    /// wait count in `pendingAdvanceCount`), and its failure must
+    /// retry once instead of settling terminally.
+    private var qishuiAdvanceOwedByLoad = false
     /// Whether the remembered advance was the listener's "next" or an
     /// automatic one (EOF / failure skip) that landed during the refill:
     /// both must land when the batch does, but only the former may
@@ -207,7 +217,11 @@ final class PlayerService: ObservableObject {
     /// FM top-up fetch in flight (the post-advance refill), plus a
     /// next/trash that arrived while it runs.
     private var fmRefillInFlight = false
-    private var fmAdvancePendingRefill = false
+    /// Extra FM advances remembered while a refill loads, counted
+    /// for the same reason as `pendingAdvanceCount`: a bool turned
+    /// three fast swipes into two advances.
+    private var fmAdvancePendingCount = 0
+    private var fmAdvancePendingRefill: Bool { fmAdvancePendingCount > 0 }
     /// Manual intent (next/trash) that arrived while an FM refill
     /// was loading: it belongs to the advance the load is already
     /// performing, or to the remembered extra advance, and must
@@ -453,6 +467,12 @@ final class PlayerService: ObservableObject {
     /// never sees this state (it requires `.loading`), so without
     /// this the song froze at 0:00 forever.
     private var pausedIntentStall: (installationID: UUID, since: Date, nudged: Bool)?
+    /// A deck reporting `.playing` with a frozen clock (see
+    /// `PlaybackFrozenClockPlan`), plus when the watchdog last
+    /// sampled: a long gap means the app was suspended, and the
+    /// episode re-anchors instead of failing on wake.
+    private var frozenClockStall: (installationID: UUID, position: TimeInterval, since: Date, nudged: Bool)?
+    private var lastFrozenClockSampleAt: Date?
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Bool, Never>)?
     private var consecutiveFailures = 0
     /// Actually-sounded seconds of the current song; ends the
@@ -517,6 +537,11 @@ final class PlayerService: ObservableObject {
     private var offlinePlaybackLease: OfflinePlaybackLease?
     private var offlineScan: Task<Void, Never>?
     private var offlineScanID = UUID()
+    /// Extra advances remembered while an offline scan runs,
+    /// counted like the FM/Qishui refills: restarting the scan
+    /// per swipe recomputed candidates from the same index and
+    /// coalesced fast swipes into one advance.
+    private var offlineAdvancePendingCount = 0
     private var networkState = DownloadNetworkState.unknown
     private var networkObservation: AnyCancellable?
     private var offlineActivatedScope: String?
@@ -780,14 +805,19 @@ final class PlayerService: ObservableObject {
                 playbackIntentGeneration = nil
                 return
             }
+            // Record the resume intent before touching the deck: a
+            // resume the deck refuses (audio session not yet back)
+            // used to settle paused with intent cleared, invisible
+            // to the paused-intent watchdog -- frozen at the
+            // interruption point until the listener pressed play.
+            playbackIntentGeneration = resolveGeneration
             engine.play()
             // Still resolving (no engine item yet): keep the playing
             // intent so the install autoplays when it lands, instead
-            // of settling paused after the call. With an item, trust
-            // the deck state as before.
-            isPlaying = engine.hasCurrentItem
-                ? (engine.state == .playing || engine.state == .loading)
-                : trackResolution != nil
+            // of settling paused after the call. With an item, the
+            // intent above arms the watchdog if the deck stayed
+            // paused, so report playing like a fresh start does.
+            isPlaying = engine.hasCurrentItem || trackResolution != nil
             NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
         @unknown default:
             break
@@ -893,7 +923,8 @@ final class PlayerService: ObservableObject {
             qishuiFeedLoadID = nil
             qishuiBackgroundLoad = false
             isLoadingQishuiFeed = false
-            pendingUserAdvance = false
+            pendingAdvanceCount = 0
+            qishuiAdvanceOwedByLoad = false
         }
         pause()
         let outgoing = currentTrack
@@ -934,7 +965,8 @@ final class PlayerService: ObservableObject {
         qishuiFeedLoadID = nil
         qishuiBackgroundLoad = false
         isLoadingQishuiFeed = false
-        pendingUserAdvance = false
+        pendingAdvanceCount = 0
+        qishuiAdvanceOwedByLoad = false
     }
 
     private func cancelQishuiFeedLoad() {
@@ -947,7 +979,8 @@ final class PlayerService: ObservableObject {
         qishuiFeedLoadID = nil
         pendingQishuiScene = nil
         isLoadingQishuiFeed = false
-        pendingUserAdvance = false
+        pendingAdvanceCount = 0
+        qishuiAdvanceOwedByLoad = false
     }
 
     func playTrack(_ track: Track) {
@@ -1044,9 +1077,17 @@ final class PlayerService: ObservableObject {
                 localRecoverySpent = false
                 playedSeconds.reset()
             }
+            // Arm the intent before the deck call: a refused resume
+            // settled paused with `isPlaying` false and no intent,
+            // so no watchdog ever nudged or failed it -- the song
+            // sat at 0:00 behind a play icon. With intent recorded
+            // the paused-intent watchdog nudges, then fails through
+            // the ordinary paths; a pause tap in the window still
+            // cancels via `pause()`.
+            playbackIntentGeneration = resolveGeneration
             engine.play()
             zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
-            isPlaying = engine.state == .playing || engine.state == .loading
+            isPlaying = true
             if isPlaying { scrobbleStartIfNeeded() }
         }
         NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
@@ -1080,16 +1121,19 @@ final class PlayerService: ObservableObject {
         queueDrainedAwaitingAppend = false
         playbackIntentGeneration = nil
         pausedIntentStall = nil
+        frozenClockStall = nil
         wasPlayingBeforeInterruption = false
         fmLoadID = nil
-        fmAdvancePendingRefill = false
+        fmAdvancePendingCount = 0
         fmAdvancePendingUserInitiated = false
-        pendingUserAdvance = false
+        pendingAdvanceCount = 0
+        qishuiAdvanceOwedByLoad = false
         qishuiAdvanceRetryID = UUID()
         cancelQishuiFeedLoad()
         // An offline scan completing after the pause (sleep timer,
         // remote pause) would start the next song over it; every
         // other loader is cancelled here, this one was not.
+        offlineAdvancePendingCount = 0
         if offlineScan != nil {
             offlineScan?.cancel()
             offlineScan = nil
@@ -1213,7 +1257,8 @@ final class PlayerService: ObservableObject {
         // jump away when the batch lands. The foreground-load cancel
         // above already clears the pending flag; the background path
         // deliberately survives, so clear it here.
-        pendingUserAdvance = false
+        pendingAdvanceCount = 0
+        qishuiAdvanceOwedByLoad = false
         queueDrainedAwaitingAppend = false
         qishuiAdvanceRetryID = UUID()
         // A seek re-arms the ending: seeking back after EOF (or to
@@ -1553,6 +1598,7 @@ final class PlayerService: ObservableObject {
     /// still delivering is left alone.
     private func checkBufferingStall() {
         checkPausedIntentStall()
+        checkFrozenClockStall()
         guard isPlaying, !interruptionActive, isBuffering,
               engine.state == .loading, engine.hasCurrentItem,
               !isReplacingQualityStream,
@@ -1625,6 +1671,56 @@ final class PlayerService: ObservableObject {
             pausedIntentStall = nil
             let generation = resolveGeneration
             lastStreamFailureReason = "播放未能开始"
+            if let sourceID = currentUnblockSourceID {
+                handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
+            } else {
+                handleItemFailure(track: track, generation: generation,
+                                  remoteURL: engine.sourceURL, durationMS: nil,
+                                  error: URLError(.timedOut))
+            }
+        }
+    }
+
+    /// The `.playing` blind spot (see `PlaybackFrozenClockPlan`):
+    /// intent on, deck claims playing, clock frozen. Scrubbing, a
+    /// pending seek, quality replacement and the parked-at-EOF
+    /// position are not stalls; a sampling gap (suspension)
+    /// re-anchors instead of counting the suspended span.
+    private func checkFrozenClockStall() {
+        let now = Date()
+        let gap = lastFrozenClockSampleAt.map { now.timeIntervalSince($0) } ?? 0
+        lastFrozenClockSampleAt = now
+        guard isPlaying, !interruptionActive, !isBuffering,
+              !isReplacingQualityStream, !isScrubbing, pendingSeek == nil,
+              trackResolution == nil,
+              engine.state == .playing, engine.hasCurrentItem,
+              !engine.endedNaturally,
+              let track = currentTrack,
+              let position = engine.currentPlaybackTime, position.isFinite,
+              duration <= 0 || position < duration - 1 else {
+            frozenClockStall = nil
+            return
+        }
+        guard let episode = frozenClockStall,
+              episode.installationID == engineInstallationID, gap <= 2 else {
+            frozenClockStall = (engineInstallationID, position, now, false)
+            return
+        }
+        let moved = abs(position - episode.position) > 0.25
+        switch PlaybackFrozenClockPlan.action(
+            frozenFor: now.timeIntervalSince(episode.since),
+            nudged: episode.nudged, positionMoved: moved) {
+        case .wait:
+            if moved {
+                frozenClockStall = (engineInstallationID, position, now, false)
+            }
+        case .nudge:
+            frozenClockStall = (episode.installationID, episode.position, episode.since, true)
+            engine.play()
+        case .fail:
+            frozenClockStall = nil
+            let generation = resolveGeneration
+            lastStreamFailureReason = "播放未能继续"
             if let sourceID = currentUnblockSourceID {
                 handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
             } else {
@@ -1976,7 +2072,7 @@ final class PlayerService: ObservableObject {
     private func fmAdvance(extraAdvanceIfLoading: Bool = false, userInitiated: Bool = false) async {
         guard isFMMode else { return }
         if fmLoadID != nil {
-            if extraAdvanceIfLoading { fmAdvancePendingRefill = true }
+            if extraAdvanceIfLoading { fmAdvancePendingCount = min(fmAdvancePendingCount + 1, 20) }
             // Even when the load's own advance is this tap's (trash),
             // its start must still count as manual.
             if userInitiated { fmAdvancePendingUserInitiated = true }
@@ -1990,12 +2086,19 @@ final class PlayerService: ObservableObject {
         // remember the advance instead of starting a second refill
         // (which paused playback and raced the first fetch).
         if fmUpcoming.isEmpty, fmRefillInFlight {
-            fmAdvancePendingRefill = true
+            fmAdvancePendingCount = min(fmAdvancePendingCount + 1, 20)
             if userInitiated { fmAdvancePendingUserInitiated = true }
             return
         }
         if fmUpcoming.isEmpty {
+            // The servicing pause must not erase extra advances
+            // remembered for this very refill (a recursive call
+            // after an empty top-up landed here and lost them).
+            let rememberedFMAdvances = fmAdvancePendingCount
+            let rememberedFMManual = fmAdvancePendingUserInitiated
             pause()
+            fmAdvancePendingCount = rememberedFMAdvances
+            fmAdvancePendingUserInitiated = rememberedFMManual
             let requestID = UUID()
             fmLoadID = requestID
             let refill = await PersonalFMRefill.load { self.fmLoadID == requestID }
@@ -2004,7 +2107,7 @@ final class PlayerService: ObservableObject {
             fmLoadID = nil
         }
         guard !fmUpcoming.isEmpty else {
-            fmAdvancePendingRefill = false
+            fmAdvancePendingCount = 0
             fmAdvancePendingUserInitiated = false
             advancingAfterFailure = false
             return
@@ -2020,9 +2123,9 @@ final class PlayerService: ObservableObject {
         // A remembered extra "next" lands now when songs remain;
         // when none do, the top-up below carries it.
         if fmAdvancePendingRefill, !fmUpcoming.isEmpty {
-            fmAdvancePendingRefill = false
+            fmAdvancePendingCount -= 1
             let rememberedManual = fmAdvancePendingUserInitiated
-            fmAdvancePendingUserInitiated = false
+            if fmAdvancePendingCount == 0 { fmAdvancePendingUserInitiated = false }
             await fmAdvance(userInitiated: rememberedManual)
             return
         }
@@ -2040,9 +2143,9 @@ final class PlayerService: ObservableObject {
                 fmUpcoming.append(contentsOf: more)
             }
             if fmAdvancePendingRefill {
-                fmAdvancePendingRefill = false
+                fmAdvancePendingCount -= 1
                 let rememberedManual = fmAdvancePendingUserInitiated
-                fmAdvancePendingUserInitiated = false
+                if fmAdvancePendingCount == 0 { fmAdvancePendingUserInitiated = false }
                 if isFMMode { await fmAdvance(userInitiated: rememberedManual) }
             }
         }
@@ -2073,6 +2176,12 @@ final class PlayerService: ObservableObject {
             isLoadingQishuiFeed: isLoadingQishuiFeed)
         switch step {
         case .offline:
+            if offlineScan != nil {
+                if userInitiated {
+                    offlineAdvancePendingCount = min(offlineAdvancePendingCount + 1, 20)
+                }
+                return
+            }
             pendingAutoAdvance = !userInitiated
             advanceOffline(userInitiated: userInitiated)
         case .personalFM:
@@ -2144,7 +2253,7 @@ final class PlayerService: ObservableObject {
             if !pendingUserAdvance || userInitiated {
                 pendingAdvanceUserInitiated = userInitiated
             }
-            pendingUserAdvance = true
+            pendingAdvanceCount = min(pendingAdvanceCount + 1, 20)
         case .idle:
             // No queue to advance through. Only clearing the flag
             // left `isPlaying` true over a cleared engine: a pause
@@ -2230,11 +2339,13 @@ final class PlayerService: ObservableObject {
         if !background {
             let remaining = qishuiRefillNotBefore.timeIntervalSinceNow
             if remaining > 0 {
+                let rememberedAdvances = pendingAdvanceCount
                 pause()
+                pendingAdvanceCount = rememberedAdvances
                 qishuiFeedDrained = true
                 isLoadingQishuiFeed = true
                 qishuiBackgroundLoad = false
-                pendingUserAdvance = true
+                qishuiAdvanceOwedByLoad = true
                 pendingAdvanceUserInitiated = userInitiated
                 scheduleQishuiAdvanceRetry(delay: remaining, userInitiated: userInitiated)
                 return
@@ -2242,7 +2353,15 @@ final class PlayerService: ObservableObject {
         }
         // A fresh load supersedes any armed backoff retry.
         qishuiAdvanceRetryID = UUID()
-        if !background { pause() }
+        if !background {
+            // Servicing pause: extras remembered during the wait
+            // (and a backoff-owed advance) belong to this load.
+            let rememberedAdvances = pendingAdvanceCount
+            let rememberedOwed = qishuiAdvanceOwedByLoad
+            pause()
+            pendingAdvanceCount = rememberedAdvances
+            qishuiAdvanceOwedByLoad = rememberedOwed
+        }
         qishuiFeedDrained = !background
         isLoadingQishuiFeed = true
         qishuiBackgroundLoad = background
@@ -2260,14 +2379,17 @@ final class PlayerService: ObservableObject {
             guard self.source.qishuiFeed == state else {
                 self.isLoadingQishuiFeed = false
                 self.qishuiBackgroundLoad = false
-                self.pendingUserAdvance = false
+                self.pendingAdvanceCount = 0
+                self.qishuiAdvanceOwedByLoad = false
                 return
             }
             self.isLoadingQishuiFeed = false
             self.qishuiBackgroundLoad = false
-            let pendingAdvance = self.pendingUserAdvance
+            let pendingAdvance = self.pendingUserAdvance || self.qishuiAdvanceOwedByLoad
+            let pendingExtras = self.pendingAdvanceCount
             let pendingUserInitiated = self.pendingAdvanceUserInitiated
-            self.pendingUserAdvance = false
+            self.pendingAdvanceCount = 0
+            self.qishuiAdvanceOwedByLoad = false
             let message: String
             switch result {
             case .success(let batch):
@@ -2278,7 +2400,18 @@ final class PlayerService: ObservableObject {
                     self.queue.append(contentsOf: tracks)
                     if self.shuffleEnabled { self.shuffledQueue.append(contentsOf: tracks) }
                     if !background || pendingAdvance {
-                        self.advanceToNext(userInitiated: userInitiated || pendingUserInitiated)
+                        // Every remembered advance lands, not just
+                        // the first: extras queued during the refill
+                        // each skip one more song. Stop when an
+                        // advance does not change the track (it was
+                        // remembered by the next refill instead).
+                        var advancesLeft = background ? pendingExtras : pendingExtras + 1
+                        while advancesLeft > 0 {
+                            advancesLeft -= 1
+                            let beforeID = self.currentTrack?.id
+                            self.advanceToNext(userInitiated: userInitiated || pendingUserInitiated)
+                            if self.currentTrack?.id == beforeID { break }
+                        }
                     }
                     return
                 }
@@ -2424,7 +2557,8 @@ final class PlayerService: ObservableObject {
         queueDrainedAwaitingAppend = false
         // A track change supersedes any remembered Qishui advance /
         // armed retry from the previous song's tail.
-        pendingUserAdvance = false
+        pendingAdvanceCount = 0
+        qishuiAdvanceOwedByLoad = false
         qishuiAdvanceRetryID = UUID()
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false
@@ -2432,6 +2566,7 @@ final class PlayerService: ObservableObject {
         offlineScan?.cancel()
         offlineScan = nil
         offlineScanID = UUID()
+        offlineAdvancePendingCount = 0
         offlineIssue = nil
         currentWasAdvanced = pendingAutoAdvance
         pendingAutoAdvance = false
@@ -2484,6 +2619,7 @@ final class PlayerService: ObservableObject {
         let generation = resolveGeneration
         playbackIntentGeneration = generation
         pausedIntentStall = nil
+        frozenClockStall = nil
         playedSeconds.reset()
         bufferingStall = nil
         localRecoverySpent = false
@@ -3753,6 +3889,7 @@ final class PlayerService: ObservableObject {
             }
             self.offlineScan = nil
             guard let selected else {
+                self.offlineAdvancePendingCount = 0
                 self.pendingAutoAdvance = false
                 self.advancingAfterFailure = false
                 self.offlineIssue = .init(kind: .emptyQueue, trackName: nil)
@@ -3788,9 +3925,24 @@ final class PlayerService: ObservableObject {
             }
             let skipped = initialSkipped + selected.skipped
             self.pendingAutoAdvance = true
+            // Capture before startPlaying clears it: extras queued
+            // during the scan each advance one more song.
+            let extraAdvances = self.offlineAdvancePendingCount
             self.startPlaying(selected.candidate.track, localLease: selected.lease,
                               userInitiated: userInitiated)
             if skipped > 0 { ToastCenter.shared.show(String(localized: "已跳过 \(skipped) 首未下载歌曲")) }
+            var advancesLeft = extraAdvances
+            while advancesLeft > 0 {
+                advancesLeft -= 1
+                let beforeID = self.currentTrack?.id
+                self.offlineAdvancePendingCount = advancesLeft
+                self.advanceToNext(userInitiated: true)
+                // A fresh scan carries the remaining count; a
+                // synchronous advance loops here; no track change
+                // means the advance was remembered elsewhere.
+                if self.offlineScan != nil { break }
+                if self.currentTrack?.id == beforeID { break }
+            }
         }
     }
 
@@ -4004,7 +4156,7 @@ final class PlayerService: ObservableObject {
         // recorded in; keeping it let previous() jump to a song from
         // the queue this session replaced.
         playNextHistory.removeAll()
-        fmAdvancePendingRefill = false
+        fmAdvancePendingCount = 0
         fmAdvancePendingUserInitiated = false
         resetQishuiContinuation()
         qishuiFeedDrained = false

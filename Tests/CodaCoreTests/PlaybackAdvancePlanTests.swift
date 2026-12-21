@@ -143,6 +143,32 @@ struct PlaybackAdvancePlanTests {
             pausedFor: PlaybackPausedIntentPlan.failAfter + 60, nudged: false) == .fail)
     }
 
+    @Test func frozenClockPlanNudgesOnceThenFails() {
+        // Deck claims .playing but the clock never moves: neither
+        // the buffering (.loading) nor paused-intent (.paused)
+        // watchdog could see it. Movement always waits; one nudge,
+        // then fail -- never an indefinite freeze at 0:00.
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: 0, nudged: false, positionMoved: false) == .wait)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: PlaybackFrozenClockPlan.nudgeAfter - 0.1,
+            nudged: false, positionMoved: false) == .wait)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: PlaybackFrozenClockPlan.nudgeAfter,
+            nudged: false, positionMoved: false) == .nudge)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: PlaybackFrozenClockPlan.nudgeAfter + 1,
+            nudged: true, positionMoved: false) == .wait)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: PlaybackFrozenClockPlan.failAfter,
+            nudged: true, positionMoved: false) == .fail)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: PlaybackFrozenClockPlan.failAfter + 60,
+            nudged: false, positionMoved: true) == .wait)
+        #expect(PlaybackFrozenClockPlan.action(
+            frozenFor: .nan, nudged: false, positionMoved: false) == .fail)
+    }
+
     @Test func playedSecondsCountsSoundNotPosition() {
         // Resumed/seeked deep into a song and dying a second
         // later must not end a failure streak: only actually

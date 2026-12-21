@@ -279,6 +279,21 @@ struct AddToPlaylistContent: View {
                     createdPlaylistName = name
                     id = created
                 }
+                if playlist != nil {
+                    // Membership may not have loaded when the row
+                    // was tapped (it fills in per playlist), and a
+                    // blind add duplicated the song. Re-check the
+                    // one list being added to; a failed check
+                    // aborts instead of adding blind.
+                    let detail = try await NeteaseAPI.playlistDetail(id: id).playlist
+                    guard account.offlineScope == scope else { return }
+                    if detail.trackIds.contains(where: { $0.id == track.id }) {
+                        included.insert(id)
+                        ToastCenter.shared.show("歌单已包含这首歌")
+                        onClose()
+                        return
+                    }
+                }
                 try await NeteaseAPI.playlistTracks(op: "add", playlistID: id, trackIDs: [track.id])
                 createdPlaylistID = nil
                 createdPlaylistName = nil

@@ -2952,8 +2952,12 @@ def _download(meta):
         _prune_local(keep=filename, force=False)
         elapsed_ms = max(1, int((time.monotonic() - started) * 1000))
         queued_at = meta.get("_queued_at") or started
+        # mb_s is MB/s (bytes/ms/1000), not Mbps: the old
+        # mbps= label understated throughput 8x and made a
+        # healthy 2.5MB/s landing read as a stutter-grade
+        # 2.5Mbps in production log reviews.
         log.info("song download landed title=%s quality=%s bytes=%d "
-                 "ms=%d queue_ms=%d mbps=%.2f host=%s segments=%d "
+                 "ms=%d queue_ms=%d mb_s=%.2f host=%s segments=%d "
                  "priority=%d",
                  title, quality, total, elapsed_ms,
                  max(0, int((started - queued_at) * 1000)),

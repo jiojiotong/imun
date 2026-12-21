@@ -144,9 +144,15 @@ class TierGraceTest(unittest.TestCase):
         # Production: one source claimed flac24bit and
         # delivered 320k song after song, keeping its
         # first-wave flac24bit slot every time. Two proven
-        # fakes on DISTINCT songs bench the tiers above the
-        # proven actual; the same song re-raced is one strike,
-        # and the tier it really serves still races.
+        # fakes on DISTINCT songs bench that claimed tier;
+        # the same song re-raced is one strike, and every
+        # other tier it serves still races -- including
+        # flac, which this source genuinely delivers while
+        # faking flac24bit (2026-12-21: the old cap model
+        # benched flac too, then a genuine flac delivery
+        # cleared the whole bench and the fake flac24bit
+        # candidate re-entered the first wave, five fresh
+        # benches in 111s).
         source = {"id": 9001, "name": "fake24",
                   "script_hash": "h9001"}
         caps = {9001: {"kw": {"actions": ["musicUrl"],
@@ -169,12 +175,15 @@ class TierGraceTest(unittest.TestCase):
         self.assertIn("flac24bit", raced_tokens())
         R._note_fake_tier(source, "kw", "flac24bit", "320k",
                           "song-b")
-        self.assertEqual(raced_tokens(), {"320k"})
-        # A genuine delivery AT the cap clears nothing; one
-        # above it (after the bench) clears strikes + bench.
+        self.assertEqual(raced_tokens(), {"flac", "320k"})
+        # A genuine delivery below the faked tier clears
+        # nothing above itself; only a genuine flac24bit
+        # delivery clears the flac24bit bench.
         R._clear_fake_tier(source, "kw", "320k")
-        self.assertEqual(raced_tokens(), {"320k"})
+        self.assertEqual(raced_tokens(), {"flac", "320k"})
         R._clear_fake_tier(source, "kw", "flac")
+        self.assertEqual(raced_tokens(), {"flac", "320k"})
+        R._clear_fake_tier(source, "kw", "flac24bit")
         self.assertIn("flac24bit", raced_tokens())
         # Repeat fake after a bench expires re-benches at once
         # (strikes kept), without needing two fresh songs.
@@ -182,13 +191,13 @@ class TierGraceTest(unittest.TestCase):
                           "song-c")
         R._note_fake_tier(source, "kw", "flac24bit", "320k",
                           "song-d")
-        self.assertEqual(raced_tokens(), {"320k"})
-        entry = R._fake_tier[(9001, "h9001", "kw")]
+        self.assertEqual(raced_tokens(), {"flac", "320k"})
+        entry = R._fake_tier[(9001, "h9001", "kw")]["flac24bit"]
         entry["until"] = time.monotonic() - 1
         self.assertIn("flac24bit", raced_tokens())
         R._note_fake_tier(source, "kw", "flac24bit", "320k",
                           "song-e")
-        self.assertEqual(raced_tokens(), {"320k"})
+        self.assertEqual(raced_tokens(), {"flac", "320k"})
 
     def test_fake_winner_earns_no_health_credit(self):
         # The demoted fake win is playable (no failure), but

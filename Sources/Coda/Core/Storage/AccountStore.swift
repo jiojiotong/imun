@@ -64,9 +64,13 @@ final class AccountStore: ObservableObject {
     private var pendingLikes = 0
     private var pendingPlatformLikes: [Int: UUID] = [:]
     /// Calls from the player, control center and keyboard can arrive together.
-    /// Keep a FIFO task per track so each toggle observes the previous result.
-    private var likeTasks: [Int: Task<Void, Never>] = [:]
-    private var likeTaskTokens: [Int: UUID] = [:]
+    /// Keep a FIFO task per song so each toggle observes the previous result.
+    /// Keyed by song identity in imun mode, not track id: the same
+    /// song's NetEase and Qishui copies have different ids, and
+    /// toggling both at once raced the favorites store's write
+    /// guard into a "收藏正在更新" error instead of queueing.
+    private var likeTasks: [String: Task<Void, Never>] = [:]
+    private var likeTaskTokens: [String: UUID] = [:]
     private var profileBinding: String?
     private var bootstrapGeneration = 0
     private var playlistSyncTask: Task<Void, Never>?
@@ -331,21 +335,28 @@ final class AccountStore: ObservableObject {
     /// request for one song observes the previous optimistic result.
     func toggleLike(trackID: Int) async {
         let session = sessionRevision
-        let previous = likeTasks[trackID]
+        let queueKey: String
+        if ImunServerAPI.isConfigured,
+           let item = PlatformMusicAPI.shared.imunItem(for: trackID) {
+            queueKey = "song:\(LyricsMatching.normalized(item.title))|\(LyricsMatching.normalized(item.subtitle))"
+        } else {
+            queueKey = "track:\(trackID)"
+        }
+        let previous = likeTasks[queueKey]
         let token = UUID()
         let task = Task { @MainActor [weak self] in
             if let previous { await previous.value }
             guard let self, self.sessionRevision == session else { return }
             defer {
-                if self.likeTaskTokens[trackID] == token {
-                    self.likeTasks[trackID] = nil
-                    self.likeTaskTokens[trackID] = nil
+                if self.likeTaskTokens[queueKey] == token {
+                    self.likeTasks[queueKey] = nil
+                    self.likeTaskTokens[queueKey] = nil
                 }
             }
             await self.performLikeToggle(trackID: trackID, session: session)
         }
-        likeTasks[trackID] = task
-        likeTaskTokens[trackID] = token
+        likeTasks[queueKey] = task
+        likeTaskTokens[queueKey] = token
         await task.value
     }
 

@@ -454,6 +454,33 @@ enum PlaybackPausedIntentPlan {
     }
 }
 
+/// A deck reporting `.playing` whose clock never moves. The
+/// buffering watchdog requires `.loading` and the paused-intent
+/// watchdog requires `.paused`, so a renderer that settled into
+/// "playing" without advancing frames (the internal `.running`
+/// state maps to `.playing`) froze at 0:00 with a pause icon and
+/// no failure path. Movement re-anchors; one resume nudge first,
+/// then the ordinary failure paths. The windows are long because
+/// a legitimately slow rate still moves the clock measurably.
+enum PlaybackFrozenClockPlan {
+    static let nudgeAfter: TimeInterval = 6
+    static let failAfter: TimeInterval = 10
+
+    enum Action: Equatable {
+        case wait
+        case nudge
+        case fail
+    }
+
+    static func action(frozenFor elapsed: TimeInterval, nudged: Bool,
+                       positionMoved: Bool) -> Action {
+        if positionMoved { return .wait }
+        if !elapsed.isFinite || elapsed >= failAfter { return .fail }
+        if !nudged, elapsed >= nudgeAfter { return .nudge }
+        return .wait
+    }
+}
+
 /// How much of the current song has actually sounded, for ending a
 /// failure streak. Position alone is not proof: a song resumed or
 /// seeked to 4:59 and dying a second later cleared the streak on

@@ -118,6 +118,7 @@ struct NowPlayingView: View {
     @State private var pendingPageSwipeCount = 0
     @State private var pageSwipeGeneration = 0
     @State private var suppressAlbumTapUntil = Date.distantPast
+    @Environment(\.scenePhase) private var scenePhase
     /// The full-page swipe-up pager is only active on the phone artwork page:
     /// lyrics and queue panels scroll, and other layouts have no next page.
     private func allowsUpNextPageSwipe(size: CGSize) -> Bool {
@@ -189,6 +190,13 @@ struct NowPlayingView: View {
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
                                  including: pageSwipeAllowed ? .all : .none)
             .simultaneousGesture(albumTapGuardGesture(), including: .all)
+            .onChange(of: pageSwipeAllowed) { allowed in
+                // The gesture mask turning off mid-drag (queue
+                // drained, panel opened, rotation) cancels the drag
+                // without an onEnded: offset/claimed stayed behind
+                // and the page sat displaced with a dead gesture.
+                if !allowed { cancelPageSwipe() }
+            }
             #endif
         }
         #if os(iOS)
@@ -220,18 +228,25 @@ struct NowPlayingView: View {
             iPadComments = iPadPanel == .comments
                 ? player.currentTrack.map { SongCommentsStore(trackID: $0.id) } : nil
             #if os(iOS)
-            if !isCompletingPageSwipe { pageDragOffset = 0 }
+            if !isCompletingPageSwipe {
+                pageDragOffset = 0
+                // A natural advance mid-drag ends that drag; a stale
+                // claim made the next horizontal drag follow the
+                // finger vertically from its first point.
+                pageSwipeClaimed = false
+            }
             #endif
         }
         #if os(iOS)
         .onDisappear {
             // A queued swipe must not advance playback after the
             // player page is gone; invalidate the completion task.
-            pageSwipeGeneration += 1
-            pendingPageSwipeCount = 0
-            isCompletingPageSwipe = false
-            pageSwipeClaimed = false
-            pageDragOffset = 0
+            cancelPageSwipe()
+        }
+        .onChange(of: scenePhase) { phase in
+            // Backgrounding mid-drag cancels the gesture without an
+            // onEnded, same stuck-offset residue as a mask change.
+            if phase != .active { cancelPageSwipe() }
         }
         #endif
         #if os(macOS)
@@ -507,7 +522,7 @@ struct NowPlayingView: View {
                        dragDistance > abs(value.translation.width) * 1.25,
                        (dragDistance > pageHeight * 0.16
                         || (dragDistance > 48 && predictedUp > pageHeight * 0.3)) {
-                        pendingPageSwipeCount += 1
+                        pendingPageSwipeCount = min(pendingPageSwipeCount + 1, 20)
                     }
                     return
                 }
@@ -525,6 +540,16 @@ struct NowPlayingView: View {
                     }
                 }
             }
+    }
+
+    /// Reset every piece of pager state and void the completion
+    /// task, for the paths where the gesture dies without onEnded.
+    private func cancelPageSwipe() {
+        pageSwipeGeneration += 1
+        pendingPageSwipeCount = 0
+        isCompletingPageSwipe = false
+        pageSwipeClaimed = false
+        pageDragOffset = 0
     }
 
     private func completeUpNextPageSwipe(pageHeight: CGFloat) {
@@ -1693,7 +1718,11 @@ private struct NowPlayingTrackInfoRow: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @Environment(\.playlistPanelSelected) private var playlistPanelSelected
-    @State private var showAddToPlaylist = false
+    /// The track the add-to-playlist sheet was opened for, captured
+    /// at tap time: reading `player.currentTrack` in the sheet body
+    /// retargeted the sheet when the song ended while it was open,
+    /// so tapping a list added the next song instead.
+    @State private var addToPlaylistTrack: Track?
     @Environment(\.colorSchemeContrast) private var contrast
     let onOpenDestination: (Destination) -> Void
     var metadataOnly = false
@@ -1761,11 +1790,9 @@ private struct NowPlayingTrackInfoRow: View {
                 }
             }
         }
-        .sheet(isPresented: $showAddToPlaylist) {
-            if let track = player.currentTrack {
-                if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
-                else { AddToPlaylistSheet(track: track) }
-            }
+        .sheet(item: $addToPlaylistTrack) { track in
+            if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
+            else { AddToPlaylistSheet(track: track) }
         }
     }
 
@@ -1833,10 +1860,10 @@ private struct NowPlayingTrackInfoRow: View {
     private var addToPlaylistButton: some View {
         Button {
             if ImunServerAPI.isConfigured {
-                if ImunServerAPI.shared.isLoggedIn { showAddToPlaylist = true }
+                if ImunServerAPI.shared.isLoggedIn { addToPlaylistTrack = player.currentTrack }
                 else { ToastCenter.shared.show("请先登录 imun") }
             } else if let onAddToPlaylist { onAddToPlaylist() }
-            else { showAddToPlaylist = true }
+            else { addToPlaylistTrack = player.currentTrack }
         } label: {
             Image("PlaylistAdd")
                 .renderingMode(.template)
@@ -1847,13 +1874,13 @@ private struct NowPlayingTrackInfoRow: View {
                 .frame(width: 44, height: 44)
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.white.opacity((playlistPanelSelected || showAddToPlaylist) ? 0.16 : 0))
+                        .fill(.white.opacity((playlistPanelSelected || addToPlaylistTrack != nil) ? 0.16 : 0))
                         .padding(3)
                 }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .accessibilityAddTraits((playlistPanelSelected || showAddToPlaylist) ? .isSelected : [])
+        .accessibilityAddTraits((playlistPanelSelected || addToPlaylistTrack != nil) ? .isSelected : [])
         .accessibilityLabel("添加到歌单")
         .accessibilityIdentifier("iPadAddToPlaylistButton")
     }

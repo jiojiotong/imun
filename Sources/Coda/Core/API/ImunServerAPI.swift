@@ -595,6 +595,27 @@ final class ImunServerAPI: ObservableObject {
     /// Avatar image bytes for the library page; nil = default
     /// imun icon. Fetched after login/launch, replaced on upload.
     @Published private(set) var avatarData: Data?
+    /// Serializes profile reads/writes (rename, avatar upload /
+    /// delete, refresh). Their responses are whole-profile
+    /// snapshots guarded only by avatarVersion, which does not
+    /// move on a rename: an avatar response snapshotted before a
+    /// rename landed after it at the same version and reverted
+    /// the name locally, and a rename response rejected as stale
+    /// left the old name under a "名字已修改" toast. One chain
+    /// makes every snapshot apply in request order.
+    private var profileChain: Task<Void, Never>?
+
+    private func serializedProfile<T>(
+        _ operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let previous = profileChain
+        let task = Task { @MainActor in
+            if let previous { await previous.value }
+            return try await operation()
+        }
+        profileChain = Task { _ = try? await task.value }
+        return try await task.value
+    }
     var isLoggedIn: Bool { loginState != nil }
 
     init(address: String? = Bundle.main.object(forInfoDictionaryKey: "IMUN_SERVER_URL") as? String) {
@@ -786,6 +807,15 @@ final class ImunServerAPI: ObservableObject {
     /// Change the imun password. The server revokes every other
     /// device's token and returns a fresh one for this device.
     func changePassword(current: String, new: String) async throws {
+        // In the profile chain: its token snapshot carries
+        // name/avatar state and must not land over a rename or
+        // avatar change that committed after it was taken.
+        try await serializedProfile {
+            try await self.changePasswordLocked(current: current, new: new)
+        }
+    }
+
+    private func changePasswordLocked(current: String, new: String) async throws {
         struct Body: Encodable { let current: String; let password: String }
         let body = try JSONEncoder().encode(Body(current: current, password: new))
         let (data, _) = try await send("v1/me/password", method: "POST",
@@ -816,6 +846,10 @@ final class ImunServerAPI: ObservableObject {
     /// Pull name/avatar state from the server (another device may
     /// have renamed or re-avatarted) and the avatar bytes if any.
     func refreshProfile() async {
+        _ = try? await serializedProfile { await self.refreshProfileLocked() }
+    }
+
+    private func refreshProfileLocked() async {
         guard isLoggedIn else { return }
         do {
             let (data, _) = try await send("v1/me/profile", authenticated: true)
@@ -833,31 +867,46 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func updateDisplayName(_ name: String) async throws {
-        let trimmed = Self.cappedScalars(name.trimmingCharacters(in: .whitespacesAndNewlines), 32)
-        guard !trimmed.isEmpty else { throw ImunAPIError.server("名字不能为空") }
-        let body = try JSONEncoder().encode(["display_name": trimmed])
-        let (data, _) = try await send("v1/me/profile", method: "PATCH",
-                                       body: body, authenticated: true)
-        applyProfile(try decode(data))
+        try await serializedProfile {
+            let trimmed = Self.cappedScalars(name.trimmingCharacters(in: .whitespacesAndNewlines), 32)
+            guard !trimmed.isEmpty else { throw ImunAPIError.server("名字不能为空") }
+            let body = try JSONEncoder().encode(["display_name": trimmed])
+            let (data, _) = try await self.send("v1/me/profile", method: "PATCH",
+                                           body: body, authenticated: true)
+            // A snapshot rejected as stale (another device moved
+            // the avatar meanwhile) must not leave the old name
+            // under the success toast: reconcile from the server.
+            if !self.applyProfile(try self.decode(data)) {
+                await self.refreshProfileLocked()
+            }
+        }
     }
 
     /// Upload a downsized JPEG avatar; the server validates magic
     /// bytes and caps size, this just ships the bytes.
     func uploadAvatar(_ jpeg: Data) async throws {
-        let (data, _) = try await send(
-            "v1/me/avatar", method: "PUT", body: jpeg,
-            authenticated: true,
-            extraHeaders: ["Content-Type": "image/jpeg"])
-        if applyProfile(try decode(data), avatarAuthoritative: true) {
-            avatarData = jpeg
+        try await serializedProfile {
+            let (data, _) = try await self.send(
+                "v1/me/avatar", method: "PUT", body: jpeg,
+                authenticated: true,
+                extraHeaders: ["Content-Type": "image/jpeg"])
+            if self.applyProfile(try self.decode(data), avatarAuthoritative: true) {
+                self.avatarData = jpeg
+            } else {
+                await self.refreshProfileLocked()
+            }
         }
     }
 
     func deleteAvatar() async throws {
-        let (data, _) = try await send("v1/me/avatar", method: "DELETE",
-                                       authenticated: true)
-        if applyProfile(try decode(data), avatarAuthoritative: true) {
-            avatarData = nil
+        try await serializedProfile {
+            let (data, _) = try await self.send("v1/me/avatar", method: "DELETE",
+                                           authenticated: true)
+            if self.applyProfile(try self.decode(data), avatarAuthoritative: true) {
+                self.avatarData = nil
+            } else {
+                await self.refreshProfileLocked()
+            }
         }
     }
 
@@ -1428,6 +1477,8 @@ final class ImunServerAPI: ObservableObject {
         }
         guard let url = parts.url else { throw ImunAPIError.invalidServerURL }
         let revision = tokenRevision
+        let requestUserID = authenticated ? loginState?.userID : nil
+        let requestToken = authenticated ? loginState?.token : nil
         var request = URLRequest(url: url, timeoutInterval: attemptTimeout)
         request.httpMethod = method
         request.httpBody = body
@@ -1474,10 +1525,22 @@ final class ImunServerAPI: ObservableObject {
             throw ImunAPIError.server(Self.transportMessage(for: error.code))
         }
         try Task.checkCancellation()
-        if authenticated && revision != tokenRevision { throw CancellationError() }
+        // A revision change for a *different* account (or logout)
+        // voids the response. A same-account rotation (password
+        // change) does not: the write may already have committed
+        // server-side, and discarding its 2xx left hearts, lists
+        // and names stale until the next refresh.
+        if authenticated && revision != tokenRevision
+            && loginState?.userID != requestUserID {
+            throw CancellationError()
+        }
         guard let response = raw as? HTTPURLResponse else { throw ImunAPIError.decoding }
         if authenticated && bearerOverride == nil && response.statusCode == 401 {
-            logout(); throw ImunAPIError.unauthorized
+            // Only the session that sent this request may be logged
+            // out by its 401: an old-token request landing after a
+            // password change used to log out the fresh session.
+            if loginState?.token == requestToken { logout() }
+            throw ImunAPIError.unauthorized
         }
         if surfaceDegraded { notePlatformDegraded(response) }
         guard (200..<300).contains(response.statusCode) else {

@@ -131,9 +131,9 @@ TIER_LATENCY_MIN_FLOOR = 2.0   # clamped to [this, full exposure]:
                                 # unknown/slow source keeps the
                                 # full floor untouched
 FAKE_TIER_STRIKES = 2       # proven claimed>actual verdicts on
-                                # DISTINCT songs before a source's
-                                # tiers above the proven actual are
-                                # benched: one song may simply have
+                                # DISTINCT songs before that claimed
+                                # tier is benched (per tier, see
+                                # _note_fake_tier): one song may simply have
                                 # no lossless copy upstream (the
                                 # script answers 320k instead of an
                                 # error), but production showed the
@@ -145,13 +145,15 @@ FAKE_TIER_STRIKES = 2       # proven claimed>actual verdicts on
                                 # the fake, and its fast 320k bytes
                                 # armed the grace clock against the
                                 # genuine flac24bit candidate.
-FAKE_TIER_BENCH_SECONDS = 1800  # tiers above the proven actual
-                                # are not raced for this source+
-                                # platform; at/below actual it still
-                                # races (the 320k it really serves
+FAKE_TIER_BENCH_SECONDS = 1800  # the proven-fake claimed tier
+                                # is not raced for this source+
+                                # platform; every other tier still
+                                # races (the flac it really serves
                                 # is playable). A genuine delivery
-                                # at a claimed tier clears the
-                                # strikes and the bench at once.
+                                # at that tier clears its strikes
+                                # and bench at once; a genuine
+                                # lower tier clears nothing above
+                                # itself.
 WAVE_DELAY = 1.0                  # second wave only if first wave has not won by then
 BACKGROUND_WAVE_DELAY = 0.35      # prefetch/upgrade: a second-wave flac
                                 # source (index>=4 or demoted) launching
@@ -663,11 +665,10 @@ _dead_endpoints = {}       # (source_id, script_hash, platform)
 _dead_hosts = {}           # host -> monotonic expiry (NXDOMAIN is a
                                # property of the host, whoever returns it)
 _fake_tier = {}            # (source_id, script_hash, platform) ->
-                               # {strikes, last_title, cap, until}:
-                               # proven claimed>actual tier verdicts
-                               # (see FAKE_TIER_STRIKES); cap is the
-                               # proven actual tier, until the bench
-                               # expiry (0 while only striking)
+                               # {claimed tier: {strikes, cap,
+                               # until, songs, last_at}}: proven
+                               # claimed>actual verdicts per tier
+                               # (see FAKE_TIER_STRIKES)
 _tier_latency = {}         # (source_id, script_hash, platform,
                                # token) -> [seconds] recent genuine
                                # (claimed == proven) live deliveries,
@@ -1797,20 +1798,31 @@ def _fake_tier_key(source, platform):
 
 
 def _note_fake_tier(source, platform, claimed, actual, title):
-    """Record one proven claimed>actual verdict.
+    """Record one proven claimed>actual verdict, per claimed tier.
 
-    Strikes count DISTINCT songs only: the same song re-raced
-    (prefetch, tap, upgrade, its flac AND flac24bit candidates)
-    is one catalogue gap, not a pattern. At FAKE_TIER_STRIKES
-    the tiers above the proven actual are benched for
-    FAKE_TIER_BENCH_SECONDS -- the source keeps racing at the
-    tier it really serves, so playback loses nothing, but it
-    stops occupying the first-wave slot of a tier it fakes and
-    stops arming the grace clock with fast low-tier bytes.
-    A repeat fake after the bench expires re-benches at once
-    (strikes are kept until a genuine delivery clears them)."""
+    Strikes count DISTINCT songs only, per claimed tier: the
+    same song re-raced (prefetch, tap, upgrade) is one
+    catalogue gap, not a pattern. At FAKE_TIER_STRIKES that
+    CLAIMED tier is benched for FAKE_TIER_BENCH_SECONDS -- the
+    source keeps racing every other tier, so playback loses
+    nothing, but it stops occupying the first-wave slot of
+    the tier it fakes and stops arming the grace clock with
+    fast low-tier bytes. A repeat fake after the bench
+    expires re-benches at once (strikes are kept until a
+    genuine delivery at that tier clears them).
+
+    Per claimed tier, not "everything above the proven
+    actual": production 2026-12-21, one qs source faked
+    flac24bit as 320k song after song while its flac
+    candidate genuinely landed flac/flac24bit bytes. The old
+    cap model benched flac too (the tier that really
+    worked), then the next genuine flac delivery cleared
+    the whole entry -- five fresh "benched 1800s" lines in
+    111s, strikes reset to 2 each time, and the poison
+    flac24bit candidate back in the first wave between
+    every pair of fakes."""
     key = _fake_tier_key(source, platform)
-    if key is None:
+    if key is None or claimed not in TOKEN_ORDER:
         return
     now = time.monotonic()
     # Distinct-song identity, hashed and bounded: comparing only
@@ -1820,9 +1832,10 @@ def _note_fake_tier(source, platform, claimed, actual, title):
     # strike. Callers pass the no-duration identity key.
     song = hashlib.sha256(str(title).encode("utf-8")).hexdigest()
     with _dead_lock:
-        entry = _fake_tier.setdefault(key, {
-            "strikes": 0, "last_title": None, "cap": actual,
-            "until": 0.0, "songs": {}, "last_at": now})
+        tiers = _fake_tier.setdefault(key, {})
+        entry = tiers.setdefault(claimed, {
+            "strikes": 0, "cap": actual, "until": 0.0,
+            "songs": {}, "last_at": now})
         if entry["until"] <= now and now - entry.get(
                 "last_at", now) > FAKE_TIER_BENCH_SECONDS:
             # A lone strike from long ago is not a pattern with
@@ -1831,62 +1844,60 @@ def _note_fake_tier(source, platform, claimed, actual, title):
             # still re-benches at once -- last_at is fresh then.)
             entry["strikes"] = 0
             entry["songs"] = {}
-            entry["cap"] = actual
         songs = entry.setdefault("songs", {})
         if song not in songs:
             entry["strikes"] += 1
             songs[song] = now
             while len(songs) > 32:
                 songs.pop(next(iter(songs)), None)
-        entry["last_title"] = title
         entry["last_at"] = now
-        # The cap only ever tightens on a fresh verdict: a
-        # later 320k proof must not raise a cap a 128k proof
-        # already set, and vice versa the lowest proven tier
-        # is what the source demonstrably serves.
-        if TOKEN_ORDER.index(actual) < TOKEN_ORDER.index(
-                entry["cap"]):
-            entry["cap"] = actual
+        entry["cap"] = actual
         benched = entry["strikes"] >= FAKE_TIER_STRIKES
         fresh = benched and entry["until"] <= now
         if benched:
             entry["until"] = now + FAKE_TIER_BENCH_SECONDS
         strikes = entry["strikes"]
-        cap = entry["cap"]
     if fresh:
         log.info("fake tier benched source=%s platform=%s "
                  "claimed=%s cap=%s strikes=%d for %ds",
-                 source.get("name"), platform, claimed, cap,
+                 source.get("name"), platform, claimed, actual,
                  strikes, FAKE_TIER_BENCH_SECONDS)
 
 
 def _clear_fake_tier(source, platform, claimed):
-    """A genuine delivery at a tier above the proven cap: the
-    source can serve it after all, so strikes and any bench
-    clear. A genuine delivery AT the cap (asked 320k, got
-    320k) proves nothing about the faked tier and clears
-    nothing."""
+    """A genuine delivery at `claimed`: that tier (and any
+    lower faked tier, which the same bytes also prove) is
+    served after all, so its strikes and bench clear. It
+    proves nothing about a HIGHER faked tier -- genuine flac
+    used to clear a flac24bit bench wholesale, and the
+    source oscillated bench/clear/bench while its fake
+    flac24bit candidate kept re-entering the first wave
+    (production 2026-12-21, see _note_fake_tier)."""
     key = _fake_tier_key(source, platform)
     if key is None or claimed not in TOKEN_ORDER:
         return
+    rank = TOKEN_ORDER.index(claimed)
     with _dead_lock:
-        entry = _fake_tier.get(key)
-        if entry and TOKEN_ORDER.index(claimed) \
-                > TOKEN_ORDER.index(entry["cap"]):
+        tiers = _fake_tier.get(key)
+        if not tiers:
+            return
+        for tier in [t for t in tiers
+                     if TOKEN_ORDER.index(t) <= rank]:
+            tiers.pop(tier, None)
+        if not tiers:
             _fake_tier.pop(key, None)
 
 
 def _fake_tier_benched(source, platform, token):
     """Is this source+platform benched for racing `token`
-    (a tier above its proven actual)?"""
+    (that exact claimed tier proven fake on distinct
+    songs)? Other tiers are judged on their own verdicts."""
     key = _fake_tier_key(source, platform)
     if key is None or token not in TOKEN_ORDER:
         return False
     with _dead_lock:
-        entry = _fake_tier.get(key)
-    return bool(entry and entry["until"] > time.monotonic()
-                and TOKEN_ORDER.index(token)
-                > TOKEN_ORDER.index(entry["cap"]))
+        entry = (_fake_tier.get(key) or {}).get(token)
+    return bool(entry and entry["until"] > time.monotonic())
 
 
 def _tokens(quality, declared):
