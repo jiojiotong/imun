@@ -154,7 +154,7 @@ class Pass4DeliveredCutTest(StateMixin):
         async def ok_call(*args, **kwargs):
             return {"url": "https://cdn.example/x.flac"}
 
-        def slow_probe(url, duration_ms):
+        def slow_probe(url, duration_ms, timeout_seconds=6.0):
             time.sleep(1.0)
             return {"ok": True}
 

@@ -469,7 +469,19 @@ final class QueuePrefetcher {
             try? await cache.discard(session)
             throw error
         }
-        switch try await cache.commitAndRetain(session, byteCount: byteCount, contentType: contentType) {
+        let commit: AudioCacheCommitResult
+        do {
+            commit = try await cache.commitAndRetain(session, byteCount: byteCount, contentType: contentType)
+        } catch {
+            // A throw after the move (metadata write, previous-entry
+            // removal) left the partial/final file behind with the
+            // session already forgotten by the cache, so discard
+            // alone could not reach it; remove what is still there.
+            try? await cache.discard(session)
+            try? FileManager.default.removeItem(at: session.partialFileURL)
+            throw error
+        }
+        switch commit {
         case .retained(_, let lease):
             try? await cache.release(lease)
             return byteCount

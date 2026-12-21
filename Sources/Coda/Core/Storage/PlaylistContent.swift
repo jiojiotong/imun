@@ -211,7 +211,11 @@ final class PlaylistContent: ObservableObject {
                     let known = Dictionary((tracks + response.songs).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
                     tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
                         .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
-                    merge(privileges: response.privileges)
+                    // Retain only membership ids: a chunk answering
+                    // after a removal re-added the removed song's
+                    // privilege row.
+                    merge(privileges: response.privileges,
+                          retaining: Set((self.detail?.trackIds ?? []).map(\.id)))
                 case .failure(let error):
                     if firstError == nil { firstError = error }
                 }

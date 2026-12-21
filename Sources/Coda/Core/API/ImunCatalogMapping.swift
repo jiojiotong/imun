@@ -256,7 +256,9 @@ struct ImunSongQueue {
 
     func play(_ song: ImunCatalogItem? = nil) {
         guard !tracks.isEmpty else { return }
-        let start = song.flatMap { indexByKey[$0.key] }.map { tracks[$0] }
-        PlayerService.shared.playSourcedTracks(tracks, startAt: start)
+        let startIndex = song.flatMap { indexByKey[$0.key] }
+        let start = startIndex.map { tracks[$0] }
+        PlayerService.shared.playSourcedTracks(tracks, startAt: start,
+                                               startAtIndex: startIndex)
     }
 }

@@ -299,7 +299,7 @@ class Pass10DailyFallbackTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(account_netease, '_extract_cookies',
                              lambda c: {}), \
                 patch.object(account_netease, 'absorb_cookies',
-                             lambda c: False):
+                             lambda c, *a, **k: False):
             return await coro
 
     async def test_daily_malformed_data_is_none_not_crash(self):

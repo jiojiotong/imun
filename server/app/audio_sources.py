@@ -1841,14 +1841,27 @@ def probe_actual_quality(body, total, duration_ms):
     return "320k" if bitrate >= 240_000 else "128k"
 
 
-def probe_media(url, duration_ms=0):
-    """Strict address verdict, mirroring the client's probeURL."""
-    deadline = time.monotonic() + 6.0
+def probe_media(url, duration_ms=0, timeout_seconds=6.0):
+    """Strict address verdict, mirroring the client's probeURL.
+
+    timeout_seconds is the caller's whole budget: the race
+    waits 1s (foreground) / 2s (background) / 4s (confirm)
+    for this verdict, but the fetch used to run its full 6s
+    regardless -- the abandoned thread held a shared
+    executor slot (and a pool connection) for seconds after
+    the candidate was already judged a timeout, and a burst
+    of grace-cut candidates stacked those threads against
+    the next race's probes. Cutting the fetch at the
+    caller's budget loses nothing: a verdict landing after
+    it was already discarded."""
+    budget = max(0.05, min(6.0, timeout_seconds or 6.0))
+    deadline = time.monotonic() + budget
     try:
         # 6s like the client verification session, not the 10s request cap.
         result = fetch_public(url, headers=_probe_headers({"User-Agent": "Mozilla/5.0"}, {"Range": "bytes=0-41"}),
                               max_bytes=PROBE_MEDIA_MAX_BYTES,
-                              timeout=httpx.Timeout(6.0, connect=5.0))
+                              timeout=httpx.Timeout(
+                                  budget, connect=min(5.0, budget)))
     except ScriptError as exc:
         if exc.kind == "timeout" or (exc.status == 502
                                      and "超时" in str(exc)):

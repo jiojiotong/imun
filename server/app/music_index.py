@@ -221,7 +221,12 @@ def read(provider,remote,limit,expired=False):
             query=select(Entry).where(Entry.provider==provider,Entry.kind==('playlist' if shelf else 'song'),Entry.remote.in_(ids[i:i+500]))
             for x in db.scalars(query):
                 if (item:=_item(x.payload)) is not None:
-                    found[x.remote]=item
+                    # Payload identity must match its row: a
+                    # drifted/hand-edited payload read back as a
+                    # different song/playlist under this id.
+                    if item.id==x.remote and item.provider==provider \
+                            and item.kind==('playlist' if shelf else 'song'):
+                        found[x.remote]=item
         if not ids or not all(key in found for key in ids):
             return None
         items=[found[key] for key in ids]
@@ -229,6 +234,15 @@ def read(provider,remote,limit,expired=False):
             return items
         info=row.payload.get('info')
         if not isinstance(info,dict):
+            return None
+        # Snapshot identity must match the requested playlist:
+        # a drifted info payload served playlist 999's detail
+        # for playlist 123 as the stale-if-error fallback
+        # (measured), and catalog's upstream identity check
+        # never sees the snapshot path.
+        if str(info.get('id') or '')!=str(remote) \
+                or info.get('provider')!=provider \
+                or info.get('kind')!='playlist':
             return None
         try:
             return CatalogDetail(**info,items=items)

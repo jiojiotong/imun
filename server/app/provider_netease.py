@@ -345,6 +345,8 @@ class NeteaseCatalog(CatalogProvider):
             extra["headers"] = {"Cookie": "; ".join(
                 f"{key}={value}" for key, value in cookies.items())}
         client = self.shared_client(settings.request_timeout_seconds)
+        from . import account_netease as _acct
+        owner = _acct.account_identity() if cookies else None
         data = await request_json(
             client, self.name, "GET", _API + path, params=params, **extra)
         if cookies:
@@ -355,7 +357,7 @@ class NeteaseCatalog(CatalogProvider):
                 from . import account_netease
                 account_netease.absorb_cookies(
                     {name: client.cookies[name]
-                     for name in client.cookies})
+                     for name in client.cookies}, owner)
             except Exception:
                 log.warning("netease cookie absorb failed",
                             exc_info=True)
@@ -540,6 +542,8 @@ class NeteaseCatalog(CatalogProvider):
             if cookies:
                 headers["Cookie"] = "; ".join(
                     f"{key}={value}" for key, value in cookies.items())
+            owner = account_netease.account_identity() \
+                if cookies else None
             data = await request_json(
                 client,
                 self.name, "POST", _API + "/cloudsearch/pc",
@@ -550,7 +554,7 @@ class NeteaseCatalog(CatalogProvider):
                 try:
                     account_netease.absorb_cookies(
                         {name: client.cookies[name]
-                         for name in client.cookies})
+                         for name in client.cookies}, owner)
                 except Exception:
                     log.warning("netease cookie absorb failed",
                                 exc_info=True)
@@ -558,7 +562,13 @@ class NeteaseCatalog(CatalogProvider):
                 raise UpstreamProviderError(
                     self.name, "NetEase cloudsearch request rejected")
             items, has_more = parse_search(data)
-        except UpstreamProviderError:
+        except UpstreamProviderError as exc:
+            if exc.status_code == 429:
+                # Rate-limited: /search/get on the same host is
+                # not a fallback, it is a second hit inside the
+                # limiter window (and its failure then masked
+                # the 429 + Retry-After catalog passes through).
+                raise
             degraded = True
             self.degraded_search = True
             log.warning("netease cloudsearch failed; /search/get fallback "
@@ -817,6 +827,23 @@ class NeteaseCatalog(CatalogProvider):
                     songs[song.id] = song
         if failed_batches:
             degraded = True
+        raw_membership = (len(raw_ids) if isinstance(raw_ids, list)
+                          else len(preview))
+        if summary.track_count > raw_membership:
+            # trackIds truncated/shelled (summary says 100,
+            # membership lists 2): the partial list served as
+            # healthy and pinned for the full detail TTL, so
+            # the missing 98 never re-drew (measured). Short
+            # TTL + degraded header, like qishui's truncation.
+            # Raw length, not valid ids: a full-length list
+            # with deleted/invalid entries is complete
+            # membership, not truncation -- degraded there
+            # would short-TTL the detail forever.
+            degraded = True
+            log.warning("netease playlist membership truncated "
+                        "playlist=%s track_count=%d ids=%d",
+                        remote_id, summary.track_count,
+                        raw_membership)
         items = [songs[i] for i in ids if i in songs]
         if ids and not items:
             raise UpstreamProviderError(self.name, "Incomplete public song metadata")

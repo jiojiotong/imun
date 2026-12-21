@@ -912,7 +912,29 @@ struct TrackListView: View {
     }
 
     private func rows(in range: Range<Int>, listIDs: [Int]?) -> some View {
-        ForEach(range.map { (index: $0, id: rowIDs?[$0] ?? String(tracks[$0].id)) }, id: \.id) { index, _ in
+        // Duplicate songs need occurrence identity: keying rows by
+        // song id alone gave a playlist holding the same song
+        // twice two rows with one ForEach id, so SwiftUI reused
+        // one row's state for both and taps could land on the
+        // wrong copy. Unique lists keep the plain id.
+        var occurrences: [Int: Int] = [:]
+        var identified: [(index: Int, id: String)] = []
+        identified.reserveCapacity(range.count)
+        for index in range {
+            if let rowID = rowIDs?[index] {
+                identified.append((index, rowID))
+                continue
+            }
+            let trackID = tracks[index].id
+            guard listIDs != nil else {
+                identified.append((index, String(trackID)))
+                continue
+            }
+            let occurrence = occurrences[trackID, default: 0]
+            occurrences[trackID] = occurrence + 1
+            identified.append((index, "\(trackID)#\(occurrence)"))
+        }
+        return ForEach(identified, id: \.id) { index, _ in
             row(at: index, listIDs: listIDs)
         }
     }
@@ -937,7 +959,7 @@ struct TrackListView: View {
             listTrackIDs: listIDs
         ) {
             player.play(tracks: tracks, source: source, startAt: track,
-                        context: context)
+                        startAtIndex: index, context: context)
         }
         return VStack(spacing: 0) {
             if let selection {

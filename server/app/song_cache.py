@@ -477,7 +477,8 @@ _ready_locks = {}            # cache key -> cold-check single-flight lock
 _NAS_SLOW_SECONDS = 0.35
 _NAS_SLOW_SKIP_SECONDS = 20.0
 _nas_slow_until = 0.0
-_nas_lookup_probe_at = None  # monotonic start of in-flight NAS touch
+_nas_lookup_probes = {}  # token -> monotonic start of NAS touch
+_NAS_LOOKUP_CONCURRENCY = 4  # concurrent NAS touches from lookup()
 _prune_last = None  # monotonic of last scan; None = never
 
 
@@ -980,7 +981,7 @@ def _invalidate_index(directory=None):
     # whose rebuild is a ~2ms local listdir. NAS mutations use
     # _index_add instead; dropping the NAS index here would put a
     # ~2s listdir back on the next resolve.
-    global _nas_slow_until, _nas_lookup_probe_at
+    global _nas_slow_until
     with _lock:
         if directory is None:
             for key in list(_index) + list(_index_pending):
@@ -990,7 +991,7 @@ def _invalidate_index(directory=None):
             _index_pending.clear()
             _ready_cache.clear()
             _nas_slow_until = 0.0
-            _nas_lookup_probe_at = None
+            _nas_lookup_probes.clear()
         else:
             key = str(directory)
             _index_generation[key] = \
@@ -1187,30 +1188,44 @@ def _nas_lookup_skipped():
 
 
 def _claim_nas_lookup_probe():
-    """Single-flight NAS touches from lookup(): the slow breaker
-    only opens after a touch RETURNS, so a hung CIFS stat (NAS
-    relay down, 2026-12-21 Host is down / lax relay) let every
-    lookup pile into the mount, exhausting resolve's 8 lookup
-    slots -- even local hits waited on a maybe-better NAS tier.
-    One probe at a time; others serve local / miss fast. A probe
-    older than the skip spell may be superseded (its thread is
-    hung in the mount), bounding pile-up to one per spell."""
-    global _nas_lookup_probe_at
+    """Bounded-concurrency NAS touches from lookup(): the slow
+    breaker only opens after a touch RETURNS, so a hung CIFS
+    stat (NAS relay down, 2026-12-21 Host is down / lax
+    relay) let every lookup pile into the mount, exhausting
+    resolve's 8 lookup slots -- even local hits waited on a
+    maybe-better NAS tier. The first fix was single-flight,
+    which overshot: with a healthy NAS, a prefetch batch's
+    parallel lookups (and a tap beside them) mostly skipped
+    the archive entirely -- NAS-only songs missed into a
+    source race while the file sat on the mount, because
+    one lookup's 50ms stat held the only claim. Up to
+    _NAS_LOOKUP_CONCURRENCY touches may run at once (the
+    lookup slots already cap the total at 8); beyond that,
+    and while the slow breaker is open, lookups serve local
+    / miss fast. Claims are tokens: a superseded hung probe
+    releasing late used to clear its replacement's claim
+    and admit another pile-up. A probe older than the skip
+    spell is forgotten (its thread is hung in the mount),
+    bounding pile-up to the concurrency cap per spell."""
     now = time.monotonic()
     with _lock:
         if now < _nas_slow_until:
-            return False
-        if _nas_lookup_probe_at is not None \
-                and now - _nas_lookup_probe_at < _NAS_SLOW_SKIP_SECONDS:
-            return False
-        _nas_lookup_probe_at = now
-        return True
+            return None
+        for token in [t for t, started
+                      in _nas_lookup_probes.items()
+                      if now - started >= _NAS_SLOW_SKIP_SECONDS]:
+            _nas_lookup_probes.pop(token, None)
+        if len(_nas_lookup_probes) >= _NAS_LOOKUP_CONCURRENCY:
+            return None
+        token = object()
+        _nas_lookup_probes[token] = now
+        return token
 
 
-def _release_nas_lookup_probe():
-    global _nas_lookup_probe_at
+def _release_nas_lookup_probe(token=None):
     with _lock:
-        _nas_lookup_probe_at = None
+        if token is not None:
+            _nas_lookup_probes.pop(token, None)
 
 
 def _note_nas_lookup_latency(started, what):
@@ -1262,13 +1277,14 @@ def lookup(digest, quality):
             # spell: serve local now, the upgrade race / next
             # play finds the better copy once the breaker closes.
             nas_better = None
-            if _claim_nas_lookup_probe():
+            probe_token = _claim_nas_lookup_probe()
+            if probe_token is not None:
                 nas_started = time.monotonic()
                 try:
                     nas_better = _nas_better_pick(digest, quality, hit)
                 finally:
                     _note_nas_lookup_latency(nas_started, "better-pick")
-                    _release_nas_lookup_probe()
+                    _release_nas_lookup_probe(probe_token)
             if nas_better is not None:
                 schedule_pull_back(nas_better["filename"])
                 return nas_better, "nas"
@@ -1287,7 +1303,9 @@ def lookup(digest, quality):
             schedule_sync(hit["filename"])
             return hit, "local"
     nas = _nas_dir()
-    claimed = nas is not None and _claim_nas_lookup_probe()
+    probe_token = _claim_nas_lookup_probe() \
+        if nas is not None else None
+    claimed = probe_token is not None
     if claimed and _nas_readable():
         nas_started = time.monotonic()
         try:
@@ -1306,9 +1324,9 @@ def lookup(digest, quality):
                     schedule_tier_alias(above, quality)
         finally:
             _note_nas_lookup_latency(nas_started, "archive-pick")
-            _release_nas_lookup_probe()
+            _release_nas_lookup_probe(probe_token)
     elif claimed:
-        _release_nas_lookup_probe()
+        _release_nas_lookup_probe(probe_token)
     return None
 
 
@@ -1425,24 +1443,27 @@ def _schedule(fn, *args, executor=None, max_pending=None):
     queued_at = time.monotonic()
 
     def run():
-        stale_seconds = (
-            _DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
-            if priority >= DOWNLOAD_PRIORITY_UPGRADE
-            else _DOWNLOAD_QUEUE_STALE_SECONDS)
-        if fn.__name__ == "_download" and time.monotonic() \
-                - queued_at > stale_seconds:
-            # Still queued minutes after scheduling: the prefetch
-            # window slid past this song while workers were busy.
-            # Downloading it whole now only delays the actual
-            # next track; no failure backoff, so a tap/rewarm
-            # that still wants it re-ensures at once.
-            log.info("song download stale-queued drop key=%s "
-                     "queued_s=%d", key[1],
-                     int(time.monotonic() - queued_at))
-            with _lock:
-                _inflight.discard(key)
-            return
+        # One finally frees the key exactly once, stale drop
+        # included (the stale branch used to free it by hand
+        # before the try; keeping every exit on the same
+        # finally makes a missed free impossible to re-add).
         try:
+            stale_seconds = (
+                _DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
+                if priority >= DOWNLOAD_PRIORITY_UPGRADE
+                else _DOWNLOAD_QUEUE_STALE_SECONDS)
+            if fn.__name__ == "_download" and time.monotonic() \
+                    - queued_at > stale_seconds:
+                # Still queued minutes after scheduling: the
+                # prefetch window slid past this song while
+                # workers were busy. Downloading it whole now
+                # only delays the actual next track; no failure
+                # backoff, so a tap/rewarm that still wants it
+                # re-ensures at once.
+                log.info("song download stale-queued drop key=%s "
+                         "queued_s=%d", key[1],
+                         int(time.monotonic() - queued_at))
+                return
             fn(*args)
         except Exception:
             # Cache work never surfaces to playback, but it is no
@@ -2222,6 +2243,14 @@ def _fetch_song_file(meta, part, started, title):
     errors propagate to _download's generic handler."""
     state = {"received": 0, "rate_origin": started,
              "host": urlsplit(meta["url"]).hostname or "-"}
+    # Per-thread host: segment threads share `state`, and
+    # open_response writing state["host"] raced across them --
+    # a timeout on one segment's redirect target could be
+    # charged to another segment's host, opening the breaker
+    # for an innocent CDN. The landing host reported is the
+    # main thread's.
+    host_local = threading.local()
+    host_local.host = state["host"]
     received_lock = threading.Lock()
     head = bytearray()
     digest = hashlib.sha256()
@@ -2267,7 +2296,7 @@ def _fetch_song_file(meta, part, started, title):
             # redirector host in meta["url"], opening the breaker
             # for an innocent shared api host while the dead CDN
             # kept re-paying timeouts via other redirectors.
-            state["host"] = urlsplit(current).hostname or "-"
+            host_local.host = urlsplit(current).hostname or "-"
             client = audio_sources._probe_http_client()
             ctx = client.stream(
                 "GET", current,
@@ -2282,7 +2311,7 @@ def _fetch_song_file(meta, part, started, title):
             try:
                 response = ctx.__enter__()
             except Exception as exc:
-                exc._song_host = state["host"]
+                exc._song_host = host_local.host
                 raise
             if 300 <= response.status_code < 400:
                 location = response.headers.get("location")
@@ -2296,7 +2325,10 @@ def _fetch_song_file(meta, part, started, title):
                 status = response.status_code
                 close_ctx(ctx)
                 raise _DownloadFail(f"http-{status}")
-            state["host"] = urlsplit(current).hostname or "-"
+            host_local.host = urlsplit(current).hostname or "-"
+            if threading.current_thread() is threading.main_thread() \
+                    or not hasattr(host_local, "segment"):
+                state["host"] = host_local.host
             return ctx, response, current
         raise _DownloadFail("too-many-redirects")
 
@@ -2308,7 +2340,8 @@ def _fetch_song_file(meta, part, started, title):
                               capture_head, abort, hash_body)
         except Exception as exc:
             if not hasattr(exc, "_song_host"):
-                exc._song_host = state["host"]
+                exc._song_host = getattr(
+                    host_local, "host", state["host"])
             raise
 
     def _read_into(response, sink, expected, capture_head,
@@ -2461,7 +2494,10 @@ def _fetch_song_file(meta, part, started, title):
         abort = threading.Event()
         errors = []
 
-        def segment(seg_start, seg_end):
+        def segment(seg_start, seg_end, spawned=False):
+            if spawned:
+                host_local.segment = True
+            host_local.host = state["host"]
             while not _download_segment_slots.acquire(timeout=0.5):
                 if abort.is_set():
                     return
@@ -2516,7 +2552,7 @@ def _fetch_song_file(meta, part, started, title):
                 _download_segment_slots.release()
 
         threads = [threading.Thread(
-            target=segment, args=part_range, daemon=True,
+            target=segment, args=(*part_range, True), daemon=True,
             name="song-download-segment")
             for part_range in parts[1:]]
         for thread in threads:

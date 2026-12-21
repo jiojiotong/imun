@@ -208,7 +208,7 @@ class NeteaseFreshSkipProfileTest(unittest.IsolatedAsyncioTestCase):
                              fake_profile), \
                 patch.object(account_netease, '_post', fake_post), \
                 patch.object(account_netease, 'absorb_cookies',
-                             lambda c: False):
+                             lambda c, *a, **k: False):
             if force_reverify:
                 client = await account_netease._verified_client(
                     force=True)

@@ -58,6 +58,25 @@ struct PlaybackQueueCandidate: Equatable {
 }
 
 enum PlaybackQueuePlan {
+    /// Which occurrence a click starts. Identical duplicate rows
+    /// are equal values, so resolving the clicked track by value
+    /// (`firstIndex(of:)`) always landed on the first copy: tapping
+    /// the second copy in a playlist started the first, and the
+    /// queue then replayed the duplicate as its next song. A caller
+    /// that knows the row passes its index; it is honoured only
+    /// while it still names the same song, so a stale index from a
+    /// list that changed under the tap falls back to value lookup.
+    static func startIndex(tracks: [Track], startAt track: Track?,
+                           startAtIndex: Int?) -> Int {
+        if let startAtIndex, tracks.indices.contains(startAtIndex),
+           track == nil || tracks[startAtIndex].id == track?.id {
+            return startAtIndex
+        }
+        let startTrack = track ?? tracks[0]
+        return tracks.firstIndex(of: startTrack)
+            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+    }
+
     /// Commits the edited future order into one queue. Priority entries become
     /// ordinary queue entries so dragging across that boundary changes playback
     /// order too. The current song, history, and undisplayed tail stay intact.

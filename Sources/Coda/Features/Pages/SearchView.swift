@@ -107,7 +107,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func load(tab: Tab) async {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = SearchKeywords.cleaned(query)
         guard !trimmed.isEmpty else { return }
         var activeTab = tab
         let currentContext = "\(MusicProviderContext.shared.current.rawValue):\(MusicProviderContext.shared.authenticationKey ?? "guest")"
@@ -158,7 +158,7 @@ final class SearchViewModel: ObservableObject {
                 do { loadedArtists = try await artistsTask } catch { if firstError == nil { firstError = error } }
                 do { loadedAlbums = try await albumsTask } catch { if firstError == nil { firstError = error } }
                 do { loadedPlaylists = try await playlistsTask } catch { if firstError == nil { firstError = error } }
-                guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                guard !Task.isCancelled, generation == request, SearchKeywords.cleaned(query) == trimmed else { return }
                 if loadedSongs == nil, loadedArtists == nil, loadedAlbums == nil, loadedPlaylists == nil,
                    let firstError { throw firstError }
                 songs = loadedSongs ?? []
@@ -222,7 +222,7 @@ final class SearchViewModel: ObservableObject {
         guard activeTab == .all || activeTab == .songs,
               loadedTabs.contains(activeTab), hasMoreSongs, !isLoading, !isLoadingMoreSongs else { return }
         let request = generation
-        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyword = SearchKeywords.cleaned(query)
         let offset = songOffset
         let limit = activeTab == .all ? 28 : 100
         isLoadingMoreSongs = true
@@ -274,7 +274,7 @@ final class SearchViewModel: ObservableObject {
         cardErrors[kind] = nil
         defer { if generation == request { loadingCards.remove(kind) } }
         do {
-            let result = try await search(query.trimmingCharacters(in: .whitespacesAndNewlines), type, limit, page.offset)
+            let result = try await search(SearchKeywords.cleaned(query), type, limit, page.offset)
             guard !Task.isCancelled, generation == request, tab == activeTab else { return }
             let count: Int
             let total: Int?

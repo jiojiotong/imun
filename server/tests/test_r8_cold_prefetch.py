@@ -290,7 +290,7 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
             raise audio_sources.ScriptError(
                 "地址域名不存在", status=502, kind="dead")
 
-        def fake_probe(url, duration_ms):
+        def fake_probe(url, duration_ms, timeout_seconds=6.0):
             probes.append(url)
             if "sayqz" in url:
                 return {"ok": False, "kind": "dead",

@@ -665,8 +665,8 @@ _search_bench_noted_at = {}  # (source_id, script_hash, platform,
                                # with no noted time (never noted by
                                # this process) is treated as fresh
 _search_probe_claims = {}  # (source_id, script_hash, platform,
-                           # kind) -> monotonic expiry: the one
-                           # in-flight half-open probe of that
+                           # kind) -> [count, monotonic expiry]:
+                           # in-flight half-open probes of that
                            # bench. Claimed on restore, released
                            # when the probe's verdict lands
                            # (bench cleared or re-noted); the
@@ -1632,27 +1632,43 @@ def _search_probe_claimed(source, platform, kind, now=None):
         now = time.monotonic()
     key = (source["id"], source.get("script_hash"), platform,
            kind)
-    return _search_probe_claims.get(key, 0) > now
+    claim = _search_probe_claims.get(key)
+    return bool(claim and claim[1] > now)
 
 
 def _claim_search_probe(source, platform, kind, ttl, now=None):
     if now is None:
         now = time.monotonic()
-    for key in [k for k, until in _search_probe_claims.items()
-                if until <= now]:
+    for key in [k for k, claim in _search_probe_claims.items()
+                if claim[1] <= now]:
         del _search_probe_claims[key]
-    _search_probe_claims[
-        (source["id"], source.get("script_hash"), platform,
-         kind)] = now + ttl
+    # Refcounted: foreground searches always may probe, so
+    # two taps can hold the same bench's probe at once. The
+    # plain expiry overwrite + unconditional release let the
+    # first verdict clear the second probe's claim, and a
+    # background search then launched a third concurrent
+    # probe of the benched searcher.
+    key = (source["id"], source.get("script_hash"), platform,
+           kind)
+    claim = _search_probe_claims.get(key)
+    if claim is None:
+        _search_probe_claims[key] = [1, now + ttl]
+    else:
+        claim[0] += 1
+        claim[1] = max(claim[1], now + ttl)
 
 
 def _release_search_probe(source, platform, kind):
     """The probe's verdict landed (bench cleared or re-noted):
     the claim has done its job. A restored hedge that never
     launched releases by claim expiry instead."""
-    _search_probe_claims.pop(
-        (source["id"], source.get("script_hash"), platform,
-         kind), None)
+    key = (source["id"], source.get("script_hash"), platform,
+           kind)
+    claim = _search_probe_claims.get(key)
+    if claim is not None:
+        claim[0] -= 1
+        if claim[0] <= 0:
+            _search_probe_claims.pop(key, None)
 
 
 def _note_search_unsupported(source, platform, action):
@@ -1688,11 +1704,17 @@ def _clear_search_unsupported(source, platform, action):
     its bench and reset the graduated streak."""
     key = (source["id"], source.get("script_hash"), platform,
            action)
-    _search_unsupported_until.pop(key, None)
-    _search_unsupported_streak.pop(key, None)
-    _search_bench_noted_at.pop(key + ("unsupported",), None)
+    changed = _search_unsupported_until.pop(key, None) is not None
+    changed = _search_unsupported_streak.pop(
+        key, None) is not None or changed
+    changed = _search_bench_noted_at.pop(
+        key + ("unsupported",), None) is not None or changed
     _release_search_probe(source, platform, "unsupported")
-    _schedule_bench_flush()
+    # Every answered search clears all three benches: scheduling
+    # a snapshot+flush for a clear that removed nothing put a
+    # full bench-table serialisation on every identity answer.
+    if changed:
+        _schedule_bench_flush()
 
 
 _SEARCH_EMPTY_RE = re.compile(
@@ -1778,11 +1800,14 @@ def _clear_search_error(source, platform):
     streak and lift any background error bench (a foreground
     answer while prefetch-benched is exactly that proof)."""
     key = (source["id"], source.get("script_hash"), platform)
-    _search_error_streak.pop(key, None)
-    _search_error_until.pop(key, None)
-    _search_bench_noted_at.pop(key + ("error",), None)
+    changed = _search_error_streak.pop(key, None) is not None
+    changed = _search_error_until.pop(key, None) is not None \
+        or changed
+    changed = _search_bench_noted_at.pop(
+        key + ("error",), None) is not None or changed
     _release_search_probe(source, platform, "error")
-    _schedule_bench_flush()
+    if changed:
+        _schedule_bench_flush()
 
 
 def _note_search_slow(source, platform):
@@ -1815,11 +1840,14 @@ def _clear_search_slow(source, platform):
     restored/probed searcher answering is exactly that proof):
     lift the bench and reset the graduated streak."""
     key = (source["id"], source.get("script_hash"), platform)
-    _search_slow_until.pop(key, None)
-    _search_slow_streak.pop(key, None)
-    _search_bench_noted_at.pop(key + ("slow",), None)
+    changed = _search_slow_until.pop(key, None) is not None
+    changed = _search_slow_streak.pop(key, None) is not None \
+        or changed
+    changed = _search_bench_noted_at.pop(
+        key + ("slow",), None) is not None or changed
     _release_search_probe(source, platform, "slow")
-    _schedule_bench_flush()
+    if changed:
+        _schedule_bench_flush()
 
 
 def _note_dead_endpoint(source, platform, host):
@@ -1955,8 +1983,11 @@ def _clear_fake_tier(source, platform, claimed):
         tiers = _fake_tier.get(key)
         if not tiers:
             return
-        for tier in [t for t in tiers
-                     if TOKEN_ORDER.index(t) <= rank]:
+        doomed = [t for t in tiers
+                  if TOKEN_ORDER.index(t) <= rank]
+        if not doomed:
+            return
+        for tier in doomed:
             tiers.pop(tier, None)
         if not tiers:
             _fake_tier.pop(key, None)
@@ -2043,9 +2074,16 @@ def _load_bench_locked():
     saved = data.get("saved_at")
     if not isinstance(saved, (int, float)) \
             or not math.isfinite(saved) \
-            or saved > now_wall + 3600 \
-            or saved < now_wall - _BENCH_MAX_SECONDS:
+            or saved > now_wall + 3600:
         return
+    # No lower bound on saved_at: bench expiries filter
+    # themselves through until() and fake strikes through
+    # their last_at age, but streaks and tier-latency samples
+    # have no expiry in memory either. Discarding the whole
+    # file when the last bench mutation was >30min before a
+    # restart (an idle night, then a deploy) relearned the
+    # exposure floor from zero and reset every graduated
+    # streak the persistence exists to keep.
 
     def mono(wall):
         if not isinstance(wall, (int, float)) \
@@ -2169,8 +2207,69 @@ def _load_bench_locked():
         log.info("bench state restored entries=%d", restored)
 
 
+def _trim_bench_tables(now_mono):
+    """Bound the bench tables in memory, not just on disk.
+
+    Keys carry the script hash, so every script update minted
+    fresh streak/noted/fake rows and the old rows were never
+    removed (only expired untils were pruned, on note): the
+    tables grew for the process lifetime, and the snapshot's
+    arbitrary-order [-512:] truncation then dropped ACTIVE
+    benches behind hundreds of dead-hash streak rows. Keep
+    the 512 most relevant rows per table (live bench first,
+    then streak), matching the persisted cap."""
+    for untils, streaks, kind in (
+            (_search_error_until, _search_error_streak, "error"),
+            (_search_slow_until, _search_slow_streak, "slow")):
+        keys = set(untils) | set(streaks)
+        if len(keys) > 512:
+            ranked = sorted(
+                keys,
+                key=lambda k: (untils.get(k, 0) > now_mono,
+                               untils.get(k, 0),
+                               streaks.get(k, 0)),
+                reverse=True)
+            for key in ranked[512:]:
+                untils.pop(key, None)
+                streaks.pop(key, None)
+                _search_bench_noted_at.pop(key + (kind,), None)
+    keys = set(_search_unsupported_until) | \
+        set(_search_unsupported_streak)
+    if len(keys) > 512:
+        ranked = sorted(
+            keys,
+            key=lambda k: (
+                _search_unsupported_until.get(k, 0) > now_mono,
+                _search_unsupported_until.get(k, 0),
+                _search_unsupported_streak.get(k, 0)),
+            reverse=True)
+        for key in ranked[512:]:
+            _search_unsupported_until.pop(key, None)
+            _search_unsupported_streak.pop(key, None)
+            _search_bench_noted_at.pop(key + ("unsupported",), None)
+    with _dead_lock:
+        if len(_fake_tier) > 512:
+            ranked = sorted(
+                _fake_tier,
+                key=lambda k: max(
+                    (entry.get("last_at", 0)
+                     for entry in _fake_tier[k].values()),
+                    default=0),
+                reverse=True)
+            for key in ranked[512:]:
+                _fake_tier.pop(key, None)
+        for host in [h for h, until in _dead_hosts.items()
+                     if until <= now_mono]:
+            _dead_hosts.pop(host, None)
+        for key in [k for k, (until, _h)
+                    in _dead_endpoints.items()
+                    if until <= now_mono]:
+            _dead_endpoints.pop(key, None)
+
+
 def _bench_snapshot():
     now_wall, now_mono = time.time(), time.monotonic()
+    _trim_bench_tables(now_mono)
 
     def wall(mono_value):
         return now_wall + (mono_value - now_mono) \
@@ -2188,8 +2287,9 @@ def _bench_snapshot():
             _search_unsupported_streak.get(key, 0),
             wall(_search_bench_noted_at.get(
                 key + ("unsupported",), 0))])
+    unsupported.sort(key=lambda row: (row[4], row[5]), reverse=True)
     payload = {"version": 1, "saved_at": now_wall,
-               "unsupported": unsupported[-512:]}
+               "unsupported": unsupported[:512]}
     for name, untils, streaks, kind in (
             ("error", _search_error_until,
              _search_error_streak, "error"),
@@ -2204,7 +2304,8 @@ def _bench_snapshot():
                          streaks.get(key, 0),
                          wall(_search_bench_noted_at.get(
                              key + (kind,), 0))])
-        payload[name] = rows[-512:]
+        rows.sort(key=lambda row: (row[3], row[4]), reverse=True)
+        payload[name] = rows[:512]
     fake = []
     with _dead_lock:
         fake_items = [(key, tier, dict(entry))
@@ -2222,13 +2323,16 @@ def _bench_snapshot():
                      wall(entry.get("last_at", 0)),
                      [[song, wall(at)] for song, at in
                       list((entry.get("songs") or {}).items())[-32:]]])
-    payload["fake"] = fake[-512:]
-    payload["dead"] = [[key[0], key[1], key[2], wall(exp), host]
-                       for key, (exp, host) in dead_items
-                       if exp > now_mono][-512:]
-    payload["dead_hosts"] = [[host, wall(exp)]
-                             for host, exp in host_items
-                             if exp > now_mono][-512:]
+    fake.sort(key=lambda row: row[7], reverse=True)
+    payload["fake"] = fake[:512]
+    payload["dead"] = sorted(
+        ([key[0], key[1], key[2], wall(exp), host]
+         for key, (exp, host) in dead_items if exp > now_mono),
+        key=lambda row: row[3], reverse=True)[:512]
+    payload["dead_hosts"] = sorted(
+        ([host, wall(exp)] for host, exp in host_items
+         if exp > now_mono),
+        key=lambda row: row[1], reverse=True)[:512]
     payload["tier_latency"] = [
         [key[0], key[1], key[2], key[3],
          list(samples[-TIER_LATENCY_SAMPLES:])]
@@ -2238,15 +2342,23 @@ def _bench_snapshot():
 
 
 def _schedule_bench_flush():
+    """Mark dirty + arm the debounce timer; snapshot at flush.
+
+    The snapshot used to be taken here, outside the lock, and
+    stored as the pending payload: two concurrent notes (the
+    unwrap fetch threads note dead endpoints/fake tiers while
+    the event loop notes search benches) could snapshot in
+    one order and store in the other, so the OLDER snapshot
+    overwrote the newer pending payload and the newest bench
+    verdicts vanished on restart. Snapshotting inside the
+    flush -- the health/identity discipline -- always writes
+    the latest state, and a note landing during the write
+    re-dirties and re-arms instead of being lost."""
     global _bench_timer, _bench_pending
-    try:
-        payload = _bench_snapshot()
-    except Exception:
-        log.warning("bench snapshot failed", exc_info=True)
-        return
     with _bench_lock:
-        _bench_pending = payload
-        if _bench_timer is not None and _bench_timer.is_alive():
+        _bench_pending = True
+        if _bench_timer is not None and _bench_timer.is_alive() \
+                and not _bench_timer.finished.is_set():
             return
         _bench_timer = threading.Timer(2.0, _flush_bench)
         _bench_timer.daemon = True
@@ -2256,19 +2368,59 @@ def _schedule_bench_flush():
 def _flush_bench():
     global _bench_timer, _bench_pending
     with _bench_lock:
-        payload, _bench_pending = _bench_pending, None
-        _bench_timer = None
-    if payload is None or not _bench_persist_ready():
+        if not _bench_pending:
+            return
+        _bench_pending = None
+        if _bench_timer is not None and _bench_timer.ident \
+                == threading.get_ident():
+            _bench_timer = None
+    if not _bench_persist_ready():
         return
+    payload = None
+    for _attempt in range(3):
+        try:
+            payload = _bench_snapshot()
+            break
+        except RuntimeError:
+            # A note mutated a table mid-iteration (the tables
+            # are written from fetch threads and the loop
+            # without a common lock); retry the snapshot
+            # instead of dropping the flush entirely.
+            continue
+        except Exception:
+            log.warning("bench snapshot failed", exc_info=True)
+            return
+    if payload is None:
+        with _bench_lock:
+            _bench_pending = True
+        return
+    failed = False
     try:
         path = _bench_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
+        # Unique tmp: a timer flush racing a direct flush
+        # wrote the same .tmp interleaved and replaced the
+        # bench file with torn JSON (whole table lost on
+        # next load).
+        tmp = path.with_name(
+            f"{path.name}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, path)
     except OSError as exc:
+        failed = True
         _warn_persist("bench-flush",
                       f"{type(exc).__name__}: {exc}")
+    with _bench_lock:
+        # Notes that landed during the write re-dirtied the
+        # flag and saw this timer still alive, arming
+        # nothing: re-arm for them here.
+        if _bench_pending and (_bench_timer is None
+                               or _bench_timer.finished.is_set()):
+            _bench_timer = threading.Timer(2.0, _flush_bench)
+            _bench_timer.daemon = True
+            _bench_timer.start()
+        elif failed:
+            _bench_pending = True
 
 
 def _tokens(quality, declared):
@@ -2386,15 +2538,22 @@ def _load_health():
                 except (ValueError, TypeError, AttributeError,
                         OverflowError):
                     continue
-            if isinstance(data.get("last_winner"), int):
+            if isinstance(data.get("last_winner"), int) \
+                    and not isinstance(data.get("last_winner"), bool):
                 winner = data["last_winner"]
                 # Legacy files carry no winner timestamp: stamp
                 # the load, so the boost gets one TTL from this
                 # deploy instead of expiring (or living) forever.
                 raw_at = data.get("last_winner_at")
+                # A future stamp is corruption/clock poison,
+                # not a legacy file: stamping it "now" gave
+                # the boost a fresh TTL it never earned.
                 winner_at = float(raw_at) if isinstance(
                     raw_at, (int, float)) and math.isfinite(raw_at) \
-                    and 0 < raw_at <= now_wall else now_wall
+                    and 0 < raw_at <= now_wall else \
+                    0.0 if isinstance(raw_at, (int, float)) \
+                    and math.isfinite(raw_at) and raw_at > now_wall \
+                    else now_wall
                 # Legacy files carry no platform: the boost then
                 # applies nowhere until the next confirmed win
                 # records one (same-platform rule).
@@ -2617,8 +2776,11 @@ def _winner_bonus(source_id, platform, script_hash=None):
         return 0
     if not platform or platform != _last_winner_platform:
         return 0
-    if _last_winner_at and time.time() - _last_winner_at \
+    if not _last_winner_at or time.time() - _last_winner_at \
             > WINNER_BONUS_TTL_SECONDS:
+        # No stamp (corrupt/future-stamped load) earns no
+        # boost: the falsy check used to let at=0 boost
+        # forever.
         return 0
     entry = _health_entry(source_id, script_hash)
     # The streak, not just the probation window: after probation
@@ -3304,7 +3466,9 @@ async def _probe(url, duration_ms, timeout):
     loop = asyncio.get_running_loop()
     try:
         verdict = await asyncio.wait_for(
-            loop.run_in_executor(EXECUTOR, audio_sources.probe_media, url, duration_ms),
+            loop.run_in_executor(
+                EXECUTOR, audio_sources.probe_media, url,
+                duration_ms, timeout),
             timeout)
     except asyncio.TimeoutError:
         return {"ok": False, "kind": "timeout", "message": "后端无响应（超时）"}
@@ -3652,7 +3816,15 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             return ("dead", "", "地址域名不存在",
                     int((time.monotonic() - started) * 1000))
         candidate.delivered = True
-        remaining = max(0.1, deadline_at - time.monotonic())
+        # No 0.1s floors past the deadline: a call returning
+        # at the budget end used to stack unwrap 0.1s + probe
+        # 0.1s beyond it (and the abandoned probe thread then
+        # ran its full fetch). The address is in hand; serve
+        # it unconfirmed instead of verifying past budget.
+        remaining = deadline_at - time.monotonic()
+        if remaining <= 0.05:
+            return ("unreachable", url, "验活未确认",
+                    int((time.monotonic() - started) * 1000))
         url = await _unwrap_endpoint(
             url, min(1.0, remaining),
             source_name=candidate.source["name"],
@@ -3660,7 +3832,10 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             quality=candidate.token,
             source=candidate.source)
         url = _normalize_music_url(url)
-        remaining = max(0.1, deadline_at - time.monotonic())
+        remaining = deadline_at - time.monotonic()
+        if remaining <= 0.05:
+            return ("unreachable", url, "验活未确认",
+                    int((time.monotonic() - started) * 1000))
         verdict = await _probe(url, req.duration_ms, min(
             BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT,
             remaining))
@@ -3868,6 +4043,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             _record_health(source_id, True, script_hash=script_hash)
         delivered_ids = {item[3][0].source["id"] for item in live
                          if not item[3][0].undeclared}
+        if fallback is not None and not fallback[0].undeclared:
+            # Same rule as the fallback-winner path below: a
+            # source that delivered a playable-looking
+            # (unconfirmed) address is not health-failed for
+            # its sibling candidate's death.
+            delivered_ids.add(fallback[0].source["id"])
         for source_id, script_hash in failed_sources:
             if source_id not in delivered_ids:
                 _record_health(source_id, False,
@@ -4159,6 +4340,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     "success", "验活通过（未胜出）", item[3][3]))
         delivered_ids = {item[3][0].source["id"] for item in live
                          if not item[3][0].undeclared}
+        if fallback is not None and not fallback[0].undeclared:
+            # The fallback loser delivered too: recording its
+            # sibling candidate's failure demoted a source
+            # whose address was playable-looking, exactly
+            # what the fallback-winner rule forbids.
+            delivered_ids.add(fallback[0].source["id"])
         failed_sources = {item for item in failed_sources
                           if item[0] not in delivered_ids}
         for source_id, script_hash in failed_sources:
@@ -4826,7 +5013,8 @@ async def _run_identity_search(req, sources, capabilities, platforms,
 
 
 async def _search_identity(req, sources, capabilities, platforms, timeout,
-                           background=False, _retried=0):
+                           background=False, _retried=0,
+                           _deadline=None):
     """Concurrent search across sources declaring search on tx/kg/kw
     (+wy when the track carries no ID at all). Exact title core plus
     artist first, exact title core second; never a fuzzy pick.
@@ -4847,6 +5035,18 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
     itself: the background run may have been answered by the
     negative cache or the queue, and a tap always searches
     fresh (the same rule the negative cache already had)."""
+    if _deadline is None:
+        # Whole-call budget across leader-wait + retries: a
+        # follower waited out a background leader (timeout+2)
+        # and then retried with a FRESH full timeout, twice --
+        # up to ~3x the identity budget, eating the race
+        # budget the timeout exists to protect and holding a
+        # background identity slot long after the phase that
+        # asked was cancelled at its total budget. Foreground
+        # keeps the leader-wait allowance (+2s); background
+        # keeps one full retry allowance.
+        _deadline = time.monotonic() + timeout + (
+            timeout if background else 2.0)
     cache_key = _identity_cache_key(req, platforms)
     entry = _identity_inflight.get(cache_key)
     if entry is None or entry["task"].done():
@@ -4923,6 +5123,15 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
             entry["task"].cancel()
             if _identity_inflight.get(cache_key) is entry:
                 _identity_inflight.pop(cache_key, None)
+    async def _retry_identity():
+        remaining = _deadline - time.monotonic()
+        if remaining < SEARCH_LAUNCH_FLOOR_SECONDS:
+            return None
+        return await _search_identity(
+            req, sources, capabilities, platforms,
+            min(timeout, remaining), background,
+            _retried=_retried + 1, _deadline=_deadline)
+
     if leader:
         return pick
     if pick is not None and not _identity_acceptable(req, pick):
@@ -4935,14 +5144,10 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         # this request's gate rejected.
         if _retried >= 2:
             return None
-        return await _search_identity(
-            req, sources, capabilities, platforms, timeout,
-            background, _retried=_retried + 1)
+        return await _retry_identity()
     if pick is None and not background and entry["background"] \
             and _retried < 2:
-        return await _search_identity(
-            req, sources, capabilities, platforms, timeout,
-            background, _retried=_retried + 1)
+        return await _retry_identity()
     if pick is None and _retried < 2 and not set(platforms) \
             <= set(entry.get("platforms") or platforms):
         # Joined a variant search that never covered every
@@ -4950,9 +5155,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         # follower does not): its miss proves nothing about the
         # uncovered platforms, so search them ourselves instead
         # of inheriting the miss.
-        return await _search_identity(
-            req, sources, capabilities, platforms, timeout,
-            background, _retried=_retried + 1)
+        return await _retry_identity()
     leader_duration = entry.get("duration_ms") or 0
     if pick is None and _retried < 2 and leader_duration \
             and req.duration_ms and abs(
@@ -4961,9 +5164,7 @@ async def _search_identity(req, sources, capabilities, platforms, timeout,
         # far from the LEADER's duration, acceptable for ours):
         # inheriting it failed a follower whose take the search
         # never judged. Search once for our own duration.
-        return await _search_identity(
-            req, sources, capabilities, platforms, timeout,
-            background, _retried=_retried + 1)
+        return await _retry_identity()
     return pick
 
 
@@ -6145,6 +6346,11 @@ async def warm_sources():
     """Pre-spawn enabled source workers at startup (best effort)."""
     _load_health()
     _load_identity_cache()
+    # Bench too: it loaded lazily on the first candidate /
+    # identity check, so the first tap after a deploy paid
+    # the file read+parse on the event loop (and raced with
+    # the table already restored here).
+    _load_bench()
     song_cache.warm_index()  # NAS listdir (~2s) off the first tap
     try:
         sources = await asyncio.get_running_loop().run_in_executor(
@@ -6671,6 +6877,40 @@ async def _resolve_track(req, user_id, log=True, background=False,
                            req.title[:64], exc_info=True)
             return 404, {"detail": "全部音源都没有返回可播地址",
                          "attempts": []}
+    def register_own_race(budget_seconds):
+        """Spawn this follower's own race AND register it as
+        the dedupe entry, or join the own race another
+        follower already registered.
+
+        Own races used to be invisible to dedupe: two taps
+        joining one background leader each spawned their own
+        full race after the grace (three races for one song
+        on the same workers), and two followers of a losing
+        leader each ran a fresh race. The first own race now
+        replaces the entry (the old leader's forget callback
+        identity-checks and cannot pop it); later followers
+        join it instead of spawning another."""
+        current = _inflight.get(key)
+        if current is not None and current is not entry \
+                and not current[0].done() \
+                and not current[1]:
+            return current[0], False
+        task = asyncio.create_task(own_inner(
+            budget_seconds=budget_seconds))
+        own_entry = (task, background, time.monotonic(),
+                     _carried_ids(req))
+        _inflight[key] = own_entry
+        _inflight_durations[key] = req.duration_ms
+
+        def _forget_own(done, key=key, own_entry=own_entry):
+            if _inflight.get(key) is own_entry:
+                _inflight.pop(key, None)
+                _inflight_durations.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+        task.add_done_callback(_forget_own)
+        return task, True
+
     if not leader and leader_duration and req.duration_ms \
             and abs(leader_duration - req.duration_ms) > 15000:
         # Same title/artist/version, far-off duration: a
@@ -6698,8 +6938,8 @@ async def _resolve_track(req, user_id, log=True, background=False,
                 status, body = result
         if status is None and not task.done():
             remaining = started + TOTAL_BUDGET - time.monotonic()
-            own_task = asyncio.create_task(own_inner(
-                budget_seconds=max(0.5, remaining)))
+            own_task, _own_registered = register_own_race(
+                max(0.5, remaining))
             pending = {task, own_task}
             deadline = started + TOTAL_BUDGET
             while pending and status != 200:
@@ -6721,7 +6961,7 @@ async def _resolve_track(req, user_id, log=True, background=False,
                         break
                     if status is None:
                         status, body = result_status, result_body
-            if own_task in pending:
+            if own_task in pending and _own_registered:
                 _cancel_background([own_task])
             if status is None:
                 status, body = 404, {
@@ -6768,11 +7008,20 @@ async def _resolve_track(req, user_id, log=True, background=False,
                                 or started - leader_started > 1.0
                                 or (not leader and not own_raced
                                     and carried_unraced)):
-            if _inflight.get(key) is entry:
-                _inflight.pop(key, None)
-                _inflight_durations.pop(key, None)
-            status, body = await own_inner(
-                budget_seconds=remaining)
+            own_task, _registered = register_own_race(remaining)
+            try:
+                status, body = await asyncio.wait_for(
+                    asyncio.shield(own_task), remaining)
+            except asyncio.TimeoutError:
+                status, body = 404, {
+                    "detail": "全部音源都没有返回可播地址",
+                    "attempts": []}
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                status, body = 404, {
+                    "detail": "全部音源都没有返回可播地址",
+                    "attempts": []}
     if status is None:
         # Leader finished in the gap between the grace check and
         # the own-race branch without a result being collected.
@@ -7842,9 +8091,14 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
     elif all(item is None for item in current):
         # Evicted meanwhile (e.g. expired) but the address is
         # verified now; file it fresh. A different entry in place
-        # is newer and is never clobbered.
-        _store_resolved(req, candidate, url, confirmed=True)
-        if not candidate.undeclared \
+        # is newer and is never clobbered. The winner boost
+        # only lands when the store did: an admin-retired
+        # script's confirm used to boost the retired source
+        # back into the first wave while its address was
+        # (correctly) refused re-filing.
+        stored = _store_resolved(req, candidate, url,
+                                 confirmed=True)
+        if stored is not None and not candidate.undeclared \
                 and candidate.claimed_token == candidate.token:
             _set_last_winner(candidate.source["id"],
                              candidate.platform)
@@ -8058,6 +8312,21 @@ async def _probe_resolved_entry(cached, req, timeout, _retried=False):
                                 _identity_key(
                                     req, include_duration=False))
                         cached["quality"] = actual
+                        # File under the true tier's keys too:
+                        # keys stayed at the claimed tier, so
+                        # an explicit request for the ACTUAL
+                        # tier (320k) never probed the flac
+                        # keys and re-raced while a verified
+                        # 320k address sat in cache. Never
+                        # clobber a different entry already
+                        # filed at the true tier.
+                        for alias_key in (
+                                _cache_key(req, quality=actual),
+                                _cache_key(req, quality=actual,
+                                           include_duration=False)):
+                            if _resolved_cache.get(
+                                    alias_key) is None:
+                                _resolved_cache[alias_key] = cached
                     now = time.monotonic()
                     cached["verified_at"] = now
                     # Just verified: the TTL restarts from

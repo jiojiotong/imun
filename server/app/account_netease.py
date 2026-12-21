@@ -159,13 +159,29 @@ def account_identity():
 
 
 def session_fresh() -> bool:
-    return (not _session_stale
-            and time.monotonic() - _session_verified_at
-            < _SESSION_FRESH_SECONDS)
+    # Uid-bound like _verified_client: A verified, then the
+    # credential file swapped to B inside the window, read B's
+    # (possibly expired) cookie as fresh -- search/detail served
+    # generic rows as healthy for the long TTL (measured).
+    # Likewise A's stale mark withheld B's fresh cookie.
+    if _session_stale or time.monotonic() \
+            - _session_verified_at >= _SESSION_FRESH_SECONDS:
+        return False
+    if not _session_verified_uid:
+        return True
+    cred = _read()
+    return bool(cred) and cred.get('user_id') \
+        == _session_verified_uid
 
 
 def session_stale() -> bool:
-    return _session_stale
+    if not _session_stale:
+        return False
+    stale_uid = _profile_failed[0]
+    if not stale_uid:
+        return True
+    cred = _read()
+    return bool(cred) and cred.get('user_id') == stale_uid
 
 
 def _mark_verified(uid=None):
@@ -186,7 +202,7 @@ def _mark_stale(uid=None):
                        time.monotonic())
 
 
-def absorb_cookies(cookies) -> bool:
+def absorb_cookies(cookies, expected_uid=None) -> bool:
     """Persist Set-Cookie rotation back into the saved credential.
 
     Upstream rotates MUSIC_R_T/__csrf on ordinary calls; discarding
@@ -202,6 +218,16 @@ def absorb_cookies(cookies) -> bool:
     with _store_lock:
         cred = _read()
         if not cred or not cred.get('user_id'):
+            return False
+        if expected_uid and cred.get('user_id') \
+                != _uid_text(expected_uid):
+            # Rotation harvested from account A's in-flight
+            # request landing after B logged in merged A's
+            # MUSIC_U into B's credential file (cross-account
+            # session transplant). The caller captures the
+            # identity its request rode as; a mismatch drops it.
+            log.warning('netease cookie absorb dropped: '
+                        'account changed mid-request')
             return False
         merged = dict(cred.get('cookies') or {})
         changed = False
@@ -432,9 +458,9 @@ async def check() -> dict:
                 user = await _profile(client)
                 rotated = _extract_cookies(client)
             if not user or user['userId'] != saved.get('user_id'):
-                _mark_stale()
+                _mark_stale(saved.get('user_id'))
                 return _result('unverified', message='未能验证已保存的网易云账号。')
-            absorb_cookies(rotated)
+            absorb_cookies(rotated, saved.get('user_id'))
             _mark_verified(user.get('userId'))
             return _result('connected', nickname=string(user.get('nickname')))
 
@@ -586,13 +612,14 @@ async def _verified_client(force=False):
         _mark_stale(cred.get("user_id"))
         await client.aclose()
         return None
-    absorb_cookies(_extract_cookies(client))
+    absorb_cookies(_extract_cookies(client), cred.get("user_id"))
     _mark_verified(user.get("userId"))
     return client
 
 
 async def recommendations(count: int) -> list[CatalogItem] | None:
     """Return personalized daily recommended songs; None if unauthenticated/unavailable."""
+    owner = account_identity()
     client = await _verified_client()
     if client is None:
         return None
@@ -604,7 +631,7 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
                         exc_info=True)
             return None
         finally:
-            absorb_cookies(_extract_cookies(client))
+            absorb_cookies(_extract_cookies(client), owner)
     finally:
         await client.aclose()
     if not _code_is(data.get("code"), 200):
@@ -651,6 +678,7 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
     endpoint also return 30 generic playlists with code 200, hence
     the profile verification in _verified_client.
     """
+    owner = account_identity()
     client = await _verified_client()
     if client is None:
         return None
@@ -664,7 +692,7 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
                         exc_info=True)
             return None
         finally:
-            absorb_cookies(_extract_cookies(client))
+            absorb_cookies(_extract_cookies(client), owner)
     finally:
         await client.aclose()
     if not _code_is(data.get("code"), 200):

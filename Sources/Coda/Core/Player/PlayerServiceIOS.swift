@@ -878,7 +878,7 @@ final class PlayerService: ObservableObject {
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
-              context: PlayContext? = nil) {
+              startAtIndex: Int? = nil, context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
         // A queue of source-only tracks (found through custom-source search)
         // mixes LX platforms and carries no platform account, so the
@@ -887,7 +887,7 @@ final class PlayerService: ObservableObject {
         // (`TrackListView` always calls `play(tracks:source:)`), and the
         // path `playTrack` takes for a single track outside the queue.
         if tracks.allSatisfy({ $0.platformSong?.lxPlatform != nil }) {
-            playSourcedTracks(tracks, startAt: track)
+            playSourcedTracks(tracks, startAt: track, startAtIndex: startAtIndex)
             return
         }
         let provider = MusicProviderContext.shared.current
@@ -904,10 +904,10 @@ final class PlayerService: ObservableObject {
         self.source = source
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
-        // A repeated song: the occurrence named by identity when the
-        // caller handed back a queue element, else the first copy.
-        let startIndex = tracks.firstIndex(of: startTrack)
-            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+        // A repeated song starts at the occurrence the caller
+        // named (row index when it has one), else the first copy.
+        let startIndex = PlaybackQueuePlan.startIndex(
+            tracks: tracks, startAt: track, startAtIndex: startAtIndex)
         if shuffleEnabled {
             reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0
@@ -933,7 +933,8 @@ final class PlayerService: ObservableObject {
     /// `play(tracks:source:)` does not apply; every track carries its
     /// platform ID and its audio resolves only through the unblock chain
     /// (see `startPlaying` / `resolveAndLoad`).
-    func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
+    func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil,
+                           startAtIndex: Int? = nil) {
         guard !tracks.isEmpty else { return }
         leaveFMPreferences()
         advancingAfterFailure = false
@@ -942,9 +943,8 @@ final class PlayerService: ObservableObject {
         queue = tracks
         self.source = .none
         playNextList.removeAll()
-        let startTrack = track ?? tracks[0]
-        let startIndex = tracks.firstIndex(of: startTrack)
-            ?? tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
+        let startIndex = PlaybackQueuePlan.startIndex(
+            tracks: tracks, startAt: track, startAtIndex: startAtIndex)
         if shuffleEnabled {
             reshuffle(keeping: tracks[startIndex], atQueueIndex: startIndex)
             currentIndex = 0

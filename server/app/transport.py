@@ -109,12 +109,13 @@ def _cooldown_remaining(key: tuple[str, str, str]) -> tuple[int, int] | None:
 
 
 def _note_cooldown(key: tuple[str, str, str], status: int,
-                   seconds: int) -> None:
+                   seconds: int, force: bool = False) -> None:
     now = time.monotonic()
     entry = _cooldowns.get(key)
-    if entry is not None and entry[2] > now:
-        # Second strike inside the hint window: engage.
-        _cooldowns[key] = (now + seconds, status, now + seconds)
+    if force or (entry is not None and entry[2] > now):
+        # Second strike inside the strike window: engage.
+        _cooldowns[key] = (now + seconds, status,
+                           now + max(seconds, 60))
         return
     if len(_cooldowns) >= _COOLDOWN_CAP:
         for old in [k for k, (until, _s, strike)
@@ -123,7 +124,12 @@ def _note_cooldown(key: tuple[str, str, str], status: int,
             del _cooldowns[old]
         while len(_cooldowns) >= _COOLDOWN_CAP:
             _cooldowns.pop(next(iter(_cooldowns)), None)
-    _cooldowns[key] = (0.0, status, now + seconds)
+    # Strike window is at least 60s, not the hint itself: with
+    # Retry-After: 1 the retry wait (1s + jitter) outlived the
+    # 1s strike window, so every request reset the strike and
+    # the cooldown NEVER engaged -- measured 3 requests = 6
+    # upstream 429 hits, cooldown still unengaged.
+    _cooldowns[key] = (0.0, status, now + max(seconds, 60))
 
 
 def _is_tls_failure(exc: BaseException) -> bool:
@@ -197,6 +203,7 @@ async def request_json(
                and path.endswith("/playlist/detail")
                else _RETRIES) if retry else 0
     budget = _attempt_budget(client, kwargs)
+    limiter_hits = 0
     for attempt in range(retries + 1):
         try:
             body = await _request_once(
@@ -210,6 +217,8 @@ async def request_json(
             raise UpstreamProviderError(
                 provider, f"{provider} upstream request failed")
         except _RetrySignal as signal:
+            if signal.cooldown_seconds:
+                limiter_hits += 1
             if attempt < retries and signal.wait is not None:
                 logger.warning(
                     "provider=%s path=%s retry=%d status=%s wait=%.1f",
@@ -221,8 +230,13 @@ async def request_json(
                 await asyncio.sleep(signal.wait + random.uniform(0, 0.5))
                 continue
             if signal.cooldown_seconds:
+                # Two limiter answers inside ONE request (the
+                # retry was also limited) is already the second
+                # strike: engage now instead of needing a whole
+                # extra request (2 more upstream hits) to learn.
                 _note_cooldown(cooldown_key, signal.status_code or 429,
-                               signal.cooldown_seconds)
+                               signal.cooldown_seconds,
+                               force=limiter_hits >= 2)
             raise UpstreamProviderError(
                 provider,
                 f"{provider} upstream returned HTTP {signal.status_code}",

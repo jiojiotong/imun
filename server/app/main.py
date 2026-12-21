@@ -197,6 +197,12 @@ async def lifespan(app: FastAPI):
         except Exception:
             log.warning('traffic flush failed at shutdown',
                         exc_info=True)
+        try:
+            from .providers import PROVIDERS
+            PROVIDERS['qishui']._flush_seen_persist(force=True)
+        except Exception:
+            log.warning('feed seen flush failed at shutdown',
+                        exc_info=True)
         await lx_pool.shutdown()
 
 app = FastAPI(title="imun catalog server", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -1851,14 +1857,21 @@ def owned_playlist(playlist_id: IdPath, user: User = Depends(current_user), db: 
     return playlist
 
 
-def _fresh_playlist(db: Session, playlist_id: int) -> Playlist:
+def _fresh_playlist(db: Session, playlist_id: int,
+                    user_id: int | None = None) -> Playlist:
     """Re-read a playlist inside the write lock, bypassing the
     identity map. A plain db.get() returns the session's cached
     object even when another session deleted the row, so the
     recheck passed and the commit died as a 500 (StaleDataError /
     FK violation) instead of the unified 404."""
     current = db.get(Playlist, playlist_id, populate_existing=True)
-    if current is None:
+    if current is None or (user_id is not None
+                           and current.user_id != user_id):
+        # Ownership re-check inside the lock: the dependency
+        # checked the owner, but a delete + id-reuse by another
+        # user between dependency and lock made rename/add/
+        # reorder/delete operate on the OTHER user's playlist
+        # (measured _fresh returned B's list to A's request).
         raise HTTPException(404, "歌单不存在")
     _require_active_user(db, current.user_id)
     return current
@@ -1870,7 +1883,7 @@ def rename_playlist(value: PlaylistCreate, playlist: Playlist = Depends(owned_pl
     with _write_lock:
         # Re-read inside the lock: the dependency snapshot may predate
         # a concurrent delete.
-        current = _fresh_playlist(db, playlist.id)
+        current = _fresh_playlist(db, playlist.id, playlist.user_id)
         current.title = value.title
         try:
             db.commit()
@@ -1955,7 +1968,7 @@ def _decode_rows(rows) -> list[SongCreate]:
 
 @app.get("/v1/me/playlists/{playlist_id}/songs", response_model=list[SongCreate])
 def playlist_songs(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
-    _fresh_playlist(db, playlist.id)
+    _fresh_playlist(db, playlist.id, playlist.user_id)
     query = (select(PlaylistSong)
              .where(PlaylistSong.playlist_id == playlist.id)
              .order_by(PlaylistSong.position, PlaylistSong.id))
@@ -2013,7 +2026,7 @@ def add_playlist_song(value: SongCreate, playlist: Playlist = Depends(owned_play
     # under the write lock; concurrent adds used to race all three
     # (duplicate positions, cap overshoot).
     with _write_lock:
-        _fresh_playlist(db, playlist.id)
+        _fresh_playlist(db, playlist.id, playlist.user_id)
         return _add_playlist_song(value, playlist, db)
 
 
@@ -2098,7 +2111,7 @@ def _add_playlist_song(value, playlist, db):
         if existing is None:
             # FK violation from a concurrent playlist delete (other
             # process) is the unified 404, not a bare 500.
-            _fresh_playlist(db, playlist.id)
+            _fresh_playlist(db, playlist.id, playlist.user_id)
             raise HTTPException(409, "歌单歌曲冲突，请重试")
         log.info("playlist song already present playlist=%s provider=%s",
                  playlist.id, value.provider)
@@ -2147,7 +2160,7 @@ def reorder_playlist_songs(value: PlaylistOrder, playlist: Playlist = Depends(ow
 
 
 def _reorder_playlist_songs(value, playlist, db):
-    _fresh_playlist(db, playlist.id)
+    _fresh_playlist(db, playlist.id, playlist.user_id)
     rows = list(db.scalars(select(PlaylistSong)
                            .where(PlaylistSong.playlist_id == playlist.id)
                            .order_by(PlaylistSong.position, PlaylistSong.id)))
@@ -2197,7 +2210,7 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     with _write_lock:
-        _fresh_playlist(db, playlist.id)
+        _fresh_playlist(db, playlist.id, playlist.user_id)
         # Canonical scan: a legacy " 456 " row reads back as 456,
         # so deleting 456 must remove it (the SQL predicate only
         # knew leading-zero variants).
@@ -2217,7 +2230,7 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
 @app.delete("/v1/me/playlists/{playlist_id}", status_code=204)
 def delete_playlist(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
     with _write_lock:
-        current = _fresh_playlist(db, playlist.id)
+        current = _fresh_playlist(db, playlist.id, playlist.user_id)
         db.execute(sql_delete(PlaylistSong).where(PlaylistSong.playlist_id == playlist.id))
         db.delete(current)
         db.commit()

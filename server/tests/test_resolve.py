@@ -261,7 +261,7 @@ def exercise():
         return {'status': 200, 'statusMessage': 'OK', 'headers': {},
                 'body': '{}', 'url': url, 'truncated': False}
 
-    def fake_probe_media(url, duration_ms=0):
+    def fake_probe_media(url, duration_ms=0, timeout_seconds=6.0):
         if 'dead' in str(url):
             return {'ok': False, 'kind': 'dead', 'status': 404,
                     'message': '播放地址已失效（HTTP 404）'}

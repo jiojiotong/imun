@@ -57,7 +57,7 @@ def exercise():
     root = Path(os.environ['TEST_CACHE_DIR'])
     local, nas = root / 'cache', root / 'nas' / 'imun-cache'
 
-    audio_sources.probe_media = lambda url, duration_ms=0: {
+    audio_sources.probe_media = lambda url, duration_ms=0, timeout_seconds=6.0: {
         'ok': True, 'kind': 'playable', 'status': 206,
         'total': len(AUDIO), 'content_type': 'audio/flac',
         'message': '地址可播'}

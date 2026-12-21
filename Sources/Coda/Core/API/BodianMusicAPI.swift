@@ -386,7 +386,7 @@ final class BodianMusicAPI {
             var page = firstPage
             while rows.count < maxItems {
                 let fetched = (page - firstPage + 1) * 100
-                guard !rows.isEmpty, total.map({ fetched < $0 }) ?? (rows.count % 100 == 0) else { break }
+                guard !rows.isEmpty, first.total.map({ fetched < $0 }) ?? (rows.count % 100 == 0) else { break }
                 page += 1
                 let next = try await fetch(page)
                 if next.rows.isEmpty { break }

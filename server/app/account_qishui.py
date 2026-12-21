@@ -1516,6 +1516,7 @@ class QishuiAccount:
         past the end) must not resurrect corpus substring matches."""
         if not self._logged_in:
             return None
+        owner = getattr(self, '_account_id', None)
         # Clamp like the catalog provider: negative limit/
         # offset sliced the cache from the wrong end.
         limit = clamp_int(limit, 1, 100, 50)
@@ -1564,7 +1565,7 @@ class QishuiAccount:
             # re-drawing page 1 into the same failure. Still
             # return None: a short partial page served as healthy
             # would end client paging (short page == end).
-            if found:
+            if found and getattr(self, '_account_id', None) == owner:
                 self._store_search_snapshot(cache_key, (
                     time.monotonic() + 300, list(found.values()),
                     False, cursor, search_id))
@@ -1701,6 +1702,15 @@ class QishuiAccount:
                 break
             cursor = nxt
         rows = list(found.values())
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            # Account switched mid-draw: _set_account_id cleared
+            # the cache, and storing this snapshot would seed
+            # the NEW account's paging with the old account's
+            # ranking/cursor (cross-account). Discard; caller
+            # falls back and the next search draws as B.
+            log.warning('qishui search discarded: account '
+                        'changed mid-draw')
+            return None
         self._store_search_snapshot(cache_key, (
             time.monotonic() + 300, rows, exhausted,
             '' if exhausted else cursor, search_id))

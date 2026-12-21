@@ -399,6 +399,13 @@ class QishuiCatalog(CatalogProvider):
             raise ValueError('Invalid playlist ID')
         cursor = ''
         visited, songs = set(), {}
+        # Ordered membership incl. duplicates: a playlist may
+        # list one song twice (catalog keeps duplicate tracks,
+        # netease preserves them); the id-keyed dict silently
+        # dropped the second copy and track_count then
+        # disagreed with the upstream count, marking a complete
+        # detail degraded (measured 3 tracks -> 2, degraded).
+        ordered = []
         summary = None
         degraded = False
         account_expected = None
@@ -510,7 +517,7 @@ class QishuiCatalog(CatalogProvider):
                 media = data.get('media_resources')
                 if isinstance(media, dict):
                     media = list(media.values())
-                page_songs = {}
+                page_songs = []
                 if isinstance(media, list):
                     for resource in media[:500]:
                         # Pass the whole resource: an entity dict
@@ -521,7 +528,7 @@ class QishuiCatalog(CatalogProvider):
                         song = qishui_song(
                             track_entity(as_dict(resource)))
                         if song:
-                            page_songs.setdefault(song.id, song)
+                            page_songs.append(song)
                 effective = item or summary
                 shell = (
                     effective is None
@@ -582,13 +589,14 @@ class QishuiCatalog(CatalogProvider):
                 # Truncated is degraded (short TTL): it used to pin
                 # the partial list for the full detail TTL.
                 if songs or not summary.track_count:
-                    if songs and summary.track_count > len(songs):
+                    if songs and summary.track_count > len(ordered):
                         degraded = True
                     break
                 raise UpstreamProviderError(self.name, 'Incomplete playlist')
-            for song in page_songs.values():
+            for song in page_songs:
+                ordered.append(song)
                 songs.setdefault(song.id, song)
-            if len(songs) >= 10000:
+            if len(ordered) >= 10000:
                 # Same ceiling as a personal playlist; more pages
                 # only grow the response/index without bound.
                 log.warning('qishui playlist song cap playlist=%s '
@@ -623,7 +631,7 @@ class QishuiCatalog(CatalogProvider):
             degraded = True
         if summary is None or (summary.track_count and not songs):
             raise UpstreamProviderError(self.name, 'No available public tracks')
-        if summary.track_count > len(songs):
+        if summary.track_count > len(ordered):
             # Truncated/unavailable remainder (garbage final
             # page, stalled cursor, null page): the partial
             # list must not pin for the full detail TTL, like
@@ -636,9 +644,10 @@ class QishuiCatalog(CatalogProvider):
             self._songs.move_to_end(song.id)
         while len(self._songs) > 12000:
             self._songs.popitem(last=False)
+        ordered = ordered[:10000]
         log.info('qishui playlist detail timing playlist=%s '
                  'songs=%d pages=%d degraded=%s ms=%d',
-                 remote_id, len(songs), detail_pages, degraded,
+                 remote_id, len(ordered), detail_pages, degraded,
                  int((time.monotonic() - detail_started) * 1000))
         return CatalogDetail(id=remote_id, provider=self.name, title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
@@ -647,13 +656,13 @@ class QishuiCatalog(CatalogProvider):
                              # a null/stalled page; the header count
                              # must describe the list actually served,
                              # not the upstream total incl. unavailable.
-                             track_count=len(songs) or summary.track_count,
+                             track_count=len(ordered) or summary.track_count,
                              # Copies: the same objects live in the
                              # search corpus, and a caller mutating
                              # a detail item rewrote the corpus
                              # entry search later served.
                              items=[s.model_copy(deep=True)
-                                    for s in songs.values()]), degraded
+                                    for s in ordered]), degraded
 
     async def _seed_corpus(self) -> None:
         async with self._lock:
@@ -1340,6 +1349,10 @@ class QishuiCatalog(CatalogProvider):
                     except (TypeError, ValueError):
                         continue
                     if sid:
+                        # Duplicate id: newest sighting wins
+                        # position too, else eviction dropped
+                        # the freshest entry as 'oldest'.
+                        ring.pop(sid, None)
                         ring[sid] = max(0, min(ms, 86_400_000))
         return ring
 
@@ -1429,7 +1442,7 @@ class QishuiCatalog(CatalogProvider):
             return account is None or (
                 isinstance(account, str)
                 and not account.startswith('obj:'))
-        feed = {}
+        feed = OrderedDict()
         for (mode_id, account, scene), entry in \
                 self._feed_seen_archive.items():
             if usable(account):
@@ -1441,11 +1454,18 @@ class QishuiCatalog(CatalogProvider):
             account = state.get('account_flag')
             if usable(account):
                 scene = state.get('scene', '')
-                feed[(mode_id, account, scene)] = [
+                key = (mode_id, account, scene)
+                feed[key] = [
                     mode_id, account, scene,
                     rows(state.get('seen')),
                     rows(state.get('fill_seen'))]
-        radio = {}
+                # Live ring overwriting its old archive slot
+                # kept the archive's position: at the archive
+                # cap the [-LIMIT:] truncation dropped the LIVE
+                # session's ring and kept stale archives
+                # (measured m0 live ring lost). Live = newest.
+                feed.move_to_end(key)
+        radio = OrderedDict()
         for (radio_id, account), entry in \
                 self._radio_seen_archive.items():
             if usable(account):
@@ -1455,9 +1475,11 @@ class QishuiCatalog(CatalogProvider):
         for radio_id, state in self._radio_sessions.items():
             account = state.get('account_flag')
             if usable(account):
-                radio[(radio_id, account)] = [
+                key = (radio_id, account)
+                radio[key] = [
                     radio_id, account, rows(state.get('seen')),
                     rows(state.get('fill_seen'))]
+                radio.move_to_end(key)  # live = newest (above)
         return {'version': 1, 'saved_at': time.time(),
                 'feed': [r for r in feed.values()
                          if r[3] or r[4]][-self._ARCHIVE_LIMIT:],
@@ -1534,16 +1556,27 @@ class QishuiCatalog(CatalogProvider):
                 log.warning('qishui seen persist failed',
                             exc_info=True)
 
-    def _flush_seen_persist(self):
+    def _flush_seen_persist(self, force=False):
         with self._seen_lock:
             payload, self._seen_pending = self._seen_pending, None
             self._seen_timer = None
         if payload is None and self._seen_dirty:
             task = self._seen_task
-            if task is not None and not task.done():
+            if task is not None and not task.done() and not force:
                 # The loop worker owns the snapshot; it writes
                 # within its debounce window.
                 return
+            if task is not None and not task.done():
+                # Shutdown flush: the worker is still inside
+                # its 2s debounce and the process is leaving --
+                # deferring to it lost the last batch's seen
+                # ring, replaying it after restart (and this
+                # flush was never wired into lifespan at all).
+                # Cancel it; snapshot+write now. A worker
+                # already writing an older payload holds the
+                # write lock first, so this newer write lands
+                # last.
+                task.cancel()
             self._seen_dirty = False
             try:
                 payload = self._seen_snapshot()

@@ -261,6 +261,16 @@ def _upstream_http_error(exc):
         return HTTPException(
             503, '该平台暂时不可用，请稍后再试',
             headers={'Retry-After': str(exc.retry_after)})
+    if isinstance(exc, UpstreamProviderError) and exc.retry_after \
+            and exc.status_code in (403, 408, 425):
+        # A 403/408/425 carrying a real Retry-After is a
+        # temporary limiter/maintenance answer, not a plain
+        # failure: flattening it to a bare 502 dropped the wait
+        # and the client retried straight back into the window
+        # (measured 403+Retry-After:120 -> 502, no header).
+        return HTTPException(
+            503, '该平台暂时不可用，请稍后再试',
+            headers={'Retry-After': str(exc.retry_after)})
     return HTTPException(502, '该平台的公开目录暂时无法访问')
 
 
@@ -369,7 +379,17 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             raise _upstream_http_error(exc) from exc
         except HTTPException:
             # Licensed 404 / config-changed 503 keep their shape;
-            # stale must not resurrect a removed playlist.
+            # stale must not resurrect a removed playlist. With
+            # no usable entry, stamp the refresh cooldown like
+            # the upstream-error path: every refresh tap re-ran
+            # the failing fetch (measured 3 taps = 3 fetches).
+            # With a usable entry the next tap must re-check
+            # (a removed playlist must not serve stale), so no
+            # stamp there.
+            if refresh and not (hit and hit[0] > time.monotonic()):
+                _refresh_failed[key] = time.monotonic()
+                while len(_refresh_failed) > 128:
+                    _refresh_failed.pop(next(iter(_refresh_failed)))
             raise
         except (ValueError, TypeError) as exc:
             if stale is not None and epoch == runtime.version \
@@ -865,7 +885,21 @@ async def search(response: Response, q: str = Query(min_length=1),
                 adapter.name, normalized, count, page_offset)
         return rows, full, degraded
 
+    search_started = time.monotonic()
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
+    # Search had no timing line at all (detail/feed do): a slow
+    # search could not be attributed to a provider/leg from
+    # production logs. One line per request, counts only.
+    log.info('catalog search timing providers=%s offset=%d '
+             'rows=%d failed=%d degraded=%d ms=%d',
+             ','.join(a.name for a in adapters), offset
+             if isinstance(offset, int) else 0,
+             sum(len(p[0]) for p in results
+                 if isinstance(p, tuple)),
+             sum(isinstance(p, Exception) for p in results),
+             sum(1 for p in results
+                 if isinstance(p, tuple) and p[2]),
+             int((time.monotonic() - search_started) * 1000))
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
     if len(failed) == len(adapters):
         # Preserve a typed 429/503 + Retry-After: flattening every
@@ -1112,6 +1146,16 @@ async def mode_feed(response: Response, mode_id: str):
         raise _upstream_http_error(exc) from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, '目录数据无效') from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Mirror the radio feed: a provider bug 500ed the mode
+        # page and skipped the client's transient retry (502/
+        # 503/504 only), while radio already mapped it to 502.
+        log.warning('mode feed failed mode=%s', mode_id,
+                    exc_info=True)
+        raise HTTPException(
+            502, '该平台的公开目录暂时无法访问') from exc
     finally:
         if permit_held:
             _permits.release()

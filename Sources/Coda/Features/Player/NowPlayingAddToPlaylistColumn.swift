@@ -110,7 +110,16 @@ struct AddToPlaylistContent: View {
         .padding(.top, isPlayerPanel && flushPanelEdges ? 0 : Theme.Spacing.component)
         .padding(.bottom, isPlayerPanel && flushPanelEdges ? 0 : Theme.Spacing.small)
         .overlay { if isSaving { ProgressView().tint(foreground) } }
-        .task(id: account.authenticatedAccountID) { await loadMembership() }
+        // Keyed by the track too: in the player panel the track
+        // changes under this same view (playlistTrack follows the
+        // current song), and membership loaded for the previous
+        // song showed checkmarks -- and an "already included"
+        // close -- for a song the playlist does not hold. The
+        // playlist ids are in the key because the library can
+        // finish loading after the sheet opens.
+        .task(id: "\(track.id)|\(account.authenticatedAccountID ?? -1)|\(account.createdPlaylists.map(\.id))") {
+            await loadMembership()
+        }
         .onDisappear { isNameFocused = false }
     }
 
@@ -275,6 +284,11 @@ struct AddToPlaylistContent: View {
                         }
                         return
                     }
+                    // The create landed under the account that
+                    // started it; adding now would write with
+                    // the switched-to account's token into the
+                    // previous account's new playlist.
+                    guard account.offlineScope == scope else { return }
                     createdPlaylistID = created
                     createdPlaylistName = name
                     id = created
