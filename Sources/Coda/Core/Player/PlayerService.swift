@@ -105,6 +105,13 @@ final class PlayerService: ObservableObject {
     @Published private(set) var autoMixQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
+    /// Identity of the current queue as a whole, rotated only
+    /// when the queue is replaced (a new play, FM, a
+    /// restored/reset session), never by edits inside it.
+    /// Mirrors the iOS player so shared mode UI can tell its
+    /// own queue from a foreign one without guessing from
+    /// track membership.
+    @Published private(set) var queueSessionID = UUID()
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
@@ -661,6 +668,7 @@ final class PlayerService: ObservableObject {
         if let context { recordRecent(context) }
         leaveFMPreferences()
         playNextHistory.removeAll()
+        queueSessionID = UUID()
         queue = tracks
         self.source = source
         playNextList.removeAll()
@@ -693,6 +701,7 @@ final class PlayerService: ObservableObject {
         tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         leaveFMPreferences()
         playNextHistory.removeAll()
+        queueSessionID = UUID()
         queue = tracks
         self.source = .none
         playNextList.removeAll()
@@ -1517,6 +1526,7 @@ final class PlayerService: ObservableObject {
         queueOrder = .listed
         syncQueueOrderSelector()
         repeatMode = .off
+        queueSessionID = UUID()
         queue = []
         shuffledQueue = []
         autoMixQueue = []
@@ -4760,6 +4770,7 @@ final class PlayerService: ObservableObject {
                 preFMLoopPreference = (repeatMode, queueOrder)
             }
         }
+        queueSessionID = UUID()
         queue = session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
         if session.automaticOrder, autoMixOrderAvailable {
@@ -4834,6 +4845,7 @@ final class PlayerService: ObservableObject {
         suspendForAccountChange()
         resetQishuiContinuation()
         qishuiFeedDrained = false
+        queueSessionID = UUID()
         queue = []; shuffledQueue = []; autoMixQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         // The previous account's FM recommendations must not play
@@ -4882,6 +4894,7 @@ final class PlayerService: ObservableObject {
             return
         }
         guard MusicProviderContext.shared.current == .netease, let legacy = state.legacy, !legacy.queue.isEmpty else { return }
+        queueSessionID = UUID()
         queue = legacy.queue
         queueOrder = PlayerService.restoredQueueOrder(legacy)
         syncQueueOrderSelector()

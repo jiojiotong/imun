@@ -516,22 +516,13 @@ struct ImunPlaylistView: View {
 private struct ImunPublicModes: View {
     var refreshID: UUID? = nil
     @State private var modes: [ImunServerAPI.Mode] = []
-    @State private var selected: String?
-    @State private var pending: String?
-    @State private var task: Task<Void, Never>?
-    @State private var recent: [String] = []
-    // Persisted served ring per mode: @State alone reset on app
-    // relaunch / view recreation, so familiar mode replayed the
-    // same opening batch every session (2026-12-21).
-    private func loadRecent(_ modeID: String) -> [String] {
-        UserDefaults.standard.stringArray(
-            forKey: "imun.modeRecent.\(modeID)") ?? []
-    }
-    private func saveRecent(_ modeID: String, _ keys: [String]) {
-        UserDefaults.standard.set(Array(keys.suffix(300)),
-            forKey: "imun.modeRecent.\(modeID)")
-    }
-    @State private var generation = UUID()
+    /// Selected/pending live in the shared coordinator, not in
+    /// this view: @State reset on page switches (the highlight
+    /// vanished while the mode kept playing, and leaving the
+    /// page cancelled a mode start still fetching), and nothing
+    /// cleared it when another queue, FM or an account switch
+    /// took over, so the tile stayed lit for a dead mode.
+    @ObservedObject private var modePlayer = ImunModeContinuation.shared
     @State private var failed = false
     /// Distinguishes "still loading" from "loaded, server returned no
     /// modes": the latter used to spin forever on the empty array.
@@ -566,8 +557,11 @@ private struct ImunPublicModes: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 10) {
                         ForEach(modes) { mode in
-                            ListeningModeTile(title: mode.title, icon: icon(mode.id), isSelected: selected == mode.id,
-                                              isPending: pending == mode.id) { play(mode) }
+                            ListeningModeTile(title: mode.title, icon: icon(mode.id),
+                                              isSelected: modePlayer.activeModeID == mode.id,
+                                              isPending: modePlayer.pendingModeID == mode.id) {
+                                modePlayer.play(mode)
+                            }
                                 .frame(width: tileSize, height: tileSize)
                         }
                     }.padding(.horizontal, Theme.Layout.contentInset)
@@ -605,7 +599,9 @@ private struct ImunPublicModes: View {
                 }
             }
         }
-        .onDisappear { task?.cancel(); pending = nil }
+        // No onDisappear cancellation: a mode tap is a playback
+        // command owned by the coordinator, so switching tabs
+        // while its first batch loads must not drop it.
     }
 
     private func icon(_ key: String) -> Image {
@@ -615,211 +611,428 @@ private struct ImunPublicModes: View {
         Image(systemName: "music.note")
         #endif
     }
-
-    private func play(_ mode: ImunServerAPI.Mode) {
-        task?.cancel()
-        generation = UUID()
-        let id = generation
-        pending = mode.id
-        task = Task { @MainActor in
-            defer { if generation == id { pending = nil } }
-            do {
-                // The first batch is one upstream page (6 songs)
-                // for a fast first sound; if recent/current
-                // filtering empties it (restarted server handing
-                // back the opening batch), draw once more -- the
-                // server session has advanced -- instead of
-                // toasting with nothing played.
-                var songs = try await ImunServerAPI.shared.modeSongs(mode)
-                guard generation == id, !Task.isCancelled else { return }
-                let current = PlayerService.shared.currentTrack
-                // First batch: drop the playing song and every recent
-                // mode start, then shuffle what is left. The server
-                // session already filters its seen ring, but a restarted
-                // server can hand back the opening batch again; playing
-                // it in the same order from the same first song is the
-                // repeat this guards against. No fallback to a recent
-                // song: an all-recent batch means ask again, not replay.
-                recent = loadRecent(mode.id)
-                let recentKeys = Set(recent)
-                let currentID = current?.platformSong?.lxPlatformID
-                let currentName = current?.name
-                let currentArtist = current?.artistNames
-                let eligibleSongs: ([ImunCatalogItem]) -> [ImunCatalogItem] = { batch in
-                    var seenKeys = Set<String>()
-                    return batch.filter { item in
-                        seenKeys.insert(item.key).inserted &&
-                        !recentKeys.contains(item.key) &&
-                        item.id != currentID &&
-                        (item.title != currentName || item.subtitle != currentArtist)
-                    }.shuffled()
-                }
-                var eligible = eligibleSongs(songs)
-                if eligible.isEmpty {
-                    songs = try await ImunServerAPI.shared.modeSongs(mode)
-                    guard generation == id, !Task.isCancelled else { return }
-                    eligible = eligibleSongs(songs)
-                }
-                if eligible.isEmpty {
-                    // Pool exhausted against the 300-song ring:
-                    // replaying the least-recent batch beats
-                    // toasting with nothing played.
-                    eligible = songs.filter { $0.id != currentID }.shuffled()
-                }
-                guard let start = eligible.first else {
-                    ToastCenter.shared.show("暂无其他推荐歌曲，请稍后再试")
-                    return
-                }
-                recent = Array((recent + eligible.map(\.key)).suffix(300))
-                saveRecent(mode.id, recent)
-                ImunSongQueue(eligible).play()
-                selected = mode.id
-                #if os(iOS)
-                // A mode queue is one modeSongs batch; hand it to the
-                // continuation watcher so playback refills near the tail
-                // instead of ending with the batch. Recent starts plus
-                // this batch seed the watcher's served ring so refills
-                // never re-append either.
-                ImunModeContinuation.shared.start(mode: mode,
-                                                  queueTrackIDs: PlayerService.shared.queue.map(\.id),
-                                                  recentKeys: recent)
-                #endif
-            } catch { if generation == id && !Task.isCancelled { ToastCenter.shared.show(error.localizedDescription) } }
-        }
-    }
 }
 
-#if os(iOS)
-/// Keeps a listening-mode queue endless on iOS: one modeSongs batch is a
-/// finite queue, so when playback gets near its tail this watcher pulls
-/// the next batch for the same mode and appends it. It lives outside the
-/// home view (leaving the page must not end the mode) and stops as soon
-/// as the queue it owns is replaced — a different playlist, search queue
-/// or FM session never gets mode songs appended to it.
+/// Owns listening-mode playback end to end: the entry fetch, the
+/// selected/pending tile state, the per-account served ring and
+/// (on iOS) the endless tail refill. It lives outside the home
+/// view so leaving the page neither cancels a start nor ends a
+/// mode, and it stops as soon as the queue it owns is replaced —
+/// a different playlist, search queue or FM session never gets
+/// mode songs appended to it, and the tile unlights with it.
+///
+/// Ownership is the player's queue-session identity, not track
+/// membership. Membership mistook a foreign queue built from a
+/// subset of the mode's songs for the mode queue, and a
+/// play-next insert playing over the mode queue (foreign current
+/// track, or promoted into the queue by a reorder/shuffle
+/// toggle) killed the refill for good even though playback
+/// returned to the mode queue afterwards.
 @MainActor
-private final class ImunModeContinuation {
+private final class ImunModeContinuation: ObservableObject {
     static let shared = ImunModeContinuation()
 
+    @Published private(set) var activeModeID: String?
+    @Published private(set) var pendingModeID: String?
+
     private var mode: ImunServerAPI.Mode?
-    /// Track IDs of the owned queue in queue order, including every
-    /// appended batch. The live queue must keep this exact prefix;
-    /// anything else means the user started something else.
-    private var expectedQueueIDs: [Int] = []
-    /// Catalog keys already served in this mode session (recent starts,
-    /// the first batch, every appended refill), oldest first. Refills
-    /// filter against this ring as well as the live queue: the queue
-    /// alone misses songs the user skipped past or that fell out of it.
+    /// Account the active mode was started under; a switch
+    /// stops the mode instead of refilling the next account's
+    /// queue or writing its served ring.
+    private var scope: String?
+    private var queueSessionID: UUID?
+    /// Catalog keys already served in this mode session (recent
+    /// starts, the first batch, every appended refill), oldest
+    /// first. Refills filter against this ring as well as the
+    /// live queue: the queue alone misses songs the user
+    /// skipped past or that fell out of it.
     private var recentKeys: [String] = []
+    private var entryTask: Task<Void, Never>?
+    private var entryGeneration = UUID()
     private var refillTask: Task<Void, Never>?
-    private var cancellables: Set<AnyCancellable> = []
+    /// Identity of the refill currently allowed to land. A
+    /// superseded refill (mode switch, queue replacement) used
+    /// to clear the new refill's task handle on its way out and
+    /// re-check the tail, spawning a second concurrent refill
+    /// that appended the same draw twice.
+    private var refillGeneration: UUID?
     private var consecutiveFailures = 0
+    private var cancellables: Set<AnyCancellable> = []
 
     private init() {
         let player = PlayerService.shared
-        // @Published emits before the property settles, so the check
-        // runs on the emitted values, not on the player's properties.
+        // Delivery is async on the main queue, so checkTail
+        // reads the player's settled live state; the emitted
+        // snapshots of a multi-step queue replacement are stale
+        // by the time they arrive and must not stop a mode that
+        // was just begun on the new queue.
         player.$currentIndex
-            .combineLatest(player.$queue, player.$playNextList)
+            .combineLatest(player.$queue, player.$playNextList,
+                           player.$queueSessionID)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] values in
-                self?.checkTail(currentIndex: values.0, queueIDs: values.1.map(\.id),
-                                playNextCount: values.2.count)
-            }
+            .sink { [weak self] _ in self?.checkTail() }
+            .store(in: &cancellables)
+        // An account switch that leaves the queue in place
+        // still ends the mode (scope mismatch in ownsQueue);
+        // without this the tile stayed lit until the next
+        // queue change happened to re-check.
+        ImunServerAPI.shared.$tokenRevision
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.checkTail() }
             .store(in: &cancellables)
     }
 
-    func start(mode: ImunServerAPI.Mode, queueTrackIDs: [Int], recentKeys: [String]) {
+    // MARK: - Served ring, scoped per account
+
+    /// The ring is personal (familiar mode especially): one
+    /// account's served songs must not suppress another
+    /// account's, or a guest's. The pre-scope key named no
+    /// account, so it is dropped rather than inherited.
+    private static func recentKey(modeID: String, scope: String) -> String {
+        "imun.modeRecent.\(scope).\(modeID)"
+    }
+
+    private static func loadRecent(modeID: String, scope: String) -> [String] {
+        let stored = UserDefaults.standard.stringArray(
+            forKey: recentKey(modeID: modeID, scope: scope)) ?? []
+        return normalizedRing(stored)
+    }
+
+    private static func saveRecent(_ keys: [String], modeID: String, scope: String) {
+        UserDefaults.standard.set(normalizedRing(keys),
+            forKey: recentKey(modeID: modeID, scope: scope))
+        UserDefaults.standard.removeObject(forKey: "imun.modeRecent.\(modeID)")
+    }
+
+    /// De-duplicated, latest occurrence wins, capped. The
+    /// exhausted-pool fallback used to re-append keys already
+    /// in the ring, bloating it with duplicates that pushed
+    /// genuinely older songs out of the 300 cap.
+    private static func normalizedRing(_ keys: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for key in keys.reversed() where seen.insert(key).inserted {
+            result.append(key)
+        }
+        return Array(result.reversed().suffix(300))
+    }
+
+    private static func mergedRing(_ ring: [String], adding keys: [String]) -> [String] {
+        normalizedRing(ring + keys)
+    }
+
+    /// Same song under another provider carries a different
+    /// catalog key and track id; title+artists is the identity
+    /// that catches the duplicate inside one batch or against
+    /// the live queue.
+    private static func songIdentity(title: String, artists: String) -> String {
+        let normalized = { (text: String) in
+            text.lowercased()
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+        }
+        return normalized(title) + "\u{1}" + normalized(artists)
+    }
+
+    // MARK: - Entry
+
+    func play(_ mode: ImunServerAPI.Mode) {
+        // A second tap on the mode already loading only burned
+        // another server draw and restarted the wait.
+        guard pendingModeID != mode.id else { return }
+        entryTask?.cancel()
+        let generation = UUID()
+        entryGeneration = generation
+        pendingModeID = mode.id
+        let scope = ImunCatalogSnapshotStore.currentScope
+        let sessionAtTap = PlayerService.shared.queueSessionID
+        entryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.entryGeneration == generation {
+                    self.pendingModeID = nil
+                    self.entryTask = nil
+                }
+            }
+            do {
+                try await self.start(mode, scope: scope,
+                                     sessionAtTap: sessionAtTap,
+                                     generation: generation)
+            } catch {
+                if self.entryGeneration == generation, !Task.isCancelled,
+                   ImunCatalogSnapshotStore.currentScope == scope {
+                    ToastCenter.shared.show(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// A start is superseded by a newer mode tap, an account
+    /// switch, or the listener starting something else while
+    /// the batch loaded — landing then would hijack playback
+    /// they already chose. Inserts and in-queue jumps keep the
+    /// session, so they do not supersede it.
+    private func stillCurrent(generation: UUID, scope: String,
+                              sessionAtTap: UUID) -> Bool {
+        entryGeneration == generation && !Task.isCancelled
+            && ImunCatalogSnapshotStore.currentScope == scope
+            && PlayerService.shared.queueSessionID == sessionAtTap
+    }
+
+    private func start(_ mode: ImunServerAPI.Mode, scope: String,
+                       sessionAtTap: UUID, generation: UUID) async throws {
+        // The first batch is one upstream page (6 songs) for a
+        // fast first sound; if recent/current filtering empties
+        // it (restarted server handing back the opening batch),
+        // draw once more -- the server session has advanced --
+        // instead of toasting with nothing played.
+        var songs = try await ImunServerAPI.shared.modeSongs(mode)
+        guard stillCurrent(generation: generation, scope: scope,
+                           sessionAtTap: sessionAtTap) else { return }
+        let recent = Self.loadRecent(modeID: mode.id, scope: scope)
+        let recentKeys = Set(recent)
+        func isCurrent(_ item: ImunCatalogItem) -> Bool {
+            guard let current = PlayerService.shared.currentTrack else { return false }
+            return item.id == current.platformSong?.lxPlatformID
+                || Self.songIdentity(title: item.title, artists: item.subtitle)
+                    == Self.songIdentity(title: current.name,
+                                         artists: current.artistNames)
+        }
+        // First batch: drop the playing song and every recent
+        // mode start, then shuffle what is left. The server
+        // session already filters its seen ring, but a restarted
+        // server can hand back the opening batch again; playing
+        // it in the same order from the same first song is the
+        // repeat this guards against.
+        func eligibleSongs(_ batch: [ImunCatalogItem]) -> [ImunCatalogItem] {
+            var seenKeys = Set<String>()
+            var seenSongs = Set<String>()
+            return batch.filter { item in
+                seenKeys.insert(item.key).inserted
+                    && seenSongs.insert(Self.songIdentity(
+                        title: item.title, artists: item.subtitle)).inserted
+                    && !recentKeys.contains(item.key)
+                    && !isCurrent(item)
+            }.shuffled()
+        }
+        var eligible = eligibleSongs(songs)
+        if eligible.isEmpty {
+            songs = try await ImunServerAPI.shared.modeSongs(mode)
+            guard stillCurrent(generation: generation, scope: scope,
+                               sessionAtTap: sessionAtTap) else { return }
+            eligible = eligibleSongs(songs)
+        }
+        if eligible.isEmpty {
+            // Pool exhausted against the 300-song ring:
+            // replaying beats toasting with nothing played, but
+            // least-recent first — a plain shuffle could restart
+            // on a song served minutes ago, current song
+            // included under another provider.
+            let servedAt = Dictionary(
+                uniqueKeysWithValues: recent.enumerated().map { ($1, $0) })
+            var seenKeys = Set<String>()
+            var seenSongs = Set<String>()
+            eligible = songs.filter { item in
+                seenKeys.insert(item.key).inserted
+                    && seenSongs.insert(Self.songIdentity(
+                        title: item.title, artists: item.subtitle)).inserted
+                    && !isCurrent(item)
+            }.sorted { (servedAt[$0.key] ?? -1) < (servedAt[$1.key] ?? -1) }
+        }
+        guard !eligible.isEmpty else {
+            ToastCenter.shared.show("暂无其他推荐歌曲，请稍后再试")
+            return
+        }
+        // Build the playable queue before touching the ring or
+        // the tile: a batch whose rows all fail to map used to
+        // burn every key into recent, light the tile and hand
+        // the watcher the previous queue, with nothing played.
+        let queue = ImunSongQueue(eligible)
+        guard let firstTrack = queue.tracks.first else {
+            ToastCenter.shared.show("暂无可播放的推荐歌曲，请稍后再试")
+            return
+        }
+        queue.play()
+        let player = PlayerService.shared
+        guard player.queueSessionID != sessionAtTap,
+              player.currentTrack?.id == firstTrack.id else {
+            ToastCenter.shared.show("暂无可播放的推荐歌曲，请稍后再试")
+            return
+        }
+        // Only songs that actually entered the queue are
+        // served; unplayable rows dropped above stay eligible
+        // for a later draw.
+        let ring = Self.mergedRing(recent, adding: queue.songs.map(\.key))
+        Self.saveRecent(ring, modeID: mode.id, scope: scope)
+        begin(mode: mode, scope: scope, recentKeys: ring)
+    }
+
+    private func begin(mode: ImunServerAPI.Mode, scope: String,
+                       recentKeys: [String]) {
+        // Invalidate any refill of the previous mode before it
+        // can land in this queue; its wrapper sees a stale
+        // generation and leaves the new refill alone.
         refillTask?.cancel()
         refillTask = nil
+        refillGeneration = nil
         self.mode = mode
-        expectedQueueIDs = queueTrackIDs
-        self.recentKeys = Array(recentKeys.suffix(300))
+        self.scope = scope
+        queueSessionID = PlayerService.shared.queueSessionID
+        self.recentKeys = recentKeys
+        activeModeID = mode.id
         consecutiveFailures = 0
-        let player = PlayerService.shared
-        checkTail(currentIndex: player.currentIndex, queueIDs: player.queue.map(\.id),
-                  playNextCount: player.playNextList.count)
+        checkTail()
     }
 
     private func stop() {
         mode = nil
-        expectedQueueIDs = []
+        scope = nil
+        queueSessionID = nil
         recentKeys = []
+        activeModeID = nil
+        consecutiveFailures = 0
         refillTask?.cancel()
         refillTask = nil
+        refillGeneration = nil
     }
 
-    private func ownsQueue(_ queueIDs: [Int]) -> Bool {
-        // Membership, not exact prefix: removing or reordering upcoming
-        // rows is still this mode's queue, and used to silently end the
-        // endless refill. A replaced queue contains songs this session
-        // never served; the current track must also be one of ours.
-        guard !expectedQueueIDs.isEmpty, !queueIDs.isEmpty,
-              let currentID = PlayerService.shared.currentTrack?.id else { return false }
-        let expected = Set(expectedQueueIDs)
-        return expected.contains(currentID) && queueIDs.allSatisfy(expected.contains)
-    }
+    // MARK: - Tail refill (iOS)
 
-    private func checkTail(currentIndex: Int, queueIDs: [Int], playNextCount: Int) {
-        guard let mode, refillTask == nil else { return }
+    private func ownsQueue() -> Bool {
+        guard mode != nil, let scope, let queueSessionID else { return false }
         let player = PlayerService.shared
-        guard !player.isFMMode, ownsQueue(queueIDs) else { stop(); return }
-        let remaining = queueIDs.count - currentIndex - 1 + playNextCount
-        // A stale index past the queue end made remaining negative
-        // and refilled against a queue position that does not exist.
-        guard currentIndex >= 0, currentIndex < queueIDs.count,
-              remaining <= 3 else { return }
+        return scope == ImunCatalogSnapshotStore.currentScope
+            && queueSessionID == player.queueSessionID
+            && !player.isFMMode
+    }
+
+    private func checkTail() {
+        guard mode != nil else { return }
+        guard ownsQueue() else { stop(); return }
+        #if os(iOS)
+        guard refillTask == nil, let mode, let scope,
+              let queueSessionID else { return }
+        let player = PlayerService.shared
+        // currentIndex walks the active (possibly shuffled)
+        // order; an insert interlude leaves it on the
+        // interrupted row, so the tail count plus the inserts
+        // still queued is the true remaining either way.
+        guard player.currentIndex >= 0,
+              player.currentIndex < player.activeQueue.count else { return }
+        let remaining = player.activeQueue.count - player.currentIndex - 1
+            + player.playNextList.count
+        guard remaining <= 3 else { return }
+        let token = UUID()
+        refillGeneration = token
         refillTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performRefill(mode)
+            await self.performRefill(mode, scope: scope,
+                                     queueSessionID: queueSessionID,
+                                     token: token)
+            // A superseded refill must not clear the handle of
+            // the refill that replaced it or spawn another one.
+            guard self.refillGeneration == token else { return }
+            self.refillGeneration = nil
             self.refillTask = nil
-            let player = PlayerService.shared
-            self.checkTail(currentIndex: player.currentIndex, queueIDs: player.queue.map(\.id),
-                           playNextCount: player.playNextList.count)
+            self.checkTail()
         }
+        #endif
     }
 
-    private func performRefill(_ mode: ImunServerAPI.Mode) async {
+    #if os(iOS)
+    private func performRefill(_ mode: ImunServerAPI.Mode, scope: String,
+                               queueSessionID: UUID, token: UUID) async {
         let player = PlayerService.shared
+        func stillOwned() -> Bool {
+            refillGeneration == token && self.mode?.id == mode.id
+                && scope == ImunCatalogSnapshotStore.currentScope
+                && queueSessionID == player.queueSessionID
+                && !player.isFMMode
+        }
         do {
             let songs = try await ImunServerAPI.shared.modeSongs(mode)
-            guard !Task.isCancelled, self.mode?.id == mode.id,
-                  ownsQueue(player.queue.map(\.id)) else { return }
-            let existing = Set(player.queue.map(\.id) + player.playNextList.map(\.id))
-            // Filter against both the served ring and the live queue.
-            // There is deliberately no same-batch replay fallback: an
-            // all-known batch throws into the backoff below, and the
-            // server session has already advanced, so the retry draws a
-            // different batch instead of reshuffling this one.
+            guard stillOwned() else { return }
+            let existingIDs = Set(player.queue.map(\.id)
+                + player.playNextList.map(\.id)
+                + [player.currentTrack?.id].compactMap { $0 })
+            // Filter against the served ring, the live queue and
+            // same-song-under-another-provider duplicates. An
+            // all-known batch whose songs are also all still
+            // queued throws into the backoff below, and the
+            // server session has already advanced, so the retry
+            // draws a different batch instead of reshuffling
+            // this one into duplicate queue rows.
             let served = Set(recentKeys)
-            let batch = ImunSongQueue(songs.filter { !served.contains($0.key) })
-            let fresh = zip(batch.songs, batch.tracks).filter { !existing.contains($0.1.id) }
+            var seenSongs = Set((player.queue + player.playNextList).map {
+                Self.songIdentity(title: $0.name, artists: $0.artistNames)
+            })
+            if let current = player.currentTrack {
+                seenSongs.insert(Self.songIdentity(
+                    title: current.name, artists: current.artistNames))
+            }
+            let batch = ImunSongQueue(songs.filter { item in
+                seenSongs.insert(Self.songIdentity(
+                    title: item.title, artists: item.subtitle)).inserted
+            })
+            let playable = zip(batch.songs, batch.tracks)
+                .filter { !existingIDs.contains($0.1.id) }
+            var fresh = playable.filter { !served.contains($0.0.key) }
+            if fresh.isEmpty {
+                // Pool exhausted against the ring: replay the
+                // least-recent songs that are no longer in the
+                // live queue, like the entry fallback, instead
+                // of failing the refill into a terminal stop
+                // while playable songs exist. Songs still in
+                // the queue stay excluded above, so this never
+                // duplicates a queued row.
+                let servedAt = Dictionary(
+                    uniqueKeysWithValues: recentKeys.enumerated().map { ($1, $0) })
+                fresh = playable.sorted {
+                    (servedAt[$0.0.key] ?? -1) < (servedAt[$1.0.key] ?? -1)
+                }
+            }
             let appended = Array(fresh.prefix(30))
             guard !appended.isEmpty else { throw URLError(.badServerResponse) }
+            // appendToQueue resumes playback itself when the
+            // queue had already drained at the old tail waiting
+            // for this batch.
             player.appendToQueue(appended.map { $0.1 })
-            recentKeys = Array((recentKeys + appended.map { $0.0.key }).suffix(300))
-            UserDefaults.standard.set(recentKeys,
-                forKey: "imun.modeRecent.\(mode.id)")
-            // Resync to whatever the append actually landed. Ownership was
-            // checked synchronously above and appendToQueue only appends,
-            // so the live queue is ours including the fresh tail (which
-            // ownsQueue would reject until it is recorded here).
-            expectedQueueIDs = player.queue.map(\.id)
+            recentKeys = Self.mergedRing(recentKeys,
+                                         adding: appended.map { $0.0.key })
+            Self.saveRecent(recentKeys, modeID: mode.id, scope: scope)
             consecutiveFailures = 0
         } catch {
-            guard !Task.isCancelled, self.mode?.id == mode.id else { return }
+            guard stillOwned() else { return }
             consecutiveFailures += 1
-            // Stop for real at the cap: returning here let the wrapper's
-            // tail check immediately start another refill, hammering
-            // modeSongs in a tight loop with no backoff.
-            guard consecutiveFailures < 5 else { stop(); return }
-            // Back off inside the refill task so a failing server is not
-            // hammered on every track change; the wrapper re-checks the
-            // tail afterwards and retries while songs remain.
-            try? await Task.sleep(for: .seconds(30))
+            // Terminal failure is not silent: the tile unlights
+            // and the listener is told the mode will end with
+            // the queue and how to restart it. Returning without
+            // stopping let the wrapper immediately start another
+            // refill, hammering modeSongs with no backoff.
+            guard consecutiveFailures < 5 else {
+                stop()
+                // A newer mode start already pending supersedes
+                // this notice; its own outcome is what matters.
+                if pendingModeID == nil {
+                    ToastCenter.shared.show("模式自动续播已停止，点模式可重试")
+                }
+                return
+            }
+            if consecutiveFailures == 1, pendingModeID == nil,
+               player.queueDrainedAwaitingAppend {
+                ToastCenter.shared.show("模式补歌失败，正在重试")
+            }
+            // Back off inside the refill task so a failing
+            // server is not hammered on every track change; the
+            // wrapper re-checks the tail afterwards and retries
+            // while songs remain. Shorter than the old flat 30s:
+            // a drained tail sat silent through most of a song.
+            let delay = [3.0, 6.0, 12.0, 24.0][consecutiveFailures - 1]
+            try? await Task.sleep(for: .seconds(delay))
         }
     }
+    #endif
 }
-#endif
 
 /// Current-track identity for song rows, subscribed narrowly:
 /// observing the whole player would re-render every row on each

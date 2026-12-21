@@ -5,6 +5,7 @@ personalizes a request it can attribute to the account (see
 account_qishui). No audio links."""
 import asyncio
 from collections import OrderedDict
+import contextvars
 import logging
 import re
 import time
@@ -18,6 +19,14 @@ from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
 log = logging.getLogger('imun.qishui_feed')
+
+# True inside a background prefetch draw: its account failures
+# must not start the live failure/empty cooldowns (a speculative
+# draw poisoning the next live refill into anonymous fill), and
+# its degraded answer must not count toward the reverify streak
+# until a request actually takes the batch.
+_background_draw = contextvars.ContextVar(
+    'imun_qishui_background_draw', default=False)
 
 
 def _term(s: str) -> str:
@@ -82,10 +91,26 @@ class QishuiCatalog(CatalogProvider):
     # the next live draw re-issues the same count/played_media
     # and those songs stay eligible. Commit happens only when a
     # request actually takes the prefetched batch, in the same
-    # order a live assembly would have marked it. Familiar only:
-    # it is the continuous-listening mode; scene browsing would
-    # waste a draw per tap-through.
-    _PREFETCH_MODES = frozenset({'familiar'})
+    # order a live assembly would have marked it. The three
+    # built-in modes are the continuous-listening modes; scene
+    # browsing would waste a draw per tap-through. Radio feeds
+    # prefetch the same way (work-copy assembly, commit on
+    # delivery) -- a radio refill paid the same serial page.
+    _PREFETCH_MODES = frozenset({'familiar', 'fresh', 'default'})
+    # A prefetch holds the mode/radio lock while drawing; the
+    # live 20s budget there would park an early refill (fast
+    # skips) behind a speculative draw for most of catalog.py's
+    # 25s request budget. One page is ~1.5s; 8s covers the
+    # repeat-paging case, and a draw that cannot finish in 8s
+    # is discarded for the live refill to redraw.
+    _PREFETCH_DEADLINE = 8.0
+    # Account page answering empty (stale-session shell) will do
+    # so again seconds later: the live draw that observed it
+    # negative-caches it briefly so the immediate prefetch (and
+    # fast refills) go straight to anonymous fill instead of
+    # re-paying the account page per draw. Background draws read
+    # the cache but never write it.
+    _ACCOUNT_EMPTY_TTL = 60.0
     # A 6-song batch refills after ~3 songs (roughly 9-12 min of
     # playback, pauses included). Past this the batch's
     # played_media/personalization snapshot is stale enough to
@@ -125,6 +150,22 @@ class QishuiCatalog(CatalogProvider):
     # for the process lifetime.
     _SESSION_LIMIT = 64
     _RADIO_META_LIMIT = 256
+    # Seen archives are keyed by (id, account, scene): a logout /
+    # A->B->A switch must restore each account's own ring, which
+    # a single slot per mode overwrote. Rings are <=300 short
+    # ids, so the archive cap can be far above the session cap
+    # without real memory cost; at 64 the archive LRU itself was
+    # a seen-loss path for radio-heavy listening.
+    _ARCHIVE_LIMIT = 512
+    # Radio meta refill backoff: a shelf redraw that did not
+    # yield this radio (not in the random draw, or refill
+    # failed) must not repeat on every refill -- at the old 60s
+    # cooldown every refill minutes later paid another shelf
+    # draw (up to 5s in front of the batch) forever. Missing
+    # meta retries in 5 minutes; stale-but-usable meta (flow /
+    # trigger are near-static) only re-checks every 30.
+    _RADIO_META_MISSING_COOLDOWN = 300.0
+    _RADIO_META_STALE_COOLDOWN = 1800.0
 
     def __init__(self):
         self._songs: OrderedDict[str, tuple[float, CatalogItem, str]] = OrderedDict()
@@ -137,17 +178,28 @@ class QishuiCatalog(CatalogProvider):
         # background draw runs, then (songs, degraded, work,
         # ready_at) with the uncommitted session-state copy.
         self._feed_prefetch: dict[str, dict] = {}
+        self._radio_prefetch: dict[str, dict] = {}
         # Seen rings survive session expiry (idle 2h / max age):
         # expiring reset request_count, but wiping seen made the
         # upstream hand back the same opening familiar batch every
-        # listening session (2026-12-21). Archive keyed by mode,
-        # restored only for same account+scene.
-        self._feed_seen_archive: OrderedDict[str, dict] = OrderedDict()
+        # listening session (2026-12-21). Archive keyed by
+        # (mode, account, scene) / (radio, account), restored
+        # only for that same account -- logout and A->B->A keep
+        # each account's ring instead of overwriting one slot.
+        self._feed_seen_archive: OrderedDict[tuple, dict] = OrderedDict()
+        self._radio_seen_archive: OrderedDict[tuple, dict] = OrderedDict()
         self._radio_sessions: OrderedDict[str, dict] = OrderedDict()
         self._radio_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._radio_meta: OrderedDict[str, dict] = OrderedDict()
         self._radio_meta_at: OrderedDict[str, float] = OrderedDict()
         self._radio_meta_refill_at: OrderedDict[str, float] = OrderedDict()
+        # Single-flight shelf redraw for radio meta: concurrent
+        # radios each drew the whole shelf in parallel.
+        self._radio_meta_refill_lock = asyncio.Lock()
+        # Account-empty negative caches: (mode, scene) / radio
+        # -> monotonic expiry. Cleared on account switch.
+        self._account_empty_until: OrderedDict[tuple, float] = OrderedDict()
+        self._radio_account_empty_until: OrderedDict[str, float] = OrderedDict()
         self._seed_task: asyncio.Task | None = None
         self._seed_failed_at = -3600.0
         self._account_page_failed_at = -3600.0
@@ -744,7 +796,8 @@ class QishuiCatalog(CatalogProvider):
 
     _params = {'aid': 386088, 'app_name': 'luna_pc', 'region': 'cn'}
 
-    def _parse_radios(self, result) -> dict:
+    def _parse_radios(self, result, *, preserve_meta=False,
+                      expected_flag=None) -> dict:
         from .provider_qishui_data import _cover
         from urllib.parse import parse_qs, urlsplit
         stations = {}
@@ -806,12 +859,24 @@ class QishuiCatalog(CatalogProvider):
                 # sighting's flow_type/trigger_info back to 2/'' and
                 # draw the wrong stream. flow_type may be negative
                 # (the Swift client parses a signed Int).
+                # An account switch mid-draw cleared the meta
+                # table; this draw belongs to the old account and
+                # must not repopulate it for the new one.
+                if expected_flag is not None and \
+                        self._feed_account_flag != expected_flag:
+                    continue
                 existing = self._radio_meta.get(rid) or {}
+                flow_ok = re.fullmatch(
+                    '[+-]?[0-9]{1,9}([.]0+)?', flow)
+                if preserve_meta and existing:
+                    # Anonymous shelf redraw: its generic
+                    # flow_type/trigger_info must not overwrite
+                    # the account shelf's meta for this radio;
+                    # only fill a radio with no meta at all.
+                    continue
                 self._radio_meta[rid] = {
                     'flow_type': (int(flow.split('.')[0])
-                                  if re.fullmatch(
-                                      '[+-]?[0-9]{1,9}([.]0+)?',
-                                      flow)
+                                  if flow_ok
                                   else existing.get('flow_type', 2)),
                     # A 4k trigger_info rode into every radio
                     # feed payload verbatim.
@@ -820,8 +885,14 @@ class QishuiCatalog(CatalogProvider):
                                          'trigger_info', '')),
                 }
                 self._radio_meta.move_to_end(rid)
-                self._radio_meta_at[rid] = time.monotonic()
-                self._radio_meta_at.move_to_end(rid)
+                # Only a sighting that actually carried link
+                # meta refreshes the timestamp: a bare repeat
+                # merging the old values stamped them fresh, so
+                # the stale check never fired and truly old meta
+                # rode forever.
+                if flow_ok or trigger or rid not in self._radio_meta_at:
+                    self._radio_meta_at[rid] = time.monotonic()
+                    self._radio_meta_at.move_to_end(rid)
                 while len(self._radio_meta) > self._RADIO_META_LIMIT:
                     evicted, _ = self._radio_meta.popitem(last=False)
                     self._radio_meta_at.pop(evicted, None)
@@ -834,6 +905,7 @@ class QishuiCatalog(CatalogProvider):
     async def radios_with_status(
             self, limit: int = 100) -> tuple[list[CatalogItem], bool]:
         self._check_account_flag()
+        account_flag = self._feed_account_flag
         limit = clamp_int(limit, 1, 100, 100)
         # Logged-in discover/mix first: the anonymous radio shelf is a
         # generic draw (anon-vs-anon overlap 19/30 vs anon-vs-cookie
@@ -848,7 +920,8 @@ class QishuiCatalog(CatalogProvider):
                 result = await account_qishui.discover_mix(-2)
         except Exception:
             log.warning('qishui radios account page failed', exc_info=True)
-        stations = self._parse_radios(result) if result else {}
+        stations = self._parse_radios(
+            result, expected_flag=account_flag) if result else {}
         if stations:
             self.degraded_radios = False
             log.info('qishui radios via account')
@@ -875,7 +948,8 @@ class QishuiCatalog(CatalogProvider):
             # (every other path raises UpstreamProviderError).
             raise UpstreamProviderError(
                 self.name, 'Radio metadata unavailable') from None
-        stations = self._parse_radios(result)
+        stations = self._parse_radios(
+            result, preserve_meta=True, expected_flag=account_flag)
         if not stations:
             raise UpstreamProviderError(self.name, 'Radio metadata unavailable')
         return list(stations.values())[:limit], True
@@ -971,6 +1045,59 @@ class QishuiCatalog(CatalogProvider):
                 'preference_mode': mode['id']}}
         return {}
 
+    @staticmethod
+    def _account_changed_since(flag) -> bool:
+        """True when a known account identity is no longer the
+        logged-in one. An orphaned old-account draw finishing
+        after a switch must not write cooldowns / negative
+        caches / meta for the new account. flag=None (logged
+        out / not yet restored) is not a switch away."""
+        if flag is None:
+            return False
+        try:
+            from . import account_qishui
+            return account_qishui.account_identity() != flag
+        except Exception:
+            return True
+
+    @staticmethod
+    def _cancel_prefetch_slots(slots) -> None:
+        """Cancel pending/ready prefetch draws and clear the
+        table. Merely clearing left orphan tasks holding the
+        mode/radio lock for up to the assembly deadline -- the
+        new account's refill queued behind a draw that could
+        only discard itself, and its failure could still write
+        the old account's cooldown over the reset one. The
+        current task is never cancelled (a prefetch checking
+        the account flag at draw start is itself)."""
+        current = None
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            pass
+        for slot in list(slots.values()):
+            task = slot.get('task') if isinstance(slot, dict) else None
+            if task is not None and task is not current \
+                    and not task.done():
+                task.cancel()
+        slots.clear()
+
+    def _empty_cache_hit(self, cache, key) -> bool:
+        until = cache.get(key)
+        if until is None:
+            return False
+        if until <= time.monotonic():
+            cache.pop(key, None)
+            return False
+        cache.move_to_end(key)
+        return True
+
+    def _empty_cache_note(self, cache, key) -> None:
+        cache[key] = time.monotonic() + self._ACCOUNT_EMPTY_TTL
+        cache.move_to_end(key)
+        while len(cache) > self._ARCHIVE_LIMIT:
+            cache.popitem(last=False)
+
     def _check_account_flag(self):
         """Feed/shelf state belongs to whoever is logged in: a
         logout or an A->B switch (connected throughout, so a bool
@@ -999,16 +1126,26 @@ class QishuiCatalog(CatalogProvider):
                 for key in list(sessions):
                     lock = locks.get(key)
                     if lock is None or not lock.locked():
+                        # Archive before clearing: logout /
+                        # A->B->A used to wipe the seen ring, so
+                        # the returning account replayed its
+                        # opening batch. The archive is keyed by
+                        # the outgoing account, so it can only
+                        # restore for that same account.
+                        self._archive_session_seen(sessions, key,
+                                                   sessions[key])
                         sessions.pop(key, None)
             self._last_shelf_ids = set()
             self._radio_meta.clear()
             self._radio_meta_at.clear()
             # Prefetch slots belong to the old account's session:
-            # a pending slot blocked scheduling for the new
-            # account until its draw discarded itself, and the
-            # degraded mirrors / seed cooldown described the old
-            # account's failures.
-            self._feed_prefetch.clear()
+            # cancel the draws, not just the slots -- an orphan
+            # task held the lock and could poison the reset
+            # cooldowns with the old account's failure.
+            self._cancel_prefetch_slots(self._feed_prefetch)
+            self._cancel_prefetch_slots(self._radio_prefetch)
+            self._account_empty_until.clear()
+            self._radio_account_empty_until.clear()
             self.degraded_shelf = False
             self.degraded_radios = False
             self.degraded_modes = False
@@ -1035,14 +1172,19 @@ class QishuiCatalog(CatalogProvider):
             if now - state.get('last_used', now) > self._SESSION_IDLE \
                     or now - state.get('created_at', now) \
                     > self._SESSION_MAX_AGE:
-                if sessions is self._feed_sessions:
-                    self._archive_feed_seen(key, state)
+                self._archive_session_seen(sessions, key, state)
                 sessions.pop(key, None)
                 locks.pop(key, None)
         while len(sessions) > self._SESSION_LIMIT:
             for key in list(sessions):
                 lock = locks.get(key)
                 if lock is None or not lock.locked():
+                    # LRU eviction archived nothing: the evicted
+                    # mode/radio replayed its opening batch on
+                    # the next tap, exactly like expiry did
+                    # before archiving.
+                    self._archive_session_seen(sessions, key,
+                                               sessions[key])
                     sessions.pop(key, None)
                     locks.pop(key, None)
                     break
@@ -1074,19 +1216,42 @@ class QishuiCatalog(CatalogProvider):
         for _ in range(max(1, len(seen) // 2) if seen else 0):
             seen.popitem(last=False)
 
-    def _archive_feed_seen(self, mode_id, state):
+    def _archive_seen(self, archive, key, state):
         seen = state.get('seen') or OrderedDict()
         fill = state.get('fill_seen') or OrderedDict()
         if not seen and not fill:
             return
-        self._feed_seen_archive[mode_id] = {
-            'account_flag': state.get('account_flag'),
-            'scene': state.get('scene', ''),
-            'seen': OrderedDict(seen),
-            'fill_seen': OrderedDict(fill)}
-        self._feed_seen_archive.move_to_end(mode_id)
-        while len(self._feed_seen_archive) > self._SESSION_LIMIT:
-            self._feed_seen_archive.popitem(last=False)
+        archive[key] = {'seen': OrderedDict(seen),
+                        'fill_seen': OrderedDict(fill)}
+        archive.move_to_end(key)
+        while len(archive) > self._ARCHIVE_LIMIT:
+            archive.popitem(last=False)
+
+    def _archive_feed_seen(self, mode_id, state):
+        self._archive_seen(
+            self._feed_seen_archive,
+            (mode_id, state.get('account_flag'),
+             state.get('scene', '')), state)
+
+    def _archive_radio_seen(self, radio, state):
+        self._archive_seen(
+            self._radio_seen_archive,
+            (radio, state.get('account_flag')), state)
+
+    def _archive_session_seen(self, sessions, key, state):
+        if sessions is self._feed_sessions:
+            self._archive_feed_seen(key, state)
+        elif sessions is self._radio_sessions:
+            self._archive_radio_seen(key, state)
+
+    @staticmethod
+    def _archived_rings(archive, key):
+        archived = archive.get(key)
+        if archived is None:
+            return OrderedDict(), OrderedDict()
+        archive.move_to_end(key)
+        return (OrderedDict(archived['seen']),
+                OrderedDict(archived['fill_seen']))
 
     def _session_expired(self, state, now):
         return (now - state.get('last_used', now) > self._SESSION_IDLE
@@ -1133,38 +1298,152 @@ class QishuiCatalog(CatalogProvider):
             mode if isinstance(mode, dict) and mode.get('id')
             else {'id': 'default', 'scene': ''})
 
-    async def _refill_radio_meta(self, radio, deadline):
-        """radio_meta lives only in memory: after a restart a feed
-        request arriving before any radios() draw sent the default
-        flow_type=2/trigger_info='' and drew the wrong stream.
-        Refill from the radio shelf once (60s per-radio cooldown),
-        bounded by the feed deadline."""
-        now = time.monotonic()
+    def _radio_meta_fresh(self, radio, now) -> bool:
         if radio in self._radio_meta and now \
                 - self._radio_meta_at.get(radio, now) \
                 <= self._SESSION_IDLE:
             self._radio_meta.move_to_end(radio)
+            return True
+        return False
+
+    async def _refill_radio_meta(self, radio, deadline):
+        """radio_meta lives only in memory: after a restart a feed
+        request arriving before any radios() draw sent the default
+        flow_type=2/trigger_info='' and drew the wrong stream.
+        Refill from the radio shelf, bounded by the feed deadline.
+
+        Backoff is the point: a redraw that fails or does not
+        contain this radio (the shelf draw is random) used to
+        retry after 60s, so every refill minutes later paid
+        another whole-shelf draw in front of the batch, forever.
+        Missing meta retries after 5 minutes, stale-but-usable
+        meta after 30. Concurrent radios share one redraw."""
+        now = time.monotonic()
+        if self._radio_meta_fresh(radio, now):
             return
-        # Missing OR stale: meta had no expiry at all, so a radio
-        # resumed after a long pause (session already reset by
-        # idle) still drew with a flow_type/trigger_info from a
-        # previous listening day. A failed refill keeps the stale
-        # meta (better than the default) under the same cooldown.
-        if now - self._radio_meta_refill_at.get(radio, -3600.0) < 60:
+        cooldown = (self._RADIO_META_STALE_COOLDOWN
+                    if radio in self._radio_meta
+                    else self._RADIO_META_MISSING_COOLDOWN)
+        if now - self._radio_meta_refill_at.get(radio, -3600.0) \
+                < cooldown:
             return
-        self._radio_meta_refill_at[radio] = now
-        self._radio_meta_refill_at.move_to_end(radio)
-        while len(self._radio_meta_refill_at) > self._SESSION_LIMIT:
-            self._radio_meta_refill_at.popitem(last=False)
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             return
         try:
             async with asyncio.timeout(min(5.0, remaining - 0.5)):
-                await self.radios()
+                async with self._radio_meta_refill_lock:
+                    # Another radio's redraw may have filled (or
+                    # just attempted) this meta while we queued.
+                    now = time.monotonic()
+                    if self._radio_meta_fresh(radio, now):
+                        return
+                    cooldown = (
+                        self._RADIO_META_STALE_COOLDOWN
+                        if radio in self._radio_meta
+                        else self._RADIO_META_MISSING_COOLDOWN)
+                    if now - self._radio_meta_refill_at.get(
+                            radio, -3600.0) < cooldown:
+                        return
+                    self._radio_meta_refill_at[radio] = now
+                    self._radio_meta_refill_at.move_to_end(radio)
+                    while len(self._radio_meta_refill_at) \
+                            > self._ARCHIVE_LIMIT:
+                        self._radio_meta_refill_at.popitem(
+                            last=False)
+                    await self.radios()
         except Exception:
             log.warning('qishui radio meta refill failed radio=%s',
                         radio, exc_info=True)
+
+    @staticmethod
+    def _radio_work(state) -> dict:
+        return {'cursor': state.get('cursor', ''),
+                'cursor_source': state.get('cursor_source'),
+                'seen': OrderedDict(state.get('seen') or ()),
+                'fill_seen': OrderedDict(
+                    state.get('fill_seen') or ()),
+                'account_flag': state.get('account_flag')}
+
+    @staticmethod
+    def _commit_radio_work(state, work) -> None:
+        state['cursor'] = work['cursor']
+        state['cursor_source'] = work['cursor_source']
+        for key in ('seen', 'fill_seen'):
+            ring = state.setdefault(key, OrderedDict())
+            ring.clear()
+            ring.update(work[key])
+
+    def _schedule_radio_prefetch(self, radio, state) -> None:
+        if radio in self._radio_prefetch:
+            return
+        slot = {'task': None, 'ready': None, 'state': state,
+                'account_flag': state.get('account_flag')}
+        self._radio_prefetch[radio] = slot
+        try:
+            task = asyncio.create_task(
+                self._prefetch_radio_feed(radio, slot))
+        except Exception:
+            self._radio_prefetch.pop(radio, None)
+            log.warning('qishui radio prefetch schedule failed '
+                        'radio=%s', radio, exc_info=True)
+            return
+        slot['task'] = task
+        task.add_done_callback(
+            lambda t: t.exception() if not t.cancelled() else None)
+
+    async def _prefetch_radio_feed(self, radio, slot) -> None:
+        token = _background_draw.set(True)
+        lock = self._lock_for(self._radio_locks, radio)
+        try:
+            async with lock:
+                if self._radio_prefetch.get(radio) is not slot:
+                    return
+                self._check_account_flag()
+                state = self._radio_sessions.get(radio)
+                now = time.monotonic()
+                if state is None or state is not slot['state'] \
+                        or self._session_expired(state, now) \
+                        or state.get('account_flag',
+                                     self._feed_account_flag) \
+                        != self._feed_account_flag \
+                        or slot['account_flag'] \
+                        != self._feed_account_flag:
+                    self._radio_prefetch.pop(radio, None)
+                    return
+                work = self._radio_work(state)
+                try:
+                    collected, degraded, anon = \
+                        await self._assemble_radio_feed(
+                            radio, work, now,
+                            report_degraded=False,
+                            deadline_seconds=self._PREFETCH_DEADLINE)
+                except asyncio.CancelledError:
+                    self._radio_prefetch.pop(radio, None)
+                    raise
+                except Exception:
+                    log.warning('qishui radio prefetch failed '
+                                'radio=%s; next refill draws live',
+                                radio, exc_info=True)
+                    self._radio_prefetch.pop(radio, None)
+                    return
+                if not collected:
+                    log.info('qishui radio prefetch empty '
+                             'radio=%s degraded=%s', radio, degraded)
+                    self._radio_prefetch.pop(radio, None)
+                    return
+                slot['ready'] = (collected, degraded, anon, work,
+                                 time.monotonic())
+                log.info('qishui radio prefetch ready radio=%s '
+                         'songs=%d degraded=%s ms=%d', radio,
+                         len(collected), degraded,
+                         int((time.monotonic() - now) * 1000))
+        except asyncio.CancelledError:
+            if self._radio_prefetch.get(radio) is slot:
+                self._radio_prefetch.pop(radio, None)
+            raise
+        finally:
+            _background_draw.reset(token)
 
     async def _radio_feed(self, radio: str) -> tuple[list[CatalogItem], bool]:
         """Radio refills are a session, like mode feeds: the Swift
@@ -1184,250 +1463,341 @@ class QishuiCatalog(CatalogProvider):
                     or state.get('account_flag',
                                  self._feed_account_flag) \
                     != self._feed_account_flag:
+                # Carry seen across expiry (same account): a
+                # fresh cursor with an empty ring replayed the
+                # opening batch. Archive the outgoing ring
+                # first so a later return to that account
+                # restores it; restore from the archive when
+                # this session is new to this account.
+                carry_seen, carry_fill = OrderedDict(), OrderedDict()
+                if state is not None:
+                    self._archive_radio_seen(radio, state)
+                    if state.get('account_flag',
+                                 self._feed_account_flag) \
+                            == self._feed_account_flag:
+                        carry_seen = OrderedDict(
+                            state.get('seen') or ())
+                        carry_fill = OrderedDict(
+                            state.get('fill_seen') or ())
+                if not carry_seen and not carry_fill:
+                    carry_seen, carry_fill = self._archived_rings(
+                        self._radio_seen_archive,
+                        (radio, self._feed_account_flag))
                 state = {'cursor': '', 'cursor_source': None,
-                         'seen': OrderedDict(), 'fill_seen': OrderedDict(),
+                         'seen': carry_seen, 'fill_seen': carry_fill,
                          'account_flag': self._feed_account_flag,
                          'created_at': now, 'last_used': now}
                 self._radio_sessions[radio] = state
             else:
                 self._radio_sessions.move_to_end(radio)
             state['last_used'] = now
-            seen: OrderedDict[str, int] = state['seen']
-            # Anonymous-fill songs (account page empty) get their own
-            # ring: they must not pollute the account seen ring, but
-            # unmarked they were re-served verbatim on every refill
-            # (surplus pages especially), and the client's refill
-            # then filtered the whole batch and stopped. fill_seen
-            # filters later pages from any source (see below).
-            fill_seen: OrderedDict[str, int] = state.setdefault(
-                'fill_seen', OrderedDict())
-            had_seen = bool(seen or fill_seen)
-            collected: list[CatalogItem] = []
-            collected_ids: set[str] = set()
-            degraded = False
-            deadline = now + self._FEED_DEADLINE
-            await self._refill_radio_meta(radio, deadline)
-            meta = self._radio_meta.get(radio) or {}
-            # Two rounds: the second only runs when the first came
-            # back empty against a non-empty seen ring (pool
-            # exhausted). Evicting the oldest half + rewinding the
-            # cursor makes those songs eligible again instead of
-            # returning [] on every refill forever. A deadline
-            # expiry is NOT exhaustion: slow repeat pages used to
-            # trigger the recycle anyway, halving the seen ring
-            # and discarding the cursor for a second round that
-            # had no time left to run.
-            deadline_hit = False
-            # An account page that answers empty (shell) will do so
-            # for every page of this assembly: re-asking it per
-            # page paid account (~2s) + anonymous (~2s) serially
-            # per page. Skip it for the rest of this assembly
-            # only; the next request re-tries the account.
-            account_empty_seen = False
-            cursor_snapshot = (state['cursor'],
-                               state.get('cursor_source'))
+            slot = self._radio_prefetch.get(radio)
+            if slot is not None and slot['ready'] is not None:
+                collected, degraded, anon, work, ready_at = \
+                    slot['ready']
+                ttl = (self._PREFETCH_DEGRADED_TTL if degraded
+                       else self._PREFETCH_TTL)
+                self._radio_prefetch.pop(radio, None)
+                if slot['state'] is state \
+                        and slot['account_flag'] \
+                        == self._feed_account_flag \
+                        and now - ready_at <= ttl:
+                    self._commit_radio_work(state, work)
+                    if anon:
+                        from . import account_qishui
+                        account_qishui.note_degraded()
+                    log.info('qishui radio prefetch hit radio=%s '
+                             'songs=%d degraded=%s age_ms=%d',
+                             radio, len(collected), degraded,
+                             int((now - ready_at) * 1000))
+                    self._schedule_radio_prefetch(radio, state)
+                    return collected, degraded
+                log.info('qishui radio prefetch discarded '
+                         'radio=%s age_ms=%d degraded=%s', radio,
+                         int((now - ready_at) * 1000), degraded)
+            elif slot is not None and slot['state'] is not state:
+                # Pending draw for a replaced session: cancel
+                # the orphan instead of letting it queue on the
+                # lock ahead of this session's own prefetch.
+                self._radio_prefetch.pop(radio, None)
+                task = slot.get('task')
+                if task is not None and not task.done():
+                    task.cancel()
+            work = self._radio_work(state)
             try:
-                for recycle_round in range(2):
-                    wrapped = False
-                    for _ in range(self._FEED_MAX_PAGES):
-                        remaining = deadline - time.monotonic()
-                        if len(collected) >= self._FEED_TARGET:
-                            break
-                        if remaining <= 0.5:
-                            deadline_hit = True
-                            break
-                        if self._feed_soft_stop(len(collected), now):
-                            log.info('qishui radio feed soft stop '
-                                     'radio=%s collected=%d ms=%d',
-                                     radio, len(collected),
-                                     int((time.monotonic() - now)
-                                         * 1000))
-                            break
-                        # A cursor belongs to the stream that issued it:
-                        # sending the account cursor to the anonymous
-                        # endpoint (or an anonymous-fill cursor back to
-                        # the account) draws an error/empty page and can
-                        # pin the radio degraded. Each source resumes
-                        # only its own cursor, else starts at the top
-                        # and the seen rings filter what was served.
-                        def payload_for(source):
-                            return {'radio_id': radio,
-                                    'cursor': (state['cursor']
-                                               if state.get('cursor_source')
-                                               == source else ''),
-                                    'flow_type': meta.get('flow_type', 2),
-                                    'trigger_info': meta.get(
-                                        'trigger_info', ''),
-                                    'played_media': self._played(seen)}
-                        page = None
-                        page_source = None
-                        account_empty = account_empty_seen
-                        account_cursor = ''
-                        if not account_empty_seen and \
-                                time.monotonic() \
-                                - self._radio_failed_at >= 60:
-                            try:
-                                from . import account_qishui
-                                async with asyncio.timeout(min(8, remaining)):
-                                    page = await account_qishui.radio_feed_page_full(
-                                        payload_for('account'))
-                            except Exception:
-                                self._radio_failed_at = time.monotonic()
-                                log.warning('qishui radio account page failed '
-                                            'radio=%s', radio, exc_info=True)
-                                page = None
-                            if page is None:
-                                # Not logged in / signer down: cool down so
-                                # every refill does not re-pay the failure
-                                # before the anonymous draw.
-                                self._radio_failed_at = time.monotonic()
-                        if page is not None and page[0]:
-                            page_source = 'account'
-                            log.info('qishui radio via account radio=%s '
-                                     'songs=%d', radio, len(page[0]))
-                        else:
-                            if page is not None:
-                                # Account page succeeded but empty (stale
-                                # session shell / exhausted account pool):
-                                # fall back anonymous for this page, but
-                                # do not mark those generic songs seen --
-                                # they must not filter the account stream
-                                # once it recovers.
-                                account_empty = True
-                                account_empty_seen = True
-                                account_cursor = _cursor_text(page[1])
-                                page = None
-                            if not degraded:
-                                from . import account_qishui
-                                account_qishui.note_degraded()
-                            degraded = True
-                            log.warning('qishui radio anonymous fallback '
-                                        'radio=%s', radio)
-                            try:
-                                async with asyncio.timeout(
-                                        max(0.5, deadline - time.monotonic())):
-                                    page = await self._feed_page_full(
-                                        'radio/tracks', payload_for('anon'))
-                                page_source = 'anon'
-                            except Exception:
-                                # Any page failure (not just timeout /
-                                # upstream) must not 502 away fresh
-                                # songs already assembled and marked
-                                # seen.
-                                if collected:
-                                    log.warning(
-                                        'qishui radio page failed after '
-                                        'collecting radio=%s songs=%d',
-                                        radio, len(collected),
-                                        exc_info=True)
-                                    break
-                                if had_seen and deadline \
-                                        - time.monotonic() <= 0.5:
-                                    # Timed out against a seen ring:
-                                    # deadline, not exhaustion -- keep
-                                    # cursor/seen, answer degraded.
-                                    deadline_hit = True
-                                    break
-                                raise
-                            if account_empty and not page[0] and account_cursor:
-                                page = (page[0], account_cursor, page[2])
-                                page_source = 'account'
-                        songs, cursor, has_more = page
-                        cursor = _cursor_text(cursor)
-                        consumed = True
-                        for song in songs:
-                            if len(collected) >= self._FEED_TARGET:
-                                # Surplus stays unseen and the cursor stays
-                                # put, so the next request redraws this page
-                                # and serves the surplus instead of losing it
-                                # past the cursor.
-                                consumed = False
-                                break
-                            # fill_seen filters every source, not just
-                            # later fill pages: when the account
-                            # recovered it re-served the fill batch
-                            # verbatim (measured 30/30 repeat), because
-                            # fill songs were deliberately kept out of
-                            # the account seen ring. They still are —
-                            # they just cannot be heard twice in a row.
-                            # Only playable songs count toward the
-                            # batch: a wrong-kind row satisfied the
-                            # soft target, then the client queue
-                            # dropped it and the batch came up short.
-                            if song.kind != 'song' \
-                                    or song.provider != self.name \
-                                    or not song.id.strip() \
-                                    or not song.title \
-                                    or song.id in seen \
-                                    or song.id in collected_ids \
-                                    or song.id in fill_seen:
-                                continue
-                            collected.append(song)
-                            collected_ids.add(song.id)
-                            ring = fill_seen if account_empty else seen
-                            ring[song.id] = song.duration_ms or 30000
-                            while len(ring) > self._FEED_SEEN_LIMIT:
-                                ring.popitem(last=False)
-                        if not consumed:
-                            break
-                        if has_more and cursor and cursor != state['cursor']:
-                            state['cursor'] = cursor
-                            state['cursor_source'] = page_source
-                        elif not wrapped \
-                                and len(collected) < self._FEED_TARGET:
-                            # Cursor exhausted (or stalled): wrap to the
-                            # top once; the seen ring filters what was
-                            # served.
-                            wrapped = True
-                            state['cursor'] = ''
-                            state['cursor_source'] = None
-                            if not songs and had_seen:
-                                break
-                        else:
-                            state['cursor'] = ''
-                            state['cursor_source'] = None
-                            break
-                    if collected or not had_seen or recycle_round \
-                            or deadline_hit:
+                collected, degraded, _anon = \
+                    await self._assemble_radio_feed(
+                        radio, work, now)
+            finally:
+                self._commit_radio_work(state, work)
+            if collected:
+                self._schedule_radio_prefetch(radio, state)
+            return collected, degraded
+
+    async def _assemble_radio_feed(self, radio, work, now, *,
+                                   report_degraded=True,
+                                   deadline_seconds=None):
+        """One radio assembly against the work copy; returns
+        (collected, degraded, anon_fallback). Caller holds the
+        radio lock and decides when the copy commits (live:
+        always; prefetch: only on delivery)."""
+        seen: OrderedDict[str, int] = work['seen']
+        # Anonymous-fill songs get their own ring while an
+        # account is logged in: they must not pollute the
+        # account seen ring, but unmarked they were re-served
+        # verbatim on every refill. fill_seen filters later
+        # pages from any source. With no account logged in the
+        # anonymous stream IS the stream, so its songs belong
+        # in seen (played_media continuity).
+        fill_seen: OrderedDict[str, int] = work.setdefault(
+            'fill_seen', OrderedDict())
+        had_seen = bool(seen or fill_seen)
+        collected: list[CatalogItem] = []
+        collected_ids: set[str] = set()
+        degraded = False
+        anon_fallback = False
+        background = not report_degraded
+        deadline = now + (deadline_seconds
+                          if deadline_seconds is not None
+                          else self._FEED_DEADLINE)
+        await self._refill_radio_meta(radio, deadline)
+        meta = self._radio_meta.get(radio) or {}
+        # Two rounds: the second only when the first came back
+        # empty on pure repeats (pool exhausted). An empty page
+        # is not exhaustion -- a shell/outage empty used to
+        # halve the seen ring and discard the cursor, then
+        # return [] anyway. Deadline expiry is not exhaustion
+        # either.
+        deadline_hit = False
+        account_empty_seen = False
+        cursor_snapshot = (work['cursor'], work.get('cursor_source'))
+        try:
+            for recycle_round in range(2):
+                wrapped = False
+                saw_repeat = False
+                saw_empty = False
+                for _ in range(self._FEED_MAX_PAGES):
+                    remaining = deadline - time.monotonic()
+                    if len(collected) >= self._FEED_TARGET:
                         break
-                    if deadline - time.monotonic() <= 0.5:
-                        # Four slow repeat pages can finish inside the
-                        # deadline yet leave no time for the recycle
-                        # round: evicting anyway halved the ring and
-                        # discarded the cursor for a round that never
-                        # ran (measured seen 30->15, empty answer).
+                    if remaining <= 0.5:
                         deadline_hit = True
                         break
-                    log.info('qishui radio seen exhausted radio=%s '
-                             'seen=%d; recycling oldest half',
-                             radio, len(seen))
-                    self._evict_oldest_half(seen)
-                    self._evict_oldest_half(fill_seen)
-                    state['cursor'] = ''
-                    state['cursor_source'] = None
-            except asyncio.CancelledError:
-                # Client disconnect / outer timeout mid-assembly:
-                # songs collected but never served must not stay
-                # burned in the rings, and the cursor must not
-                # advance past a batch nobody heard.
-                for song_id in collected_ids:
-                    seen.pop(song_id, None)
-                    fill_seen.pop(song_id, None)
-                state['cursor'], state['cursor_source'] = \
-                    cursor_snapshot
-                raise
-            if deadline_hit and len(collected) < self._FEED_TARGET:
-                # Short/empty because time ran out, not because
-                # the pool is exhausted: keep seen + cursor for
-                # the next request and report degraded so the
-                # empty page is not read as a healthy draw.
-                degraded = True
-                log.warning('qishui radio feed deadline radio=%s '
-                            'collected=%d', radio, len(collected))
-            if not collected and not had_seen:
+                    if self._feed_soft_stop(len(collected), now):
+                        log.info('qishui radio feed soft stop '
+                                 'radio=%s collected=%d ms=%d',
+                                 radio, len(collected),
+                                 int((time.monotonic() - now)
+                                     * 1000))
+                        break
+                    # A cursor belongs to the stream that issued
+                    # it: each source resumes only its own
+                    # cursor, else starts at the top and the
+                    # seen rings filter what was served.
+                    def payload_for(source):
+                        return {'radio_id': radio,
+                                'cursor': (work['cursor']
+                                           if work.get('cursor_source')
+                                           == source else ''),
+                                'flow_type': meta.get('flow_type', 2),
+                                'trigger_info': meta.get(
+                                    'trigger_info', ''),
+                                'played_media': self._played(seen)}
+                    page = None
+                    page_source = None
+                    account_empty = account_empty_seen
+                    account_cursor = ''
+                    if not account_empty_seen and \
+                            self._empty_cache_hit(
+                                self._radio_account_empty_until,
+                                radio):
+                        # Negative-cached empty: skip the
+                        # account page entirely this draw.
+                        account_empty = True
+                        account_empty_seen = True
+                    elif not account_empty_seen and \
+                            time.monotonic() \
+                            - self._radio_failed_at >= 60:
+                        try:
+                            from . import account_qishui
+                            async with asyncio.timeout(
+                                    min(8, remaining)):
+                                page = await account_qishui.radio_feed_page_full(
+                                    payload_for('account'))
+                        except Exception:
+                            if not background and not \
+                                    self._account_changed_since(
+                                        work.get('account_flag')):
+                                self._radio_failed_at = \
+                                    time.monotonic()
+                            log.warning('qishui radio account page failed '
+                                        'radio=%s', radio,
+                                        exc_info=True)
+                            page = None
+                        if page is None and not background and not \
+                                self._account_changed_since(
+                                    work.get('account_flag')):
+                            # Not logged in / signer down: cool
+                            # down so every refill does not
+                            # re-pay the failure. A background
+                            # draw never writes the cooldown --
+                            # it would poison the live refill.
+                            self._radio_failed_at = time.monotonic()
+                    if page is not None and page[0]:
+                        page_source = 'account'
+                        self._radio_account_empty_until.pop(
+                            radio, None)
+                        log.info('qishui radio via account radio=%s '
+                                 'songs=%d', radio, len(page[0]))
+                    else:
+                        if page is not None:
+                            # Account page succeeded but empty:
+                            # anonymous fill keeps the radio
+                            # playable; generic songs go to
+                            # fill_seen, never the account ring.
+                            account_empty = True
+                            account_empty_seen = True
+                            account_cursor = _cursor_text(page[1])
+                            page = None
+                            if not background and not \
+                                    self._account_changed_since(
+                                        work.get('account_flag')):
+                                self._empty_cache_note(
+                                    self._radio_account_empty_until,
+                                    radio)
+                        if not anon_fallback and report_degraded:
+                            from . import account_qishui
+                            account_qishui.note_degraded()
+                        anon_fallback = True
+                        degraded = True
+                        log.warning('qishui radio anonymous fallback '
+                                    'radio=%s', radio)
+                        try:
+                            async with asyncio.timeout(
+                                    max(0.5,
+                                        deadline - time.monotonic())):
+                                page = await self._feed_page_full(
+                                    'radio/tracks',
+                                    payload_for('anon'))
+                            page_source = 'anon'
+                        except Exception:
+                            if collected:
+                                log.warning(
+                                    'qishui radio page failed after '
+                                    'collecting radio=%s songs=%d',
+                                    radio, len(collected),
+                                    exc_info=True)
+                                break
+                            if had_seen and deadline \
+                                    - time.monotonic() <= 0.5:
+                                deadline_hit = True
+                                break
+                            raise
+                        if account_empty and not page[0] \
+                                and account_cursor:
+                            page = (page[0], account_cursor, page[2])
+                            page_source = 'account'
+                    songs, cursor, has_more = page
+                    cursor = _cursor_text(cursor)
+                    if not songs:
+                        # Empty page: not exhaustion. Keep the
+                        # seen rings; advance only a cursor
+                        # that demonstrably moves (or adopt the
+                        # account cursor), never wrap/clear it.
+                        saw_empty = True
+                        if account_cursor:
+                            work['cursor'] = account_cursor
+                            work['cursor_source'] = 'account'
+                        elif has_more and cursor \
+                                and cursor != work['cursor']:
+                            work['cursor'] = cursor
+                            work['cursor_source'] = page_source
+                        break
+                    consumed = True
+                    for song in songs:
+                        if len(collected) >= self._FEED_TARGET:
+                            # Surplus stays unseen and the
+                            # cursor stays put, so the next
+                            # request redraws this page.
+                            consumed = False
+                            break
+                        if song.kind != 'song' \
+                                or song.provider != self.name \
+                                or not song.id.strip() \
+                                or not song.title:
+                            continue
+                        if song.id in seen \
+                                or song.id in fill_seen:
+                            saw_repeat = True
+                            continue
+                        if song.id in collected_ids:
+                            continue
+                        collected.append(song)
+                        collected_ids.add(song.id)
+                        # P1: anonymous fill while logged in
+                        # (account empty, failed, cooled down,
+                        # or negative-cached) goes to
+                        # fill_seen. Only the account stream --
+                        # or the anonymous stream when nobody
+                        # is logged in -- marks seen.
+                        ring = fill_seen if (
+                            account_empty
+                            or (page_source == 'anon'
+                                and work.get('account_flag')
+                                is not None)) else seen
+                        ring[song.id] = song.duration_ms or 30000
+                        while len(ring) > self._FEED_SEEN_LIMIT:
+                            ring.popitem(last=False)
+                    if not consumed:
+                        break
+                    if has_more and cursor \
+                            and cursor != work['cursor']:
+                        work['cursor'] = cursor
+                        work['cursor_source'] = page_source
+                    elif not wrapped \
+                            and len(collected) < self._FEED_TARGET:
+                        wrapped = True
+                        work['cursor'] = ''
+                        work['cursor_source'] = None
+                    else:
+                        work['cursor'] = ''
+                        work['cursor_source'] = None
+                        break
+                if collected or not had_seen or recycle_round \
+                        or deadline_hit or saw_empty \
+                        or not saw_repeat:
+                    break
+                if deadline - time.monotonic() <= 0.5:
+                    deadline_hit = True
+                    break
+                log.info('qishui radio seen exhausted radio=%s '
+                         'seen=%d; recycling oldest half',
+                         radio, len(seen))
+                self._evict_oldest_half(seen)
+                self._evict_oldest_half(fill_seen)
+                work['cursor'] = ''
+                work['cursor_source'] = None
+        except asyncio.CancelledError:
+            # Unserved collected songs leave the rings and the
+            # cursor does not advance past an unheard batch.
+            for song_id in collected_ids:
+                seen.pop(song_id, None)
+                fill_seen.pop(song_id, None)
+            work['cursor'], work['cursor_source'] = cursor_snapshot
+            raise
+        if deadline_hit and len(collected) < self._FEED_TARGET:
+            degraded = True
+            log.warning('qishui radio feed deadline radio=%s '
+                        'collected=%d', radio, len(collected))
+        if not collected:
+            if not had_seen:
                 raise UpstreamProviderError(
                     self.name, 'Public feed unavailable')
-            return collected, degraded
+            # An empty batch is never a healthy draw, even when
+            # the account pages answered cleanly (pure repeats
+            # after recycle, empty shell, invalid rows).
+            degraded = True
+        return collected, degraded, anon_fallback
 
     async def account_feed_page(self, mode, payload, timeout=8) -> list[CatalogItem] | None:
         """Logged-in page for a mode feed, or None to fall back to the
@@ -1438,6 +1808,14 @@ class QishuiCatalog(CatalogProvider):
         2026-12-19) instead of the account's familiar stream (9/29,
         3 exact recent tracks, signed+cookie). Bounded so a slow
         signer/restore cannot eat the whole catalog timeout."""
+        background = _background_draw.get()
+        empty_key = (mode.get('id'), mode.get('scene', ''))
+        if self._empty_cache_hit(self._account_empty_until,
+                                 empty_key):
+            # Negative-cached empty (live draw observed it):
+            # answer [] so the assembly takes the account-empty
+            # fill path without re-paying the account page.
+            return []
         if time.monotonic() - self._account_page_failed_at < 60:
             # The signer/restore just failed; _mode_feed pages up to
             # four times per request and every request retried the
@@ -1446,19 +1824,40 @@ class QishuiCatalog(CatalogProvider):
             return None
         try:
             from . import account_qishui
+            identity = account_qishui.account_identity()
+        except Exception:
+            identity = None
+        try:
+            from . import account_qishui
             async with asyncio.timeout(timeout):
                 page = await account_qishui.mode_feed_page(payload)
         except Exception:
-            self._account_page_failed_at = time.monotonic()
+            # A background draw never writes the cooldown, and
+            # an orphaned old-account draw must not poison the
+            # new account's reset cooldown.
+            if not background and not \
+                    self._account_changed_since(identity):
+                self._account_page_failed_at = time.monotonic()
             log.warning('qishui mode feed account page failed mode=%s',
                         mode['id'], exc_info=True)
             return None
         if page is None:
-            self._account_page_failed_at = time.monotonic()
-        # An empty-but-successful page ([]) is not a signer failure:
-        # it used to start the 60s anonymous cooldown too, so one
-        # empty draw made the next minute of familiar mode generic.
-        if page:
+            if not background and not \
+                    self._account_changed_since(identity):
+                self._account_page_failed_at = time.monotonic()
+        elif not page:
+            # Empty-but-successful is not a signer failure (no
+            # failure cooldown), but it is negative-cached per
+            # mode: the immediate prefetch and fast refills go
+            # straight to fill instead of re-asking a shell
+            # account page every draw. Background draws read
+            # the cache, never write it.
+            if not background and not \
+                    self._account_changed_since(identity):
+                self._empty_cache_note(self._account_empty_until,
+                                       empty_key)
+        else:
+            self._account_empty_until.pop(empty_key, None)
             log.info('qishui mode feed via account mode=%s songs=%d',
                      mode['id'], len(page))
         return page
@@ -1474,7 +1873,8 @@ class QishuiCatalog(CatalogProvider):
                 'started_at': state['started_at'],
                 'seen': OrderedDict(state['seen']),
                 'fill_seen': OrderedDict(
-                    state.get('fill_seen') or ())}
+                    state.get('fill_seen') or ()),
+                'account_flag': state.get('account_flag')}
 
     @staticmethod
     def _commit_mode_work(state, work) -> None:
@@ -1502,8 +1902,16 @@ class QishuiCatalog(CatalogProvider):
                 'account_flag': state.get('account_flag'),
                 'scene': mode.get('scene', '')}
         self._feed_prefetch[mode['id']] = slot
-        task = asyncio.create_task(
-            self._prefetch_mode_feed(dict(mode), slot))
+        try:
+            task = asyncio.create_task(
+                self._prefetch_mode_feed(dict(mode), slot))
+        except Exception:
+            # A slot with no task blocked scheduling forever.
+            self._feed_prefetch.pop(mode['id'], None)
+            log.warning('qishui mode feed prefetch schedule '
+                        'failed mode=%s', mode['id'],
+                        exc_info=True)
+            return
         slot['task'] = task
         # _prefetch_mode_feed logs and swallows its own failures;
         # retrieve anything unexpected so it is not lost.
@@ -1511,6 +1919,7 @@ class QishuiCatalog(CatalogProvider):
             lambda t: t.exception() if not t.cancelled() else None)
 
     async def _prefetch_mode_feed(self, mode, slot) -> None:
+        token = _background_draw.set(True)
         lock = self._lock_for(self._feed_locks, mode['id'])
         try:
             async with lock:
@@ -1540,9 +1949,10 @@ class QishuiCatalog(CatalogProvider):
                     # for a batch nobody was served (live serve +
                     # its prefetch would double-count one outage).
                     # Delivery of a degraded batch notes it then.
-                    collected, degraded = \
+                    collected, degraded, anon = \
                         await self._assemble_mode_feed(
-                            mode, work, now, report_degraded=False)
+                            mode, work, now, report_degraded=False,
+                            deadline_seconds=self._PREFETCH_DEADLINE)
                 except asyncio.CancelledError:
                     self._feed_prefetch.pop(mode['id'], None)
                     raise
@@ -1566,7 +1976,7 @@ class QishuiCatalog(CatalogProvider):
                              mode['id'], degraded)
                     self._feed_prefetch.pop(mode['id'], None)
                     return
-                slot['ready'] = (collected, degraded, work,
+                slot['ready'] = (collected, degraded, anon, work,
                                  time.monotonic())
                 log.info('qishui mode feed prefetch ready mode=%s '
                          'songs=%d degraded=%s ms=%d',
@@ -1576,6 +1986,8 @@ class QishuiCatalog(CatalogProvider):
             if self._feed_prefetch.get(mode['id']) is slot:
                 self._feed_prefetch.pop(mode['id'], None)
             raise
+        finally:
+            _background_draw.reset(token)
 
     async def _mode_feed(self, mode) -> tuple[list[CatalogItem], bool]:
         # Serialize per mode: two overlapping requests filtering against
@@ -1605,23 +2017,27 @@ class QishuiCatalog(CatalogProvider):
                 # account+scene only): a fresh upstream session
                 # with an empty ring replays the opening batch.
                 carry_seen, carry_fill = OrderedDict(), OrderedDict()
-                if state is not None \
-                        and state.get('scene', '') == mode.get('scene', '') \
-                        and state.get('account_flag',
-                                      self._feed_account_flag) \
-                        == self._feed_account_flag:
-                    carry_seen = OrderedDict(state.get('seen') or ())
-                    carry_fill = OrderedDict(
-                        state.get('fill_seen') or ())
-                else:
-                    archived = self._feed_seen_archive.get(mode['id'])
-                    if archived is not None \
-                            and archived.get('scene', '') \
+                if state is not None:
+                    # Archive the outgoing ring under its own
+                    # (account, scene) key first: a locked
+                    # session kept across an account switch was
+                    # replaced here without archiving, losing
+                    # that account's seen on its return.
+                    self._archive_feed_seen(mode['id'], state)
+                    if state.get('scene', '') \
                             == mode.get('scene', '') \
-                            and archived.get('account_flag') \
+                            and state.get('account_flag',
+                                          self._feed_account_flag) \
                             == self._feed_account_flag:
-                        carry_seen = OrderedDict(archived['seen'])
-                        carry_fill = OrderedDict(archived['fill_seen'])
+                        carry_seen = OrderedDict(
+                            state.get('seen') or ())
+                        carry_fill = OrderedDict(
+                            state.get('fill_seen') or ())
+                if not carry_seen and not carry_fill:
+                    carry_seen, carry_fill = self._archived_rings(
+                        self._feed_seen_archive,
+                        (mode['id'], self._feed_account_flag,
+                         mode.get('scene', '')))
                 state = {'request_count': 0,
                          'started_at': int(time.time()),
                          'seen': carry_seen, 'fill_seen': carry_fill,
@@ -1634,7 +2050,8 @@ class QishuiCatalog(CatalogProvider):
             state['last_used'] = now
             slot = self._feed_prefetch.get(mode['id'])
             if slot is not None and slot['ready'] is not None:
-                collected, degraded, work, ready_at = slot['ready']
+                collected, degraded, anon, work, ready_at = \
+                    slot['ready']
                 ttl = (self._PREFETCH_DEGRADED_TTL if degraded
                        else self._PREFETCH_TTL)
                 # Take the slot either way: a stale/foreign batch
@@ -1649,10 +2066,13 @@ class QishuiCatalog(CatalogProvider):
                         and slot['scene'] == mode.get('scene', '') \
                         and now - ready_at <= ttl:
                     self._commit_mode_work(state, work)
-                    if degraded:
+                    if anon:
                         # Deferred from the prefetch draw: the
-                        # reverify streak counts served degraded
-                        # batches, once each, as a live draw did.
+                        # reverify streak counts served
+                        # anonymous-fallback batches, once
+                        # each, as a live draw did. (Deadline /
+                        # empty degraded is not an account
+                        # outage and must not count.)
                         from . import account_qishui
                         account_qishui.note_degraded()
                     log.info('qishui mode feed prefetch hit '
@@ -1667,14 +2087,16 @@ class QishuiCatalog(CatalogProvider):
                          mode['id'],
                          int((now - ready_at) * 1000), degraded)
             elif slot is not None and slot['state'] is not state:
-                # Pending draw for a replaced session: it will
-                # discard itself on the slot-identity check;
-                # freeing the slot lets this serve schedule a
-                # prefetch for the current session.
+                # Pending draw for a replaced session: cancel
+                # the orphan instead of letting it queue on
+                # the lock ahead of this session's prefetch.
                 self._feed_prefetch.pop(mode['id'], None)
+                task = slot.get('task')
+                if task is not None and not task.done():
+                    task.cancel()
             work = self._mode_work(state)
             try:
-                collected, degraded = \
+                collected, degraded, _anon = \
                     await self._assemble_mode_feed(mode, work, now)
             finally:
                 # Live assembly commits on every exit, exactly as
@@ -1689,9 +2111,10 @@ class QishuiCatalog(CatalogProvider):
             return collected, degraded
 
     async def _assemble_mode_feed(self, mode, work, now, *,
-                                  report_degraded=True) \
-            -> tuple[list[CatalogItem], bool]:
-        """One mode-feed assembly against the work copy. Caller
+                                  report_degraded=True,
+                                  deadline_seconds=None):
+        """One mode-feed assembly against the work copy;
+        returns (collected, degraded, anon_fallback). Caller
         holds the mode lock and decides when (live: always;
         prefetch: only on delivery) the copy commits."""
         seen: OrderedDict[str, int] = work['seen']
@@ -1704,7 +2127,10 @@ class QishuiCatalog(CatalogProvider):
         collected: list[CatalogItem] = []
         collected_ids: set[str] = set()
         degraded = False
-        deadline = now + self._FEED_DEADLINE
+        anon_fallback = False
+        deadline = now + (deadline_seconds
+                          if deadline_seconds is not None
+                          else self._FEED_DEADLINE)
         # request_count/is_first_request are session state the
         # upstream keys personalization off: a request where
         # both the account and anonymous pages fail must not
@@ -1724,6 +2150,8 @@ class QishuiCatalog(CatalogProvider):
         account_empty_seen = False
         try:
             for recycle_round in range(2):
+                saw_repeat = False
+                saw_empty = False
                 for _ in range(self._FEED_MAX_PAGES):
                     remaining = deadline - time.monotonic()
                     if len(collected) >= self._FEED_TARGET:
@@ -1770,9 +2198,11 @@ class QishuiCatalog(CatalogProvider):
                             # account stream once it recovers.
                             account_empty = True
                         if not page:
-                            if not degraded and report_degraded:
+                            if not anon_fallback \
+                                    and report_degraded:
                                 from . import account_qishui
                                 account_qishui.note_degraded()
+                            anon_fallback = True
                             degraded = True
                             log.warning('qishui mode feed anonymous '
                                         'fallback mode=%s', mode['id'])
@@ -1790,20 +2220,25 @@ class QishuiCatalog(CatalogProvider):
                         # page's count is rolled back either way.
                         work['request_count'] -= 1
                         if collected:
-                            return collected, True
+                            return collected, True, anon_fallback
                         if had_seen and deadline \
                                 - time.monotonic() <= 0.5:
                             log.warning('qishui mode feed deadline '
                                         'mode=%s; seen/count kept',
                                         mode['id'])
-                            return collected, True
+                            return collected, True, anon_fallback
                         work['request_count'] = base_count
                         raise
                     if not page:
-                        if collected:
-                            break
-                        # Both pages empty: not a served request.
-                        work['request_count'] = base_count
+                        # Both pages empty: an empty page is
+                        # not pool exhaustion. Roll back only
+                        # this page's count (repeat pages
+                        # before it were real draws) and stop;
+                        # the recycle gate below must not
+                        # halve the seen ring for a shell /
+                        # outage empty.
+                        saw_empty = True
+                        work['request_count'] -= 1
                         break
                     for song in page:
                         if len(collected) >= self._FEED_TARGET:
@@ -1825,14 +2260,27 @@ class QishuiCatalog(CatalogProvider):
                         if song.kind != 'song' \
                                 or song.provider != self.name \
                                 or not song.id.strip() \
-                                or not song.title \
-                                or song.id in seen \
-                                or song.id in collected_ids \
+                                or not song.title:
+                            continue
+                        if song.id in seen \
                                 or song.id in fill_seen:
+                            saw_repeat = True
+                            continue
+                        if song.id in collected_ids:
                             continue
                         collected.append(song)
                         collected_ids.add(song.id)
-                        ring = fill_seen if account_empty else seen
+                        # P1: anonymous fill while logged in
+                        # (account empty, failed, cooled down,
+                        # or negative-cached) goes to
+                        # fill_seen; only the account stream
+                        # -- or anonymous when nobody is
+                        # logged in -- marks seen.
+                        ring = fill_seen if (
+                            account_empty
+                            or (page_source == 'anon'
+                                and work.get('account_flag')
+                                is not None)) else seen
                         ring[song.id] = song.duration_ms or 30000
                         while len(ring) > self._FEED_SEEN_LIMIT:
                             ring.popitem(last=False)
@@ -1845,15 +2293,20 @@ class QishuiCatalog(CatalogProvider):
                     if deadline_hit and \
                             len(collected) < self._FEED_TARGET:
                         degraded = True
-                    return collected, degraded
+                    return collected, degraded, anon_fallback
                 if deadline_hit:
                     log.warning('qishui mode feed deadline mode=%s; '
                                 'seen/count kept', mode['id'])
-                    return collected, True
+                    return collected, True, anon_fallback
                 if not had_seen:
                     work['request_count'] = base_count
                     raise UpstreamProviderError(
                         self.name, 'Public feed unavailable')
+                if saw_empty or not saw_repeat:
+                    # Empty page, or pages of invalid rows
+                    # only: no exhaustion evidence, so no
+                    # recycle. Empty batch, degraded.
+                    return collected, True, anon_fallback
                 if recycle_round:
                     break
                 if deadline - time.monotonic() <= 0.5:
@@ -1865,7 +2318,7 @@ class QishuiCatalog(CatalogProvider):
                     log.warning('qishui mode feed deadline '
                                 'mode=%s; seen/count kept',
                                 mode['id'])
-                    return collected, True
+                    return collected, True, anon_fallback
                 log.info('qishui mode seen exhausted mode=%s seen=%d; '
                          'recycling oldest half',
                          mode['id'], len(seen))
@@ -1884,4 +2337,6 @@ class QishuiCatalog(CatalogProvider):
                 fill_seen.pop(song_id, None)
             work['request_count'] = base_count
             raise
-        return collected, degraded
+        # Recycle round also assembled nothing (pure repeats):
+        # an empty batch is never a healthy draw.
+        return collected, True, anon_fallback

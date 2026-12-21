@@ -107,7 +107,12 @@ class ModeExhaustionTest(unittest.IsolatedAsyncioTestCase):
         catalog._read = fake_read
         await catalog.feed(mode=FAMILIAR)
         self.assertTrue(payloads[0]['is_first_request'])
-        self.assertEqual(payloads[0]['played_media'], [])
+        # Session count resets at max age, but the seen ring
+        # carries across expiry (same account): wiping it
+        # replayed the opening batch every listening session.
+        self.assertEqual(
+            [p['media_id'] for p in payloads[0]['played_media']],
+            ['1'])
 
 
 class RadioExhaustionTest(unittest.IsolatedAsyncioTestCase):

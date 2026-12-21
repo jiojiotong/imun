@@ -117,6 +117,24 @@ final class PlayerService: ObservableObject {
     @Published private(set) var shuffledQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
+    /// Identity of the current queue as a whole. Rotated only when
+    /// the queue is replaced (a new play, FM, a restored/reset
+    /// session), never by edits inside it (play-next inserts,
+    /// removals, reorders, shuffle toggles, tail appends). A mode
+    /// continuation watcher keys ownership on this instead of
+    /// guessing from track membership: a foreign queue built from
+    /// a subset of the mode's songs used to be mistaken for the
+    /// mode queue, while a play-next insert playing over it used
+    /// to kill the refill for good.
+    @Published private(set) var queueSessionID = UUID()
+    /// Playback reached the queue tail and wanted a next song
+    /// that was not there yet (EOF / failure skip / manual next
+    /// at the end). A tail append landing while this is set
+    /// resumes into the appended songs instead of leaving the
+    /// player stopped at the old end. Cleared by pause, seek,
+    /// replay and every new track start, so a listener who
+    /// chose to stop is never auto-resumed.
+    private(set) var queueDrainedAwaitingAppend = false
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
@@ -805,6 +823,7 @@ final class PlayerService: ObservableObject {
         leaveFMPreferences()
         advancingAfterFailure = false
         playNextHistory.removeAll()
+        queueSessionID = UUID()
         queue = tracks
         self.source = source
         playNextList.removeAll()
@@ -843,6 +862,7 @@ final class PlayerService: ObservableObject {
         leaveFMPreferences()
         advancingAfterFailure = false
         playNextHistory.removeAll()
+        queueSessionID = UUID()
         queue = tracks
         self.source = .none
         playNextList.removeAll()
@@ -1012,6 +1032,7 @@ final class PlayerService: ObservableObject {
             // play again): the deck restarts it from 0, so its next
             // EOF is a new ending, not the consumed one.
             if engine.endedNaturally {
+                queueDrainedAwaitingAppend = false
                 endedItemID = nil
                 endOfTrackClock = nil
                 // A fresh cycle of the same item: the one-shot
@@ -1056,6 +1077,7 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        queueDrainedAwaitingAppend = false
         playbackIntentGeneration = nil
         pausedIntentStall = nil
         wasPlayingBeforeInterruption = false
@@ -1192,6 +1214,7 @@ final class PlayerService: ObservableObject {
         // above already clears the pending flag; the background path
         // deliberately survives, so clear it here.
         pendingUserAdvance = false
+        queueDrainedAwaitingAppend = false
         qishuiAdvanceRetryID = UUID()
         // A seek re-arms the ending: seeking back after EOF (or to
         // the end) must let the next EOF advance instead of being
@@ -1917,6 +1940,8 @@ final class PlayerService: ObservableObject {
         isFMMode = true
         shuffleEnabled = false
         repeatMode = .off
+        queueSessionID = UUID()
+        queueDrainedAwaitingAppend = false
         queue = []
         shuffledQueue = []
         playNextList = []
@@ -2086,6 +2111,11 @@ final class PlayerService: ObservableObject {
         case .loadMoreQishui(let feed):
             loadMoreQishui(feed, userInitiated: userInitiated)
         case .endOfQueue:
+            // Remember the want for a next song: a mode refill
+            // landing after this point appends and resumes
+            // instead of stranding playback at the old tail.
+            // Pause/seek/replay clear it (see the flag).
+            queueDrainedAwaitingAppend = true
             if userInitiated {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
             } else {
@@ -2156,9 +2186,25 @@ final class PlayerService: ObservableObject {
     /// same tail so the appended songs are reachable either way.
     func appendToQueue(_ tracks: [Track]) {
         guard !tracks.isEmpty else { return }
+        // Drained at the old tail (EOF/failure/manual next with
+        // nowhere to go) and still waiting: the append is the
+        // next song playback already asked for. A paused or
+        // repeat-one tail never sets the flag, and pause/seek
+        // clear it, so this cannot autoplay over a stop the
+        // listener chose. An insert interlude that drained over
+        // the tail resumes the same way: currentIndex still
+        // points at the interrupted queue row.
+        let resume = queueDrainedAwaitingAppend && !isPlaying
+            && !isFMMode && repeatMode != .one
+            && playNextList.isEmpty && trackResolution == nil
+            && currentIndex >= 0 && currentIndex == activeQueue.count - 1
         queue.append(contentsOf: tracks)
         if shuffleEnabled { shuffledQueue.append(contentsOf: tracks) }
         persistState()
+        if resume {
+            queueDrainedAwaitingAppend = false
+            advanceToNext(userInitiated: false)
+        }
     }
 
     /// One armed retry after a refill backoff. Seek, pause and
@@ -2375,6 +2421,7 @@ final class PlayerService: ObservableObject {
             return
         }
         fmLoadID = nil
+        queueDrainedAwaitingAppend = false
         // A track change supersedes any remembered Qishui advance /
         // armed retry from the previous song's tail.
         pendingUserAdvance = false
@@ -3943,6 +3990,8 @@ final class PlayerService: ObservableObject {
                 preFMLoopPreference = (repeatMode, shuffleEnabled)
             }
         }
+        queueSessionID = UUID()
+        queueDrainedAwaitingAppend = false
         // Materialize a Mac AutoMix order on iOS, which has no AutoMix engine.
         queue = session.automaticOrder ? session.orderedQueue : session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
@@ -4007,6 +4056,8 @@ final class PlayerService: ObservableObject {
         suspendForAccountChange()
         resetQishuiContinuation()
         qishuiFeedDrained = false
+        queueSessionID = UUID()
+        queueDrainedAwaitingAppend = false
         queue = []; shuffledQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none; fmUpcoming = []
@@ -4067,6 +4118,7 @@ final class PlayerService: ObservableObject {
             return
         }
         guard MusicProviderContext.shared.current == .netease, let legacy = state.legacy, !legacy.queue.isEmpty else { return }
+        queueSessionID = UUID()
         queue = legacy.queue
         shuffleEnabled = legacy.shuffle
         if shuffleEnabled {

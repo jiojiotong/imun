@@ -82,8 +82,8 @@ async def wait_no_slot(catalog, mode_id='familiar'):
 
 def backdate(catalog, seconds, mode_id='familiar'):
     slot = catalog._feed_prefetch[mode_id]
-    collected, degraded, work, ready_at = slot['ready']
-    slot['ready'] = (collected, degraded, work,
+    collected, degraded, anon, work, ready_at = slot['ready']
+    slot['ready'] = (collected, degraded, anon, work,
                      ready_at - seconds)
 
 
@@ -314,13 +314,16 @@ class PrefetchDiscardTests(PrefetchTestCase):
 
 
 class PrefetchScopeTests(PrefetchTestCase):
-    async def test_other_modes_do_not_prefetch(self):
+    async def test_scene_modes_do_not_prefetch(self):
+        # Built-in modes (familiar/fresh/default) prefetch;
+        # scene browsing would waste a draw per tap-through.
         catalog = QishuiCatalog()
         upstream = FakePages(catalog, [range(1, 7), range(7, 13)])
-        await catalog._mode_feed(FRESH)
+        scene = {'id': 'scene_x', 'title': '场景', 'scene': '123'}
+        await catalog._mode_feed(scene)
         await asyncio.sleep(0.05)
         self.assertEqual(len(upstream.payloads), 1)
-        self.assertNotIn('fresh', catalog._feed_prefetch)
+        self.assertNotIn('scene_x', catalog._feed_prefetch)
 
     async def test_empty_live_batch_schedules_no_prefetch(self):
         catalog = QishuiCatalog()

@@ -127,7 +127,9 @@ class Pass21FeedComboTest(unittest.IsolatedAsyncioTestCase):
             calls['n'] += 1
             if calls['n'] == 2:
                 await asyncio.sleep(10)
-            return [song(i) for i in range(1, 11)]
+            # Below the soft target, so the live assembly pages
+            # again (call 2) instead of serving + prefetching.
+            return [song(i) for i in range(1, 4)]
 
         catalog.account_feed_page = account_page
         task = asyncio.create_task(
@@ -180,9 +182,10 @@ class Pass22RadioComboTest(unittest.IsolatedAsyncioTestCase):
         catalog = self._catalog()
         catalog._radio_failed_at = time.monotonic()
         payloads = []
-        pages = [page(range(1, 11), next_cursor='x' * 5000,
+        # First page below the soft target so assembly pages on.
+        pages = [page(range(1, 4), next_cursor='x' * 5000,
                       has_more=True),
-                 page(range(11, 31), next_cursor=123.0,
+                 page(range(4, 31), next_cursor=123.0,
                       has_more=True)]
 
         async def fake_read(url, **options):
