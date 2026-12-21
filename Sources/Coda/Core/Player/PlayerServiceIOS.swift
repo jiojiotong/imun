@@ -406,7 +406,11 @@ final class PlayerService: ObservableObject {
         if isFMMode { return fmUpcoming.first }
         if let first = playNextList.first { return first }
         let list = activeQueue
-        guard !list.isEmpty, currentIndex >= 0 else { return nil }
+        guard !list.isEmpty else { return nil }
+        // No playhead yet (restored queue, shuffle toggled before
+        // anything played): next() starts the head of the queue,
+        // so the swipe page previews it instead of refusing.
+        if currentIndex < 0 { return list.first }
         let next = currentIndex + 1
         if next < list.count { return list[next] }
         if repeatMode == .all, source.qishuiFeed == nil { return list.first }
@@ -462,28 +466,37 @@ final class PlayerService: ObservableObject {
     /// stops clear it.
     private var playbackIntentGeneration: Int?
     /// A loaded item sitting paused while playback intent is on:
-    /// which install, since when, and whether the one nudge
-    /// (`engine.play()`) was already spent. The buffering watchdog
-    /// never sees this state (it requires `.loading`), so without
-    /// this the song froze at 0:00 forever.
-    private var pausedIntentStall: (installationID: UUID, since: Date, nudged: Bool)?
+    /// which install, how much stall time the sampler has
+    /// credited (see `PlaybackWatchdogPlan`), when it last
+    /// sampled, and whether the one nudge (`engine.play()`) was
+    /// already spent. The buffering watchdog never sees this
+    /// state (it requires `.loading`), so without this the song
+    /// froze at 0:00 forever.
+    private var pausedIntentStall: (installationID: UUID, elapsed: TimeInterval, lastSampleAt: Date, nudged: Bool)?
     /// A deck reporting `.playing` with a frozen clock (see
-    /// `PlaybackFrozenClockPlan`), plus when the watchdog last
-    /// sampled: a long gap means the app was suspended, and the
-    /// episode re-anchors instead of failing on wake.
-    private var frozenClockStall: (installationID: UUID, position: TimeInterval, since: Date, nudged: Bool)?
-    private var lastFrozenClockSampleAt: Date?
+    /// `PlaybackFrozenClockPlan`), timed by credited sampler
+    /// time like the other watchdogs: wall-clock timing either
+    /// never accumulated across lock-screen sampling gaps or
+    /// spent the whole timeout on the first sample after wake.
+    private var frozenClockStall: (installationID: UUID, position: TimeInterval, elapsed: TimeInterval, lastSampleAt: Date, nudged: Bool)?
+    /// A seek issued while paused whose target never arrives:
+    /// the buffering watchdog requires playing intent, so a
+    /// paused seek into a dead region spun forever with
+    /// `pendingSeek` blocking the clock sampler. Credited-time
+    /// episode for that seek, keyed by its engine item.
+    private var pausedSeekStall: (itemID: UUID, elapsed: TimeInterval, lastSampleAt: Date)?
     private var lyricsLoad: (trackID: Int, generation: Int, requestID: UUID, task: Task<Bool, Never>)?
     private var consecutiveFailures = 0
     /// Actually-sounded seconds of the current song; ends the
     /// failure streak (see `PlayedSecondsTracker`).
     private var playedSeconds = PlayedSecondsTracker()
     /// The buffering episode the stall watchdog is timing: which
-    /// install, the frozen position, and since when. Reset by
-    /// recovery, position progress, pause and interruption, so
-    /// only one uninterrupted no-progress stretch can fail a
-    /// stream (see `PlaybackStallPlan`).
-    private var bufferingStall: (installationID: UUID, position: TimeInterval, since: Date)?
+    /// install, the frozen position, and how much stall time the
+    /// sampler has credited. Reset by recovery, position
+    /// progress, pause and interruption, so only one
+    /// uninterrupted no-progress stretch can fail a stream
+    /// (see `PlaybackStallPlan`).
+    private var bufferingStall: (installationID: UUID, position: TimeInterval, elapsed: TimeInterval, lastSampleAt: Date)?
     /// Whether this song start already spent its one local-copy
     /// recovery after a mid-play failure, so a cache/download that
     /// loads but dies at the same point cannot loop recovery
@@ -1122,6 +1135,7 @@ final class PlayerService: ObservableObject {
         playbackIntentGeneration = nil
         pausedIntentStall = nil
         frozenClockStall = nil
+        pausedSeekStall = nil
         wasPlayingBeforeInterruption = false
         fmLoadID = nil
         fmAdvancePendingCount = 0
@@ -1468,7 +1482,14 @@ final class PlayerService: ObservableObject {
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         let completion = seekCompletion
         seekCompletion = nil
-        seekTargetDuringLoad = nil
+        pausedSeekStall = nil
+        // A seek completing on the old stream while a quality
+        // switch resolves must not drop the target the
+        // replacement install is about to land on; that install
+        // clears it once loaded.
+        if !isSwitchingAudioQuality, !isReplacingQualityStream {
+            seekTargetDuringLoad = nil
+        }
         completion?()
         persistState()
     }
@@ -1480,6 +1501,7 @@ final class PlayerService: ObservableObject {
         engine.onEnded = nil
         engine.onFailure = nil
         pendingSeek = nil
+        pausedSeekStall = nil
         let completion = seekCompletion
         seekCompletion = nil
         engine.clear()
@@ -1597,6 +1619,7 @@ final class PlayerService: ObservableObject {
     /// progress resets the episode, so a weak network that is
     /// still delivering is left alone.
     private func checkBufferingStall() {
+        checkPendingSeekStall()
         checkPausedIntentStall()
         checkFrozenClockStall()
         guard isPlaying, !interruptionActive, isBuffering,
@@ -1607,20 +1630,23 @@ final class PlayerService: ObservableObject {
             return
         }
         let position = livePlaybackTime
+        let now = Date()
         guard let episode = bufferingStall,
               episode.installationID == engineInstallationID else {
-            bufferingStall = (engineInstallationID, position, Date())
+            bufferingStall = (engineInstallationID, position, 0, now)
             return
         }
         // Any real movement re-anchors: forward is delivery, a
         // jump either way is a new seek target with its own window.
         let advanced = abs(position - episode.position) > 0.25
+        let elapsed = PlaybackWatchdogPlan.creditedElapsed(
+            previous: episode.elapsed, gap: now.timeIntervalSince(episode.lastSampleAt))
         guard PlaybackStallPlan.shouldFail(
-            bufferingFor: Date().timeIntervalSince(episode.since),
+            bufferingFor: elapsed,
             positionAdvanced: advanced) else {
-            if advanced {
-                bufferingStall = (engineInstallationID, position, Date())
-            }
+            bufferingStall = advanced
+                ? (engineInstallationID, position, 0, now)
+                : (engineInstallationID, episode.position, elapsed, now)
             return
         }
         bufferingStall = nil
@@ -1633,6 +1659,59 @@ final class PlayerService: ObservableObject {
                               remoteURL: engine.sourceURL, durationMS: nil,
                               error: URLError(.timedOut))
         }
+    }
+
+    /// A pending seek the deck will never report completing, or
+    /// one stalled while paused. Completion only fires on the
+    /// deck's transition to `.playing`: a seek dropped by a
+    /// playerless deck, or settled without that transition, left
+    /// `pendingSeek` set forever, and the clock sampler's
+    /// pending-seek guard froze progress, lyrics and the EOF
+    /// fallback with it. A paused seek into an unbuffered region
+    /// is the other half: the buffering watchdog requires
+    /// playing intent, so it spun with no timeout. Settle the
+    /// lost completion; cancel the stalled paused seek (the
+    /// deck keeps the seek request, so pressing play resumes
+    /// toward the same target under the playing watchdogs).
+    private func checkPendingSeekStall() {
+        guard let pendingSeek, engine.itemID == pendingSeek.itemID,
+              !isSwitchingAudioQuality, !isReplacingQualityStream else {
+            pausedSeekStall = nil
+            return
+        }
+        if !engine.seekInFlight, engine.state != .loading {
+            pausedSeekStall = nil
+            finishSeek()
+            return
+        }
+        guard !isPlaying, !interruptionActive, engine.state == .loading else {
+            pausedSeekStall = nil
+            return
+        }
+        let now = Date()
+        guard let episode = pausedSeekStall, episode.itemID == pendingSeek.itemID else {
+            pausedSeekStall = (pendingSeek.itemID, 0, now)
+            return
+        }
+        let elapsed = PlaybackWatchdogPlan.creditedElapsed(
+            previous: episode.elapsed, gap: now.timeIntervalSince(episode.lastSampleAt))
+        guard elapsed >= PlaybackStallPlan.timeout else {
+            pausedSeekStall = (episode.itemID, elapsed, now)
+            return
+        }
+        pausedSeekStall = nil
+        self.pendingSeek = nil
+        let completion = seekCompletion
+        seekCompletion = nil
+        engine.cancelSeek()
+        isBuffering = false
+        progress = pendingSeek.target
+        updateLyricsCursor(at: progress)
+        lyricsCursor.seekRevision &+= 1
+        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        persistState()
+        ToastCenter.shared.show(String(localized: "网络太慢，定位未完成，点播放继续"))
+        completion?()
     }
 
     /// The buffering watchdog's blind spot: a loaded item paused
@@ -1653,18 +1732,22 @@ final class PlayerService: ObservableObject {
             pausedIntentStall = nil
             return
         }
+        let now = Date()
         guard let episode = pausedIntentStall,
               episode.installationID == engineInstallationID else {
-            pausedIntentStall = (engineInstallationID, Date(), false)
+            pausedIntentStall = (engineInstallationID, 0, now, false)
             return
         }
+        let elapsed = PlaybackWatchdogPlan.creditedElapsed(
+            previous: episode.elapsed, gap: now.timeIntervalSince(episode.lastSampleAt))
         switch PlaybackPausedIntentPlan.action(
-            pausedFor: Date().timeIntervalSince(episode.since),
+            pausedFor: elapsed,
             nudged: episode.nudged) {
         case .wait:
+            pausedIntentStall = (episode.installationID, elapsed, now, episode.nudged)
             return
         case .nudge:
-            pausedIntentStall = (episode.installationID, episode.since, true)
+            pausedIntentStall = (episode.installationID, elapsed, now, true)
             isPlaying = true
             engine.play()
         case .fail:
@@ -1684,12 +1767,12 @@ final class PlayerService: ObservableObject {
     /// The `.playing` blind spot (see `PlaybackFrozenClockPlan`):
     /// intent on, deck claims playing, clock frozen. Scrubbing, a
     /// pending seek, quality replacement and the parked-at-EOF
-    /// position are not stalls; a sampling gap (suspension)
-    /// re-anchors instead of counting the suspended span.
+    /// position are not stalls. Credited sampler time (see
+    /// `PlaybackWatchdogPlan`) replaces the old sampling-gap
+    /// re-anchor, which reset the episode on every lock-screen
+    /// sample and let a frozen deck hang there forever.
     private func checkFrozenClockStall() {
         let now = Date()
-        let gap = lastFrozenClockSampleAt.map { now.timeIntervalSince($0) } ?? 0
-        lastFrozenClockSampleAt = now
         guard isPlaying, !interruptionActive, !isBuffering,
               !isReplacingQualityStream, !isScrubbing, pendingSeek == nil,
               trackResolution == nil,
@@ -1702,20 +1785,22 @@ final class PlayerService: ObservableObject {
             return
         }
         guard let episode = frozenClockStall,
-              episode.installationID == engineInstallationID, gap <= 2 else {
-            frozenClockStall = (engineInstallationID, position, now, false)
+              episode.installationID == engineInstallationID else {
+            frozenClockStall = (engineInstallationID, position, 0, now, false)
             return
         }
         let moved = abs(position - episode.position) > 0.25
+        let elapsed = PlaybackWatchdogPlan.creditedElapsed(
+            previous: episode.elapsed, gap: now.timeIntervalSince(episode.lastSampleAt))
         switch PlaybackFrozenClockPlan.action(
-            frozenFor: now.timeIntervalSince(episode.since),
+            frozenFor: elapsed,
             nudged: episode.nudged, positionMoved: moved) {
         case .wait:
-            if moved {
-                frozenClockStall = (engineInstallationID, position, now, false)
-            }
+            frozenClockStall = moved
+                ? (engineInstallationID, position, 0, now, false)
+                : (engineInstallationID, episode.position, elapsed, now, episode.nudged)
         case .nudge:
-            frozenClockStall = (episode.installationID, episode.position, episode.since, true)
+            frozenClockStall = (episode.installationID, episode.position, elapsed, now, true)
             engine.play()
         case .fail:
             frozenClockStall = nil
@@ -3450,8 +3535,12 @@ final class PlayerService: ObservableObject {
                 guard let stored = await storedLyrics(for: track, source: source, scope: scope) else {
                     throw URLError(.notConnectedToInternet)
                 }
+                // Scope too: an account switch during the stored
+                // read must not display the previous account's
+                // offline words under the new session.
                 guard !Task.isCancelled, lyricsRequestID == requestID,
-                      generation == resolveGeneration, currentTrack?.id == track.id else { return false }
+                      generation == resolveGeneration, currentTrack?.id == track.id,
+                      offlineAccountScope == scope else { return false }
                 displayLyrics(stored.response)
                 lyricsSource = source
                 resolvedLyricsSource = stored.resolvedSource
@@ -3490,7 +3579,8 @@ final class PlayerService: ObservableObject {
             // those instead of a failure state.
             if lyrics == nil, let stored = await storedLyrics(for: track, source: source, scope: scope) {
                 guard !Task.isCancelled, lyricsRequestID == requestID,
-                      generation == resolveGeneration, currentTrack?.id == track.id else { return false }
+                      generation == resolveGeneration, currentTrack?.id == track.id,
+                      offlineAccountScope == scope else { return false }
                 displayLyrics(stored.response)
                 lyricsSource = source
                 resolvedLyricsSource = stored.resolvedSource

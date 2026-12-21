@@ -547,3 +547,73 @@ enum PersonalFMRefill {
         return .failed
     }
 }
+
+/// How watchdog episodes accumulate time. The clock sampler runs
+/// at 33ms in the foreground but iOS suspends it with the app:
+/// on the lock screen samples can land seconds (or, after a long
+/// suspension, an hour) apart. Wall-clock episodes failed both
+/// ways -- the frozen-clock watchdog re-anchored on every
+/// >2s gap, so a deck frozen in the background never accumulated
+/// an episode and never failed, while the buffering and
+/// paused-intent watchdogs counted the whole suspended span and
+/// failed the stream on the first sample after wake, with no
+/// nudge. Crediting each sample at most a bounded slice fixes
+/// both: a frozen deck still accumulates toward failure across
+/// sparse samples, and one wake-up sample cannot spend the
+/// whole timeout at once.
+enum PlaybackWatchdogPlan {
+    /// Most stall time one clock sample may credit. Well above
+    /// the foreground sampling period (33ms playing, 500ms idle)
+    /// so foreground episodes keep real time, far below any
+    /// watchdog timeout so a suspension gap alone cannot trip one.
+    static let maxSampleCredit: TimeInterval = 2
+
+    static func creditedElapsed(previous: TimeInterval, gap: TimeInterval) -> TimeInterval {
+        let base = previous.isFinite ? max(previous, 0) : 0
+        // A non-finite gap is a broken clock, not an infinite
+        // stall: credit the same bounded slice as a long gap.
+        let credit = gap.isFinite ? min(max(gap, 0), maxSampleCredit) : maxSampleCredit
+        return base + credit
+    }
+}
+
+/// The swipe-up-to-next page's claim and advance decisions.
+/// A fast flick leaves the finger after ~30pt of travel: the old
+/// advance rule also required >48pt of travel, so the flick
+/// bounced back and the page felt stuck. A diagonal swipe-up
+/// (45 degrees) never claimed the page at all under the old
+/// 1.25 dominance ratio, so it did not even follow the finger.
+/// Horizontal gestures (scrubber, sliders) stay unclaimed: they
+/// are dx-dominant, which the claim rule still refuses.
+enum UpNextSwipePlan {
+    static func claims(dx: Double, dy: Double) -> Bool {
+        dy < 0 && abs(dy) > abs(dx)
+    }
+
+    static func shouldAdvance(distance: Double, predictedDistance: Double,
+                              pageHeight: Double) -> Bool {
+        guard pageHeight.isFinite, pageHeight > 0,
+              distance.isFinite, distance > 0 else { return false }
+        if distance > pageHeight * 0.16 { return true }
+        // Flick: little travel, but the predicted end carries
+        // well past the page's advance line.
+        return distance > 24 && predictedDistance.isFinite
+            && predictedDistance > pageHeight * 0.3
+    }
+}
+
+/// The playback rate published to the lock screen / Control
+/// Center. The system extrapolates elapsed time from this rate,
+/// so claiming 1.0 while the song is still resolving or
+/// buffering ran the lock-screen progress ahead of the audio
+/// (then snapped it back when sound started). Only a song that
+/// is actually sounding may claim a nonzero rate; the clock
+/// sampler republishes the real rate once it is.
+enum NowPlayingRatePlan {
+    static func effective(requested: Double, isPlaying: Bool,
+                          showsPlaybackLoading: Bool) -> Double {
+        guard isPlaying, !showsPlaybackLoading,
+              requested.isFinite, requested > 0 else { return 0 }
+        return min(requested, 4)
+    }
+}

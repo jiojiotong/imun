@@ -497,7 +497,7 @@ struct NowPlayingView: View {
                 // locked: drifting sideways or back down follows the
                 // finger (clamped at rest) instead of snapping the
                 // page shut mid-gesture and jumping when it reclaims.
-                guard pageSwipeClaimed || (dy < 0 && abs(dy) > abs(dx) * 1.25) else {
+                guard pageSwipeClaimed || UpNextSwipePlan.claims(dx: Double(dx), dy: Double(dy)) else {
                     return
                 }
                 pageSwipeClaimed = true
@@ -519,9 +519,12 @@ struct NowPlayingView: View {
                     // checks dominance) never runs.
                     let dragDistance = -value.translation.height
                     if player.hasUpNextPage,
-                       dragDistance > abs(value.translation.width) * 1.25,
-                       (dragDistance > pageHeight * 0.16
-                        || (dragDistance > 48 && predictedUp > pageHeight * 0.3)) {
+                       UpNextSwipePlan.claims(dx: Double(value.translation.width),
+                                              dy: Double(value.translation.height)),
+                       UpNextSwipePlan.shouldAdvance(
+                           distance: Double(dragDistance),
+                           predictedDistance: Double(predictedUp),
+                           pageHeight: Double(pageHeight)) {
                         pendingPageSwipeCount = min(pendingPageSwipeCount + 1, 20)
                     }
                     return
@@ -530,8 +533,10 @@ struct NowPlayingView: View {
                 guard pageDragOffset > 0 else { return }
                 let distance = pageDragOffset
                 let shouldAdvance = player.hasUpNextPage
-                    && (distance > pageHeight * 0.16
-                        || (distance > 48 && predictedUp > pageHeight * 0.3))
+                    && UpNextSwipePlan.shouldAdvance(
+                        distance: Double(distance),
+                        predictedDistance: Double(predictedUp),
+                        pageHeight: Double(pageHeight))
                 if shouldAdvance {
                     completeUpNextPageSwipe(pageHeight: pageHeight)
                 } else {

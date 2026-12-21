@@ -1195,16 +1195,20 @@ final class ImunServerAPI: ObservableObject {
     }
 
     func playlist(_ item: ImunCatalogItem, force: Bool = false) async throws -> ImunCatalogDetail {
-        // Kind and leading zero too: a song/album item or "0123"
-        // fetched a playlist route only to fail the kind/id check
-        // after the round trip (the server 422s leading zeros).
+        // A song/album item must not fetch a playlist route. A
+        // leading-zero id ("0123", from a legacy favorite or
+        // snapshot) is the same playlist as "123" everywhere
+        // else; normalize it instead of failing the open (and
+        // every retry) with a decoding error. All-zero is a
+        // placeholder, not an id.
+        let remoteID = String(item.id.drop(while: { $0 == "0" }))
         guard ["netease", "qishui"].contains(item.provider),
               item.kind == "playlist" || item.kind == "radio",
-              (1...20).contains(item.id.utf8.count), !item.id.hasPrefix("0"),
+              (1...20).contains(item.id.utf8.count), !remoteID.isEmpty,
               item.id.utf8.allSatisfy({ (48...57).contains($0) }) else { throw ImunAPIError.decoding }
         if !force, item.kind != "radio",
            let hit: ImunCatalogDetail = cached("playlist:\(item.key)", ttl: 600) { return hit }
-        let route = item.kind == "radio" ? "radios/\(item.id)" : "playlists/\(item.provider)/\(item.id)"
+        let route = item.kind == "radio" ? "radios/\(remoteID)" : "playlists/\(item.provider)/\(remoteID)"
         // force must reach the server too: bypassing only the
         // phone cache still returned the server-cached detail for
         // its whole TTL. (Radio feeds are never server-cached.)
@@ -1218,7 +1222,7 @@ final class ImunServerAPI: ObservableObject {
             timeout: item.kind == "radio" ? Self.feedTimeout : Self.catalogTimeout,
             surfaceDegraded: true)
         let value: ImunCatalogDetail = try decode(data)
-        guard value.provider == item.provider, value.id == item.id, value.kind == item.kind else { throw ImunAPIError.decoding }
+        guard value.provider == item.provider, value.id == remoteID, value.kind == item.kind else { throw ImunAPIError.decoding }
         // Radio details are feed batches, not immutable playlists:
         // caching one for 600s handed the same batch to every
         // re-entry/refresh inside the window. Degraded details

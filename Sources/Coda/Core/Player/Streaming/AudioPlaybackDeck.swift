@@ -65,6 +65,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     var hasCurrentItem: Bool { itemID != nil }
+    /// Whether a seek (or the initial seek of a load) is still
+    /// waiting for its data. The service settles a pending seek
+    /// whose completion the deck will never report from this.
+    var seekInFlight: Bool { isSeeking }
     var sourceURL: URL? { source }
     var isReady: Bool { state == .playing || state == .paused }
     var currentPlaybackTime: TimeInterval? {
@@ -243,8 +247,19 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         if player?.state == .stopped { seek(to: 0) }
         player?.resume()
         // resume() can fail while the system audio session is unavailable.
-        // Only report playing once the underlying player accepted the resume.
-        if isReady, let player, player.state != .paused { transition(to: .playing) }
+        // Only report playing once the underlying player is actually
+        // playing: resuming into a rebuffering / waiting-for-seek
+        // state reported `.playing` here, which cleared the
+        // service's buffering flag, published a lock-screen rate
+        // of 1 over silence, and handed the stall to the
+        // frozen-clock watchdog instead of the buffering one.
+        if isReady, let player {
+            switch player.state {
+            case .playing: transition(to: .playing)
+            case .bufferring, .running: transition(to: .loading)
+            case .ready, .paused, .stopped, .error, .disposed: break
+            }
+        }
     }
 
     func play(atRate rate: Float) { self.rate = rate }
@@ -283,6 +298,19 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
         player.seek(to: Self.sanitizedPosition(seconds))
         player.resume()
+    }
+
+    /// Abandons a seek that never arrived (paused seek stall):
+    /// pause the muted decoding and report paused. The player's
+    /// seek request itself stays, so a later play resumes
+    /// toward the same target instead of the pre-seek position.
+    func cancelSeek() {
+        guard isSeeking else { return }
+        isSeeking = false
+        wantsPlayback = false
+        player?.pause()
+        player?.volume = outputVolume
+        if hasCurrentItem { transition(to: .paused) }
     }
 
     func clear() {

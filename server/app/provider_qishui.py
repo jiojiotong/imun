@@ -6,8 +6,12 @@ account_qishui). No audio links."""
 import asyncio
 from collections import OrderedDict
 import contextvars
+import json
 import logging
+import os
+from pathlib import Path
 import re
+import threading
 import time
 import unicodedata
 
@@ -157,6 +161,17 @@ class QishuiCatalog(CatalogProvider):
     # without real memory cost; at 64 the archive LRU itself was
     # a seen-loss path for radio-heavy listening.
     _ARCHIVE_LIMIT = 512
+    # Seen rings persist across process restarts (deploy = restart
+    # several times a day; in-memory-only rings replayed the
+    # opening familiar batch after every deploy, 2026-12-21).
+    # Load-once per process, like resolve's health/identity
+    # tables: the production catalog is a singleton, and a
+    # restart is exactly a new process. Rings older than this
+    # are not restored -- a month-old ring filters today's
+    # stream against a previous listening context.
+    _SEEN_PERSIST_MAX_AGE = 30 * 86400.0
+    _seen_persist_loaded = False
+    _seen_persist_cache = None  # (feed_rows, radio_rows) or None
     # Radio meta refill backoff: a shelf redraw that did not
     # yield this radio (not in the random draw, or refill
     # failed) must not repeat on every refill -- at the old 60s
@@ -208,6 +223,10 @@ class QishuiCatalog(CatalogProvider):
         # Set by the shelf/radios/modes draws so catalog.py can cache
         # a degraded (anonymous/generic) answer only briefly instead
         # of pinning it for the full TTL after one account hiccup.
+        self._seen_loaded = False
+        self._seen_timer = None
+        self._seen_pending = None
+        self._seen_lock = threading.Lock()
         self.degraded_shelf = False
         self._last_shelf_ids: set[str] = set()
         self.degraded_radios = False
@@ -1099,6 +1118,7 @@ class QishuiCatalog(CatalogProvider):
             cache.popitem(last=False)
 
     def _check_account_flag(self):
+        self._ensure_seen_loaded()
         """Feed/shelf state belongs to whoever is logged in: a
         logout or an A->B switch (connected throughout, so a bool
         flag never flips) must not keep filtering with the previous
@@ -1226,6 +1246,7 @@ class QishuiCatalog(CatalogProvider):
         archive.move_to_end(key)
         while len(archive) > self._ARCHIVE_LIMIT:
             archive.popitem(last=False)
+        self._schedule_seen_persist()
 
     def _archive_feed_seen(self, mode_id, state):
         self._archive_seen(
@@ -1252,6 +1273,205 @@ class QishuiCatalog(CatalogProvider):
         archive.move_to_end(key)
         return (OrderedDict(archived['seen']),
                 OrderedDict(archived['fill_seen']))
+
+    # -- seen-ring persistence -------------------------------------
+    @staticmethod
+    def _seen_path():
+        return Path(settings.song_cache_dir) / 'feed-seen.json'
+
+    @staticmethod
+    def _seen_persist_ready():
+        # The default cache path is the production mount; on a
+        # dev/test box that same path exists empty (or holding
+        # only these persist files from a previous test run),
+        # and loading a test run's rings into the next run
+        # filters its songs. Production's dir always carries
+        # real cache content. A fresh production install
+        # starts persisting once the first song/health file
+        # lands -- self-healing, never wrong.
+        path = QishuiCatalog._seen_path()
+        if str(path.parent) != '/opt/imun/cache':
+            return True
+        try:
+            return any(entry.name not in (
+                'feed-seen.json', 'feed-seen.json.tmp',
+                'resolve-bench.json', 'resolve-bench.json.tmp')
+                for entry in path.parent.iterdir())
+        except OSError:
+            return False
+
+    @staticmethod
+    def _clean_ring(rows):
+        ring = OrderedDict()
+        if isinstance(rows, list):
+            for row in rows[-QishuiCatalog._FEED_SEEN_LIMIT:]:
+                if isinstance(row, (list, tuple)) and len(row) == 2:
+                    sid = str(row[0])[:64]
+                    try:
+                        ms = int(row[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if sid:
+                        ring[sid] = max(0, min(ms, 86_400_000))
+        return ring
+
+    def _ensure_seen_loaded(self):
+        """Merge persisted rings into the archives, once.
+
+        Live sessions of the previous process come back as
+        archives: the next feed restores the ring with a fresh
+        request_count, exactly the session-expiry path. A ring
+        already in memory (this process served first) wins."""
+        if self._seen_loaded:
+            return
+        self._seen_loaded = True
+        cls = type(self)
+        if not cls._seen_persist_loaded:
+            cls._seen_persist_loaded = True
+            if not self._seen_persist_ready():
+                return
+            try:
+                raw = self._seen_path().read_bytes()[:4_194_304]
+                data = json.loads(raw)
+                saved = float(data.get('saved_at') or 0)
+                now = time.time()
+                if data.get('version') == 1 and \
+                        now - cls._SEEN_PERSIST_MAX_AGE <= saved \
+                        <= now + 3600:
+                    cls._seen_persist_cache = (
+                        data.get('feed') or [],
+                        data.get('radio') or [])
+            except FileNotFoundError:
+                pass
+            except Exception:
+                log.warning('qishui seen load failed; starting '
+                            'with empty rings', exc_info=True)
+        cache = cls._seen_persist_cache
+        if not cache:
+            return
+        feed_rows, radio_rows = cache
+        restored = 0
+        for row in feed_rows[-self._ARCHIVE_LIMIT:]:
+            if not isinstance(row, list) or len(row) != 5:
+                continue
+            mode_id, account, scene = row[0], row[1], row[2]
+            if not isinstance(mode_id, str) or not mode_id \
+                    or not (account is None
+                            or isinstance(account, str)) \
+                    or not isinstance(scene, str):
+                continue
+            key = (mode_id, account, scene)
+            if key in self._feed_seen_archive:
+                continue
+            seen = self._clean_ring(row[3])
+            fill = self._clean_ring(row[4])
+            if seen or fill:
+                self._feed_seen_archive[key] = {
+                    'seen': seen, 'fill_seen': fill}
+                restored += len(seen) + len(fill)
+        for row in radio_rows[-self._ARCHIVE_LIMIT:]:
+            if not isinstance(row, list) or len(row) != 4:
+                continue
+            radio, account = row[0], row[1]
+            if not isinstance(radio, str) or not radio \
+                    or not (account is None
+                            or isinstance(account, str)):
+                continue
+            key = (radio, account)
+            if key in self._radio_seen_archive:
+                continue
+            seen = self._clean_ring(row[2])
+            fill = self._clean_ring(row[3])
+            if seen or fill:
+                self._radio_seen_archive[key] = {
+                    'seen': seen, 'fill_seen': fill}
+                restored += len(seen) + len(fill)
+        if restored:
+            log.info('qishui seen rings restored entries=%d',
+                     restored)
+
+    def _seen_snapshot(self):
+        def rows(ring):
+            return [[sid, ms] for sid, ms in
+                    list((ring or {}).items())
+                    [-self._FEED_SEEN_LIMIT:]]
+        def usable(account):
+            # obj:<id> is a per-process fallback identity; it
+            # can never match after a restart.
+            return account is None or (
+                isinstance(account, str)
+                and not account.startswith('obj:'))
+        feed = {}
+        for (mode_id, account, scene), entry in \
+                self._feed_seen_archive.items():
+            if usable(account):
+                feed[(mode_id, account, scene)] = [
+                    mode_id, account, scene,
+                    rows(entry.get('seen')),
+                    rows(entry.get('fill_seen'))]
+        for mode_id, state in self._feed_sessions.items():
+            account = state.get('account_flag')
+            if usable(account):
+                scene = state.get('scene', '')
+                feed[(mode_id, account, scene)] = [
+                    mode_id, account, scene,
+                    rows(state.get('seen')),
+                    rows(state.get('fill_seen'))]
+        radio = {}
+        for (radio_id, account), entry in \
+                self._radio_seen_archive.items():
+            if usable(account):
+                radio[(radio_id, account)] = [
+                    radio_id, account, rows(entry.get('seen')),
+                    rows(entry.get('fill_seen'))]
+        for radio_id, state in self._radio_sessions.items():
+            account = state.get('account_flag')
+            if usable(account):
+                radio[(radio_id, account)] = [
+                    radio_id, account, rows(state.get('seen')),
+                    rows(state.get('fill_seen'))]
+        return {'version': 1, 'saved_at': time.time(),
+                'feed': [r for r in feed.values()
+                         if r[3] or r[4]][-self._ARCHIVE_LIMIT:],
+                'radio': [r for r in radio.values()
+                          if r[2] or r[3]][-self._ARCHIVE_LIMIT:]}
+
+    def _schedule_seen_persist(self):
+        """Snapshot now (event-loop thread owns the rings),
+        write debounced off-thread: a batch commit must not
+        pay volume IO in front of the response, and a burst
+        of commits coalesces into one write of the latest."""
+        try:
+            payload = self._seen_snapshot()
+        except Exception:
+            log.warning('qishui seen snapshot failed',
+                        exc_info=True)
+            return
+        with self._seen_lock:
+            self._seen_pending = payload
+            if self._seen_timer is not None and \
+                    self._seen_timer.is_alive():
+                return
+            self._seen_timer = threading.Timer(
+                2.0, self._flush_seen_persist)
+            self._seen_timer.daemon = True
+            self._seen_timer.start()
+
+    def _flush_seen_persist(self):
+        with self._seen_lock:
+            payload, self._seen_pending = self._seen_pending, None
+            self._seen_timer = None
+        if payload is None or not self._seen_persist_ready():
+            return
+        try:
+            path = self._seen_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(payload), encoding='utf-8')
+            os.replace(tmp, path)
+        except OSError:
+            log.warning('qishui seen persist failed',
+                        exc_info=True)
 
     def _session_expired(self, state, now):
         return (now - state.get('last_used', now) > self._SESSION_IDLE
@@ -1503,6 +1723,7 @@ class QishuiCatalog(CatalogProvider):
                         == self._feed_account_flag \
                         and now - ready_at <= ttl:
                     self._commit_radio_work(state, work)
+                    self._schedule_seen_persist()
                     if anon:
                         from . import account_qishui
                         account_qishui.note_degraded()
@@ -1530,6 +1751,7 @@ class QishuiCatalog(CatalogProvider):
                         radio, work, now)
             finally:
                 self._commit_radio_work(state, work)
+                self._schedule_seen_persist()
             if collected:
                 self._schedule_radio_prefetch(radio, state)
             return collected, degraded
@@ -2066,6 +2288,7 @@ class QishuiCatalog(CatalogProvider):
                         and slot['scene'] == mode.get('scene', '') \
                         and now - ready_at <= ttl:
                     self._commit_mode_work(state, work)
+                    self._schedule_seen_persist()
                     if anon:
                         # Deferred from the prefetch draw: the
                         # reverify streak counts served
@@ -2106,6 +2329,7 @@ class QishuiCatalog(CatalogProvider):
                 # assembly's own handlers already shaped `work`
                 # for each of those paths.
                 self._commit_mode_work(state, work)
+                self._schedule_seen_persist()
             if collected:
                 self._schedule_mode_prefetch(mode, state)
             return collected, degraded

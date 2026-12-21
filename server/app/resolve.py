@@ -669,6 +669,13 @@ _fake_tier = {}            # (source_id, script_hash, platform) ->
                                # until, songs, last_at}}: proven
                                # claimed>actual verdicts per tier
                                # (see FAKE_TIER_STRIKES)
+_bench_loaded = False       # bench tables below persist across
+_bench_timer = None         # restarts (resolve-bench.json): a
+_bench_pending = None       # deploy used to re-ask every dead
+                            # searcher, re-race every fake tier
+                            # and re-probe every NXDOMAIN host
+                            # from scratch (2026-12-21)
+_bench_lock = threading.Lock()
 _tier_latency = {}         # (source_id, script_hash, platform,
                                # token) -> [seconds] recent genuine
                                # (claimed == proven) live deliveries,
@@ -1536,6 +1543,7 @@ def _search_effective_actions(actions):
 
 
 def _search_unsupported_benched(source, platform, action, now=None):
+    _load_bench()
     if now is None:
         now = time.monotonic()
     return _search_unsupported_until.get(
@@ -1618,6 +1626,7 @@ def _release_search_probe(source, platform, kind):
 
 
 def _note_search_unsupported(source, platform, action):
+    _load_bench()
     now = time.monotonic()
     for key in [k for k, until in _search_unsupported_until.items()
                 if until <= now]:
@@ -1637,12 +1646,14 @@ def _note_search_unsupported(source, platform, action):
     # bookkeeping for no reason (the fresh bench itself already
     # prevents an immediate re-probe).
     _release_search_probe(source, platform, "unsupported")
+    _schedule_bench_flush()
     log.info("identity searcher unsupported source=%s platform=%s "
              "action=%s streak=%d; benched %ds",
              source.get("name"), platform, action, streak, duration)
 
 
 def _clear_search_unsupported(source, platform, action):
+    _load_bench()
     """An answer via this spelling proves it can search: lift
     its bench and reset the graduated streak."""
     key = (source["id"], source.get("script_hash"), platform,
@@ -1651,6 +1662,7 @@ def _clear_search_unsupported(source, platform, action):
     _search_unsupported_streak.pop(key, None)
     _search_bench_noted_at.pop(key + ("unsupported",), None)
     _release_search_probe(source, platform, "unsupported")
+    _schedule_bench_flush()
 
 
 def _search_error_category(exc):
@@ -1666,6 +1678,7 @@ def _search_error_category(exc):
 
 
 def _note_search_error(source, platform, category):
+    _load_bench()
     """Count a generic search error; bench short when warranted.
 
     Returns True when this error benched the searcher (timeout
@@ -1683,6 +1696,7 @@ def _note_search_error(source, platform, category):
     _search_error_streak[key] = streak
     if category != "timeout" \
             and streak < SEARCH_ERROR_REPEAT_THRESHOLD:
+        _schedule_bench_flush()
         return False
     fresh = _search_error_until.get(key, 0) <= now
     # First timeout is weak evidence (contention): short bench.
@@ -1702,6 +1716,7 @@ def _note_search_error(source, platform, category):
     _search_error_until[key] = now + duration
     _search_bench_noted_at[key + ("error",)] = now
     _release_search_probe(source, platform, "error")
+    _schedule_bench_flush()
     if fresh:
         log.info("identity searcher error-benched source=%s "
                  "platform=%s category=%s streak=%d; benched %ds "
@@ -1711,6 +1726,7 @@ def _note_search_error(source, platform, category):
 
 
 def _clear_search_error(source, platform):
+    _load_bench()
     """An answer proves the searcher works: reset the error
     streak and lift any background error bench (a foreground
     answer while prefetch-benched is exactly that proof)."""
@@ -1719,9 +1735,11 @@ def _clear_search_error(source, platform):
     _search_error_until.pop(key, None)
     _search_bench_noted_at.pop(key + ("error",), None)
     _release_search_probe(source, platform, "error")
+    _schedule_bench_flush()
 
 
 def _note_search_slow(source, platform):
+    _load_bench()
     """Bench a searcher that was abandoned after a fair window, for
     background searches only (see SEARCH_SLOW_BENCH_SECONDS)."""
     now = time.monotonic()
@@ -1737,6 +1755,7 @@ def _note_search_slow(source, platform):
     _search_slow_until[key] = now + duration
     _search_bench_noted_at[key + ("slow",)] = now
     _release_search_probe(source, platform, "slow")
+    _schedule_bench_flush()
     if fresh:
         log.info("identity searcher slow source=%s platform=%s "
                  "streak=%d; benched %ds for prefetch",
@@ -1744,6 +1763,7 @@ def _note_search_slow(source, platform):
 
 
 def _clear_search_slow(source, platform):
+    _load_bench()
     """An answer inside the cap proves it is not slow (the
     restored/probed searcher answering is exactly that proof):
     lift the bench and reset the graduated streak."""
@@ -1752,9 +1772,11 @@ def _clear_search_slow(source, platform):
     _search_slow_streak.pop(key, None)
     _search_bench_noted_at.pop(key + ("slow",), None)
     _release_search_probe(source, platform, "slow")
+    _schedule_bench_flush()
 
 
 def _note_dead_endpoint(source, platform, host):
+    _load_bench()
     """Record a proven-NXDOMAIN address host for one source+platform.
 
     The candidate races second-wave while benched (it may return a
@@ -1778,6 +1800,7 @@ def _note_dead_endpoint(source, platform, host):
         fresh = key not in _dead_endpoints
         _dead_endpoints[key] = (now + DEAD_ENDPOINT_BENCH_SECONDS, host)
         _dead_hosts[host] = now + DEAD_ENDPOINT_BENCH_SECONDS
+    _schedule_bench_flush()
     if fresh:
         log.info("dead endpoint benched source=%s platform=%s host=%s "
                  "for %ds", source.get("name"), platform, host,
@@ -1785,6 +1808,7 @@ def _note_dead_endpoint(source, platform, host):
 
 
 def _dead_endpoint_benched(source, platform):
+    _load_bench()
     with _dead_lock:
         entry = _dead_endpoints.get(
             (source["id"], source.get("script_hash"), platform))
@@ -1798,6 +1822,7 @@ def _fake_tier_key(source, platform):
 
 
 def _note_fake_tier(source, platform, claimed, actual, title):
+    _load_bench()
     """Record one proven claimed>actual verdict, per claimed tier.
 
     Strikes count DISTINCT songs only, per claimed tier: the
@@ -1857,6 +1882,7 @@ def _note_fake_tier(source, platform, claimed, actual, title):
         if benched:
             entry["until"] = now + FAKE_TIER_BENCH_SECONDS
         strikes = entry["strikes"]
+    _schedule_bench_flush()
     if fresh:
         log.info("fake tier benched source=%s platform=%s "
                  "claimed=%s cap=%s strikes=%d for %ds",
@@ -1865,6 +1891,7 @@ def _note_fake_tier(source, platform, claimed, actual, title):
 
 
 def _clear_fake_tier(source, platform, claimed):
+    _load_bench()
     """A genuine delivery at `claimed`: that tier (and any
     lower faked tier, which the same bytes also prove) is
     served after all, so its strikes and bench clear. It
@@ -1886,18 +1913,298 @@ def _clear_fake_tier(source, platform, claimed):
             tiers.pop(tier, None)
         if not tiers:
             _fake_tier.pop(key, None)
+    _schedule_bench_flush()
 
 
 def _fake_tier_benched(source, platform, token):
     """Is this source+platform benched for racing `token`
     (that exact claimed tier proven fake on distinct
     songs)? Other tiers are judged on their own verdicts."""
+    _load_bench()
     key = _fake_tier_key(source, platform)
     if key is None or token not in TOKEN_ORDER:
         return False
     with _dead_lock:
         entry = (_fake_tier.get(key) or {}).get(token)
     return bool(entry and entry["until"] > time.monotonic())
+
+
+
+# -- bench persistence ----------------------------------------------
+# Searcher benches (unsupported/error/slow), fake-tier strikes and
+# dead-endpoint verdicts are proven facts about a source, paid for
+# with timeouts and fake bytes. In memory only, every deploy
+# (several a day) forgot them all: the first prefetch batch after
+# a restart re-asked the 3.5s-timeout searcher, the fake flac24bit
+# candidate re-entered the first wave and re-armed the grace
+# clock, and NXDOMAIN hosts were re-probed. Persisted like
+# health/identity, load-once, debounced write; monotonic
+# expiries convert through wall clock, capped at the longest
+# bench any of these tables can hold.
+_BENCH_MAX_SECONDS = 1800.0
+
+
+def _bench_path():
+    return Path(settings.song_cache_dir) / "resolve-bench.json"
+
+
+def _bench_persist_ready():
+    # Same dev/test-box guard as provider_qishui's seen rings:
+    # the default cache path holding only persist files is a
+    # previous test run, not production.
+    path = _bench_path()
+    if str(path.parent) != "/opt/imun/cache":
+        return True
+    try:
+        return any(entry.name not in (
+            "feed-seen.json", "feed-seen.json.tmp",
+            "resolve-bench.json", "resolve-bench.json.tmp")
+            for entry in path.parent.iterdir())
+    except OSError:
+        return False
+
+
+def _load_bench():
+    # Whole load under the lock: a concurrent benched-check
+    # returning early mid-merge read "not benched" for a
+    # searcher the file was about to restore.
+    if _bench_loaded:
+        return
+    with _bench_lock:
+        _load_bench_locked()
+
+
+def _load_bench_locked():
+    global _bench_loaded
+    if _bench_loaded:
+        return
+    _bench_loaded = True
+    if not _bench_persist_ready():
+        return
+    try:
+        raw = _read_capped(_bench_path())
+        data = json.loads(raw)
+    except FileNotFoundError:
+        return
+    except Exception as exc:
+        _warn_persist("bench-load",
+                      f"{type(exc).__name__}: {exc}")
+        return
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return
+    now_wall, now_mono = time.time(), time.monotonic()
+    saved = data.get("saved_at")
+    if not isinstance(saved, (int, float)) \
+            or not math.isfinite(saved) \
+            or saved > now_wall + 3600 \
+            or saved < now_wall - _BENCH_MAX_SECONDS:
+        return
+
+    def mono(wall):
+        if not isinstance(wall, (int, float)) \
+                or not math.isfinite(wall):
+            return None
+        return now_mono + (wall - now_wall)
+
+    def until(wall):
+        value = mono(wall)
+        if value is None or value <= now_mono \
+                or value > now_mono + _BENCH_MAX_SECONDS:
+            return None
+        return value
+
+    def key_of(row, width):
+        if not isinstance(row, list) or len(row) != width:
+            return None
+        source_id, script_hash, platform = row[0], row[1], row[2]
+        if not isinstance(source_id, int) \
+                or isinstance(source_id, bool) \
+                or not (script_hash is None
+                        or isinstance(script_hash, str)) \
+                or not isinstance(platform, str) or not platform:
+            return None
+        return (source_id, script_hash, platform)
+
+    def streak_of(value):
+        return value if isinstance(value, int) \
+            and not isinstance(value, bool) \
+            and 0 < value <= 1000 else 0
+
+    restored = 0
+    for row in (data.get("unsupported") or [])[-512:]:
+        key = key_of(row, 7)
+        if key is None or not isinstance(row[3], str):
+            continue
+        key = key + (row[3],)
+        exp, streak = until(row[4]), streak_of(row[5])
+        if exp is not None:
+            _search_unsupported_until.setdefault(key, exp)
+            noted = mono(row[6])
+            if noted is not None:
+                _search_bench_noted_at.setdefault(
+                    key + ("unsupported",), noted)
+            restored += 1
+        if streak:
+            _search_unsupported_streak.setdefault(key, streak)
+    for name, untils, streaks, kind in (
+            ("error", _search_error_until,
+             _search_error_streak, "error"),
+            ("slow", _search_slow_until,
+             _search_slow_streak, "slow")):
+        for row in (data.get(name) or [])[-512:]:
+            key = key_of(row, 6)
+            if key is None:
+                continue
+            exp, streak = until(row[3]), streak_of(row[4])
+            if exp is not None:
+                untils.setdefault(key, exp)
+                noted = mono(row[5])
+                if noted is not None:
+                    _search_bench_noted_at.setdefault(
+                        key + (kind,), noted)
+                restored += 1
+            if streak:
+                streaks.setdefault(key, streak)
+    for row in (data.get("fake") or [])[-512:]:
+        key = key_of(row, 9)
+        if key is None or row[3] not in TOKEN_ORDER:
+            continue
+        strikes = streak_of(row[4])
+        last = mono(row[7])
+        if not strikes or last is None \
+                or now_mono - last > FAKE_TIER_BENCH_SECONDS:
+            continue
+        songs = {}
+        if isinstance(row[8], list):
+            for song in row[8][-32:]:
+                if isinstance(song, list) and len(song) == 2 \
+                        and isinstance(song[0], str):
+                    at = mono(song[1])
+                    if at is not None:
+                        songs[song[0][:64]] = at
+        entry = {"strikes": strikes,
+                 "cap": row[5] if row[5] in TOKEN_ORDER else "128k",
+                 "until": until(row[6]) or 0.0,
+                 "songs": songs, "last_at": last}
+        with _dead_lock:
+            _fake_tier.setdefault(key, {}).setdefault(
+                row[3], entry)
+        restored += 1
+    for row in (data.get("dead") or [])[-512:]:
+        key = key_of(row, 5)
+        exp = until(row[3]) if key else None
+        if key is None or exp is None \
+                or not isinstance(row[4], str) or not row[4]:
+            continue
+        with _dead_lock:
+            _dead_endpoints.setdefault(key, (exp, row[4][:253]))
+        restored += 1
+    for row in (data.get("dead_hosts") or [])[-512:]:
+        if isinstance(row, list) and len(row) == 2 \
+                and isinstance(row[0], str) and row[0]:
+            exp = until(row[1])
+            if exp is not None:
+                with _dead_lock:
+                    _dead_hosts.setdefault(row[0][:253], exp)
+    if restored:
+        log.info("bench state restored entries=%d", restored)
+
+
+def _bench_snapshot():
+    now_wall, now_mono = time.time(), time.monotonic()
+
+    def wall(mono_value):
+        return now_wall + (mono_value - now_mono) \
+            if mono_value else 0.0
+
+    unsupported = []
+    for key in set(_search_unsupported_until) | \
+            set(_search_unsupported_streak):
+        exp = _search_unsupported_until.get(key, 0)
+        if exp <= now_mono and key not in \
+                _search_unsupported_streak:
+            continue
+        unsupported.append([
+            key[0], key[1], key[2], key[3], wall(exp),
+            _search_unsupported_streak.get(key, 0),
+            wall(_search_bench_noted_at.get(
+                key + ("unsupported",), 0))])
+    payload = {"version": 1, "saved_at": now_wall,
+               "unsupported": unsupported[-512:]}
+    for name, untils, streaks, kind in (
+            ("error", _search_error_until,
+             _search_error_streak, "error"),
+            ("slow", _search_slow_until,
+             _search_slow_streak, "slow")):
+        rows = []
+        for key in set(untils) | set(streaks):
+            exp = untils.get(key, 0)
+            if exp <= now_mono and key not in streaks:
+                continue
+            rows.append([key[0], key[1], key[2], wall(exp),
+                         streaks.get(key, 0),
+                         wall(_search_bench_noted_at.get(
+                             key + (kind,), 0))])
+        payload[name] = rows[-512:]
+    fake = []
+    with _dead_lock:
+        fake_items = [(key, tier, dict(entry))
+                      for key, tiers in _fake_tier.items()
+                      for tier, entry in tiers.items()]
+        dead_items = list(_dead_endpoints.items())
+        host_items = list(_dead_hosts.items())
+    for key, tier, entry in fake_items:
+        if now_mono - entry.get("last_at", 0) \
+                > FAKE_TIER_BENCH_SECONDS:
+            continue
+        fake.append([key[0], key[1], key[2], tier,
+                     entry.get("strikes", 0), entry.get("cap"),
+                     wall(entry.get("until", 0)),
+                     wall(entry.get("last_at", 0)),
+                     [[song, wall(at)] for song, at in
+                      list((entry.get("songs") or {}).items())[-32:]]])
+    payload["fake"] = fake[-512:]
+    payload["dead"] = [[key[0], key[1], key[2], wall(exp), host]
+                       for key, (exp, host) in dead_items
+                       if exp > now_mono][-512:]
+    payload["dead_hosts"] = [[host, wall(exp)]
+                             for host, exp in host_items
+                             if exp > now_mono][-512:]
+    return payload
+
+
+def _schedule_bench_flush():
+    global _bench_timer, _bench_pending
+    try:
+        payload = _bench_snapshot()
+    except Exception:
+        log.warning("bench snapshot failed", exc_info=True)
+        return
+    with _bench_lock:
+        _bench_pending = payload
+        if _bench_timer is not None and _bench_timer.is_alive():
+            return
+        _bench_timer = threading.Timer(2.0, _flush_bench)
+        _bench_timer.daemon = True
+        _bench_timer.start()
+
+
+def _flush_bench():
+    global _bench_timer, _bench_pending
+    with _bench_lock:
+        payload, _bench_pending = _bench_pending, None
+        _bench_timer = None
+    if payload is None or not _bench_persist_ready():
+        return
+    try:
+        path = _bench_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        _warn_persist("bench-flush",
+                      f"{type(exc).__name__}: {exc}")
 
 
 def _tokens(quality, declared):
@@ -3272,6 +3579,7 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             url_host = urlsplit(url).hostname or ""
         except ValueError:
             url_host = ""
+        _load_bench()
         with _dead_lock:
             host_dead = _dead_hosts.get(url_host, 0) > time.monotonic()
         if host_dead:
@@ -4640,6 +4948,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                      req.title[:64], ",".join(platforms),
                      background)
         return None
+    _load_bench()
     searchers = []
     # Filter accounting for the log line: "no searchers" used to
     # conflate nobody-declares-search with everybody-benched,

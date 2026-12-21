@@ -133,14 +133,17 @@ struct ImunAccountSection: View {
         let new = newPassword
         currentPassword = ""
         newPassword = ""
+        let userID = api.userID
         Task { @MainActor in
             defer { changingPassword = false }
             do {
                 try await api.changePassword(current: current, new: new)
+                guard api.userID == userID else { return }
                 ToastCenter.shared.show("imun 密码已修改")
             } catch is CancellationError {
                 return
             } catch {
+                guard api.userID == userID else { return }
                 self.error = error.localizedDescription
             }
         }
@@ -333,7 +336,9 @@ struct ImunAccountPanel: View {
             Task { @MainActor in
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     await uploadAvatar(data, expectedUserID: expectedUserID)
-                } else {
+                } else if api.userID == expectedUserID {
+                    // An account switch during the load must not
+                    // land this error on the next account's panel.
                     error = "无法读取这张图片"
                 }
             }
@@ -503,7 +508,20 @@ struct ImunAccountPanel: View {
         guard api.userID == userID else { return }
         avatarBusy = true
         defer { avatarBusy = false }
-        guard let jpeg = Self.avatarJPEG(data) else {
+        // Thumbnail-decode + PNG encode + render ran on the main
+        // actor: the busy spinner never got a frame and the whole
+        // page froze for the decode of a large photo.
+        #if os(iOS)
+        let jpeg = await Task.detached(priority: .userInitiated) {
+            Self.avatarJPEG(data)
+        }.value
+        #else
+        // NSImage/NSGraphicsContext drawing stays on the main
+        // actor; the bounded thumbnail decode above already
+        // caps the work there.
+        let jpeg = Self.avatarJPEG(data)
+        #endif
+        guard let jpeg else {
             if api.userID == userID { error = "无法读取这张图片" }
             return
         }
@@ -521,7 +539,7 @@ struct ImunAccountPanel: View {
         }
     }
 
-    private static func avatarJPEG(_ rawData: Data) -> Data? {
+    nonisolated private static func avatarJPEG(_ rawData: Data) -> Data? {
         // Thumbnail-decode first: a 50MP original was fully
         // decoded (twice, with the renderer) for a 512px avatar.
         let data = boundedImageData(rawData) ?? rawData
@@ -566,7 +584,7 @@ struct ImunAccountPanel: View {
         #endif
     }
 
-    private static func boundedImageData(_ data: Data) -> Data? {
+    nonisolated private static func boundedImageData(_ data: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(
                 data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -719,14 +737,17 @@ struct ImunAccountPanel: View {
         let new = newPassword
         currentPassword = ""
         newPassword = ""
+        let userID = api.userID
         Task { @MainActor in
             defer { changingPassword = false }
             do {
                 try await api.changePassword(current: current, new: new)
+                guard api.userID == userID else { return }
                 ToastCenter.shared.show("imun 密码已修改")
             } catch is CancellationError {
                 return
             } catch {
+                guard api.userID == userID else { return }
                 self.error = error.localizedDescription
             }
         }

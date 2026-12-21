@@ -507,7 +507,8 @@ struct ImunPlaylistView: View {
                 queue = ImunSongQueue(detail.items)
                 ImunCatalogSnapshotStore.savePlaylist(detail.items, key: item.key, scope: scope)
             } catch {
-                if id == request && !Task.isCancelled {
+                if id == request && !Task.isCancelled,
+                   ImunCatalogSnapshotStore.currentScope == scope {
                     // A failed refresh keeps the songs on screen;
                     // it used to replace the whole list with the
                     // error even though the queue was still loaded.
@@ -588,7 +589,12 @@ private struct ImunPublicModes: View {
             if loadedScope != scope {
                 loadedScope = scope
                 modes = ImunCatalogSnapshotStore.modes(scope: scope)
-                if !modes.isEmpty { loaded = true }
+                // A previous account's loaded=true with no seed
+                // for this account showed 暂无可用模式 instead of
+                // the spinner while the new list was in flight,
+                // and its failed banner carried over too.
+                loaded = !modes.isEmpty
+                failed = false
             }
             do {
                 let fresh = try await ImunServerAPI.shared.modes(force: force)
@@ -598,7 +604,8 @@ private struct ImunPublicModes: View {
                 loaded = true
                 ImunCatalogSnapshotStore.saveModes(fresh, scope: scope)
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled,
+                   ImunCatalogSnapshotStore.currentScope == scope {
                     // Keep showing last-known modes on a failed
                     // refresh instead of replacing them with a
                     // retry button.

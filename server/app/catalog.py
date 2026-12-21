@@ -515,14 +515,28 @@ async def playlists(response: Response, provider: str,
     return rows
 
 
+def _catalog_remote_id(remote_id, detail):
+    # Leading-zero spellings ("0123") are the same playlist/radio
+    # as "123" everywhere else (shelf rows, favorites and playlist
+    # songs all normalize them); 422ing here made a legacy
+    # favorite/snapshot row unopenable and its retry replayed the
+    # same 422 forever. All-zero is a placeholder, not an id.
+    if not remote_id.isascii() or not remote_id.isdigit() \
+            or not 1 <= len(remote_id) <= 20:
+        raise HTTPException(422, detail)
+    normalized = remote_id.lstrip('0')
+    if not normalized:
+        raise HTTPException(422, detail)
+    return normalized
+
+
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
 async def playlist(response: Response, provider: str, remote_id: str,
                    refresh: bool = False):
     provider = provider.strip().lower()
     adapter = _adapter(provider)
     provider = adapter.name
-    if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
-        raise HTTPException(422, '歌单编号格式无效')
+    remote_id = _catalog_remote_id(remote_id, '歌单编号格式无效')
     async def fetch_detail():
         detail, degraded = await _fetch_status(
             adapter, 'playlist', remote_id)
@@ -836,6 +850,22 @@ async def search(response: Response, q: str = Query(min_length=1),
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
     failed = [a.name for a, p in zip(adapters, results) if isinstance(p, Exception)]
     if len(failed) == len(adapters):
+        # Preserve a typed 429/503 + Retry-After: flattening every
+        # all-failed search to a bare 502 made the client retry
+        # straight back into a rate-limit/maintenance window it
+        # was explicitly told to wait out (single-provider search
+        # included). Longest wait wins.
+        typed = [p for p in results
+                 if isinstance(p, HTTPException)
+                 and p.status_code in (429, 503) and p.headers
+                 and p.headers.get('Retry-After')]
+        if typed:
+            def _wait(exc):
+                try:
+                    return int(exc.headers['Retry-After'])
+                except (TypeError, ValueError):
+                    return 0
+            raise max(typed, key=_wait)
         raise HTTPException(502, '搜索暂不可用，请稍后重试')
     if failed:
         response.headers['X-Imun-Unavailable'] = ','.join(failed)
@@ -854,12 +884,18 @@ async def search(response: Response, q: str = Query(min_length=1),
         a.name for a, p in zip(adapters, results)
         if isinstance(p, tuple) and p[2]])
     pages = [p[0] for p in results if isinstance(p, tuple)]
-    # A failed provider is itself a reason to load more: its
-    # missing page is re-asked first (see _search_missing), and
-    # with More=0 the client never taps again to recover it.
+    # A failed provider is itself a reason to load more while the
+    # healthy side is still producing rows: its missing page is
+    # re-asked first (see _search_missing). But once every
+    # healthy provider is exhausted and a page came back empty,
+    # More=1 forever offered an endless load-more that only
+    # re-failed the down provider (measured: offsets 24/48 both
+    # 0 rows, More=1). The partial banner's re-search is the
+    # recovery entry from there.
+    healthy_rows = any(p[0] for p in results if isinstance(p, tuple))
     response.headers['X-Imun-More'] = (
-        '1' if failed or any(p[1] for p in results
-                             if isinstance(p, tuple)) else '0')
+        '1' if any(p[1] for p in results if isinstance(p, tuple))
+        or (failed and healthy_rows) else '0')
     # Offset and limit are per source. Interleave ranks and preserve the original provider ID.
     return [s for pair in zip_longest(*pages) for s in pair if s is not None]
 
@@ -898,8 +934,7 @@ async def radios(response: Response,
 
 @router.get('/radios/{remote_id}', response_model=CatalogDetail)
 async def radio(response: Response, remote_id: str):
-    if not remote_id.isascii() or not remote_id.isdigit() or not 1 <= len(remote_id) <= 20 or remote_id.startswith('0'):
-        raise HTTPException(422, '电台编号无效')
+    remote_id = _catalog_remote_id(remote_id, '电台编号无效')
     # No shared cache: the 120s cache handed the identical radio batch
     # to the first tap, the refresh button and every refill inside the
     # window. Each request draws a fresh page (account-signed first).
@@ -912,6 +947,20 @@ async def radio(response: Response, remote_id: str):
                 public_feeds(), 'feed', radio=remote_id)
     except (TimeoutError, UpstreamProviderError) as exc:
         raise _upstream_http_error(exc) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, '目录数据无效') from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A provider bug / transport shape the typed handlers
+        # missed 500ed the radio page (the mode feed and the
+        # cached routes already map this to a retryable 502);
+        # the client only retries 502/503/504, so a bare 500
+        # also skipped its one transient retry.
+        log.warning('radio feed failed id=%s', remote_id,
+                    exc_info=True)
+        raise HTTPException(
+            502, '该平台的公开目录暂时无法访问') from exc
     finally:
         _permits.release()
     if degraded:

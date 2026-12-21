@@ -97,6 +97,7 @@ final class StorageSpaceModel: ObservableObject {
             Self.remove(urls, keepingModifiedAfter: keepAfter, sparing: kind == .temporary ? [QishuiAudio.directory] : [])
         }.value
         message = failed ? String(localized: "部分数据未能删除") : String(localized: "已删除\(kind.title)")
+        isClearing = false; clearingAppData = nil
         await reload(clearMessage: false)
     }
 
@@ -171,6 +172,15 @@ final class StorageSpaceModel: ObservableObject {
     #endif
 
     func reload(clearMessage: Bool = true) async {
+        // A scan during a clear reads a half-deleted tree and
+        // its message/snapshot landed over the clear's result;
+        // queue it behind the clear instead (the clear's own
+        // reload then drains the pending flag).
+        guard !isClearing else {
+            reloadPending = true
+            reloadPendingClearsMessage = reloadPendingClearsMessage || clearMessage
+            return
+        }
         guard !isLoading else {
             reloadPending = true
             reloadPendingClearsMessage = reloadPendingClearsMessage || clearMessage
@@ -249,6 +259,7 @@ final class StorageSpaceModel: ObservableObject {
                 return
             }
         } catch { message = String(localized: "缓存清除失败") }
+        isClearing = false; clearingCategory = nil
         await reload(clearMessage: false)
     }
 }

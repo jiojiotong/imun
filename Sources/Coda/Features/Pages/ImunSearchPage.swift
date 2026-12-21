@@ -156,9 +156,11 @@ struct ImunSearchPage: View {
         request = id
         let term = keyword
         var start = reset ? 0 : offset
-        // Retrying a partial offset must bypass the server cache
-        // too, or it replays the same one-platform page.
-        var pageForce = force || (!reset && partialOffset == start)
+        // A load-more after a partial page must bypass the
+        // client/server page cache for the requested offset, or
+        // a cached one-platform answer replays instead of the
+        // server's missing-page recovery draw.
+        var pageForce = force || (!reset && partialOffset != nil)
         loading = true
         error = nil
         defer { if id == request { loading = false } }
@@ -181,20 +183,22 @@ struct ImunSearchPage: View {
                 }
                     .joined(separator: "、")
                 partial = names.isEmpty ? "" : "\(names)暂时无法搜索，已显示其他来源。"
+                offset = start + limit
+                hasMore = page.hasMore
                 if page.unavailable.isEmpty {
                     partialOffset = nil
-                    offset = start + limit
-                    hasMore = page.hasMore
                 } else {
-                    // Do not advance: advancing would skip the failed
-                    // platform's results at this offset for good.
-                    // Load-more retries this offset (forced) until
-                    // the platform answers; the banner's 重新搜索
-                    // remains the way to start over.
+                    // Advance anyway: the server re-asks the failed
+                    // platform's missing page first on the next
+                    // load-more (its missing-offset walk), while
+                    // the healthy platform serves the requested
+                    // page. Holding the offset here (the old rule)
+                    // trapped the search on page one for as long
+                    // as one platform stayed down -- every
+                    // load-more replayed the same partial page and
+                    // the healthy platform's later results were
+                    // unreachable.
                     partialOffset = start
-                    offset = start
-                    hasMore = true
-                    return
                 }
                 if next.songs.count > old.count || !page.hasMore || extraPages >= 4 {
                     return

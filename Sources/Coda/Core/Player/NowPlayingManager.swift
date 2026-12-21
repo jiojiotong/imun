@@ -226,7 +226,13 @@ final class NowPlayingManager {
         let rawRate = sameTrack
             ? (info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? (player?.isPlaying == true ? 1.0 : 0.0))
             : (player?.isPlaying == true ? 1.0 : 0.0)
-        let rate = rawRate.isFinite ? min(max(rawRate, 0), 4) : 0
+        // A new track publishes metadata while it is still
+        // resolving: claiming rate 1 there let the system
+        // extrapolate the lock-screen progress through the whole
+        // resolve/load silence, then snap it back at first sound.
+        let rate = NowPlayingRatePlan.effective(
+            requested: rawRate, isPlaying: player?.isPlaying == true,
+            showsPlaybackLoading: player?.showsPlaybackLoading == true)
         // Same track: keep the artwork already published instead of
         // dropping it and re-downloading on every duration refresh
         // (the lock screen flickered to a placeholder each time).
@@ -287,7 +293,12 @@ final class NowPlayingManager {
         let duration = info[MPMediaItemPropertyPlaybackDuration] as? Double ?? 0
         let safeElapsed = elapsed.isFinite
             ? min(max(elapsed, 0), duration > 0 ? duration : 86_400) : 0
-        let safeRate = rate.isFinite ? min(max(rate, 0), 4) : 0
+        // Same clamp as metadata: callers pass intent-based
+        // rates (seek/toggle while buffering) that would run
+        // the lock-screen clock over silence.
+        let safeRate = NowPlayingRatePlan.effective(
+            requested: rate, isPlaying: player?.isPlaying == true,
+            showsPlaybackLoading: player?.showsPlaybackLoading == true)
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = safeElapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = safeRate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
