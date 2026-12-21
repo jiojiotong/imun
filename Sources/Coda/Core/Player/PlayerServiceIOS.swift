@@ -3126,22 +3126,33 @@ final class PlayerService: ObservableObject {
         // cache actor) overlaps the probe instead of queueing
         // behind it; a rejected/superseded install cancels it,
         // which discards its session.
+        // Snapshot the main-actor state before the async lets: the
+        // && autoclosure on the writer condition does not inherit
+        // this function's isolation, so reading enableAudioCache /
+        // isTrial inside it is a compile error.
+        let trialSnapshot = isTrial
+        let shouldWriteStreamCache = writesStreamCache && remoteURL != nil
+            && SettingsManager.shared.enableAudioCache && !trialSnapshot
+        let requestedQualitySnapshot = SettingsManager.shared.preferredPlaybackQuality.rawValue
+        let servedQualitySnapshot = servedQuality
+        let unblockSourceSnapshot = unblockSource
+        let externalBitrateSnapshot = externalBitrate
+        let offlineScopeSnapshot = AccountStore.shared.offlineScope
         async let probeResult = AudioPlaybackFormat.probe(
             from: asset.url,
-            needsDuration: !isTrial && track.durationMS > 60_000)
+            needsDuration: !trialSnapshot && track.durationMS > 60_000)
         async let writerResult: StreamingAudioCacheWriter? =
-            writesStreamCache && remoteURL != nil
-                && SettingsManager.shared.enableAudioCache && !isTrial
+            shouldWriteStreamCache
             ? await StreamingAudioCacheWriter.make(
                 url: remoteURL!, track: track,
                 // Always the requested (preferred) tier as the key:
                 // writing the served tier under always-highest made
                 // the entry invisible to the jymaster read key.
-                requestedQuality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
-                servedQuality: servedQuality,
-                source: unblockSource.map(AudioCacheSource.unblock) ?? .netease,
-                servedBitrate: unblockSource == nil ? nil : externalBitrate,
-                scope: AccountStore.shared.offlineScope)
+                requestedQuality: requestedQualitySnapshot,
+                servedQuality: servedQualitySnapshot,
+                source: unblockSourceSnapshot.map(AudioCacheSource.unblock) ?? .netease,
+                servedBitrate: unblockSourceSnapshot == nil ? nil : externalBitrateSnapshot,
+                scope: offlineScopeSnapshot)
             : nil
         let probe = await probeResult
         guard generation == resolveGeneration, !Task.isCancelled else {
