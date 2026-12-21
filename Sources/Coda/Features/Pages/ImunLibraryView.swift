@@ -1342,6 +1342,12 @@ struct ImunPersonalListDetail: View {
             }
             loaded = true
             message = ""
+            // Preheat the head so play-all / an early tap is a
+            // server cache hit, like the catalog playlist page.
+            let tracks = ImunSongQueue(songs).tracks
+            if !tracks.isEmpty {
+                PlayerService.shared.warmPlaylistHead(tracks)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -1491,5 +1497,10 @@ struct ImunLikedSongsDetail: View {
         .frame(minWidth: 300, minHeight: 360)
         .monoPageBackground()
         .modifier(ToastOverlay())
+        .task {
+            if !queue.tracks.isEmpty {
+                PlayerService.shared.warmPlaylistHead(queue.tracks)
+            }
+        }
     }
 }

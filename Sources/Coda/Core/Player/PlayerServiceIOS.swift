@@ -840,6 +840,40 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Entry points
 
+    /// Registers queue metadata in the platform catalog. Only
+    /// the starting track is needed before first sound (and
+    /// `startPlaying` restores it); registering a several-
+    /// thousand-song playlist synchronously on the tap path was
+    /// main-thread dictionary work delaying the resolve task.
+    /// Small queues keep the old synchronous behaviour; large
+    /// ones restore the rest in chunks that yield the main
+    /// actor between slices -- every later consumer (advance,
+    /// quality menu, add-to-playlist) restores its own track
+    /// on demand, so nothing waits on the tail.
+    private func restoreQueueMetadata(_ tracks: [Track], startingAt startIndex: Int) {
+        guard tracks.count > 64 else {
+            tracks.forEach { PlatformMusicAPI.shared.restore($0) }
+            return
+        }
+        if tracks.indices.contains(startIndex) {
+            PlatformMusicAPI.shared.restore(tracks[startIndex])
+        }
+        let rest = tracks.enumerated()
+            .filter { $0.offset != startIndex }
+            .map(\.element)
+        Task { @MainActor in
+            var index = 0
+            while index < rest.count {
+                let end = min(index + 256, rest.count)
+                for track in rest[index..<end] {
+                    PlatformMusicAPI.shared.restore(track)
+                }
+                index = end
+                await Task.yield()
+            }
+        }
+    }
+
     /// - Parameter context: the place these tracks came from. Supplying it
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
@@ -861,7 +895,6 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
-        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         if let context { recordRecent(context) }
         leaveFMPreferences()
         advancingAfterFailure = false
@@ -882,6 +915,7 @@ final class PlayerService: ObservableObject {
             currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex], userInitiated: true)
+        restoreQueueMetadata(tracks, startingAt: startIndex)
         // Warm the next six in parallel with the first song's
         // resolve, not after it starts sounding.
         scheduleUpdatePrefetch()
@@ -901,7 +935,6 @@ final class PlayerService: ObservableObject {
     /// (see `startPlaying` / `resolveAndLoad`).
     func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
         guard !tracks.isEmpty else { return }
-        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         leaveFMPreferences()
         advancingAfterFailure = false
         playNextHistory.removeAll()
@@ -919,6 +952,7 @@ final class PlayerService: ObservableObject {
             currentIndex = startIndex
         }
         startPlaying(activeQueue[currentIndex], userInitiated: true)
+        restoreQueueMetadata(tracks, startingAt: startIndex)
         scheduleUpdatePrefetch()
         resetQishuiContinuation()
         prefetchQishuiContinuationIfNeeded()
@@ -1566,7 +1600,7 @@ final class PlayerService: ObservableObject {
             warmNextSourceIfNeeded()
         }
         // The queue cache-fill window opens early (see
-        // PrefetchWindowPlan): 20s into the song the next tracks
+        // PrefetchWindowPlan): 8s into the song the next tracks
         // start landing on the phone at low transfer priority, so
         // an early skip is a local file instead of a resolve plus
         // CDN buffering. The old 90s-from-the-end opening left
@@ -3081,56 +3115,25 @@ final class PlayerService: ObservableObject {
         // A resolved address is not always the song: a restricted track
         // can come back as a few seconds of spoken copyright notice
         // ("only plays in the Kugou player"), and the probe cannot always
-        // tell — it passes an address through when it cannot measure a
+        // tell -- it passes an address through when it cannot measure a
         // bitrate. Measure the asset itself before anything plays: a real
         // song is minutes long, a notice is seconds. Anything that cannot
-        // be measured, and any trial preview, plays as before.
-        if !isTrial, track.durationMS > 60_000 {
-            let url = asset.url
-            let actualSeconds: Double = await withTaskGroup(of: Double.self) { group in
-                group.addTask {
-                    guard let duration = try? await AVURLAsset(url: url).load(.duration) else { return -1 }
-                    let seconds = duration.seconds
-                    return seconds.isFinite && seconds >= 0 ? seconds : -1
-                }
-                group.addTask {
-                    // 1.5s cap: past it the asset plays unmeasured
-                    // anyway, so a longer cap only delays 起播 on a
-                    // slow CDN (the server already probe-verified
-                    // the address; this check only catches spoken
-                    // notices, which report their short duration
-                    // as soon as metadata lands).
-                    do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { }
-                    return -1
-                }
-                defer { group.cancelAll() }
-                return await group.next() ?? -1
-            }
-            guard generation == resolveGeneration, !Task.isCancelled else {
-                if let cacheLease { releaseAudioCacheLease(cacheLease) }
-                if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
-                return .superseded
-            }
-            if actualSeconds >= 0, actualSeconds < 15 {
-                if let cacheLease { releaseAudioCacheLease(cacheLease) }
-                if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
-                return .rejected
-            }
-        }
-        guard generation == resolveGeneration, !Task.isCancelled else {
-            if let cacheLease { releaseAudioCacheLease(cacheLease) }
-            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
-            return .superseded
-        }
-        clearEngine()
-        releaseCurrentPlaybackResources()
-        audioCacheLease = cacheLease
-        offlinePlaybackLease = offlineLease
-        let installationID = engineInstallationID
-        let sourceID = currentUnblockSourceID
-        if writesStreamCache, let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
-            let writer = await StreamingAudioCacheWriter.make(
-                url: remoteURL, track: track,
+        // be measured, and any trial preview, plays as before. The same
+        // single asset load also answers the deck's output format, so
+        // the two metadata fetches no longer stack serially (1.5s + 2s
+        // of caps, two CDN round trips) in front of first sound.
+        // The stream-cache writer's session setup (settings +
+        // cache actor) overlaps the probe instead of queueing
+        // behind it; a rejected/superseded install cancels it,
+        // which discards its session.
+        async let probeResult = AudioPlaybackFormat.probe(
+            from: asset.url,
+            needsDuration: !isTrial && track.durationMS > 60_000)
+        async let writerResult: StreamingAudioCacheWriter? =
+            writesStreamCache && remoteURL != nil
+                && SettingsManager.shared.enableAudioCache && !isTrial
+            ? await StreamingAudioCacheWriter.make(
+                url: remoteURL!, track: track,
                 // Always the requested (preferred) tier as the key:
                 // writing the served tier under always-highest made
                 // the entry invisible to the jymaster read key.
@@ -3139,12 +3142,37 @@ final class PlayerService: ObservableObject {
                 source: unblockSource.map(AudioCacheSource.unblock) ?? .netease,
                 servedBitrate: unblockSource == nil ? nil : externalBitrate,
                 scope: AccountStore.shared.offlineScope)
+            : nil
+        let probe = await probeResult
+        guard generation == resolveGeneration, !Task.isCancelled else {
+            (await writerResult)?.cancel()
+            if let cacheLease { releaseAudioCacheLease(cacheLease) }
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            return .superseded
+        }
+        if probe.durationSeconds >= 0, probe.durationSeconds < 15 {
+            (await writerResult)?.cancel()
+            if let cacheLease { releaseAudioCacheLease(cacheLease) }
+            if let offlineLease { Task { try? await OfflineStore.shared.release(offlineLease) } }
+            return .rejected
+        }
+        clearEngine()
+        releaseCurrentPlaybackResources()
+        audioCacheLease = cacheLease
+        offlinePlaybackLease = offlineLease
+        let installationID = engineInstallationID
+        let sourceID = currentUnblockSourceID
+        if writesStreamCache, remoteURL != nil,
+           SettingsManager.shared.enableAudioCache, !isTrial {
+            let writer = await writerResult
             guard generation == resolveGeneration, installationID == engineInstallationID else {
                 writer?.cancel()
                 return .superseded
             }
             streamCache = writer
             engine.httpDataSink = writer.map { writer in { chunk in writer.receive(chunk) } }
+        } else {
+            (await writerResult)?.cancel()
         }
         engine.sampleSink = AudioSpectrum.shared.makeStreamingSink()
         engine.onStateChanged = { [weak self] in
@@ -3193,7 +3221,7 @@ final class PlayerService: ObservableObject {
         // Remote streams get a deep buffer whatever tier was
         // served (an unknown tier used to fall to the 8s floor
         // even when the bytes were lossless): with the cache fill
-        // opening 20s into the song, an 8s cushion is what a
+        // opening 8s into the song, an 8s cushion is what a
         // marginal CDN drains between underruns. Local files
         // cannot underrun on the network and keep the floor.
         let extendedBuffer = !asset.url.isFileURL
@@ -3209,7 +3237,8 @@ final class PlayerService: ObservableObject {
         let wantsPlayback = (isPlaying || playbackIntentGeneration == generation)
             && !interruptionActive
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: wantsPlayback, bufferDuration: bufferDuration)
+                                       autoplay: wantsPlayback, bufferDuration: bufferDuration,
+                                       probedFormat: .some(probe.format))
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if !loaded {
             // Single failure path: release what this install took

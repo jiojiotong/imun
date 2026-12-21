@@ -369,18 +369,56 @@ final class BodianMusicAPI {
     /// page boundaries and stops on the reported total, not the row count.
     func allPages(_ path: String, extra: [(String, String)] = [], field: String, firstPage: Int,
                           maxItems: Int = 2000) async throws -> [[String: Any]] {
-        var rows: [[String: Any]] = []
-        var page = firstPage
-        while rows.count < maxItems {
+        func fetch(_ page: Int) async throws -> (rows: [[String: Any]], total: Int?) {
             let data = try await data(path, extra + [("pn", String(page)), ("rn", "100")])
             let batch = data["resultList"] as? [[String: Any]] ?? data[field] as? [[String: Any]] ?? []
-            rows += batch
-            let total = Self.int(data["total"])
-            let fetched = (page - firstPage + 1) * 100
-            guard !batch.isEmpty, total.map({ fetched < $0 }) ?? (batch.count == 100) else { break }
-            page += 1
+            return (batch, Self.int(data["total"]))
         }
-        return rows
+        let first = try await fetch(firstPage)
+        var rows = first.rows
+        // The first page reports the total, so every remaining
+        // page number is known: fetch them four at a time
+        // instead of serially (a 2,000-song list paid twenty
+        // round trips back to back before showing anything).
+        // Assembly stays in page order and truncates at the
+        // first short/empty page, exactly like the serial loop.
+        guard let total = first.total, first.rows.count == 100 else {
+            var page = firstPage
+            while rows.count < maxItems {
+                let fetched = (page - firstPage + 1) * 100
+                guard !rows.isEmpty, total.map({ fetched < $0 }) ?? (rows.count % 100 == 0) else { break }
+                page += 1
+                let next = try await fetch(page)
+                if next.rows.isEmpty { break }
+                rows += next.rows
+                if next.rows.count < 100 { break }
+            }
+            return Array(rows.prefix(maxItems))
+        }
+        let pageCount = min((min(total, maxItems) + 99) / 100, (maxItems + 99) / 100)
+        guard pageCount > 1 else { return Array(rows.prefix(maxItems)) }
+        var pages: [Int: [[String: Any]]] = [firstPage: first.rows]
+        try await withThrowingTaskGroup(of: (Int, [[String: Any]]).self) { group in
+            var next = firstPage + 1
+            let last = firstPage + pageCount - 1
+            func enqueue() {
+                guard next <= last else { return }
+                let page = next
+                next += 1
+                group.addTask { @MainActor in (page, try await fetch(page).rows) }
+            }
+            for _ in 0..<min(4, pageCount - 1) { enqueue() }
+            for try await (page, batch) in group {
+                pages[page] = batch
+                enqueue()
+            }
+        }
+        for page in firstPage..<(firstPage + pageCount) {
+            guard let batch = pages[page], !batch.isEmpty else { break }
+            if page != firstPage { rows += batch }
+            if batch.count < 100 { break }
+        }
+        return Array(rows.prefix(maxItems))
     }
 
     func playlistDetail(_ reference: BodianPlaylistReference) async throws -> (playlist: ProviderPlaylist?, songs: [ProviderSong]) {

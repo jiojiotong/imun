@@ -224,7 +224,7 @@ class PrefetchOwnerFixTests(StateMixin):
             gate = R._get_prefetch_gate()
             holders = [asyncio.create_task(
                 gate.acquire(0, lambda: False, f"hold{i}"))
-                for i in range(3)]
+                for i in range(R.PREFETCH_CONCURRENCY)]
             await asyncio.sleep(0.02)
             request = req()
             key0 = R._prefetch_key(request, 7)
@@ -245,7 +245,7 @@ class PrefetchOwnerFixTests(StateMixin):
             # Let the dropped item wake and run its finally.
             await asyncio.sleep(0.05)
             self.assertIn(key, R._prefetch_inflight)
-            for i in range(3):
+            for i in range(R.PREFETCH_CONCURRENCY):
                 gate.release(0, f"hold{i}")
             await asyncio.sleep(0.05)
         with patch.object(R, "_resolve_track",

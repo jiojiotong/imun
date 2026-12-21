@@ -116,22 +116,29 @@ _host_breaker_until = {}     # host -> monotonic
 # 3MB 2.59s -> 0.76s, 25MB 6.81s -> 5.41s; fast-CDN
 # (50MB/s) overhead is one parallel setup (~50ms on a
 # 1.5MB file, faster from 3MB up).
-DOWNLOAD_SEGMENTS = 4
+# Production 2026-12-21 (91 landed, median 9.0MB / 4.4s /
+# 2.96MB/s, sf6-cdn-tos n=77 median 2.82MB/s at 4 segments
+# = ~0.7MB/s per connection): the per-connection throttle
+# still binds, so two more segments buy ~1.5x on the median
+# file. Bench at 0.8MB/s/connection, 9MB: 4 segments 2.95s,
+# 6 segments ~2.0s. A CDN refusing 6-way concurrency falls
+# back to single-stream exactly as a 4-way refusal did.
+DOWNLOAD_SEGMENTS = 6
 DOWNLOAD_SEGMENT_MIN_BYTES = 1 * 1024 * 1024
 DOWNLOAD_FIRST_RANGE_BYTES = 128 * 1024
 # Segment count scales with the remainder after the head so
-# a ~1MB file does not burst 4 connections for ~220KiB
+# a ~1MB file does not burst 6 connections for ~150KiB
 # pieces: ~512KiB per segment, 2..DOWNLOAD_SEGMENTS. That
 # keeps the global slot cap (below) the binding constraint
-# when several downloads run at once -- 4 workers x 4
-# segments queue on the 12 slots instead of opening 16 CDN
+# when several downloads run at once -- 4 workers x 6
+# segments queue on the 16 slots instead of opening 24 CDN
 # connections and crowding the resolve race's probe traffic
-# sharing the same HTTP pool.
+# sharing the same HTTP pool (64-connection cap).
 DOWNLOAD_SEGMENT_TARGET_BYTES = 512 * 1024
-# Global cap across downloads: 4 workers x 4 segments would
-# otherwise open 16 CDN connections at once and crowd out the
+# Global cap across downloads: 4 workers x 6 segments would
+# otherwise open 24 CDN connections at once and crowd out the
 # probe/lx.request traffic sharing the same HTTP client pool.
-_download_segment_slots = threading.Semaphore(12)
+_download_segment_slots = threading.Semaphore(16)
 COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
                               # pinned a sync worker indefinitely

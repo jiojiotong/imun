@@ -122,8 +122,15 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         }
     }
 
+    /// - Parameter probedFormat: outer nil = not probed yet (the
+    ///   deck probes here); `.some(nil)` = probed, no format --
+    ///   use the default without probing a second time. The
+    ///   player probes once for format + duration together and
+    ///   hands the format down, instead of the deck re-fetching
+    ///   the same metadata serially after it.
     func load(_ source: URL, identifier: Int? = nil,
-              startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8) async -> Bool {
+              startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
+              probedFormat: AVAudioFormat?? = nil) async -> Bool {
         clear()
         endedNaturally = false
         let deadline = ContinuousClock.now + Self.loadTimeout
@@ -135,7 +142,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         initialSeek = Self.sanitizedPosition(startAt)
         isSeeking = true
         transition(to: .loading)
-        let format = await AudioPlaybackFormat.load(from: source)
+        let format: AVAudioFormat?
+        if let probedFormat {
+            format = probedFormat
+        } else {
+            format = await AudioPlaybackFormat.load(from: source)
+        }
         guard itemID == id, !Task.isCancelled else { return false }
         // NaN/inf/huge bufferDuration trapped the Int() below.
         let bufferDuration = bufferDuration.isFinite

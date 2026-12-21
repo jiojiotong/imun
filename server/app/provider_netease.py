@@ -15,7 +15,13 @@ from .transport import UpstreamProviderError, request_json
 log = logging.getLogger('imun.netease_catalog')
 
 _API = "https://music.163.com/api"
-_BATCH = 50
+# Song-detail batch size (playlist membership + search cover
+# fill). Upstream honors 200 ids per /v3/song/detail call at
+# sublinear cost (live 2026-12-21: 50 ids 2.29s, 100 2.41s,
+# 200 2.68s, all complete). At 50, a 1000-song playlist was 20
+# batches behind a 6-wide semaphore = 4 serial waves; at 200
+# it is 5 batches in one wave. The c= query stays ~2.4k chars.
+_BATCH = 200
 
 
 def _id(value: object) -> str:
@@ -663,7 +669,8 @@ class NeteaseCatalog(CatalogProvider):
         self._check_account_key()
         if not remote_id or _id(remote_id) != remote_id:
             raise ValueError("Invalid NetEase playlist ID")
-        detail_deadline = time.monotonic() + self._DETAIL_DEADLINE
+        detail_started = time.monotonic()
+        detail_deadline = detail_started + self._DETAIL_DEADLINE
         # Account cookie first: anonymous detail answers a shell /
         # truncated trackIds for some playlists the account can see
         # whole. A known-stale cookie is withheld and the answer is
@@ -818,6 +825,10 @@ class NeteaseCatalog(CatalogProvider):
                         "served=%d of %d", remote_id, len(items), len(ids))
         if degraded:
             account_netease.note_degraded()
+        log.info("netease playlist detail timing playlist=%s "
+                 "songs=%d batches=%d degraded=%s ms=%d",
+                 remote_id, len(items), len(tasks), degraded,
+                 int((time.monotonic() - detail_started) * 1000))
         return CatalogDetail(id=summary.id, provider=self.name, kind="playlist", title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
                              play_count=summary.play_count,

@@ -149,7 +149,11 @@ final class PlaylistContent: ObservableObject {
             let ids = Set(loaded.trackIds.map(\.id))
             merge(privileges: response.privileges, retaining: ids)
             isLoading = false
-            await save(scope: scope, token: token)
+            // No snapshot save here: loadRemainingTracks saves
+            // once at the end. Saving the whole (growing) list
+            // before the first remaining chunk -- and again
+            // after every chunk -- serialized a full encode +
+            // atomic write between each 500-song fetch.
             try await loadRemainingTracks(generation: generation, scope: scope, token: token, background: background)
         } catch {
             guard await current(generation, scope: scope, token: token, background: background) else { return }
@@ -159,21 +163,70 @@ final class PlaylistContent: ObservableObject {
     }
 
     private func loadRemainingTracks(generation: Int, scope: String?, token: UUID?, background: Bool) async throws {
-        guard let detail, tracks.count < detail.trackIds.count else { return }
+        guard let detail, tracks.count < detail.trackIds.count else {
+            await save(scope: scope, token: token)
+            return
+        }
         isLoadingMore = true
         let loadedIDs = Set(tracks.map(\.id))
         let remaining = detail.trackIds.map(\.id).filter { !loadedIDs.contains($0) && !reducedRecommendationIDs.contains($0) }
-        for chunk in stride(from: 0, to: remaining.count, by: 500)
-            .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
-            guard await current(generation, scope: scope, token: token, background: background) else { return }
-            let response = try await tracksLoader(chunk)
-            guard await current(generation, scope: scope, token: token, background: background) else { return }
-            let known = Dictionary((tracks + response.songs).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-            tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
-                .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
-            merge(privileges: response.privileges)
+        let chunks = stride(from: 0, to: remaining.count, by: 500)
+            .map { Array(remaining.dropFirst($0).prefix(500)) }
+        guard !chunks.isEmpty else {
             await save(scope: scope, token: token)
+            return
         }
+        // The remaining ids are all known up front, so the
+        // 500-song chunks are independent: fetch four at a time
+        // instead of serially (a 5,000-song playlist paid ten
+        // round trips back to back, plus a full snapshot save
+        // between each). Chunks apply in arrival order -- the
+        // rebuild below re-orders by trackIds either way -- and
+        // a failed chunk does not discard the ones that landed:
+        // they persist, and only the missing ids refetch next
+        // time (the interrupted-sync contract).
+        var firstError: Error?
+        var superseded = false
+        await withTaskGroup(of: Result<NeteaseAPI.SongDetailResponse, Error>.self) { group in
+            var next = 0
+            func enqueue() {
+                guard next < chunks.count else { return }
+                let chunk = chunks[next]
+                next += 1
+                group.addTask { @MainActor [tracksLoader] in
+                    do { return .success(try await tracksLoader(chunk)) }
+                    catch { return .failure(error) }
+                }
+            }
+            for _ in 0..<min(4, chunks.count) { enqueue() }
+            for await result in group {
+                guard await current(generation, scope: scope, token: token, background: background) else {
+                    superseded = true
+                    group.cancelAll()
+                    continue
+                }
+                enqueue()
+                switch result {
+                case .success(let response):
+                    let known = Dictionary((tracks + response.songs).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+                    tracks = (self.detail?.trackIds ?? []).compactMap { known[$0.id] }
+                        .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
+                    merge(privileges: response.privileges)
+                case .failure(let error):
+                    if firstError == nil { firstError = error }
+                }
+            }
+        }
+        // Persist whatever landed, once -- including on the
+        // error and superseded paths (the store's token check
+        // keeps a superseded save from overwriting a newer
+        // snapshot). Cancellation alone does not void the
+        // partial progress; a generation/scope change does.
+        if generation == loadGeneration, scope == accountScope() {
+            await save(scope: scope, token: token, ignoringCancellation: true)
+        }
+        if superseded { return }
+        if let firstError { throw firstError }
     }
 
     private func valid(_ generation: Int, scope: String?) -> Bool {
@@ -189,8 +242,9 @@ final class PlaylistContent: ObservableObject {
         return valid(generation, scope: scope)
     }
 
-    private func save(scope: String?, token: UUID?) async {
-        guard let snapshots, let scope, let token, var detail, scope == accountScope(), !Task.isCancelled else { return }
+    private func save(scope: String?, token: UUID?, ignoringCancellation: Bool = false) async {
+        guard let snapshots, let scope, let token, var detail, scope == accountScope(),
+              ignoringCancellation || !Task.isCancelled else { return }
         detail.tracks = tracks
         try? await snapshots.save(.init(detail: detail, privileges: privileges), scope: scope, token: token)
     }

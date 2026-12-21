@@ -210,7 +210,32 @@ final class QueuePrefetcher {
         // second failure) are cancelled instead of finishing into
         // the void; cancelling a completed task is a no-op.
         defer { prefetched.values.forEach { $0.cancel() } }
-        while let track = tracks.first(where: { !visitedTrackIDs.contains($0.id) && !pendingDownloadTrackIDs.contains($0.id) }) {
+        // Tracks cooling down before their one retry. The retry
+        // used to sleep in place at the head of the window, so
+        // one transient failure stalled every later track's
+        // fill for the whole delay; now later tracks fill first
+        // and the retry runs when its delay expires.
+        var retryNotBefore: [Int: Date] = [:]
+        while true {
+            let now = Date()
+            guard let track = tracks.first(where: {
+                !visitedTrackIDs.contains($0.id)
+                    && !pendingDownloadTrackIDs.contains($0.id)
+                    && (retryNotBefore[$0.id].map { $0 <= now } ?? true)
+            }) else {
+                let cooling = tracks.compactMap { candidate -> Date? in
+                    guard !visitedTrackIDs.contains(candidate.id),
+                          !pendingDownloadTrackIDs.contains(candidate.id),
+                          let until = retryNotBefore[candidate.id],
+                          until > now else { return nil }
+                    return until
+                }
+                guard let earliest = cooling.min() else { break }
+                try? await Task.sleep(
+                    for: .seconds(max(0, earliest.timeIntervalSinceNow)))
+                guard isCurrent(ticket) else { return }
+                continue
+            }
             guard isCurrent(ticket) else { return }
             visitedTrackIDs.insert(track.id)
             // Settled unless the iteration is cut short (suspend /
@@ -313,8 +338,10 @@ final class QueuePrefetcher {
                     retriedTrackIDs.insert(track.id)
                     settled = false
                     visitedTrackIDs.remove(track.id)
-                    try? await Task.sleep(for: retryDelay)
-                    guard isCurrent(ticket) else { return }
+                    let delay = retryDelay.components
+                    retryNotBefore[track.id] = Date().addingTimeInterval(
+                        Double(delay.seconds)
+                            + Double(delay.attoseconds) / 1e18)
                 }
             }
         }

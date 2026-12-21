@@ -1081,7 +1081,7 @@ final class ImunServerAPI: ObservableObject {
         let (data, response) = try await send("v1/catalog/modes",
             query: force ? [.init(name: "refresh", value: "true")] : [],
             timeout: Self.catalogTimeout, surfaceDegraded: true)
-        let decoded: [Mode] = try decode(data)
+        let decoded: [Mode] = try await decodeOffMain(data)
         // Duplicate ids glitch the tile row's ForEach identity and
         // a blank title renders an empty tile; first sighting wins.
         var seen = Set<String>()
@@ -1107,7 +1107,7 @@ final class ImunServerAPI: ObservableObject {
         // spinning past the last answerable moment.
         let (data, _) = try await send("v1/catalog/modes/\(mode.id)",
                                        timeout: Self.feedTimeout)
-        return try decode(data)
+        return try await decodeOffMain(data)
     }
 
     func playlists(provider: String, force: Bool = false) async throws -> [ImunCatalogItem] {
@@ -1116,7 +1116,7 @@ final class ImunServerAPI: ObservableObject {
             let (data, response) = try await send("v1/catalog/radios",
                 query: force ? [.init(name: "refresh", value: "true")] : [],
                 timeout: Self.catalogTimeout, surfaceDegraded: true)
-            let items: [ImunCatalogItem] = try decode(data)
+            let items: [ImunCatalogItem] = try await decodeOffMain(data)
             // The playlist shelf filters kind/provider; the radio
             // shelf did not, so a malformed row rendered as a
             // radio card that opened the wrong detail route.
@@ -1132,7 +1132,7 @@ final class ImunServerAPI: ObservableObject {
         let (data, response) = try await send("v1/catalog/playlists", query: query,
                                               timeout: Self.catalogTimeout,
                                               surfaceDegraded: true)
-        let items: [ImunCatalogItem] = try decode(data)
+        let items: [ImunCatalogItem] = try await decodeOffMain(data)
         let shelf = items.filter {
             $0.provider == provider
                 && ($0.kind == "playlist" || $0.kind == "radio")
@@ -1178,7 +1178,7 @@ final class ImunServerAPI: ObservableObject {
         let (data, response) = try await send("v1/catalog/search/songs",
                                               query: queryItems, timeout: 31,
                                               surfaceDegraded: true)
-        let items: [ImunCatalogItem] = try decode(data)
+        let items: [ImunCatalogItem] = try await decodeOffMain(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
         let page = ImunSongPage(items: items.filter {
                             $0.kind == "song" && !$0.title.isEmpty
@@ -1221,7 +1221,7 @@ final class ImunServerAPI: ObservableObject {
             "v1/catalog/" + route, query: query,
             timeout: item.kind == "radio" ? Self.feedTimeout : Self.catalogTimeout,
             surfaceDegraded: true)
-        let value: ImunCatalogDetail = try decode(data)
+        let value: ImunCatalogDetail = try await decodeOffMain(data)
         guard value.provider == item.provider, value.id == remoteID, value.kind == item.kind else { throw ImunAPIError.decoding }
         // Radio details are feed batches, not immutable playlists:
         // caching one for 600s handed the same batch to every
@@ -1234,7 +1234,7 @@ final class ImunServerAPI: ObservableObject {
 
     func favorites() async throws -> [ImunFavorite] {
         let (data, _) = try await send("v1/me/favorites", authenticated: true)
-        return try decode(data)
+        return try await decodeOffMain(data)
     }
 
     /// Server-side id normalization (`_normalize_remote_id`):
@@ -1428,6 +1428,19 @@ final class ImunServerAPI: ObservableObject {
     private func decode<T: Decodable>(_ data: Data) throws -> T {
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw ImunAPIError.decoding }
+    }
+
+    /// Large catalog payloads (playlist detail, shelves,
+    /// search, mode batches) decode off the main actor: this
+    /// class is @MainActor, so the synchronous decode of a
+    /// several-thousand-item playlist blocked scrolling and
+    /// the tap that was waiting on it.
+    private func decodeOffMain<T: Decodable & Sendable>(
+        _ data: Data, as type: T.Type = T.self) async throws -> T {
+        try await Task.detached(priority: .userInitiated) {
+            do { return try JSONDecoder().decode(T.self, from: data) }
+            catch { throw ImunAPIError.decoding }
+        }.value
     }
 
     /// URLRequest.timeoutInterval is an idle timeout: a response
@@ -1744,7 +1757,7 @@ extension ImunServerAPI {
     }
     func personalSongs(_ id: Int) async throws -> [ImunCatalogItem] {
         let (data, _) = try await send("v1/me/playlists/\(id)/songs", authenticated: true)
-        return try decode(data)
+        return try await decodeOffMain(data)
     }
 }
 

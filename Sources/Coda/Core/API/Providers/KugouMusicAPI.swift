@@ -1383,10 +1383,9 @@ final class KugouMusicAPI {
     private func publicPlaylistSongs(globalID: String) async throws -> [ProviderSong] {
         let pageSize = 200
         let maxSongs = 10_000
-        var rows: [[String: Any]] = []
-        while rows.count < maxSongs {
+        func fetch(begin: Int) async throws -> (rows: [[String: Any]], total: Int) {
             let response = try await upstreamRequest("/pubsongs/v2/get_other_list_file_nofilt", params: [
-                "global_collection_id": globalID, "begin_idx": String(rows.count),
+                "global_collection_id": globalID, "begin_idx": String(begin),
                 "pagesize": String(pageSize), "area_code": "1", "plat": "1", "type": "1",
                 "mode": "1", "personal_switch": "1", "extend_fields": "abtags,hot_cmt,popularization"
             ])
@@ -1395,13 +1394,67 @@ final class KugouMusicAPI {
                   let page = data["songs"] as? [[String: Any]] else {
                 throw ProviderRequestError.decoding("酷狗公开歌单歌曲格式异常")
             }
-            let total = Self.int(data["count"])
-            if page.isEmpty {
+            return (page, Self.int(data["count"]))
+        }
+        let first = try await fetch(begin: 0)
+        var rows = first.rows
+        let total = first.total
+        if first.rows.isEmpty {
+            guard total <= 0 else { throw ProviderRequestError.decoding("酷狗歌单歌曲未完整返回，请重试") }
+            return []
+        }
+        // The first page reports the total, so the remaining
+        // offsets are known: fetch four pages at a time instead
+        // of serially (200/page made a 2,000-song playlist ten
+        // round trips before anything showed). Assembly stays
+        // in offset order; a short page mid-list (omitted rows
+        // shift the offsets) falls back to the serial fill
+        // below from wherever assembly stopped.
+        let wanted = total > 0 ? min(total, maxSongs) : maxSongs
+        if first.rows.count == pageSize, wanted > pageSize {
+            // Known total: every offset is known. Unknown total:
+            // speculate one batch of four at a time so a short
+            // playlist never triggers fetches for all 10,000.
+            while rows.count < wanted {
+                let base = rows.count
+                let begins = total > 0
+                    ? Array(stride(from: base, to: wanted, by: pageSize))
+                    : (0..<4).map { base + $0 * pageSize }
+                        .filter { $0 < maxSongs }
+                var pages: [Int: [[String: Any]]] = [:]
+                try await withThrowingTaskGroup(of: (Int, [[String: Any]]).self) { group in
+                    var next = 0
+                    func enqueue() {
+                        guard next < begins.count else { return }
+                        let begin = begins[next]
+                        next += 1
+                        group.addTask { (begin, try await fetch(begin: begin).rows) }
+                    }
+                    for _ in 0..<min(4, begins.count) { enqueue() }
+                    for try await (begin, page) in group {
+                        pages[begin] = page
+                        enqueue()
+                    }
+                }
+                var ended = false
+                for begin in begins {
+                    guard let page = pages[begin], !page.isEmpty else {
+                        ended = true; break
+                    }
+                    rows.append(contentsOf: page)
+                    if page.count < pageSize { ended = true; break }
+                }
+                if ended || total > 0 { break }
+            }
+        }
+        while rows.count < wanted {
+            let page = try await fetch(begin: rows.count)
+            if page.rows.isEmpty {
                 guard total <= rows.count else { throw ProviderRequestError.decoding("酷狗歌单歌曲未完整返回，请重试") }
                 break
             }
-            rows.append(contentsOf: page)
-            if total > 0 ? rows.count >= total : page.count < pageSize { break }
+            rows.append(contentsOf: page.rows)
+            if total > 0 ? rows.count >= total : page.rows.count < pageSize { break }
         }
         return rows.prefix(maxSongs).compactMap(Self.mapCloudPlaylistTrack)
     }
@@ -1421,11 +1474,9 @@ final class KugouMusicAPI {
         let auth = playlistIdentity
         guard !auth.userId.isEmpty, !auth.token.isEmpty else { return [] }
         let pid = "\(listID)"
-        var all: [[String: Any]] = []
-        var page = 1
         let pageSize = 200
         let maxSongs = 10_000
-        repeat {
+        func fetch(page: Int) async throws -> [[String: Any]] {
             let body: [String: Any] = [
                 "listid": pid,
                 "page": page,
@@ -1440,12 +1491,36 @@ final class KugouMusicAPI {
             ]
             let json = try await cloudlistRequest("/v4/get_list_all_file", params: ["listid": pid, "page": "\(page)", "pagesize": "200"], data: body)
             try Self.validatePlaylistMutation(json)
-            let pageTracks = Self.deepArrays(json, names: ["songs", "songlist", "list", "info", "files", "data"])
-            all.append(contentsOf: pageTracks)
-            if all.count >= maxSongs { break }
-            if pageTracks.count < pageSize { break }
-            page += 1
-        } while page <= maxSongs / pageSize
+            return Self.deepArrays(json, names: ["songs", "songlist", "list", "info", "files", "data"])
+        }
+        var all = try await fetch(page: 1)
+        // No total is reported, so speculate four pages at a
+        // time and truncate at the first short page -- the
+        // serial loop's stop rule. A playlist that ends inside
+        // a speculative batch wastes at most three page fetches;
+        // a long one no longer pays a round trip per 200 songs.
+        var page = 2
+        while all.count >= pageSize, all.count < maxSongs,
+              page <= maxSongs / pageSize {
+            let batch = Array(page...min(page + 3, maxSongs / pageSize))
+            var pages: [Int: [[String: Any]]] = [:]
+            try await withThrowingTaskGroup(of: (Int, [[String: Any]]).self) { group in
+                for candidate in batch {
+                    group.addTask { (candidate, try await fetch(page: candidate)) }
+                }
+                for try await (candidate, rows) in group {
+                    pages[candidate] = rows
+                }
+            }
+            var ended = false
+            for candidate in batch {
+                guard let rows = pages[candidate] else { ended = true; break }
+                all.append(contentsOf: rows)
+                if rows.count < pageSize { ended = true; break }
+            }
+            if ended { break }
+            page += batch.count
+        }
         if all.count > maxSongs {
             all = Array(all.prefix(maxSongs))
         }

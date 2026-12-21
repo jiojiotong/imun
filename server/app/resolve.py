@@ -211,7 +211,19 @@ DEMOTE_STREAK = 5            # consecutive failures before second-wave demotion
 DEMOTE_PROBATION_SECONDS = 1800  # demoted source retries first wave after this
 DEMOTE_PENALTY = 50
 PREFETCH_LIMIT = 10
-PREFETCH_CONCURRENCY = 3
+PREFETCH_CONCURRENCY = 4    # production 2026-12-21 (213 prefetch
+                            # dones): queue_ms p75=5090, 46/213
+                            # queued >=6s behind 3 slots while a
+                            # cold race holds its slot through
+                            # identity search + tier exposure.
+                            # Replaying those arrivals/work times
+                            # through the gate, 4 slots cut the
+                            # simulated queue p75 4163 -> 1494ms
+                            # (5 slots: 0, but worker pending /
+                            # search contention was already visible
+                            # at 3 -- busy is the guardrail, and
+                            # foreground keeps its pending reserve
+                            # either way)
 PREFETCH_QUEUE_LIMIT = 20   # queued+running prefetch tasks, hard bound
 # Prefetch priorities: the playing song's own resolve is foreground
 # and never queues here at all; inside the queue the next-track
@@ -321,7 +333,7 @@ IDENTITY_KEYWORD_SOFT_CAP = 2.5  # a keyword that has an answer never eats
                                 # two kw workers
 BACKGROUND_IDENTITY_TIMEOUT = 6.0  # prefetch has no listener: search longer
 BACKGROUND_KEYWORD_SOFT_CAP = 2.5
-BACKGROUND_IDENTITY_CONCURRENCY = 3  # prefetch identity searches running
+BACKGROUND_IDENTITY_CONCURRENCY = 4  # prefetch identity searches running
                                 # at once, globally, matching prefetch
                                 # concurrency: at 2 the third song of
                                 # every warm batch queued a full search
@@ -331,12 +343,15 @@ BACKGROUND_IDENTITY_CONCURRENCY = 3  # prefetch identity searches running
                                 # warm-batch tail at 7-12s, busy=0 and
                                 # no upstream refusals -- the cap, not
                                 # the upstream, was the serializer).
-                                # Per platform only the healthiest
+                                # Per platform the least-loaded
                                 # searcher launches first (hedge rules
-                                # below), so 3 songs put at most 3
-                                # first-wave calls on a platform's
-                                # searchers; foreground searches bypass
-                                # this cap
+                                # below; _search_active spreads
+                                # concurrent searches over the two kw
+                                # searchers instead of piling all of
+                                # them on the healthiest), so 4 songs
+                                # put at most 2 first-wave calls on
+                                # one searcher; foreground searches
+                                # bypass this cap
 IDENTITY_PHASE_DELAY = 0.3   # carried race gets a head start over searching;
                             # qs carried sources almost never win in
                             # production, so 0.7s was pure added latency
@@ -659,6 +674,15 @@ _search_probe_claims = {}  # (source_id, script_hash, platform,
                            # restored hedge that never launched
                            # (healthy searcher answered first),
                            # so a claim can never wedge probing
+_search_active = {}        # (source_id, platform) -> identity
+                           # search calls in flight right now.
+                           # Every concurrent search launched the
+                           # same healthiest kw searcher first
+                           # (3 prefetches = 3 calls on one worker,
+                           # the hedge idle), so pick latency
+                           # carried that worker's queue; the
+                           # keyword queue now orders by this
+                           # count, health breaking ties.
 _dead_endpoints = {}       # (source_id, script_hash, platform)
                                # -> (monotonic expiry, host): returned
                                # address host proven NXDOMAIN
@@ -679,9 +703,15 @@ _bench_lock = threading.Lock()
 _tier_latency = {}         # (source_id, script_hash, platform,
                                # token) -> [seconds] recent genuine
                                # (claimed == proven) live deliveries,
-                               # for the adaptive exposure floor;
-                               # in-memory only, a restart relearns
-                               # at the full floor
+                               # for the adaptive exposure floor.
+                               # Persisted with the bench snapshot:
+                               # deploys land minutes apart and a
+                               # restart used to relearn from zero
+                               # at the full 4.5s floor, holding
+                               # prefetch slots the samples had
+                               # already proven unnecessary
+                               # (production 2026-12-21 grace cuts
+                               # waited median 4.55s)
 _prefetch_satisfied = {}   # no-duration digest|quality -> monotonic
                                # expiry of the last 200 prefetch
 _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
@@ -1665,12 +1695,29 @@ def _clear_search_unsupported(source, platform, action):
     _schedule_bench_flush()
 
 
+_SEARCH_EMPTY_RE = re.compile(
+    # The searcher ANSWERED: this catalog has no such song.
+    # Scripts raise instead of returning an empty list
+    # (production 2026-12-21: 20 of 110 identity search errors
+    # were 未找到相关歌曲 from the two kw searchers). Counting
+    # it as an error error-benched both kw searchers after two
+    # cold songs -- the pool sat at 1-2 searchers -- blocked
+    # the absence proof so the miss could not negative-cache,
+    # and launched hedges against a verdict already given.
+    r"未找到|没找到|没有找到|找不到|没搜到|无搜索结果|暂无结果"
+    r"|no results|no songs? found|song not found",
+    re.I)
+
+
 def _search_error_category(exc):
-    """busy / unsupported / timeout / error for one LXError."""
+    """busy / unsupported / empty / timeout / error for one
+    LXError. "empty" is an answered search with no hits."""
     if _is_busy(exc):
         return "busy"
     if _is_search_unsupported(exc):
         return "unsupported"
+    if _SEARCH_EMPTY_RE.search(str(exc)):
+        return "empty"
     if isinstance(exc, LXTimeout) or re.search(
             r"timeout|timed out|超时", str(exc), re.I):
         return "timeout"
@@ -2106,6 +2153,18 @@ def _load_bench_locked():
             if exp is not None:
                 with _dead_lock:
                     _dead_hosts.setdefault(row[0][:253], exp)
+    for row in (data.get("tier_latency") or [])[-512:]:
+        key = key_of(row, 5)
+        if key is None or row[3] not in TOKEN_ORDER \
+                or not isinstance(row[4], list):
+            continue
+        samples = [value for value in row[4][-TIER_LATENCY_SAMPLES:]
+                   if isinstance(value, (int, float))
+                   and not isinstance(value, bool)
+                   and math.isfinite(value) and 0 < value <= 30]
+        if samples:
+            _tier_latency.setdefault(key + (row[3],), samples)
+            restored += 1
     if restored:
         log.info("bench state restored entries=%d", restored)
 
@@ -2170,6 +2229,11 @@ def _bench_snapshot():
     payload["dead_hosts"] = [[host, wall(exp)]
                              for host, exp in host_items
                              if exp > now_mono][-512:]
+    payload["tier_latency"] = [
+        [key[0], key[1], key[2], key[3],
+         list(samples[-TIER_LATENCY_SAMPLES:])]
+        for key, samples in list(_tier_latency.items())[-512:]
+        if samples]
     return payload
 
 
@@ -3663,6 +3727,9 @@ def _note_tier_latency(candidate, ms):
     if candidate.source.get("id") is None or candidate.undeclared \
             or candidate.claimed_token != candidate.token or ms <= 0:
         return
+    # Load first: scheduling a flush from an unloaded process
+    # would snapshot empty bench tables over the persisted ones.
+    _load_bench()
     key = (candidate.source["id"],
            candidate.source.get("script_hash"),
            candidate.platform, candidate.token)
@@ -3672,6 +3739,7 @@ def _note_tier_latency(candidate, ms):
     while len(_tier_latency) >= 512:
         _tier_latency.pop(next(iter(_tier_latency)), None)
     _tier_latency[key] = samples
+    _schedule_bench_flush()
 
 
 def _candidate_exposure(candidate, full):
@@ -5159,6 +5227,16 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     searchers = capped + [
         (item[2], item[3], item[4], item[5])
         for item in restored_items]
+    restored_keys = {(item[2]["id"], item[3])
+                     for item in restored_items}
+    # Only unsupported probes are cut early by the keyword loop:
+    # they proved they cannot search at all. A slow/error probe
+    # is a capable searcher recovering -- it may hold the only
+    # pick (its platform has no healthy searcher), so it keeps
+    # the full soft-cap window.
+    unsupported_keys = {(item[2]["id"], item[3])
+                        for item in restored_items
+                        if item[1] == "unsupported"}
     deadline_at = time.monotonic() + timeout
     # Per-searcher outcome counts for the miss/pick log line.
     # answered: the searcher replied (hits or empty). busy:
@@ -5245,7 +5323,7 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                 # why, so dead searchers were invisible.
                 category = _search_error_category(exc)
                 log.log(
-                    logging.INFO if category == "busy"
+                    logging.INFO if category in ("busy", "empty")
                     else logging.WARNING,
                     "identity search error source=%s platform=%s "
                     "action=%s ms=%d category=%s reason=%s",
@@ -5266,6 +5344,17 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             category = _search_error_category(exc)
             if category == "busy":
                 return [], "busy"
+            if category == "empty":
+                # Answered, no such song in this catalog (see
+                # _SEARCH_EMPTY_RE): counts toward the absence
+                # proof, clears benches like any answer, and is
+                # health-neutral exactly like an empty results
+                # list. It used to error-bench the kw searchers
+                # and block the negative cache.
+                _clear_search_error(source, platform)
+                _clear_search_slow(source, platform)
+                _clear_search_unsupported(source, platform, action)
+                return [], "answered"
             if category == "unsupported":
                 # Bench this SPELLING only. Some scripts declare
                 # search but only answer musicSearch.
@@ -5287,6 +5376,12 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                             retry_exc)
                         if retry_category == "busy":
                             return [], "busy"
+                        if retry_category == "empty":
+                            _clear_search_error(source, platform)
+                            _clear_search_slow(source, platform)
+                            _clear_search_unsupported(
+                                source, platform, "musicSearch")
+                            return [], "answered"
                         if retry_category == "unsupported":
                             _note_search_unsupported(
                                 source, platform, "musicSearch")
@@ -5484,7 +5579,9 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         return await _identity_keyword_search(
             req, searchers, deadline_at, background, one,
             is_exact, sort_key, counts, search_started,
-            cache_key, platforms, benched_round)
+            cache_key, platforms, benched_round,
+            restored_keys=restored_keys,
+            unsupported_keys=unsupported_keys)
     finally:
         if slot_counted:
             _background_identity_active -= 1
@@ -5494,7 +5591,9 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                                    background, one, is_exact,
                                    sort_key, counts, search_started,
                                    cache_key, platforms,
-                                   benched_round=None):
+                                   benched_round=None,
+                                   restored_keys=(),
+                                   unsupported_keys=()):
     """Keyword rounds of one identity search (slot already held).
 
     Per keyword and platform only the healthiest searcher
@@ -5569,6 +5668,15 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                 continue
             queues.setdefault(platform, []).append(
                 (source, action, effective))
+        for platform, queue in queues.items():
+            # Least-loaded healthy searcher first (health order
+            # breaks ties; restored probes stay behind healthy
+            # ones): concurrent searches all launching the same
+            # healthiest kw searcher queued on one worker while
+            # its hedge sat idle (see _search_active).
+            queue.sort(key=lambda item: (
+                (item[0]["id"], platform) in restored_keys,
+                _search_active.get((item[0]["id"], platform), 0)))
         pending = {}      # task -> platform
         task_meta = {}    # task -> (source_id, platform)
         task_source = {}  # task -> source dict (slow bench)
@@ -5590,6 +5698,8 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                 BACKGROUND_KEYWORD_SOFT_CAP if background
                 else IDENTITY_KEYWORD_SOFT_CAP))
 
+        launched_keys = []
+
         def launch(platform):
             if not queues.get(platform):
                 return False
@@ -5599,6 +5709,15 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             pending[task] = platform
             task_meta[task] = (source["id"], platform)
             task_source[task] = source
+            # Counted at launch, synchronously: counting inside
+            # the task let every concurrent search build its
+            # queue before any attempt ran, so all of them still
+            # picked the same healthiest searcher. Released in
+            # the keyword finally below.
+            active_key = (source["id"], platform)
+            _search_active[active_key] = \
+                _search_active.get(active_key, 0) + 1
+            launched_keys.append(active_key)
             launched_at[task] = time.monotonic()
             platform_started_at.setdefault(
                 platform, launched_at[task])
@@ -5799,6 +5918,28 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                         launch(platform)
                 if confident_found:
                     break
+                if pending and keyword_answered and all(
+                        task_meta[task] in unsupported_keys
+                        for task in pending) and not any(
+                        (source["id"], platform)
+                        not in unsupported_keys
+                        for platform, queue in queues.items()
+                        for source, _a, _e in queue):
+                    # Every healthy (and every capable restored)
+                    # searcher has given its verdict; only
+                    # unsupported probes -- proven unable to
+                    # search at all -- are still out. Waiting
+                    # out the soft cap
+                    # for them held each keyword ~1.1s past the
+                    # healthy answer in production (kw answered
+                    # ~1.4s, cap 2.5s, identity miss median
+                    # ~5.5s over two keywords) and blocked the
+                    # absence proof. The finally below counts
+                    # them abandoned and drops their platforms
+                    # from the proof -- they were benched before
+                    # the search, an unanswered probe does not
+                    # un-prove that.
+                    break
                 if has_acceptable_exact() and grace_end is None:
                     # Acceptable exact but unconfirmed: give
                     # stragglers a short grace, not the full
@@ -5867,6 +6008,15 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                         now - platform_started_at.get(
                             platform, launched_at[task]) \
                         >= SEARCH_SLOW_FAIR_WINDOW_SECONDS
+                    if task_meta[task] in unsupported_keys:
+                        # An unsupported probe that never answered:
+                        # its platform leaves the absence proof
+                        # (it was benched before this search; the
+                        # probe was a recovery chance, not a
+                        # verdict the proof must wait for). No
+                        # slow bench from this alone -- the
+                        # fair-window rule below still decides.
+                        benched_round.add(task_meta[task])
                     if background and (task_fair or platform_fair) \
                             and not has_acceptable_exact():
                         benched_round.add(task_meta[task])
@@ -5875,6 +6025,13 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                                               platform)
                 _cancel_background(list(pending))
                 pending.clear()
+            for active_key in launched_keys:
+                remaining_active = \
+                    _search_active.get(active_key, 1) - 1
+                if remaining_active > 0:
+                    _search_active[active_key] = remaining_active
+                else:
+                    _search_active.pop(active_key, None)
         exact = [h for h in hits if is_exact(h)]
         answered_by_keyword.append(set(answered_platforms))
         for h in exact:

@@ -2151,21 +2151,44 @@ final class QQMusicAPI {
         var seen = Set(firstPage.map(\.identityKey))
         var begin = firstPage.count
 
-        while true {
-            let detailURL = "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(listID)&loginUin=\(loginUin)&hostUin=0&song_begin=\(begin)&song_num=\(pageSize)&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        // No total is reported, so speculate four pages at a
+        // time and truncate at the first short/empty/failed
+        // page -- the serial loop's stop rules, in offset
+        // order. A long playlist no longer pays a round trip
+        // per 300 songs before anything shows; one ending
+        // inside a batch wastes at most three page fetches.
+        func fetch(begin: Int) async -> (rawCount: Int, songs: [ProviderSong])? {
+            let detailURL = "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(listID)&loginUin=\(loginUin)&hostUin=0&song_begin=\(begin)&song_num=\(pageSize)&format=json&inCharset=utf8&outCharset=utf8&notice=0&platform=yqq.json&needNewCode=0"
             guard let detailJson = try? await get(detailURL, referer: "https://y.qq.com/n/yqq/playlist", cookie: cookie),
                   let cdlist = detailJson["cdlist"] as? [[String: Any]],
                   let songlist = cdlist.first?["songlist"] as? [[String: Any]],
-                  !songlist.isEmpty else { break }
-
+                  !songlist.isEmpty else { return nil }
             let pageSongs = songlist.compactMap { item -> ProviderSong? in
                 let raw = (item["track_info"] as? [String: Any]) ?? item
                 return song(from: raw)
             }
-            let newSongs = pageSongs.filter { seen.insert($0.identityKey).inserted }
-            songs.append(contentsOf: newSongs)
-            if songlist.count < pageSize || newSongs.isEmpty { break }
-            begin += songlist.count
+            return (songlist.count, pageSongs)
+        }
+        while true {
+            let begins = (0..<4).map { begin + $0 * pageSize }
+            var pages: [Int: (rawCount: Int, songs: [ProviderSong])?] = [:]
+            await withTaskGroup(of: (Int, (rawCount: Int, songs: [ProviderSong])?).self) { group in
+                for candidate in begins {
+                    group.addTask { (candidate, await fetch(begin: candidate)) }
+                }
+                for await (candidate, page) in group {
+                    pages[candidate] = page
+                }
+            }
+            var ended = false
+            for candidate in begins {
+                guard let page = pages[candidate] ?? nil else { ended = true; break }
+                let newSongs = page.songs.filter { seen.insert($0.identityKey).inserted }
+                songs.append(contentsOf: newSongs)
+                begin += page.rawCount
+                if page.rawCount < pageSize || newSongs.isEmpty { ended = true; break }
+            }
+            if ended { break }
         }
         return songs
     }

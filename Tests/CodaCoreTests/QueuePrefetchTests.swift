@@ -123,12 +123,12 @@ struct PlaybackQueuePlanTests {
     }
 
     @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() {
-        // A 4-minute song: the fill opens 20s in, so the next song
+        // A 4-minute song: the fill opens 8s in, so the next song
         // is a local file for any later skip. It used to open at
         // 150s, leaving every earlier skip on the network path.
-        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 20)
-        #expect(!PrefetchWindowPlan.shouldOpen(position: 19.9, duration: 240))
-        #expect(PrefetchWindowPlan.shouldOpen(position: 20, duration: 240))
+        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 8)
+        #expect(!PrefetchWindowPlan.shouldOpen(position: 7.9, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpen(position: 8, duration: 240))
         // The 90s-from-the-end point is still the latest opening:
         // a 100s song opens at 10s, not 20s.
         #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 10)
@@ -384,7 +384,9 @@ struct QueuePrefetchTests {
             retryDelay: .milliseconds(10))
 
         prefetcher.update(try request([1, 2, 3]))
-        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
+        // Track 2's retry cools down behind track 3 instead of
+        // sleeping at the head of the window: 3 lands first.
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [3, 2] }
         #expect(log.resolved.sorted() == [2, 2, 3])
     }
 

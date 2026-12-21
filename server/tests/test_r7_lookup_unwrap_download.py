@@ -350,11 +350,11 @@ class Round7BTest(unittest.TestCase):
         self.assertEqual(
             json.loads(sidecar.read_text())["sha256"],
             hashlib.sha256(content).hexdigest())
-        # Head range + 4 parallel segment ranges, no plain GET.
+        # Head range + 6 parallel segment ranges, no plain GET.
         self.assertEqual(seen["plain"], 0)
-        self.assertEqual(len(seen["ranges"]), 5)
+        self.assertEqual(len(seen["ranges"]), 7)
         joined = "\n".join(records)
-        self.assertIn("segments=4", joined)
+        self.assertIn("segments=6", joined)
         self.assertIn("host=cdn.example", joined)
         self.assertIn("mb_s=", joined)
         queue_ms = int(re.search(r"queue_ms=(\d+)", joined).group(1))
@@ -401,11 +401,11 @@ class Round7BTest(unittest.TestCase):
         self.assertEqual(count(1024 * 1024), 2)
         self.assertEqual(count(1536 * 1024), 3)
         self.assertEqual(count(2 * 1024 * 1024), 4)
-        self.assertEqual(count(40 * 1024 * 1024), 4)
+        self.assertEqual(count(40 * 1024 * 1024), 6)
 
     def test_midsize_download_segments(self):
         # 320k-sized file: under the old 8MB threshold it was
-        # single-connection; now head + 4 segments, no plain GET.
+        # single-connection; now head + 6 segments, no plain GET.
         content = big_audio(6)
         seen, mock = self.range_client(content)
         with mock:
@@ -414,8 +414,8 @@ class Round7BTest(unittest.TestCase):
         landed = list(self.local.glob("wy_123_flac_*.flac"))
         self.assertEqual(landed[0].read_bytes(), content)
         self.assertEqual(seen["plain"], 0)
-        self.assertEqual(len(seen["ranges"]), 5)
-        # 1.5MB: remainder ~1.37MB -> 3 segments, not 4.
+        self.assertEqual(len(seen["ranges"]), 7)
+        # 1.5MB: remainder ~1.37MB -> 3 segments, not 6.
         content = big_audio(2)[:1536 * 1024]
         seen, mock = self.range_client(content)
         with mock:

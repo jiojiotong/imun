@@ -331,7 +331,8 @@ class QishuiRestorePersistTest(unittest.IsolatedAsyncioTestCase):
 class NeteasePartialPlaylistTest(unittest.IsolatedAsyncioTestCase):
     async def test_one_failed_batch_serves_partial(self):
         catalog = NeteaseCatalog()
-        ids = list(range(1, 121))
+        # 520 ids = batches of 200/200/120; the middle one fails.
+        ids = list(range(1, 521))
         row = {'id': 7, 'name': 'P', 'trackCount': len(ids),
                'trackIds': [{'id': i} for i in ids], 'tracks': []}
         calls = {'n': 0}
@@ -351,8 +352,8 @@ class NeteasePartialPlaylistTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(account_netease, 'saved_cookies',
                           return_value={}):
             detail, degraded = await catalog.playlist_with_status('7')
-        self.assertEqual(len(detail.items), 70)
-        self.assertEqual(detail.track_count, 70)
+        self.assertEqual(len(detail.items), 320)
+        self.assertEqual(detail.track_count, 320)
         self.assertTrue(degraded)
 
     async def test_playlist_detail_sends_account_cookie(self):

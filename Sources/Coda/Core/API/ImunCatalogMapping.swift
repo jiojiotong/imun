@@ -213,10 +213,29 @@ extension ImunCatalogItem {
     }
 }
 
+/// Mode-start redraw policy: when the first drawn batch is
+/// entirely recent/current, a second draw usually fixes it --
+/// but awaiting it unconditionally stacked a second full feed
+/// wait (server budget 25s) in front of first sound even
+/// though the first batch was playable. Race the redraw
+/// against a short grace; past it, play the first batch
+/// least-recent-first (the existing exhausted-pool fallback).
+enum ModeRedrawPlan {
+    static let graceSeconds: TimeInterval = 2.5
+    static func shouldRace(hasPlayableFallback: Bool) -> Bool {
+        hasPlayableFallback
+    }
+}
+
 @MainActor
 struct ImunSongQueue {
     let songs: [ImunCatalogItem]
     let tracks: [Track]
+    /// Row identity lookup: `isCurrent` scanned the whole
+    /// queue per visible row per render (O(rows x queue) on a
+    /// several-thousand-song playlist).
+    let trackIDByKey: [String: Int]
+    private let indexByKey: [String: Int]
 
     init(_ items: [ImunCatalogItem] = []) {
         var seen = Set<String>()
@@ -229,11 +248,15 @@ struct ImunSongQueue {
         }
         songs = accepted
         tracks = playable
+        trackIDByKey = Dictionary(
+            uniqueKeysWithValues: zip(accepted, playable).map { ($0.key, $1.id) })
+        indexByKey = Dictionary(
+            uniqueKeysWithValues: accepted.enumerated().map { ($1.key, $0) })
     }
 
     func play(_ song: ImunCatalogItem? = nil) {
         guard !tracks.isEmpty else { return }
-        let start = song.flatMap { chosen in songs.firstIndex { $0.key == chosen.key } }.map { tracks[$0] }
+        let start = song.flatMap { indexByKey[$0.key] }.map { tracks[$0] }
         PlayerService.shared.playSourcedTracks(tracks, startAt: start)
     }
 }

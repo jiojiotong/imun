@@ -121,6 +121,24 @@ async def _acquire_permit(deadline):
                             headers={'Retry-After': '2'})
 
 
+async def _acquire_feed_permit():
+    """Permit for a tapped feed (mode/radio), or proceed without.
+
+    The permit bounds shelf/detail/search upstream concurrency,
+    but a feed tap queued behind eight in-flight shelf/search
+    draws -- or behind its own mode's background prefetch, which
+    holds the mode lock but no permit -- paid that queue in front
+    of the first song, and a prefetch-hit batch (no upstream at
+    all) waited for a permit it never needed. Feeds are already
+    single-flight per mode/radio in the provider, so proceeding
+    permit-less adds at most one upstream page per tapped feed.
+    Returns True when a permit is held (caller releases)."""
+    if _permits.locked():
+        return False
+    await _permits.acquire()
+    return True
+
+
 def _adapter(name):
     # Search already lowercases the provider; the shelf/detail
     # routes 404'd "NetEase" / " netease " for the same name.
@@ -939,7 +957,7 @@ async def radio(response: Response, remote_id: str):
     # to the first tap, the refresh button and every refill inside the
     # window. Each request draws a fresh page (account-signed first).
     deadline = time.monotonic() + 25
-    await _acquire_permit(deadline)
+    permit_held = await _acquire_feed_permit()
     try:
         async with asyncio.timeout(
                 max(0.01, deadline - time.monotonic())):
@@ -962,10 +980,18 @@ async def radio(response: Response, remote_id: str):
         raise HTTPException(
             502, '该平台的公开目录暂时无法访问') from exc
     finally:
-        _permits.release()
+        if permit_held:
+            _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
     results = _clean_catalog_rows(results, 'qishui', 'song')
+    # Warm resolves like the mode feed: a radio tap serialized
+    # the feed page and only then the first song's cold resolve.
+    try:
+        from .resolve import warm_catalog_songs
+        warm_catalog_songs(results)
+    except Exception:
+        log.warning('radio feed warm failed', exc_info=True)
     return CatalogDetail(id=remote_id, provider='qishui', kind='radio',
                          items=results, track_count=len(results))
 
@@ -1076,7 +1102,7 @@ async def mode_feed(response: Response, mode_id: str):
     # next fresh batch. The old 120s cache handed the identical batch to
     # the first tap and every queue refill inside the window, which the
     # client then replayed shuffled (熟悉模式重复, 2026-12-18).
-    await _acquire_permit(deadline)
+    permit_held = await _acquire_feed_permit()
     try:
         async with asyncio.timeout(
                 max(0.1, deadline - time.monotonic())):
@@ -1087,7 +1113,8 @@ async def mode_feed(response: Response, mode_id: str):
     except (ValueError, TypeError) as exc:
         raise HTTPException(422, '目录数据无效') from exc
     finally:
-        _permits.release()
+        if permit_held:
+            _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
     rows = _clean_catalog_rows(rows, 'qishui', 'song', cap=100)

@@ -280,7 +280,7 @@ final class NowPlayingManager {
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
             }
-            if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
+            if let image = await ImageCache.shared.image(for: url, priority: true, onCachedImage: apply) {
                 apply(image)
             }
         }

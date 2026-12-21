@@ -99,7 +99,9 @@ class CatalogStoreTests(unittest.IsolatedAsyncioTestCase):
 class ProviderConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_netease_playlist_batches_run_concurrently(self):
         catalog_provider = NeteaseCatalog()
-        ids = list(range(1, 201))
+        # 1000 ids: at the 200-id batch size this is 5 batches;
+        # 200 ids is a single batch now (peak 1 is the win).
+        ids = list(range(1, 1001))
         inflight = 0
         peak = 0
 

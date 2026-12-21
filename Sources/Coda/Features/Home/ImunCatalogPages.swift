@@ -318,9 +318,7 @@ struct ImunSongRows: View {
     }
 
     private func isCurrent(_ item: ImunCatalogItem) -> Bool {
-        guard let index = queue.songs.firstIndex(where: { $0.key == item.key }),
-              queue.tracks.indices.contains(index) else { return false }
-        return playing.trackID == queue.tracks[index].id
+        playing.trackID != nil && playing.trackID == queue.trackIDByKey[item.key]
     }
 
     private func saveRelated(_ item: ImunCatalogItem, label: String) -> some View {
@@ -494,6 +492,13 @@ struct ImunPlaylistView: View {
                 // from the offline cache) instead of an error page.
                 queue = ImunSongQueue(
                     ImunCatalogSnapshotStore.playlist(key: item.key, scope: scope))
+                // Preheat the seeded head while the fresh detail
+                // loads: this page never warmed, so play-all and
+                // early row taps paid a cold resolve the platform
+                // playlist page had already avoided.
+                if !queue.tracks.isEmpty {
+                    PlayerService.shared.warmPlaylistHead(queue.tracks)
+                }
             }
             error = nil
             loading = true
@@ -506,6 +511,9 @@ struct ImunPlaylistView: View {
                       ImunCatalogSnapshotStore.currentScope == scope else { return }
                 queue = ImunSongQueue(detail.items)
                 ImunCatalogSnapshotStore.savePlaylist(detail.items, key: item.key, scope: scope)
+                if !queue.tracks.isEmpty {
+                    PlayerService.shared.warmPlaylistHead(queue.tracks)
+                }
             } catch {
                 if id == request && !Task.isCancelled,
                    ImunCatalogSnapshotStore.currentScope == scope {
@@ -832,10 +840,41 @@ private final class ImunModeContinuation: ObservableObject {
         }
         var eligible = eligibleSongs(songs)
         if eligible.isEmpty {
-            songs = try await ImunServerAPI.shared.modeSongs(mode)
-            guard stillCurrent(generation: generation, scope: scope,
-                               sessionAtTap: sessionAtTap) else { return }
-            eligible = eligibleSongs(songs)
+            // Second draw, raced against a short grace when the
+            // first batch is playable as a least-recent fallback
+            // (see ModeRedrawPlan): a slow feed no longer stacks
+            // a second full wait in front of first sound. A
+            // redraw error with a fallback in hand also plays
+            // the fallback instead of toasting over silence.
+            let hasFallback = songs.contains {
+                !isCurrent($0) && $0.track() != nil
+            }
+            if ModeRedrawPlan.shouldRace(hasPlayableFallback: hasFallback) {
+                let redrawn: [ImunCatalogItem]? =
+                    await withTaskGroup(of: [ImunCatalogItem]?.self) { group in
+                        group.addTask {
+                            try? await ImunServerAPI.shared.modeSongs(mode)
+                        }
+                        group.addTask {
+                            try? await Task.sleep(
+                                for: .seconds(ModeRedrawPlan.graceSeconds))
+                            return nil
+                        }
+                        defer { group.cancelAll() }
+                        return await group.next() ?? nil
+                    }
+                guard stillCurrent(generation: generation, scope: scope,
+                                   sessionAtTap: sessionAtTap) else { return }
+                if let redrawn {
+                    songs = redrawn
+                    eligible = eligibleSongs(songs)
+                }
+            } else {
+                songs = try await ImunServerAPI.shared.modeSongs(mode)
+                guard stillCurrent(generation: generation, scope: scope,
+                                   sessionAtTap: sessionAtTap) else { return }
+                eligible = eligibleSongs(songs)
+            }
         }
         if eligible.isEmpty {
             // Pool exhausted against the 300-song ring:

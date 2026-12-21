@@ -100,8 +100,13 @@ struct ImunSearchPage: View {
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                     } else if hasMore {
+                        // Prefetch the next page as the button
+                        // scrolls into view instead of waiting
+                        // for a tap plus a full round trip; the
+                        // button remains as the manual fallback.
                         Button("加载更多") { Task { await load(reset: false) } }
                             .frame(maxWidth: .infinity, minHeight: 44).padding()
+                            .onAppear { Task { await load(reset: false) } }
                     }
                 }
                 PlayerClearanceSpacer()

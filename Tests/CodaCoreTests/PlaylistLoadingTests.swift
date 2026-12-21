@@ -116,7 +116,7 @@ import Testing
             })
         await online.load()
         #expect(online.tracks.map(\.id) == ids && online.canDownloadAll)
-        #expect(pages.map(\.count) == [500, 246])
+        #expect(pages.map(\.count).sorted() == [246, 500])  // chunks fetch concurrently
         let reopened = PlaylistContent(playlistID: 1, snapshots: PlaylistSnapshotStore(directory: root),
             accountScope: { "a" }, detailLoader: { _ in
                 Issue.record("Offline open requested the network")

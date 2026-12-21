@@ -140,6 +140,14 @@ class QishuiCatalog(CatalogProvider):
     # therefore budget themselves below the cap and serve what
     # they have (degraded) instead of being cancelled empty.
     _DETAIL_DEADLINE = 12.0
+    # Playlist-detail page size. Cursor pages are serial (each
+    # cursor comes from the previous page) and one upstream page
+    # is ~1-2s, so at count=50 a 175-entry playlist paid 4 serial
+    # pages (~4.4s measured live 2026-12-21). Upstream honors
+    # count=200 on this endpoint (same media set, cursor still
+    # advances by the entries consumed): the same playlist is one
+    # ~1.1s page, a 106-entry one 3 pages -> 1 (4.05s -> 2.0s).
+    _DETAIL_PAGE = 200
     _SHELF_DEADLINE = 13.0
     # Sessions idle longer than this restart: played_media/seen from
     # a previous listening day (or a previous account) must not keep
@@ -227,6 +235,9 @@ class QishuiCatalog(CatalogProvider):
         self._seen_timer = None
         self._seen_pending = None
         self._seen_lock = threading.Lock()
+        self._seen_dirty = False
+        self._seen_task = None
+        self._seen_write_lock = threading.Lock()
         self.degraded_shelf = False
         self._last_shelf_ids: set[str] = set()
         self.degraded_radios = False
@@ -324,9 +335,15 @@ class QishuiCatalog(CatalogProvider):
         # the shelf is full. Measured 2026-12-18: 5 rounds -> 41 unique.
         found: dict[str, CatalogItem] = {}
         saw_page = False
-        # Rerolls are independent draws; three at a time instead of
-        # six serial RTTs in front of the shelf.
-        for _ in range(2):
+        # Rerolls are independent draws. One wide parallel round,
+        # not 3+3 serial rounds: live 2026-12-21, 3 draws yielded
+        # 22-26 unique (< the 30 shelf) in every trial, so the
+        # second round's RTT (~1.2s) was paid on essentially every
+        # shelf draw; 5 draws yielded 35-41 in the same one RTT.
+        # The second round now only retries draws that errored
+        # (failed draws do not spend the draw budget).
+        for round_no, width in enumerate(
+                (5 if limit > 16 else 3, 3)):
             remaining = shelf_deadline - time.monotonic()
             if found and remaining <= 1.0:
                 break
@@ -336,7 +353,7 @@ class QishuiCatalog(CatalogProvider):
                         self._read(
                             'https://beta-luna.douyin.com/luna/discover/mix',
                             json={'count': min(50, max(1, limit))})
-                        for _ in range(3)), return_exceptions=True)
+                        for _ in range(width)), return_exceptions=True)
             except TimeoutError:
                 if found:
                     break
@@ -356,9 +373,13 @@ class QishuiCatalog(CatalogProvider):
             if not found and errors and not saw_page:
                 raise errors[0]
             # No growth breaks only on a clean round: an
-            # errored round may succeed on the reroll.
+            # errored round may succeed on the reroll. A clean
+            # wide first round that still came up short has spent
+            # the draw budget; a second round
+            # would only add upstream hits for overlap.
             if len(found) >= limit or (
-                    len(found) == before and not errors):
+                    len(found) == before and not errors) or (
+                    round_no == 0 and not errors and found):
                 break
         if not found:
             raise UpstreamProviderError(self.name, 'Public playlists unavailable')
@@ -381,7 +402,9 @@ class QishuiCatalog(CatalogProvider):
         summary = None
         degraded = False
         account_expected = None
-        detail_deadline = time.monotonic() + self._DETAIL_DEADLINE
+        detail_started = time.monotonic()
+        detail_deadline = detail_started + self._DETAIL_DEADLINE
+        detail_pages = 0
 
         async def anon_page():
             # Cap the anonymous page (transport retries it twice,
@@ -393,12 +416,13 @@ class QishuiCatalog(CatalogProvider):
                 return await self._read(
                 'https://api.qishui.com/luna/pc/playlist/detail',
                 params={'aid': '386088', 'playlist_id': remote_id,
-                        'cursor': cursor, 'count': 50,
+                        'cursor': cursor, 'count': self._DETAIL_PAGE,
                         'app_name': 'luna_pc',
                         'device_platform': 'windows',
                         'version_code': '30030000'})
 
         for _ in range(40):
+            detail_pages += 1
             if summary is not None and not songs \
                     and time.monotonic() >= detail_deadline:
                 # Empty/unparseable pages with advancing cursors
@@ -439,7 +463,7 @@ class QishuiCatalog(CatalogProvider):
                             0.5, min(8.0, detail_deadline
                                      - time.monotonic()))):
                         data = await account_qishui.playlist_detail(
-                            remote_id, cursor, 50)
+                            remote_id, cursor, self._DETAIL_PAGE)
                     from_account = data is not None
                 except Exception:
                     log.warning('qishui playlist detail account page '
@@ -612,6 +636,10 @@ class QishuiCatalog(CatalogProvider):
             self._songs.move_to_end(song.id)
         while len(self._songs) > 12000:
             self._songs.popitem(last=False)
+        log.info('qishui playlist detail timing playlist=%s '
+                 'songs=%d pages=%d degraded=%s ms=%d',
+                 remote_id, len(songs), detail_pages, degraded,
+                 int((time.monotonic() - detail_started) * 1000))
         return CatalogDetail(id=remote_id, provider=self.name, title=summary.title,
                              subtitle=summary.subtitle, cover_url=summary.cover_url,
                              play_count=summary.play_count,
@@ -1437,41 +1465,93 @@ class QishuiCatalog(CatalogProvider):
                           if r[2] or r[3]][-self._ARCHIVE_LIMIT:]}
 
     def _schedule_seen_persist(self):
-        """Snapshot now (event-loop thread owns the rings),
-        write debounced off-thread: a batch commit must not
-        pay volume IO in front of the response, and a burst
-        of commits coalesces into one write of the latest."""
+        """Mark dirty; snapshot+write debounced off the response
+        path. The snapshot itself is O(archive): at the 512-entry
+        archive cap with full rings it measured ~272ms of
+        synchronous list building in front of the feed response
+        (3 live modes: 0.2ms), and a session sweep archiving many
+        rings paid it per archive. On the event loop a worker
+        task snapshots after the debounce window (the loop owns
+        the rings, so the snapshot is still race-free) and writes
+        off-thread; a burst of commits coalesces into one write
+        of the latest. Without a running loop (sync callers) the
+        old snapshot-now + timer write applies."""
         try:
-            payload = self._seen_snapshot()
-        except Exception:
-            log.warning('qishui seen snapshot failed',
-                        exc_info=True)
-            return
-        with self._seen_lock:
-            self._seen_pending = payload
-            if self._seen_timer is not None and \
-                    self._seen_timer.is_alive():
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                payload = self._seen_snapshot()
+            except Exception:
+                log.warning('qishui seen snapshot failed',
+                            exc_info=True)
                 return
-            self._seen_timer = threading.Timer(
-                2.0, self._flush_seen_persist)
-            self._seen_timer.daemon = True
-            self._seen_timer.start()
+            with self._seen_lock:
+                self._seen_pending = payload
+                if self._seen_timer is not None and \
+                        self._seen_timer.is_alive():
+                    return
+                self._seen_timer = threading.Timer(
+                    2.0, self._flush_seen_persist)
+                self._seen_timer.daemon = True
+                self._seen_timer.start()
+            return
+        self._seen_dirty = True
+        task = self._seen_task
+        if task is None or task.done():
+            self._seen_task = asyncio.create_task(
+                self._seen_persist_worker())
+            self._seen_task.add_done_callback(
+                lambda t: t.exception()
+                if not t.cancelled() else None)
+
+    async def _seen_persist_worker(self):
+        await asyncio.sleep(2.0)
+        while self._seen_dirty:
+            self._seen_dirty = False
+            try:
+                payload = self._seen_snapshot()
+            except Exception:
+                log.warning('qishui seen snapshot failed',
+                            exc_info=True)
+                return
+            await asyncio.to_thread(
+                self._write_seen_payload, payload)
+
+    def _write_seen_payload(self, payload):
+        if payload is None or not self._seen_persist_ready():
+            return
+        with self._seen_write_lock:
+            try:
+                path = self._seen_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(
+                    path.name + '.' + str(threading.get_ident())
+                    + '.tmp')
+                tmp.write_text(json.dumps(payload),
+                               encoding='utf-8')
+                os.replace(tmp, path)
+            except OSError:
+                log.warning('qishui seen persist failed',
+                            exc_info=True)
 
     def _flush_seen_persist(self):
         with self._seen_lock:
             payload, self._seen_pending = self._seen_pending, None
             self._seen_timer = None
-        if payload is None or not self._seen_persist_ready():
-            return
-        try:
-            path = self._seen_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix('.json.tmp')
-            tmp.write_text(json.dumps(payload), encoding='utf-8')
-            os.replace(tmp, path)
-        except OSError:
-            log.warning('qishui seen persist failed',
-                        exc_info=True)
+        if payload is None and self._seen_dirty:
+            task = self._seen_task
+            if task is not None and not task.done():
+                # The loop worker owns the snapshot; it writes
+                # within its debounce window.
+                return
+            self._seen_dirty = False
+            try:
+                payload = self._seen_snapshot()
+            except Exception:
+                log.warning('qishui seen snapshot failed',
+                            exc_info=True)
+                return
+        self._write_seen_payload(payload)
 
     def _session_expired(self, state, now):
         return (now - state.get('last_used', now) > self._SESSION_IDLE
@@ -1752,6 +1832,10 @@ class QishuiCatalog(CatalogProvider):
             finally:
                 self._commit_radio_work(state, work)
                 self._schedule_seen_persist()
+            log.info('qishui radio feed timing radio=%s songs=%d '
+                     'degraded=%s ms=%d', radio, len(collected),
+                     degraded,
+                     int((time.monotonic() - now) * 1000))
             if collected:
                 self._schedule_radio_prefetch(radio, state)
             return collected, degraded
@@ -2330,6 +2414,10 @@ class QishuiCatalog(CatalogProvider):
                 # for each of those paths.
                 self._commit_mode_work(state, work)
                 self._schedule_seen_persist()
+            log.info('qishui mode feed timing mode=%s songs=%d '
+                     'degraded=%s ms=%d', mode['id'],
+                     len(collected), degraded,
+                     int((time.monotonic() - now) * 1000))
             if collected:
                 self._schedule_mode_prefetch(mode, state)
             return collected, degraded

@@ -47,7 +47,12 @@ _flow = None
 # present" must not be cached as healthy for the long TTL. Verified
 # by _verified_client/check/login; stale once a profile check fails.
 _session_verified_at = -3600.0
+_session_verified_uid = None
 _session_stale = False
+# (uid, monotonic) of the last failed profile check: a stale /
+# unreachable session re-paid the profile RTT serially before
+# every shelf draw's hot fallback (degraded shelf TTL is 60s).
+_profile_failed = (None, -3600.0)
 _degraded_streak = 0
 _last_reverify_at = -3600.0
 _reverify_task = None
@@ -163,16 +168,22 @@ def session_stale() -> bool:
     return _session_stale
 
 
-def _mark_verified():
+def _mark_verified(uid=None):
     global _session_verified_at, _session_stale, _degraded_streak
+    global _session_verified_uid, _profile_failed
     _session_verified_at = time.monotonic()
+    if uid:
+        _session_verified_uid = _uid_text(uid) or None
     _session_stale = False
     _degraded_streak = 0
+    _profile_failed = (None, -3600.0)
 
 
-def _mark_stale():
-    global _session_stale
+def _mark_stale(uid=None):
+    global _session_stale, _profile_failed
     _session_stale = True
+    _profile_failed = (_uid_text(uid) or _profile_failed[0],
+                       time.monotonic())
 
 
 def absorb_cookies(cookies) -> bool:
@@ -238,7 +249,7 @@ def note_degraded():
 
 
 async def _reverify_session():
-    client = await _verified_client()
+    client = await _verified_client(force=True)
     if client is not None:
         await client.aclose()
         log.info('netease session reverify ok after degraded streak')
@@ -424,7 +435,7 @@ async def check() -> dict:
                 _mark_stale()
                 return _result('unverified', message='未能验证已保存的网易云账号。')
             absorb_cookies(rotated)
-            _mark_verified()
+            _mark_verified(user.get('userId'))
             return _result('connected', nickname=string(user.get('nickname')))
 
         f, now = _flow, time.monotonic()
@@ -473,13 +484,15 @@ async def check() -> dict:
         last_stage = 'persist'
         _save({'cookies': _extract_cookies(f['client']), 'user_id': person['userId'],
                'nickname': string(person.get('nickname'))})
-        _mark_verified()
+        _mark_verified(person.get('userId'))
         return await _finish('connected', nickname=string(person.get('nickname')))
 
 
 async def logout() -> dict:
     global _flow, _session_verified_at, _session_stale, _degraded_streak
+    global _session_verified_uid
     _session_verified_at = -3600.0
+    _session_verified_uid = None
     _session_stale = False
     _degraded_streak = 0
     async with _lock:
@@ -524,7 +537,7 @@ def saved_cookies() -> dict:
     return dict(cred.get("cookies") or {}) if cred else {}
 
 
-async def _verified_client():
+async def _verified_client(force=False):
     """Client whose saved session still verifies as the saved user.
 
     Daily/personalized endpoints answer code 200 with generic content
@@ -534,27 +547,47 @@ async def _verified_client():
     the profile check separates the account's own recommendations
     from the generic shelf; without it an expired session silently
     degrades to generic content labelled personalized.
+
+    The check is one serial upstream RTT (plus a fresh TLS
+    handshake) in front of every shelf draw, so a session verified
+    for this same account inside the freshness window skips it --
+    the same window search/detail already trust the cookie under.
+    The uid binding matters: a credential file swapped A->B inside
+    the window must re-verify, or B's expired cookie would serve
+    generic content under A's verification. force=True is the
+    degraded-streak reverify, whose whole point is the check.
     """
+    global _profile_failed
     cred = _read()
     if not cred:
         return None
     client = httpx.AsyncClient(timeout=_TIMEOUT, trust_env=False,
                                follow_redirects=False,
                                cookies=cred.get("cookies", {}))
+    if not force and session_fresh() and _session_verified_uid \
+            and _session_verified_uid == cred.get("user_id"):
+        return client
+    if not force and _profile_failed[0] == cred.get("user_id") \
+            and time.monotonic() - _profile_failed[1] < 300:
+        # Profile just failed for this account: go straight to
+        # the caller's fallback instead of re-paying the RTT.
+        await client.aclose()
+        return None
     try:
         user = await _profile(client)
     except Exception:
         log.warning("netease account profile check failed", exc_info=True)
+        _profile_failed = (cred.get("user_id"), time.monotonic())
         await client.aclose()
         return None
     if not user or user.get("userId") != cred.get("user_id"):
         log.warning("netease saved session no longer verifies; "
                     "personalized endpoints would serve generic content")
-        _mark_stale()
+        _mark_stale(cred.get("user_id"))
         await client.aclose()
         return None
     absorb_cookies(_extract_cookies(client))
-    _mark_verified()
+    _mark_verified(user.get("userId"))
     return client
 
 

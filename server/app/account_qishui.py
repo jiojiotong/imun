@@ -171,6 +171,8 @@ class QishuiAccount:
         self._signer_client = None
         self._feed_client = None
         self._persist_tasks = set()
+        self._persist_worker_task = None
+        self._persist_again = False
         # Cached Cookie header (name -> value) for the signed
         # feed/search pages: context.cookies() is a Playwright
         # driver IPC round trip paid serially before the signer
@@ -425,6 +427,50 @@ class QishuiAccount:
                             exc_info=True)
                 return
             self._last_persist_at = time.monotonic()
+
+    def _persist_later(self):
+        """Background form of _persist_throttled for the catalog
+        response paths (shelf/detail/radios).
+
+        Two serial costs sat in front of those responses: the
+        storage_state dump itself (Playwright IPC, once per
+        300s throttle window, plus queueing on _save_lock behind
+        another caller's dump only to re-check the throttle and
+        skip), and the cookie-cache invalidation it performs --
+        the next signed mode/radio page then paid the
+        context.cookies() IPC serially before the signer. The
+        dump only guards a restart, so it moves off the response
+        path (like _absorb_response_cookies already does), and
+        the worker refills the cookie cache in the background so
+        the next feed page presents the rotated jar without the
+        IPC. Single-flight with an again flag: a page landing
+        while the worker runs re-invalidates and is picked up by
+        the same worker instead of spawning a second dump."""
+        self._invalidate_cookie_cache()
+        task = self._persist_worker_task
+        if task is not None and not task.done():
+            self._persist_again = True
+            return
+        try:
+            task = asyncio.create_task(self._persist_worker())
+        except RuntimeError:
+            return
+        self._persist_worker_task = task
+        self._persist_tasks.add(task)
+        task.add_done_callback(self._persist_tasks.discard)
+
+    async def _persist_worker(self):
+        while True:
+            self._persist_again = False
+            try:
+                if self.context:
+                    await self._cookie_header()
+            except Exception:
+                log.warning('qishui cookie cache refill failed',
+                            exc_info=True)
+            await self._persist_throttled(keep_cookie_cache=True)
+            if not self._persist_again:
+                return
 
     def _shared_client(self, slot, **kwargs):
         client = getattr(self, slot)
@@ -1228,20 +1274,32 @@ class QishuiAccount:
                 return []
             return discover_playlists(body)
 
-        # Rerolls are independent draws; serially five of them could
-        # eat the whole 10s shelf budget one RTT at a time.
-        for width in (3, 2):
+        # Rerolls are independent draws. One wide parallel round,
+        # not 3+2 serial rounds: a draw yields ~8-10 playlists
+        # with heavy overlap (live 2026-12-21: 3 draws = 22-26
+        # unique, 5 = 35-41), so for a 30 shelf -- and for the
+        # 60 pool a repeat shelf asks for -- the second round's
+        # RTT was paid on essentially every draw. Five parallel
+        # draws spend the same draw budget in one RTT; the second
+        # round only retries when draws errored (a failed draw
+        # does not spend the budget) or yielded nothing.
+        for round_no, width in enumerate(
+                (5 if count > 24 else 3, 2)):
             before = len(found)
+            errors = 0
             for items in await asyncio.gather(
                     *(draw() for _ in range(width)),
                     return_exceptions=True):
                 if isinstance(items, Exception):
+                    errors += 1
                     log.warning("qishui recommendations draw failed",
                                 exc_info=items)
                     continue
                 for item in items:
                     found.setdefault(item.id, item)
-            if len(found) >= count or len(found) == before:
+            if len(found) >= count or (
+                    len(found) == before and not errors) or (
+                    round_no == 0 and not errors and found):
                 break
         rows = list(found.values())[:count]
         if not rows:
@@ -1252,7 +1310,7 @@ class QishuiAccount:
             log.warning("qishui recommendations empty (session may be stale)")
         if rows:
             _note_healthy()
-            await self._persist_throttled()
+            self._persist_later()
         return rows or None
 
     async def playlist_detail(self, remote_id, cursor='', count=50):
@@ -1296,7 +1354,7 @@ class QishuiAccount:
                         "playlist=%s", remote_id)
             return None
         _note_healthy()
-        await self._persist_throttled()
+        self._persist_later()
         return data
 
     async def discover_mix(self, channel) -> dict | None:
@@ -1336,7 +1394,7 @@ class QishuiAccount:
                         channel)
             return None
         _note_healthy()
-        await self._persist_throttled()
+        self._persist_later()
         return data
 
     async def _ensure_page(self):

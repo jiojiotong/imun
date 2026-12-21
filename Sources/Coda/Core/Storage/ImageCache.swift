@@ -53,9 +53,14 @@ actor ImageCache {
     private static let maximumConcurrentDownloads = 6
     private static let maximumDownloadBytes = 32_000_000
     private var downloadPermits = ImageCache.maximumConcurrentDownloads
-    private var downloadWaiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+    /// (id, load key, priority, continuation). Priority waiters
+    /// -- the now-playing / lock-screen artwork -- take the
+    /// next permit ahead of row thumbnails queued by a scroll:
+    /// FIFO made the current song's cover wait behind every
+    /// cover the list had merely passed over.
+    private var downloadWaiters: [(UUID, String, Bool, CheckedContinuation<Bool, Never>)] = []
 
-    private func acquireDownloadPermit() async -> Bool {
+    private func acquireDownloadPermit(priority: Bool, key: String) async -> Bool {
         if downloadPermits > 0 {
             downloadPermits -= 1
             return true
@@ -66,7 +71,7 @@ actor ImageCache {
                 if Task.isCancelled {
                     continuation.resume(returning: false)
                 } else {
-                    downloadWaiters.append((id, continuation))
+                    downloadWaiters.append((id, key, priority, continuation))
                 }
             }
         } onCancel: {
@@ -74,18 +79,27 @@ actor ImageCache {
         }
     }
 
+    /// A priority caller joining an already-queued load boosts
+    /// that load's permit wait instead of queueing behind it.
+    private func boostDownloadWaiter(key: String) {
+        if let index = downloadWaiters.firstIndex(where: { $0.1 == key }) {
+            downloadWaiters[index].2 = true
+        }
+    }
+
     private func cancelDownloadWaiter(_ id: UUID) {
         guard let index = downloadWaiters.firstIndex(where: { $0.0 == id })
         else { return }
-        downloadWaiters.remove(at: index).1.resume(returning: false)
+        downloadWaiters.remove(at: index).3.resume(returning: false)
     }
 
     private func releaseDownloadPermit() {
         if downloadWaiters.isEmpty {
             downloadPermits += 1
         } else {
-            // Hand the permit straight to the longest waiter.
-            downloadWaiters.removeFirst().1.resume(returning: true)
+            // Priority first, then longest waiter.
+            let index = downloadWaiters.firstIndex(where: { $0.2 }) ?? 0
+            downloadWaiters.remove(at: index).3.resume(returning: true)
         }
     }
 
@@ -124,7 +138,8 @@ actor ImageCache {
 
     /// Surface local pixels before waiting for a larger version. The returned
     /// image still prefers the requested resolution, including after reconnect.
-    func image(for url: URL, onCachedImage: CachedImageHandler? = nil) async -> PlatformImage? {
+    func image(for url: URL, priority: Bool = false,
+               onCachedImage: CachedImageHandler? = nil) async -> PlatformImage? {
         if let cached = cachedImage(for: url) { return cached }
         guard !Task.isCancelled else { return nil }
         let key = url.absoluteString
@@ -135,6 +150,7 @@ actor ImageCache {
         let sourceURL = url.imageSourceURL
         let requestGeneration = generation
         if let existing = inflight[key], existing.generation == requestGeneration {
+            if priority { boostDownloadWaiter(key: key) }
             inflight[key]?.waiters += 1
             if let onCachedImage, let preview = existing.preview { await onCachedImage(preview) }
             return await awaitLoad(existing.task, key: key, generation: requestGeneration)
@@ -172,19 +188,28 @@ actor ImageCache {
             let stale = resident?.image ?? exact ?? offline ?? preview
             var request = URLRequest(url: sourceURL)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
-            guard await acquireDownloadPermit() else { return stale }
+            guard await acquireDownloadPermit(priority: priority, key: key) else { return stale }
             if Task.isCancelled {
                 releaseDownloadPermit()
                 return stale
             }
             var outcome = await fetchCapped(request)
             if case .failed = outcome, !Task.isCancelled {
+                // Release the permit during the retry sleep: a
+                // failing cover held one of six download slots
+                // idle for a second while visible rows queued.
+                releaseDownloadPermit()
                 try? await Task.sleep(for: .seconds(1))
                 // A cancelled load must not spend a second download
                 // (and another permit wait) nobody is waiting for.
-                if !Task.isCancelled {
-                    outcome = await fetchCapped(request)
+                guard !Task.isCancelled,
+                      await acquireDownloadPermit(priority: priority, key: key)
+                else { return stale }
+                if Task.isCancelled {
+                    releaseDownloadPermit()
+                    return stale
                 }
+                outcome = await fetchCapped(request)
             }
             releaseDownloadPermit()
             if Task.isCancelled { return stale }

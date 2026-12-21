@@ -643,6 +643,40 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Entry points
 
+    /// Registers queue metadata in the platform catalog. Only
+    /// the starting track is needed before first sound (and
+    /// `startPlaying` restores it); registering a several-
+    /// thousand-song playlist synchronously on the tap path was
+    /// main-thread dictionary work delaying the resolve task.
+    /// Small queues keep the old synchronous behaviour; large
+    /// ones restore the rest in chunks that yield the main
+    /// actor between slices -- every later consumer (advance,
+    /// quality menu, add-to-playlist) restores its own track
+    /// on demand, so nothing waits on the tail.
+    private func restoreQueueMetadata(_ tracks: [Track], startingAt startIndex: Int) {
+        guard tracks.count > 64 else {
+            tracks.forEach { PlatformMusicAPI.shared.restore($0) }
+            return
+        }
+        if tracks.indices.contains(startIndex) {
+            PlatformMusicAPI.shared.restore(tracks[startIndex])
+        }
+        let rest = tracks.enumerated()
+            .filter { $0.offset != startIndex }
+            .map(\.element)
+        Task { @MainActor in
+            var index = 0
+            while index < rest.count {
+                let end = min(index + 256, rest.count)
+                for track in rest[index..<end] {
+                    PlatformMusicAPI.shared.restore(track)
+                }
+                index = end
+                await Task.yield()
+            }
+        }
+    }
+
     /// - Parameter context: the place these tracks came from. Supplying it
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
@@ -664,7 +698,6 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
-        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         if let context { recordRecent(context) }
         leaveFMPreferences()
         playNextHistory.removeAll()
@@ -687,6 +720,7 @@ final class PlayerService: ObservableObject {
             currentIndex = 0
         }
         startPlaying(activeQueue[currentIndex])
+        restoreQueueMetadata(tracks, startingAt: startIndex)
         resetQishuiContinuation()
         prefetchQishuiContinuationIfNeeded()
     }
@@ -698,7 +732,6 @@ final class PlayerService: ObservableObject {
     /// (see `startPlaying` / `resolveSource`).
     func playSourcedTracks(_ tracks: [Track], startAt track: Track? = nil) {
         guard !tracks.isEmpty else { return }
-        tracks.forEach { PlatformMusicAPI.shared.restore($0) }
         leaveFMPreferences()
         playNextHistory.removeAll()
         queueSessionID = UUID()
@@ -720,6 +753,7 @@ final class PlayerService: ObservableObject {
             currentIndex = 0
         }
         startPlaying(activeQueue[currentIndex])
+        restoreQueueMetadata(tracks, startingAt: startIndex)
         resetQishuiContinuation()
         prefetchQishuiContinuationIfNeeded()
     }

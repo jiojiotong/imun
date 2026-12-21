@@ -203,13 +203,19 @@ struct PrefetchLimits: Equatable {
 /// on a free, unmetered network (`QueuePrefetcher.permits`) and its
 /// transfers run at low task priority, so once the current stream
 /// has had a few seconds to establish itself the next tracks can
-/// land on the phone without starving it. Twenty seconds in, the
-/// next song is a local file for any later skip; the 90-seconds-
+/// land on the phone without starving it. Eight seconds in --
+/// the stream's own cushion is already established, the fill
+/// transfers run at background service type + low priority, and
+/// the player's buffering gate suspends the fill outright while
+/// the current song starves -- the next song starts landing, so
+/// a skip after the opening seconds is a local file; waiting
+/// 20s left every earlier skip on the resolve + CDN path even
+/// though the server warm-up had long finished. The 90-seconds-
 /// from-the-end point remains the latest the window opens (a seek
 /// or resume landing deep in the song, a short song).
 enum PrefetchWindowPlan {
     /// Seconds of playback before the window opens on a long song.
-    static let earlyOpenSeconds: TimeInterval = 20
+    static let earlyOpenSeconds: TimeInterval = 8
     /// The window opens no later than this long before the end.
     static let latestOpenBeforeEnd: TimeInterval = 90
 
