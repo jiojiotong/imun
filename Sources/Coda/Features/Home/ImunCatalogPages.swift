@@ -932,6 +932,9 @@ private final class ImunModeContinuation: ObservableObject {
         self.mode = mode
         self.scope = scope
         queueSessionID = PlayerService.shared.queueSessionID
+        // Tell the player this queue refills endlessly, so the
+        // swipe-up page survives the tail while a refill loads.
+        PlayerService.shared.setQueueAppendExpected(sessionID: queueSessionID)
         self.recentKeys = recentKeys
         activeModeID = mode.id
         consecutiveFailures = 0
@@ -942,6 +945,7 @@ private final class ImunModeContinuation: ObservableObject {
         mode = nil
         scope = nil
         queueSessionID = nil
+        PlayerService.shared.setQueueAppendExpected(sessionID: nil)
         recentKeys = []
         activeModeID = nil
         consecutiveFailures = 0

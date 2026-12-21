@@ -112,6 +112,19 @@ final class PlayerService: ObservableObject {
     /// own queue from a foreign one without guessing from
     /// track membership.
     @Published private(set) var queueSessionID = UUID()
+    /// Mirrors the iOS player's mode-refill marker so shared
+    /// mode UI can set it on either platform; the Mac has no
+    /// swipe-up pager or tail refill to consume it.
+    private var queueAppendExpectedSessionID: UUID?
+
+    func setQueueAppendExpected(sessionID: UUID?) {
+        queueAppendExpectedSessionID = sessionID
+    }
+
+    var queueAppendExpected: Bool {
+        queueAppendExpectedSessionID != nil
+            && queueAppendExpectedSessionID == queueSessionID
+    }
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
@@ -1603,7 +1616,15 @@ final class PlayerService: ObservableObject {
             pause()
             let requestID = UUID()
             fmLoadID = requestID
-            let refill = await PersonalFMRefill.load { self.fmLoadID == requestID }
+            // A batch that only repeats the playing song is an
+            // empty refill: filtering inside the fetch lets the
+            // refill's retries draw again instead of landing the
+            // next back on the same song.
+            let currentID = currentTrack?.id
+            let refill = await PersonalFMRefill.load(fetch: {
+                PersonalFMPlan.fresh(try await NeteaseAPI.personalFM(),
+                                     currentID: currentID, upcoming: [])
+            }) { self.fmLoadID == requestID }
             if refill == .superseded { return }
             if case .loaded(let tracks) = refill { fmUpcoming = tracks }
             fmLoadID = nil
@@ -1631,7 +1652,10 @@ final class PlayerService: ObservableObject {
             // scene's songs into the new one.
             if let more, isFMMode, fmLoadID == nil, generation == resolveGeneration,
                qqFMSceneID == sceneID {
-                fmUpcoming.append(contentsOf: more)
+                // Never queue the playing song (or a copy of one
+                // already queued) as its own next song.
+                fmUpcoming.append(contentsOf: PersonalFMPlan.fresh(
+                    more, currentID: currentTrack?.id, upcoming: fmUpcoming))
             }
             if fmAdvancePendingRefill {
                 fmAdvancePendingRefill = false
@@ -1653,7 +1677,7 @@ final class PlayerService: ObservableObject {
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
-            advanceOffline()
+            advanceOffline(userInitiated: userInitiated)
         case .personalFM:
             Task { await fmAdvance(extraAdvanceIfLoading: userInitiated) }
         case .playNext:
@@ -1681,6 +1705,14 @@ final class PlayerService: ObservableObject {
             let target = newCycle?.first ?? activeQueue[idx]
             if userInitiated, !canStartPlaying(target) {
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
+                return
+            }
+            // A manual next wrapping onto the row already playing
+            // (one-song repeat-all) restarted the same song;
+            // `previous()` already refuses that wrap. A natural
+            // EOF keeps looping, as repeat-all asks.
+            if userInitiated, idx == currentIndex, target.id == currentTrack?.id {
+                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
                 return
             }
             if let newCycle { shuffledQueue = newCycle }
@@ -3541,7 +3573,8 @@ final class PlayerService: ObservableObject {
         if isFMMode, fmUpcoming.count < 1 {
             Task {
                 if let more = try? await NeteaseAPI.personalFM() {
-                    fmUpcoming.append(contentsOf: more)
+                    fmUpcoming.append(contentsOf: PersonalFMPlan.fresh(
+                        more, currentID: next.id, upcoming: fmUpcoming))
                     schedulePrefetch()
                 }
             }
@@ -4060,19 +4093,22 @@ final class PlayerService: ObservableObject {
 
     func playNextAvailableOffline() {
         offlineIssue = nil
-        advanceOffline()
+        advanceOffline(userInitiated: true)
     }
 
     /// Walks the upcoming list for the first song that is on this device.
-    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false) {
+    private func advanceOffline(initialSkipped: Int = 0, excludingFailedCurrent: Bool = false,
+                                userInitiated: Bool = false) {
         offlineScan?.cancel()
         let requestID = UUID()
         offlineScanID = requestID
         resolveGeneration += 1
         let generation = resolveGeneration
         let scope = offlineAccountScope
-        var candidates = nextCandidates()
-        if excludingFailedCurrent { candidates.removeAll { $0.origin == .queue(currentIndex) } }
+        let candidates = PlaybackQueuePlan.offlineCandidates(
+            nextCandidates(), currentIndex: currentIndex,
+            currentID: currentTrack?.id, userInitiated: userInitiated,
+            excludingFailedCurrent: excludingFailedCurrent)
         stopForOffline()
         releaseOfflineLease()
         isPlaying = false
@@ -4097,7 +4133,8 @@ final class PlayerService: ObservableObject {
             // The queue may have been edited while the scan ran.
             guard self.stillHolds(selected.candidate) else {
                 if let lease = selected.lease { try? await OfflineStore.shared.release(lease) }
-                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent)
+                self.advanceOffline(initialSkipped: initialSkipped, excludingFailedCurrent: excludingFailedCurrent,
+                                    userInitiated: userInitiated)
                 return
             }
             switch selected.candidate.origin {

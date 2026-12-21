@@ -517,24 +517,30 @@ struct NowPlayingView: View {
                     // horizontal drag that happens to drift up used to
                     // queue an advance here, where onChanged (which
                     // checks dominance) never runs.
-                    let dragDistance = -value.translation.height
                     if player.hasUpNextPage,
-                       UpNextSwipePlan.claims(dx: Double(value.translation.width),
-                                              dy: Double(value.translation.height)),
-                       UpNextSwipePlan.shouldAdvance(
-                           distance: Double(dragDistance),
+                       UpNextSwipePlan.shouldAdvanceOnEnd(
+                           wasClaimed: false,
+                           dx: Double(value.translation.width),
+                           dy: Double(value.translation.height),
+                           dragOffset: 0,
                            predictedDistance: Double(predictedUp),
                            pageHeight: Double(pageHeight)) {
                         pendingPageSwipeCount = min(pendingPageSwipeCount + 1, 20)
                     }
                     return
                 }
-                guard wasClaimed else { return }
-                guard pageDragOffset > 0 else { return }
-                let distance = pageDragOffset
+                // Judge the release by its final translation too,
+                // not only by whether an onChanged sample claimed
+                // the page: a fast flick whose first sample was
+                // diagonal (or whose samples coalesced) lifted
+                // unclaimed and was dropped, leaving the same
+                // song playing with no page movement at all.
                 let shouldAdvance = player.hasUpNextPage
-                    && UpNextSwipePlan.shouldAdvance(
-                        distance: Double(distance),
+                    && UpNextSwipePlan.shouldAdvanceOnEnd(
+                        wasClaimed: wasClaimed,
+                        dx: Double(value.translation.width),
+                        dy: Double(value.translation.height),
+                        dragOffset: Double(pageDragOffset),
                         predictedDistance: Double(predictedUp),
                         pageHeight: Double(pageHeight))
                 if shouldAdvance {

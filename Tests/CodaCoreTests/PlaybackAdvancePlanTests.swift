@@ -219,6 +219,80 @@ struct PlaybackAdvancePlanTests {
             == Array(0..<6))
     }
 
+    @Test func swipeReleaseJudgesTheFinalTranslation() {
+        // A fast flick whose first delivered sample started
+        // diagonal never claimed the page; the final translation
+        // is a clear upward swipe and must still advance --
+        // dropping it on the claim state alone left the same
+        // song playing with no page movement.
+        #expect(UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: false, dx: 18, dy: -90, dragOffset: 0,
+            predictedDistance: 320, pageHeight: 800))
+        // A long claimed drag advances on travel alone.
+        #expect(UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: true, dx: 40, dy: -160, dragOffset: 160,
+            predictedDistance: 170, pageHeight: 800))
+        // A short, slow claimed drag still bounces back.
+        #expect(!UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: true, dx: 4, dy: -60, dragOffset: 60,
+            predictedDistance: 70, pageHeight: 800))
+        // A horizontal drag drifting up never advances, claimed
+        // or not, and neither does a drag ending below its start.
+        #expect(!UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: false, dx: 220, dy: -90, dragOffset: 0,
+            predictedDistance: 320, pageHeight: 800))
+        #expect(!UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: true, dx: 0, dy: 30, dragOffset: 200,
+            predictedDistance: -40, pageHeight: 800))
+    }
+
+    @Test func fmRefillNeverQueuesThePlayingSong() throws {
+        let batch = try [advanceTrack(7), advanceTrack(8), advanceTrack(8),
+                         advanceTrack(9), advanceTrack(10)]
+        // The playing song, a copy of a queued song and a
+        // duplicate inside the batch all drop out, so the next
+        // swipe cannot land back on the same song.
+        let upcoming = try [advanceTrack(9)]
+        #expect(PersonalFMPlan.fresh(batch, currentID: 7,
+                                     upcoming: upcoming).map(\.id)
+                == [8, 10])
+        #expect(PersonalFMPlan.fresh(batch, currentID: nil, upcoming: []).map(\.id)
+                == [7, 8, 9, 10])
+    }
+
+    @Test func offlineManualAdvanceNeverLandsOnTheCurrentCopy() throws {
+        // Repeat-all wrap rows end with the current song itself;
+        // when it is the only downloaded song a manual swipe
+        // used to walk the queue and restart it.
+        let queue = try (1...3).map { try advanceTrack($0) }
+        let candidates = PlaybackQueuePlan.next(
+            queue: queue, currentIndex: 0, inserted: [], fm: [],
+            isFM: false, repeatAll: true)
+        #expect(candidates.map(\.track.id) == [2, 3, 1])
+        let manual = PlaybackQueuePlan.offlineCandidates(
+            candidates, currentIndex: 0, currentID: 1,
+            userInitiated: true, excludingFailedCurrent: false)
+        #expect(manual.map(\.track.id) == [2, 3])
+        // A natural EOF keeps the wrap copy, so a one-song
+        // repeat-all queue still loops offline.
+        let natural = PlaybackQueuePlan.offlineCandidates(
+            candidates, currentIndex: 0, currentID: 1,
+            userInitiated: false, excludingFailedCurrent: false)
+        #expect(natural.map(\.track.id) == [2, 3, 1])
+        // An insert interlude's interrupted row is a different
+        // song and stays reachable for a manual advance.
+        let interlude = PlaybackQueuePlan.offlineCandidates(
+            candidates, currentIndex: 0, currentID: 99,
+            userInitiated: true, excludingFailedCurrent: false)
+        #expect(interlude.map(\.track.id) == [2, 3, 1])
+        // The failure-skip exclusion drops the current row
+        // whatever it holds, as before.
+        let failure = PlaybackQueuePlan.offlineCandidates(
+            candidates, currentIndex: 0, currentID: 99,
+            userInitiated: false, excludingFailedCurrent: true)
+        #expect(failure.map(\.track.id) == [2, 3])
+    }
+
     @MainActor @Test func fmRefillRetriesThenReportsFailure() async throws {
         var calls = 0
         let failed = await PersonalFMRefill.load(fetch: { calls += 1; return [] },

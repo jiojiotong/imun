@@ -2061,7 +2061,16 @@ async def _ensure_account():
     account = _default
     if account is not None and account._logged_in:
         return account
+    queued_at = time.monotonic()
     async with _restore_lock:
+        # Attribution for the cold first tap (2026-12-22 00:32
+        # CST: familiar assembly 4847ms, of which the signed
+        # page was only 1732ms -- the other ~3.1s was this lock,
+        # queued behind the shelf's restore, with no log line
+        # naming it). Only log a real queue, not lock noise.
+        wait_ms = int((time.monotonic() - queued_at) * 1000)
+        if wait_ms >= 250:
+            log.info('qishui account restore wait ms=%d', wait_ms)
         if not _default:
             if not STATE.exists():
                 return None
@@ -2073,6 +2082,7 @@ async def _ensure_account():
                 # this lock and re-run the whole browser restore
                 # serially before falling back to anonymous.
                 return None
+            restore_started = time.monotonic()
             try:
                 info = await _default.restore()
             except Exception:
@@ -2092,7 +2102,68 @@ async def _ensure_account():
                             info.get('status'))
                 return None
             _restore_failed_at = -3600.0
+            log.info('qishui account restore ms=%d',
+                     int((time.monotonic() - restore_started)
+                         * 1000))
         return _default
+
+
+async def warm_account() -> bool:
+    """Restore the saved session at process startup, off the
+    first tap.
+
+    Lifespan warmed the resolve sources and the NAS sync but
+    not this account, so after every deploy/restart the first
+    shelf/mode/search request paid the whole restore serially
+    (Chromium launch + storage_state context + /luna/pc/me +
+    persist), and concurrent first requests queued on the
+    restore lock behind it. Measured 2026-12-22 00:32 CST,
+    container up 55 idle minutes: playlists 6.5s, familiar
+    assembly 4847ms of which ~3.1s was restore queue, then a
+    cold signer (582ms vs 40-107ms warm) and cold cookie jar
+    (34ms vs 0ms). Warming here moves all three off the tap;
+    a tap that still lands mid-restore queues exactly as
+    before, no worse. No saved session: _ensure_account
+    returns None without launching a browser."""
+    started = time.monotonic()
+    account = await _ensure_account()
+    if account is None:
+        log.info('qishui account warm skipped ms=%d',
+                 int((time.monotonic() - started) * 1000))
+        return False
+    # _verify invalidated the cookie cache; refill it now so
+    # the first signed page does not pay the context.cookies()
+    # IPC serially (cookie_ms=34 cold, 0 warm).
+    try:
+        if account.context:
+            await account._cookie_header()
+    except Exception:
+        log.warning('qishui account warm cookie refill failed',
+                    exc_info=True)
+    # One throwaway signature warms the signer client/process
+    # (sign_ms=582 cold, 40-107ms warm). No cookie rides along:
+    # the signer only signs the URL/body shape. A warm failure
+    # must not stamp the 30s signer cooldown -- that would
+    # degrade the first real page to anonymous fill, worse
+    # than the cold sign it was trying to save -- so restore
+    # whatever cooldown state preceded the attempt.
+    sign_started = time.monotonic()
+    cooldown_before = account._sign_failed_at
+    try:
+        await account._sign(
+            ORIGIN + '/luna/pc/feed/song-tab?aid=386088',
+            {'User-Agent': 'LunaPC/3.3.0(359450208)',
+             'Content-Type': 'application/json; charset=utf-8'},
+            method='POST', body='{}')
+        sign_ms = int((time.monotonic() - sign_started) * 1000)
+    except Exception:
+        account._sign_failed_at = cooldown_before
+        sign_ms = -1
+        log.warning('qishui account warm signer failed; '
+                    'first page signs cold', exc_info=True)
+    log.info('qishui account warm ready ms=%d sign_ms=%d',
+             int((time.monotonic() - started) * 1000), sign_ms)
+    return True
 
 
 async def search_songs(query, limit, offset=0):

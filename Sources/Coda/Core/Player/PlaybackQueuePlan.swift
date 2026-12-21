@@ -171,6 +171,30 @@ enum PlaybackQueuePlan {
         }
         return result
     }
+
+    /// The candidates an offline advance may land on. Under
+    /// repeat-all the wrap rows end with the current song's own
+    /// copy, so when it is the only downloaded song the scan
+    /// walked the whole queue and landed back on it: a manual
+    /// swipe restarted the same song (with a "skipped N" toast)
+    /// instead of reporting no next downloaded song. A manual
+    /// advance therefore never lands on the current occurrence;
+    /// a natural EOF still may, so a one-song repeat-all queue
+    /// keeps looping offline. The failure-skip exclusion drops
+    /// the current row whatever it holds, as before. An insert
+    /// interlude's interrupted row is a different song and
+    /// stays reachable.
+    static func offlineCandidates(_ candidates: [PlaybackQueueCandidate],
+                                  currentIndex: Int, currentID: Int?,
+                                  userInitiated: Bool,
+                                  excludingFailedCurrent: Bool) -> [PlaybackQueueCandidate] {
+        guard excludingFailedCurrent || userInitiated else { return candidates }
+        return candidates.filter { candidate in
+            guard candidate.origin == .queue(currentIndex) else { return true }
+            if excludingFailedCurrent { return false }
+            return candidate.track.id != currentID
+        }
+    }
 }
 
 /// How far ahead the song cache fills while the network is free: a few songs,
@@ -624,6 +648,41 @@ enum UpNextSwipePlan {
         // well past the page's advance line.
         return distance > 24 && predictedDistance.isFinite
             && predictedDistance > pageHeight * 0.3
+    }
+
+    /// The release decision, from the final translation as well
+    /// as the claim state. A fast flick can lift before any
+    /// delivered `onChanged` sample claims the page (the first
+    /// sample starts diagonal, the rest coalesce), and the old
+    /// release path dropped it on `wasClaimed` alone even when
+    /// the final translation was a clear upward swipe -- the
+    /// page never moved and the same song kept playing. The
+    /// queued-swipe path already re-checked the final
+    /// translation; the first swipe now does too. A drag that
+    /// ends at or below its start never advances, however far
+    /// the stale offset had travelled.
+    static func shouldAdvanceOnEnd(wasClaimed: Bool, dx: Double, dy: Double,
+                                   dragOffset: Double, predictedDistance: Double,
+                                   pageHeight: Double) -> Bool {
+        guard dy.isFinite, dy < 0, wasClaimed || claims(dx: dx, dy: dy) else {
+            return false
+        }
+        return shouldAdvance(distance: max(dragOffset, -dy),
+                             predictedDistance: predictedDistance,
+                             pageHeight: pageHeight)
+    }
+}
+
+/// Personal FM refill hygiene. The feed can hand back the song
+/// that is already playing (or one already queued): appending
+/// it verbatim made the next swipe restart the same song, and
+/// a duplicate inside one batch did the same a swipe later.
+enum PersonalFMPlan {
+    static func fresh(_ batch: [Track], currentID: Int?,
+                      upcoming: [Track]) -> [Track] {
+        var seen = Set(upcoming.map(\.id))
+        if let currentID { seen.insert(currentID) }
+        return batch.filter { seen.insert($0.id).inserted }
     }
 }
 

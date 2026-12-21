@@ -167,6 +167,17 @@ async def lifespan(app: FastAPI):
         return done
     warm = asyncio.create_task(warm_sources())
     warm.add_done_callback(_startup_done('warm_sources'))
+    # The qishui account restore (Chromium + profile verify)
+    # was lazy: after a restart the first tap paid it serially
+    # and concurrent shelf/mode requests queued on its lock
+    # (2026-12-22 00:32 CST familiar 4847ms, ~3.1s restore
+    # queue). Restore + signer/cookie warm in the background
+    # alongside the source warm; no saved session is a no-op.
+    from . import account_qishui
+    account_warm = asyncio.create_task(
+        account_qishui.warm_account())
+    account_warm.add_done_callback(
+        _startup_done('qishui account warm'))
     sync = asyncio.get_running_loop().run_in_executor(
         None, song_cache.sync_missing_to_nas)
     sync.add_done_callback(_startup_done('song cache NAS sync'))
@@ -175,6 +186,7 @@ async def lifespan(app: FastAPI):
     finally:
         worker.cancel()
         warm.cancel()
+        account_warm.cancel()
         # The NAS catch-up future was never cancelled or awaited:
         # stuck in a CIFS listdir/stat, its executor thread held
         # interpreter exit until docker escalated to SIGKILL.
@@ -187,6 +199,8 @@ async def lifespan(app: FastAPI):
             await worker
         with suppress(asyncio.CancelledError):
             await warm
+        with suppress(asyncio.CancelledError):
+            await account_warm
         try:
             await asyncio.wait_for(asyncio.shield(sync), timeout=5)
         except (TimeoutError, asyncio.CancelledError):

@@ -127,6 +127,25 @@ final class PlayerService: ObservableObject {
     /// mode queue, while a play-next insert playing over it used
     /// to kill the refill for good.
     @Published private(set) var queueSessionID = UUID()
+    /// The queue session an endless listening mode is refilling
+    /// (see `ImunModeContinuation`), so the swipe-up page stays
+    /// alive at the tail like FM and the Qishui feed. Without
+    /// it the mode queue's tail disabled the gesture outright:
+    /// no preview, no slide, no toast, the same song playing on
+    /// while the refill was still in flight -- and the swipe
+    /// never reached `next()`, so the drained-awaiting-append
+    /// resume was never armed either. Keyed by session so a
+    /// replaced queue stops expecting appends at once.
+    private var queueAppendExpectedSessionID: UUID?
+
+    func setQueueAppendExpected(sessionID: UUID?) {
+        queueAppendExpectedSessionID = sessionID
+    }
+
+    var queueAppendExpected: Bool {
+        queueAppendExpectedSessionID != nil
+            && queueAppendExpectedSessionID == queueSessionID
+    }
     /// Playback reached the queue tail and wanted a next song
     /// that was not there yet (EOF / failure skip / manual next
     /// at the end). A tail append landing while this is set
@@ -398,8 +417,15 @@ final class PlayerService: ObservableObject {
             // Offline advance skips to the first song on the device;
             // previewing the raw head showed a song that then did
             // not start. Cached copies are not synchronously known,
-            // so a cache-only landing shows the loading page.
-            return nextCandidates().first {
+            // so a cache-only landing shows the loading page. The
+            // repeat-all wrap copy of the current song is not a
+            // next song for a manual swipe (see
+            // `PlaybackQueuePlan.offlineCandidates`), so it is
+            // never previewed as one either.
+            return PlaybackQueuePlan.offlineCandidates(
+                nextCandidates(), currentIndex: currentIndex,
+                currentID: currentTrack?.id, userInitiated: true,
+                excludingFailedCurrent: false).first {
                 DownloadManager.shared.isDownloaded(trackID: $0.track.id)
             }?.track
         }
@@ -428,6 +454,11 @@ final class PlayerService: ObservableObject {
         if usesOfflineQueue, !nextCandidates().isEmpty { return true }
         if isFMMode { return true }
         if let feed = source.qishuiFeed, feed.hasMore || feed.isScene { return true }
+        // An endless mode queue at its tail: the refill is in
+        // flight, so the swipe slides the loading page and arms
+        // the drained-awaiting-append resume instead of dying
+        // silently on the same song.
+        if queueAppendExpected, currentTrack != nil { return true }
         return false
     }
 
@@ -2220,7 +2251,15 @@ final class PlayerService: ObservableObject {
             fmAdvancePendingUserInitiated = rememberedFMManual
             let requestID = UUID()
             fmLoadID = requestID
-            let refill = await PersonalFMRefill.load { self.fmLoadID == requestID }
+            // A batch that only repeats the playing song is an
+            // empty refill: filtering inside the fetch lets the
+            // refill's retries draw again instead of landing the
+            // swipe back on the same song.
+            let currentID = currentTrack?.id
+            let refill = await PersonalFMRefill.load(fetch: {
+                PersonalFMPlan.fresh(try await NeteaseAPI.personalFM(),
+                                     currentID: currentID, upcoming: [])
+            }) { self.fmLoadID == requestID }
             if refill == .superseded { return }
             if case .loaded(let tracks) = refill { fmUpcoming = tracks }
             fmLoadID = nil
@@ -2259,7 +2298,10 @@ final class PlayerService: ObservableObject {
             // alone misses it when no song started meanwhile.
             if let more, isFMMode, fmLoadID == nil, generation == resolveGeneration,
                qqFMSceneID == sceneID {
-                fmUpcoming.append(contentsOf: more)
+                // Never queue the playing song (or a copy of one
+                // already queued) as its own next song.
+                fmUpcoming.append(contentsOf: PersonalFMPlan.fresh(
+                    more, currentID: currentTrack?.id, upcoming: fmUpcoming))
             }
             if fmAdvancePendingRefill {
                 fmAdvancePendingCount -= 1
@@ -2331,6 +2373,21 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
                 return
             }
+            // A manual next that wraps onto the very row already
+            // playing (a one-song repeat-all queue) restarted the
+            // same song from 0:00; `previous()` already refuses
+            // that wrap. A duplicate occurrence elsewhere in the
+            // queue is a different row and still plays. A natural
+            // EOF keeps looping the one song, as repeat-all asks.
+            // The drained flag stays armed so a mode refill
+            // landing afterwards still advances.
+            if userInitiated, idx == currentIndex, target.id == currentTrack?.id {
+                queueDrainedAwaitingAppend = true
+                ToastCenter.shared.show(queueAppendExpected
+                    ? String(localized: "正在为你补歌，稍等一下")
+                    : String(localized: "已经是最后一首了"))
+                return
+            }
             if let newCycle { shuffledQueue = newCycle }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
@@ -2345,7 +2402,11 @@ final class PlayerService: ObservableObject {
             // Pause/seek/replay clear it (see the flag).
             queueDrainedAwaitingAppend = true
             if userInitiated {
-                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
+                // A mode refill is on its way; "last song" would
+                // tell the listener the endless queue ended.
+                ToastCenter.shared.show(queueAppendExpected
+                    ? String(localized: "正在为你补歌，稍等一下")
+                    : String(localized: "已经是最后一首了"))
             } else {
                 // A failure skip that lands here has nowhere to skip
                 // to: the failure toast alone left a silent pause at
@@ -2419,10 +2480,14 @@ final class PlayerService: ObservableObject {
         // next song playback already asked for. A paused or
         // repeat-one tail never sets the flag, and pause/seek
         // clear it, so this cannot autoplay over a stop the
-        // listener chose. An insert interlude that drained over
-        // the tail resumes the same way: currentIndex still
-        // points at the interrupted queue row.
-        let resume = queueDrainedAwaitingAppend && !isPlaying
+        // listener chose. A manual swipe at the tail sets it
+        // while the tail song is still playing: that swipe is
+        // remembered intent, so the append advances at once
+        // instead of leaving the listener on the song they
+        // already swiped away from until it ends. An insert
+        // interlude that drained over the tail resumes the same
+        // way: currentIndex still points at the interrupted row.
+        let resume = queueDrainedAwaitingAppend
             && !isFMMode && repeatMode != .one
             && playNextList.isEmpty && trackResolution == nil
             && currentIndex >= 0 && currentIndex == activeQueue.count - 1
@@ -4002,8 +4067,10 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         let generation = resolveGeneration
         let scope = offlineAccountScope
-        var candidates = nextCandidates()
-        if excludingFailedCurrent { candidates.removeAll { $0.origin == .queue(currentIndex) } }
+        let candidates = PlaybackQueuePlan.offlineCandidates(
+            nextCandidates(), currentIndex: currentIndex,
+            currentID: currentTrack?.id, userInitiated: userInitiated,
+            excludingFailedCurrent: excludingFailedCurrent)
         clearEngine()
         releaseCurrentPlaybackResources()
         isPlaying = false
@@ -4430,4 +4497,3 @@ import os
 private let zzLog = Logger(subsystem: "top.anyther.imun.zz", category: "seek")
 func zzTrace(_ m: String) { zzLog.notice("ZZ \(m, privacy: .public)") }
 #endif
-
