@@ -227,6 +227,10 @@ struct ImunAccountPanel: View {
     @State private var renameBusy = false
     @State private var showAvatarMenu = false
     @State private var avatarBusy = false
+    /// Latest photo pick; avatarBusy only covers the upload, so
+    /// a slow first pick loading behind a second pick used to
+    /// land last and overwrite the newer avatar.
+    @State private var avatarPickGeneration = 0
     /// Decoded avatar, cached by byte identity: avatarImage used
     /// to re-decode the JPEG on every body pass.
     @State private var decodedAvatar: (data: Data, image: Image)?
@@ -332,11 +336,14 @@ struct ImunAccountPanel: View {
         .onChange(of: photoItem) { item in
             guard let item else { return }
             photoItem = nil
+            avatarPickGeneration += 1
+            let pick = avatarPickGeneration
             let expectedUserID = api.userID
             Task { @MainActor in
                 if let data = try? await item.loadTransferable(type: Data.self) {
+                    guard pick == avatarPickGeneration else { return }
                     await uploadAvatar(data, expectedUserID: expectedUserID)
-                } else if api.userID == expectedUserID {
+                } else if pick == avatarPickGeneration, api.userID == expectedUserID {
                     // An account switch during the load must not
                     // land this error on the next account's panel.
                     error = "无法读取这张图片"

@@ -6604,10 +6604,17 @@ async def _lookup_file(digest, quality, deadline=None, _retried=False):
                 and deadline is not None \
                 and leader_deadline is not None \
                 and deadline > leader_deadline + 0.05 \
+                and time.monotonic() >= leader_deadline - 0.05 \
                 and deadline - time.monotonic() > 0.05:
             # The leader's shorter deadline dropped this lookup
             # (slot wait / NAS stat) before ours: its false miss
             # is not ours. One fresh lookup inside our budget.
+            # The drop returns at ~leader_deadline; a leader that
+            # answered None well before its deadline made a genuine
+            # miss, and retrying it only re-paid the local index +
+            # NAS stat in front of the follower's race (a tap that
+            # joined a prefetch lookup waited a whole second lookup
+            # on every genuine miss).
             return await _lookup_file(
                 digest, quality, deadline=deadline, _retried=True)
         return result
@@ -7603,6 +7610,29 @@ async def _resolve_track_inner(req, user_id, background=False,
             req, sources, capabilities, {pick["platform"]: pick["id"]},
             extra_by_platform={pick["platform"]: pick["extra"]},
             **build_kwargs)
+        if not buckets and not any(
+                "musicUrl" in ((capabilities.get(source["id"]) or {})
+                               .get(pick["platform"]) or {})
+                .get("actions", [])
+                for source in sources):
+            # The pick's platform has a searcher but no source
+            # that can race musicUrl on it: the pick can never
+            # play, yet it was filed for 24h and the variant peek
+            # handed it back to every later search, so platforms
+            # that CAN race were never searched again. Evict it
+            # and cool prefetch off briefly (a tap searches fresh
+            # and the raceable platform wins the sort then).
+            # Buckets empty for other reasons (explicit tier below
+            # every declared token, fake-tier bench) keep the
+            # pick: its platform is raceable, just not right now
+            # at this tier.
+            _evict_identity_pick(req, search_platforms, pick)
+            _write_identity_retry_cooldown(
+                _identity_cache_key(req, search_platforms))
+            log.info("identity pick platform %s unraceable, "
+                     "evicted title=%s",
+                     pick["platform"], req.title[:64])
+            return None
         # Own attempts list: the shared one also collects the
         # carried phase's failures concurrently, which would
         # pollute the all-busy check below.

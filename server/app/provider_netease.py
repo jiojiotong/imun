@@ -122,6 +122,19 @@ def _code(value: object) -> int | None:
     return None
 
 
+def _is_limiter(exc) -> bool:
+    """429, or a 403/408/425/503 carrying a real Retry-After:
+    falling back to another endpoint on the same host is a
+    second hit inside the limiter window and masks the typed
+    wait catalog passes to the client (measured cloudsearch
+    403+Retry-After:120 -> /search/get + cover-fill hits, rows
+    served degraded with no wait guidance)."""
+    return isinstance(exc, UpstreamProviderError) and (
+        exc.status_code == 429
+        or (bool(exc.retry_after)
+            and exc.status_code in (403, 408, 425, 503)))
+
+
 def _rows(value: object) -> list:
     # A songs map ({id: row}) is a nesting variant of the list
     # shape, not a missing result: raising here discarded a whole
@@ -347,17 +360,21 @@ class NeteaseCatalog(CatalogProvider):
         client = self.shared_client(settings.request_timeout_seconds)
         from . import account_netease as _acct
         owner = _acct.account_identity() if cookies else None
-        data = await request_json(
-            client, self.name, "GET", _API + path, params=params, **extra)
+        rotated = {}
         if cookies:
-            # Set-Cookie rotation lands in the shared jar even
-            # though the account cookie rode as a header; persist
-            # it or the on-disk session ages out behind the jar.
+            extra["_set_cookie_sink"] = rotated
+        data = await request_json(
+            client, self.name, "GET", _API + path, params=params,
+            **extra)
+        if cookies:
+            # Set-Cookie rotation from this response's headers
+            # (not the shared jar: a concurrent acquire clears
+            # it, and another request's rotation could be
+            # absorbed under this owner); persist it or the
+            # on-disk session ages out behind the jar.
             try:
                 from . import account_netease
-                account_netease.absorb_cookies(
-                    {name: client.cookies[name]
-                     for name in client.cookies}, owner)
+                account_netease.absorb_cookies(rotated, owner)
             except Exception:
                 log.warning("netease cookie absorb failed",
                             exc_info=True)
@@ -383,7 +400,9 @@ class NeteaseCatalog(CatalogProvider):
             from . import account_netease
             async with asyncio.timeout(8):
                 rows = await account_netease.personalized_playlists(limit)
-        except Exception:
+        except Exception as exc:
+            if _is_limiter(exc):
+                raise
             log.warning("netease personalized shelf failed", exc_info=True)
             rows = None
         if rows:
@@ -544,17 +563,17 @@ class NeteaseCatalog(CatalogProvider):
                     f"{key}={value}" for key, value in cookies.items())
             owner = account_netease.account_identity() \
                 if cookies else None
+            rotated = {}
             data = await request_json(
                 client,
                 self.name, "POST", _API + "/cloudsearch/pc",
                 data={"s": query, "type": "1", "limit": str(limit),
                       "offset": str(offset), "total": "true"},
-                headers=headers)
+                headers=headers,
+                _set_cookie_sink=rotated if cookies else None)
             if cookies:
                 try:
-                    account_netease.absorb_cookies(
-                        {name: client.cookies[name]
-                         for name in client.cookies}, owner)
+                    account_netease.absorb_cookies(rotated, owner)
                 except Exception:
                     log.warning("netease cookie absorb failed",
                                 exc_info=True)
@@ -563,11 +582,11 @@ class NeteaseCatalog(CatalogProvider):
                     self.name, "NetEase cloudsearch request rejected")
             items, has_more = parse_search(data)
         except UpstreamProviderError as exc:
-            if exc.status_code == 429:
+            if _is_limiter(exc):
                 # Rate-limited: /search/get on the same host is
                 # not a fallback, it is a second hit inside the
                 # limiter window (and its failure then masked
-                # the 429 + Retry-After catalog passes through).
+                # the typed wait catalog passes through).
                 raise
             degraded = True
             self.degraded_search = True
@@ -694,8 +713,10 @@ class NeteaseCatalog(CatalogProvider):
             data = await self._get("/v6/playlist/detail",
                                    cookies=cookies or None,
                                    id=remote_id, n=10, s=0)
-        except UpstreamProviderError:
-            if not cookies:
+        except UpstreamProviderError as exc:
+            if not cookies or _is_limiter(exc):
+                # Anonymous retry on the same host inside a
+                # limiter window masks the 429/503+Retry-After.
                 raise
             log.warning("netease playlist detail with account cookie "
                         "failed; anonymous retry playlist=%s",
@@ -765,8 +786,8 @@ class NeteaseCatalog(CatalogProvider):
                     details = await self._get(
                         "/v3/song/detail",
                         cookies=cookies or None, c=query)
-                except UpstreamProviderError:
-                    if not cookies:
+                except UpstreamProviderError as exc:
+                    if not cookies or _is_limiter(exc):
                         raise
                     # Detail page accepted the cookie but a
                     # batch rejected it (rotation mid-flight):

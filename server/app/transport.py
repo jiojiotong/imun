@@ -189,6 +189,7 @@ async def request_json(
         raise UpstreamProviderError(
             provider, f"{provider} upstream request failed")
     path = parts.path or "/"
+    cookie_sink = kwargs.pop("_set_cookie_sink", None)
     cooldown_key = (provider, host.lower(), path)
     cooling = _cooldown_remaining(cooldown_key)
     if cooling is not None:
@@ -208,7 +209,7 @@ async def request_json(
         try:
             body = await _request_once(
                 client, provider, method, url, budget, kwargs,
-                attempt)
+                attempt, cookie_sink)
             if body is not None:
                 _cooldowns.pop(cooldown_key, None)
                 return body
@@ -290,7 +291,7 @@ class _RetrySignal(Exception):
 
 
 async def _request_once(client, provider, method, url, budget,
-                        kwargs, attempt) -> dict:
+                        kwargs, attempt, cookie_sink=None) -> dict:
     deadline = time.monotonic() + budget
 
     async def remaining() -> float:
@@ -310,6 +311,19 @@ async def _request_once(client, provider, method, url, budget,
             "upstream total budget exceeded") from None
     try:
         status = response.status_code
+        if cookie_sink is not None:
+            # Capture rotation from THIS response's headers:
+            # reading the shared client jar after the call raced
+            # a concurrent request's clear-on-acquire (rotation
+            # lost) or absorbed another request's cookies.
+            try:
+                for raw in response.headers.get_list("set-cookie"):
+                    pair = raw.split(";", 1)[0]
+                    name, sep, value = pair.partition("=")
+                    if sep and name.strip():
+                        cookie_sink[name.strip()] = value.strip()
+            except Exception:
+                pass
         if status == 429 or status in _RETRY_STATUS or status >= 500:
             # Never read an error body: a 429/500 carrying a
             # gzip bomb or a slow drip delayed (or OOM'd) the
@@ -327,22 +341,39 @@ async def _request_once(client, provider, method, url, budget,
                 # 5xx/408/425 with a real wait: the old code
                 # retried after 0.4s regardless, straight back
                 # into the limiter/maintenance window. Only 503
-                # engaged the cooldown; a 500 with Retry-After
-                # was re-hit by every following tap.
+                # engaged the cooldown; a 500/408/425 with
+                # Retry-After was re-hit by every following tap
+                # (measured 3 taps = 3 hits, no cooldown).
                 raise _RetrySignal(
                     status, None, hint,
-                    cooldown_seconds=hint if status >= 500 else 0)
+                    cooldown_seconds=hint)
             raise _RetrySignal(
                 status,
                 float(hint) if hint else 0.4 * (2 ** attempt),
-                hint)
+                hint,
+                # A small-hint limiter answer still counts as a
+                # strike: without it a 503+Retry-After:3 was
+                # re-hit by every tap forever (the retry inside
+                # one request is the second strike and engages).
+                cooldown_seconds=hint or 0)
         if not 200 <= status < 300:
+            hint = parse_retry_after(
+                response.headers.get("retry-after"))
+            if status in (403, 408, 425) and hint:
+                # A limiter/maintenance 403/408/425 carrying a
+                # real Retry-After: catalog maps it to 503+hint,
+                # but transport never noted a cooldown, so every
+                # following tap re-hit the upstream inside the
+                # window it was told to wait out (measured
+                # 403+Retry-After:120 x3 taps = 3 hits). Route
+                # through the same two-strike cooldown as 429.
+                raise _RetrySignal(status, None, hint,
+                                   cooldown_seconds=hint)
             raise UpstreamProviderError(
                 provider,
                 f"{provider} upstream returned HTTP {status}",
                 status,
-                retry_after=parse_retry_after(
-                    response.headers.get("retry-after")))
+                retry_after=hint)
         chunks = []
         total = 0
         stream = response.aiter_bytes(64 * 1024)

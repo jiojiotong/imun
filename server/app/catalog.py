@@ -542,12 +542,20 @@ async def playlists(response: Response, provider: str,
     # which hid the refresh button and would keep serving the old
     # anonymous shelf after the account shelf landed. The snapshot
     # remains the stale-if-error fallback inside indexed().
+    started = time.monotonic()
     rows, degraded = await _cached(
         (provider, 'list', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
         lambda: indexed(adapter, 'list', fetch_shelf,
                         limit=count, fresh_local=False),
         refresh=refresh)
+    # Shelf had no timing line (search/feed/detail do): a slow
+    # 歌单架 could not be attributed to provider/cache/upstream
+    # from production logs (measured: no record at all).
+    log.info('catalog shelf timing provider=%s rows=%d '
+             'degraded=%s refresh=%s ms=%d', provider, len(rows),
+             degraded, refresh,
+             int((time.monotonic() - started) * 1000))
     if degraded:
         _degraded_header(response, [provider])
     return rows
@@ -605,12 +613,17 @@ async def playlist(response: Response, provider: str, remote_id: str,
     # detail_seconds response cache expired (measured: upstream
     # never re-asked). The snapshot remains the stale-if-error /
     # empty-result fallback inside indexed().
+    started = time.monotonic()
     detail, degraded = await _cached(
         (provider, 'detail', remote_id),
         lambda pair: 60 if pair[1] else runtime.controls.detail_seconds,
         lambda: indexed(adapter, 'detail', fetch_detail,
                         remote_id, fresh_local=False),
         refresh=refresh)
+    log.info('catalog detail timing provider=%s playlist=%s '
+             'songs=%d degraded=%s refresh=%s ms=%d', provider,
+             remote_id, len(detail.items), degraded, refresh,
+             int((time.monotonic() - started) * 1000))
     if degraded:
         _degraded_header(response, [provider])
     return detail
@@ -766,8 +779,15 @@ async def search(response: Response, q: str = Query(min_length=1),
                                 if page is not None else None
                             exhausted = page[1] \
                                 if page is not None else True
-                except Exception:
-                    globals()['_qishui_search_failed_at'] = time.monotonic()
+                except Exception as exc:
+                    # Limiter hint longer than the flat 60s
+                    # cooldown: re-hitting account search at
+                    # 60s inside a 300s window wasted the draw
+                    # and could extend the limiter.
+                    hint = getattr(exc, 'retry_after', None)
+                    globals()['_qishui_search_failed_at'] = \
+                        time.monotonic() + (
+                            max(0, hint - 60) if hint else 0)
                     log.warning('qishui account search failed; corpus fallback',
                                 exc_info=True)
                     rows = None
@@ -974,11 +994,15 @@ async def radios(response: Response,
         return _clean_catalog_rows(
             rows, 'qishui', 'radio', cap=count), degraded
 
+    started = time.monotonic()
     rows, degraded = await _cached(
         ('qishui', 'radios', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
         fetch_radios,
         refresh=refresh)
+    log.info('catalog radios timing rows=%d degraded=%s '
+             'refresh=%s ms=%d', len(rows), degraded, refresh,
+             int((time.monotonic() - started) * 1000))
     if degraded:
         _degraded_header(response, ['qishui'])
     return rows
@@ -1019,6 +1043,10 @@ async def radio(response: Response, remote_id: str):
     if degraded:
         _degraded_header(response, ['qishui'])
     results = _clean_catalog_rows(results, 'qishui', 'song')
+    log.info('catalog radio feed timing radio=%s songs=%d '
+             'degraded=%s ms=%d', remote_id, len(results),
+             degraded, int((time.monotonic() - (deadline - 25))
+                           * 1000))
     # Warm resolves like the mode feed: a radio tap serialized
     # the feed page and only then the first song's cold resolve.
     try:
@@ -1037,6 +1065,7 @@ _BUILTIN_MODES = [{'id': 'default', 'title': '默认推荐', 'scene': ''},
 
 @router.get('/modes')
 async def modes(response: Response = None, refresh: bool = False):
+    modes_started = time.monotonic()
     feeds = public_feeds()
     try:
         rows, degraded = await _cached(
@@ -1099,6 +1128,9 @@ async def modes(response: Response = None, refresh: bool = False):
         clean = [dict(m) for m in _BUILTIN_MODES]
         if response is not None:
             _degraded_header(response, ['qishui'])
+    log.info('catalog modes timing rows=%d degraded=%s '
+             'refresh=%s ms=%d', len(clean), degraded, refresh,
+             int((time.monotonic() - modes_started) * 1000))
     return clean
 
 
@@ -1162,6 +1194,13 @@ async def mode_feed(response: Response, mode_id: str):
     if degraded:
         _degraded_header(response, ['qishui'])
     rows = _clean_catalog_rows(rows, 'qishui', 'song', cap=100)
+    # Catalog-level line incl. mode-list validation + permit
+    # queue: the provider line only covers live assembly, so a
+    # prefetch hit / list wait was invisible in the total the
+    # user felt (熟悉模式 6-7s reports).
+    log.info('catalog mode feed timing mode=%s songs=%d '
+             'degraded=%s ms=%d', mode_id, len(rows), degraded,
+             int((time.monotonic() - (deadline - 25)) * 1000))
     # Warm the batch's resolves server-side in parallel with the
     # response trip + client queue setup: the first song's race
     # used to start only after the feed landed, serializing

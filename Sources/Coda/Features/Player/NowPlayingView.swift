@@ -700,7 +700,12 @@ struct NowPlayingView: View {
             .allowsHitTesting(!showsArtwork)
             .accessibilityHidden(showsArtwork)
 
-            portraitArtworkContent(width: width, fullWidth: size.width)
+            // Only the shown artwork page reports its title top:
+            // hidden, this copy sits at a -300 offset and its
+            // measured top poisoned the overlay clamp, squashing
+            // the artwork on the way back to the artwork page.
+            portraitArtworkContent(width: width, fullWidth: size.width,
+                                   reportsMetadataTop: showsArtwork)
                 .offset(y: showsArtwork || reducePlayerMotion ? 0 : -300)
                 .opacity(showsArtwork ? 1 : 0)
                 .allowsHitTesting(showsArtwork)
@@ -753,6 +758,12 @@ struct NowPlayingView: View {
             if abs(top - portraitMetadataTop) > 0.5 {
                 portraitMetadataTop = top
             }
+        }
+        .onChange(of: size) { _ in
+            // A top measured at the previous size (rotation,
+            // split-view resize) clamps against the wrong title
+            // position until the next preference lands.
+            portraitMetadataTop = 0
         }
         .padding(.top, UIDevice.current.userInterfaceIdiom == .pad ? 64 : 34)
         .padding(.bottom, 8)
@@ -841,7 +852,7 @@ struct NowPlayingView: View {
 
 /// Artwork occupies the space above metadata and the same playback controls.
     /// Its size follows the available height so small phones keep every control reachable.
-    private func portraitArtworkContent(width: CGFloat, fullWidth: CGFloat, measuresArtwork: Bool = false) -> some View {
+    private func portraitArtworkContent(width: CGFloat, fullWidth: CGFloat, measuresArtwork: Bool = false, reportsMetadataTop: Bool = false) -> some View {
         GeometryReader { available in
             let controlsWidth = portraitControlsWidth(availableWidth: width)
             let metrics = ControlMetrics(width: controlsWidth)
@@ -881,7 +892,7 @@ struct NowPlayingView: View {
                         // padding) so the shared artwork overlay can be kept
                         // above it; the hidden measurement copy must not
                         // report a second, competing value.
-                        if !measuresArtwork {
+                        if reportsMetadataTop {
                             GeometryReader { geometry in
                                 Color.clear.preference(key: PortraitMetadataTopKey.self,
                                     value: geometry.frame(in: .named("NowPlayingPortraitArtwork")).minY)
@@ -930,6 +941,19 @@ struct NowPlayingView: View {
                     .frame(width: controlsWidth, alignment: .leading)
                     .frame(minHeight: iPadMetadataHeight)
                     .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        // Same title-top report as the phone
+                        // branch: a large iPad card's bounce
+                        // overflow (2.75% of ~960pt) exceeds the
+                        // 20pt padding, so the overlay clamp must
+                        // know where the title is here too.
+                        if reportsMetadataTop {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: PortraitMetadataTopKey.self,
+                                    value: geometry.frame(in: .named("NowPlayingPortraitArtwork")).minY)
+                            }
+                        }
+                    }
                     .padding(.top, 20)
                     .padding(.bottom, 12)
 
@@ -949,7 +973,7 @@ struct NowPlayingView: View {
             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
             let fullBleed = portraitUsesFullBleedArtwork
             let pausedInset = expanded && !player.isPlaying && !fullBleed ? frame.width * (1 - 0.74) / 2 : 0
-            var displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+            let insetFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             // Never let the overlay cover the song title: keep its bottom
             // edge at least the metadata row's 20pt top padding above the
             // measured title top. The stationary artwork frame comes from a
@@ -957,13 +981,15 @@ struct NowPlayingView: View {
             // visible copy (lyric capsule and artist row height changes,
             // entrance offset), so the two can disagree and the artwork
             // bottom edge would otherwise slice across the title. When the
-            // frames agree this clamp is a no-op.
-            if expanded, fullBleed, portraitMetadataTop > 0 {
-                let maxBottom = portraitMetadataTop - 20
-                if displayedFrame.maxY > maxBottom {
-                    displayedFrame.size.height = max(0, maxBottom - displayedFrame.minY)
-                }
-            }
+            // frames agree this clamp is a no-op. (Computed as a ternary:
+            // a mutating if inside @ViewBuilder is parsed as a View. Clamp
+            // applies to both idioms, not only full-bleed: the iPad card
+            // bounce can also reach the title.)
+            let maxBottom = portraitMetadataTop - 20
+            let displayedFrame = expanded && portraitMetadataTop > 0 && insetFrame.maxY > maxBottom
+                ? CGRect(x: insetFrame.minX, y: insetFrame.minY,
+                         width: insetFrame.width, height: max(0, maxBottom - insetFrame.minY))
+                : insetFrame
             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, fullBleed: fullBleed, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)

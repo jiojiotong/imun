@@ -24,6 +24,7 @@ from .provider_netease import _song as _catalog_song
 from .provider_netease import _summary as _catalog_summary
 from .schemas import CatalogItem
 from . import netease_eapi as _eapi_mod
+from .transport import UpstreamProviderError, parse_retry_after
 
 _BASE = "https://music.163.com"
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -626,6 +627,24 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
     try:
         try:
             data = await _post(client, "/v3/discovery/recommend/songs", {})
+        except httpx.HTTPStatusError as exc:
+            # Limiter answer must not fall through to the
+            # anonymous same-host shelf (second hit, masked
+            # wait); other HTTP errors keep the None contract.
+            hint = parse_retry_after(
+                exc.response.headers.get('retry-after'))
+            if exc.response.status_code == 429 or (
+                    hint and exc.response.status_code
+                    in (403, 408, 425, 503)):
+                raise UpstreamProviderError(
+                    'netease',
+                    'netease upstream returned HTTP '
+                    f'{exc.response.status_code}',
+                    exc.response.status_code,
+                    retry_after=hint or 60) from None
+            log.warning("netease daily recommendations request failed",
+                        exc_info=True)
+            return None
         except (httpx.HTTPError, ValueError):
             log.warning("netease daily recommendations request failed",
                         exc_info=True)
@@ -634,6 +653,13 @@ async def recommendations(count: int) -> list[CatalogItem] | None:
             absorb_cookies(_extract_cookies(client), owner)
     finally:
         await client.aclose()
+    if account_identity() != owner:
+        # A->B switch mid-draw: A's daily list must not be
+        # served (or cached) as B's (absorb was owner-bound,
+        # the result was not; measured).
+        log.warning('netease daily recommendations discarded: '
+                    'account changed mid-draw')
+        return None
     if not _code_is(data.get("code"), 200):
         log.warning("netease daily recommendations code=%s", data.get("code"))
         return None
@@ -687,6 +713,24 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
             data = await _post(client, "/personalized/playlist",
                                {"limit": clamp_int(count, 1, 100, 30),
                                 "total": True, "n": 1000})
+        except httpx.HTTPStatusError as exc:
+            # Limiter answer must not fall through to the
+            # anonymous same-host shelf (second hit, masked
+            # wait); other HTTP errors keep the None contract.
+            hint = parse_retry_after(
+                exc.response.headers.get('retry-after'))
+            if exc.response.status_code == 429 or (
+                    hint and exc.response.status_code
+                    in (403, 408, 425, 503)):
+                raise UpstreamProviderError(
+                    'netease',
+                    'netease upstream returned HTTP '
+                    f'{exc.response.status_code}',
+                    exc.response.status_code,
+                    retry_after=hint or 60) from None
+            log.warning("netease personalized playlists request failed",
+                        exc_info=True)
+            return None
         except (httpx.HTTPError, ValueError):
             log.warning("netease personalized playlists request failed",
                         exc_info=True)
@@ -695,6 +739,10 @@ async def personalized_playlists(count: int) -> list[CatalogItem] | None:
             absorb_cookies(_extract_cookies(client), owner)
     finally:
         await client.aclose()
+    if account_identity() != owner:
+        log.warning('netease personalized playlists discarded: '
+                    'account changed mid-draw')
+        return None
     if not _code_is(data.get("code"), 200):
         log.warning("netease personalized playlists code=%s", data.get("code"))
         return None

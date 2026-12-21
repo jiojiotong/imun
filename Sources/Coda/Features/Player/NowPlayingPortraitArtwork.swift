@@ -36,12 +36,15 @@ struct NowPlayingPortraitArtwork: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: fullBleed && isArtworkPage ? 0 : 12, style: .continuous))
         .scaleEffect(bounceScale)
-        // Full-bleed artwork is a panel, not a card: contain the bounce
-        // pulse inside the panel bounds. Scaling about the centre would
-        // otherwise push the bottom edge past the layout frame by 2.75% of
-        // the panel height at the 1.055 peak, eating most of the song
-        // title's 20pt top padding below it.
-        .modifier(FullBleedArtworkClip(enabled: fullBleed))
+        // Contain the bounce pulse inside the layout bounds on
+        // the artwork page. Scaling about the centre pushes the
+        // bottom edge past the frame by 2.75% of its height at
+        // the 1.055 peak: on the phone panel that eats most of
+        // the song title's 20pt top padding, and on a large iPad
+        // card (~960pt) it exceeds the padding outright and
+        // slices across the title. The small header artwork
+        // never bounces, so it keeps its unclipped shadow.
+        .modifier(FullBleedArtworkClip(enabled: isArtworkPage))
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: ArtworkBounceID(isArtworkPage: isArtworkPage, trackID: trackID)) { await animateBounce() }

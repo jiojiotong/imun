@@ -385,7 +385,8 @@ enum PlaybackAdvancePlan {
     ///   to scan for a stored copy.
     static func next(queueCount: Int, currentIndex: Int, hasPlayNext: Bool, isFM: Bool,
                      offlineHasCandidates: Bool, repeatMode: RepeatMode,
-                     qishuiFeed: QishuiFeedState?, isLoadingQishuiFeed: Bool) -> Next {
+                     qishuiFeed: QishuiFeedState?, isLoadingQishuiFeed: Bool,
+                     appendExpected: Bool = false) -> Next {
         if offlineHasCandidates { return .offline }
         if isFM { return .personalFM }
         if hasPlayNext { return .playNext }
@@ -396,6 +397,13 @@ enum PlaybackAdvancePlan {
         if let qishuiFeed, qishuiFeed.hasMore || qishuiFeed.isScene {
             return isLoadingQishuiFeed ? .waitForQishui : .loadMoreQishui(qishuiFeed)
         }
+        // An endless feed (mode/radio) refilling this queue owns
+        // the tail: repeat-all wrapping to the head here replayed
+        // the batch while the refill was still in flight, and the
+        // appended songs then sat behind a whole lap. The drained
+        // end-of-queue path arms the append resume instead; once
+        // the feed stops, repeat-all wraps as before.
+        if appendExpected { return .endOfQueue }
         // A Qishui stream never wraps back to songs it already recommended.
         guard repeatMode == .all, qishuiFeed == nil else { return .endOfQueue }
         return .queue(index: 0)

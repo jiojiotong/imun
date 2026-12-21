@@ -7,6 +7,7 @@ from typing import Any
 from .schemas import CatalogItem
 from .provider_base import as_list, clamp_int, is_true, string
 from .provider_qishui_data import cursor_text, discover_playlists, qishui_song, status_failed, track_entity, unwrap
+from .transport import UpstreamProviderError, parse_retry_after
 try:
     from playwright.async_api import async_playwright
 except ImportError:  # dependency is optional until this provider is used
@@ -120,6 +121,27 @@ def _expiry(raw, now):
 
 def _result(status, **extra):
     return dict(configured=True, connected=status == 'connected', status=status, **extra)
+
+
+def _limiter_error(status, headers):
+    """UpstreamProviderError for a limiter answer, else None.
+
+    Account pages returning None on 429 (or 403/408/425/503 +
+    Retry-After) sent the provider to the anonymous page on
+    the SAME host: a second hit inside the window, masking
+    the typed wait catalog passes to the client."""
+    try:
+        hint = parse_retry_after(
+            headers.get('retry-after') or headers.get('Retry-After'))
+    except Exception:
+        hint = None
+    if status == 200:
+        return None
+    if status == 429 or (hint and status in (403, 408, 425, 503)):
+        return UpstreamProviderError(
+            'qishui', f'qishui upstream returned HTTP {status}',
+            status, retry_after=hint or 60)
+    return None
 
 
 def _business_code(obj, data):
@@ -534,7 +556,7 @@ class QishuiAccount:
             self._cookie_cache_context = self.context
         return header
 
-    async def _absorb_response_cookies(self, response):
+    async def _absorb_response_cookies(self, response, owner=None):
         """Signed feed goes through httpx, not the browser jar, so
         its Set-Cookie rotation never reached the saved state."""
         try:
@@ -553,6 +575,13 @@ class QishuiAccount:
         except Exception:
             pairs = {}
         if not pairs:
+            return
+        if owner is not None and self._account_id != owner:
+            # Rotation from A's in-flight page landing after B
+            # logged in merged A's session into B's jar/cache
+            # and persisted it over B's saved state.
+            log.warning('qishui cookie absorb dropped: account '
+                        'changed mid-request')
             return
         # Merge the rotation into the cached header now (a dict
         # update): the next page presents the rotated cookie
@@ -573,6 +602,8 @@ class QishuiAccount:
         context = self.context
 
         async def absorb_and_persist():
+            if owner is not None and self._account_id != owner:
+                return
             try:
                 await context.add_cookies([
                     {'name': name, 'value': value,
@@ -1244,6 +1275,7 @@ class QishuiAccount:
     async def recommendations(self, count) -> list[CatalogItem] | None:
         count = clamp_int(count, 0, 100, 0)
         if not self._logged_in: return None
+        owner = getattr(self, '_account_id', None)
         if not self.context: await self._open()
         # Same endpoint/shape as the Swift client (QishuiMusicAPI
         # recommendedPlaylists): JSON body, inner_block[].resources[]
@@ -1260,6 +1292,9 @@ class QishuiAccount:
                 timeout=7000)
             if r.status != 200:
                 log.warning("qishui recommendations upstream http=%s", r.status)
+                limiter = _limiter_error(r.status, getattr(r, 'headers', {}) or {})
+                if limiter is not None:
+                    raise limiter
                 return []
             body = await r.json()
             # Outer-envelope status (unwrap preserves it now):
@@ -1287,20 +1322,32 @@ class QishuiAccount:
                 (5 if count > 24 else 3, 2)):
             before = len(found)
             errors = 0
+            limiter = None
             for items in await asyncio.gather(
                     *(draw() for _ in range(width)),
                     return_exceptions=True):
                 if isinstance(items, Exception):
                     errors += 1
+                    if isinstance(items, UpstreamProviderError):
+                        limiter = items
                     log.warning("qishui recommendations draw failed",
                                 exc_info=items)
                     continue
                 for item in items:
                     found.setdefault(item.id, item)
+            if limiter is not None and not found:
+                # All draws limited: a second reroll round is
+                # more hits inside the window. The shelf's
+                # anonymous fallback is a different host.
+                raise limiter
             if len(found) >= count or (
                     len(found) == before and not errors) or (
                     round_no == 0 and not errors and found):
                 break
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            log.warning('qishui recommendations discarded: '
+                        'account changed mid-draw')
+            return None
         rows = list(found.values())[:count]
         if not rows:
             # e.g. status_code 1000006 with no inner_block: the account
@@ -1322,6 +1369,7 @@ class QishuiAccount:
         Returns the unwrapped body, or None to fall back anonymous."""
         if not self._logged_in:
             return None
+        owner = getattr(self, '_account_id', None)
         if not self.context:
             await self._open()
         r = await self.context.request.get(
@@ -1332,6 +1380,13 @@ class QishuiAccount:
                     "version_code": "30030000"}, timeout=7000)
         if r.status != 200:
             log.warning("qishui playlist detail http=%s", r.status)
+            limiter = _limiter_error(r.status, getattr(r, 'headers', {}) or {})
+            if limiter is not None:
+                raise limiter
+            return None
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            log.warning('qishui playlist detail discarded: '
+                        'account changed mid-draw')
             return None
         try:
             data = unwrap(await r.json())
@@ -1365,6 +1420,7 @@ class QishuiAccount:
         attributed draw. Returns the unwrapped body or None."""
         if not self._logged_in:
             return None
+        owner = getattr(self, '_account_id', None)
         if not self.context:
             await self._open()
         r = await self.context.request.post(
@@ -1377,6 +1433,13 @@ class QishuiAccount:
         if r.status != 200:
             log.warning("qishui discover/mix channel=%s http=%s",
                         channel, r.status)
+            limiter = _limiter_error(r.status, getattr(r, 'headers', {}) or {})
+            if limiter is not None:
+                raise limiter
+            return None
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            log.warning('qishui discover/mix discarded: account '
+                        'changed mid-draw')
             return None
         try:
             data = unwrap(await r.json())
@@ -1614,12 +1677,21 @@ class QishuiAccount:
                 if r.status != 200:
                     log.warning("qishui search upstream http=%s",
                                 r.status)
+                    limiter = _limiter_error(r.status, getattr(r, 'headers', {}) or {})
+                    if limiter is not None:
+                        # Catalog cools account search down for
+                        # the hint instead of re-hitting at 60s;
+                        # corpus fallback is local, no extra hit.
+                        fail()
+                        raise limiter
                     return fail()
                 text = await r.text()
                 if not text or len(text) > 64 * 1024 * 1024:
                     log.warning("qishui search upstream empty body")
                     return fail()
                 body = unwrap(json.loads(text))
+            except UpstreamProviderError:
+                raise
             except Exception:
                 # Transport/parse failure mid-paging is the same
                 # partial-page loss as an HTTP failure above; it
@@ -1739,6 +1811,7 @@ class QishuiAccount:
         made every radio refill redraw page 1)."""
         if not self._logged_in:
             return None
+        owner = getattr(self, '_account_id', None)
         if not self.context:
             await self._open()
         page_started = time.monotonic()
@@ -1798,10 +1871,21 @@ class QishuiAccount:
             return None
         upstream_ms = int((time.monotonic() - upstream_started)
                           * 1000)
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            # A's familiar/radio page must not be served (or
+            # its cookie rotation absorbed) as B's after a
+            # mid-draw switch (measured: songs + absorb both
+            # landed under B).
+            log.warning('qishui feed %s discarded: account '
+                        'changed mid-draw', path)
+            return None
         if r.status_code != 200 or not r.content \
                 or len(r.content) > 64 * 1024 * 1024:
             log.warning("qishui feed %s upstream http=%s len=%s",
                         path, r.status_code, len(r.content))
+            limiter = _limiter_error(r.status_code, getattr(r, 'headers', {}) or {})
+            if limiter is not None:
+                raise limiter
             return None
         try:
             data = unwrap(r.json())
@@ -1825,7 +1909,7 @@ class QishuiAccount:
             log.warning("qishui feed %s returned no songs", path)
         else:
             _note_healthy()
-        await self._absorb_response_cookies(r)
+        await self._absorb_response_cookies(r, owner)
         # cursor_text: float cursors survive, overlong ones are
         # discarded instead of truncated into a different cursor.
         cursor = cursor_text(data.get('next_cursor')) \

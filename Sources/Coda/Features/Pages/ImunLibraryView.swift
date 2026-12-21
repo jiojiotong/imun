@@ -897,8 +897,7 @@ struct ImunPersonalLists: View {
                     let songs = try await api.personalSongs(selected.id)
                     guard revision == api.tokenRevision else { return }
                     guard !songs.isEmpty else { report("歌单还是空的"); return }
-                    ImunSongQueue(songs).play()
-                    dismiss()
+                    if ImunSongQueue(songs).play() { dismiss() }
                 } else {
                     let name = trimmedTitle
                     guard !name.isEmpty else { report("请输入歌单名称"); return }
@@ -1131,8 +1130,7 @@ struct ImunPersonalListDetail: View {
     private var actionRow: some View {
         HStack(spacing: 12) {
             Button {
-                ImunSongQueue(songs).play()
-                dismiss()
+                if ImunSongQueue(songs).play() { dismiss() }
             } label: {
                 Label("播放全部", systemImage: "play.fill")
                     .font(.body.weight(.semibold))
@@ -1145,8 +1143,7 @@ struct ImunPersonalListDetail: View {
             .disabled(songs.isEmpty)
             .opacity(songs.isEmpty ? 0.35 : 1)
             Button {
-                ImunSongQueue(songs.shuffled()).play()
-                dismiss()
+                if ImunSongQueue(songs.shuffled()).play() { dismiss() }
             } label: {
                 Label("随机播放", systemImage: "shuffle")
                     .font(.body.weight(.medium))
@@ -1460,16 +1457,14 @@ struct ImunLikedSongsDetail: View {
             .padding(.top, 16)
             HStack(spacing: 20) {
                 Button {
-                    queue.play()
-                    dismiss()
+                    if queue.play() { dismiss() }
                 } label: {
                     Label("播放全部", systemImage: "play.fill")
                         .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .disabled(songs.isEmpty)
                 Button {
-                    ImunSongQueue(songs.shuffled()).play()
-                    dismiss()
+                    if ImunSongQueue(songs.shuffled()).play() { dismiss() }
                 } label: {
                     Label("随机播放", systemImage: "shuffle")
                         .frame(minHeight: 44).contentShape(Rectangle())

@@ -44,6 +44,34 @@ struct FeedContinuationTests {
         }
     }
 
+    @Test func endlessFeedTailDoesNotWrapUnderRepeatAll() {
+        // Repeat-all left on from a playlist used to wrap a
+        // mode/radio queue back to its head at the tail while
+        // the refill was in flight, replaying the batch and
+        // stranding the appended songs behind a whole lap. The
+        // drained end-of-queue path arms the append resume.
+        let tail = PlaybackAdvancePlan.next(
+            queueCount: 8, currentIndex: 7, hasPlayNext: false,
+            isFM: false, offlineHasCandidates: false,
+            repeatMode: .all, qishuiFeed: nil,
+            isLoadingQishuiFeed: false, appendExpected: true)
+        #expect(tail == .endOfQueue)
+        // Mid-queue advance is untouched, and without a feed
+        // repeat-all still wraps.
+        #expect(PlaybackAdvancePlan.next(
+            queueCount: 8, currentIndex: 3, hasPlayNext: false,
+            isFM: false, offlineHasCandidates: false,
+            repeatMode: .all, qishuiFeed: nil,
+            isLoadingQishuiFeed: false, appendExpected: true)
+            == .queue(index: 4))
+        #expect(PlaybackAdvancePlan.next(
+            queueCount: 8, currentIndex: 7, hasPlayNext: false,
+            isFM: false, offlineHasCandidates: false,
+            repeatMode: .all, qishuiFeed: nil,
+            isLoadingQishuiFeed: false)
+            == .queue(index: 0))
+    }
+
     @Test func insertsStillQueuedCountAsRemaining() {
         // A play-next interlude leaves currentIndex on the
         // interrupted row; inserts ahead of the tail are real

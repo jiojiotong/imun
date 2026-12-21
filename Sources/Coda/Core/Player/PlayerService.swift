@@ -1179,7 +1179,11 @@ final class PlayerService: ObservableObject {
             let level: String?
             var qishuiOption: AudioQualityOption?
             var external: ResolvedAudioSource?
-            let requestedQuality = alwaysHighest ? .hires : (quality ?? settings.preferredPlaybackQuality)
+            // alwaysHighest was just written to settings, so
+            // preferredPlaybackQuality resolves its tier (.jymaster);
+            // asking .hires here re-resolved this song one tier
+            // below what every following song would get.
+            let requestedQuality = alwaysHighest ? settings.preferredPlaybackQuality : (quality ?? settings.preferredPlaybackQuality)
             let resolution = await UnblockResolver.resolveMusicSource(
                 track,
                 quality: requestedQuality,
@@ -1673,7 +1677,8 @@ final class PlayerService: ObservableObject {
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
             offlineHasCandidates: usesOfflineQueue && !nextCandidates().isEmpty,
             repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
-            isLoadingQishuiFeed: isLoadingQishuiFeed)
+            isLoadingQishuiFeed: isLoadingQishuiFeed,
+            appendExpected: queueAppendExpected)
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated

@@ -293,11 +293,26 @@ struct ImunSongQueue {
             uniqueKeysWithValues: accepted.enumerated().map { ($1.key, $0) })
     }
 
-    func play(_ song: ImunCatalogItem? = nil) {
-        guard !tracks.isEmpty else { return }
+    /// Returns whether playback actually took the queue, so sheet
+    /// callers only dismiss on a real start. A named song that is
+    /// not in the playable queue (its row could not map to a
+    /// track) must not fall back to the head: tapping that row in
+    /// a personal list played the first song instead, and an
+    /// all-unplayable list dismissed its sheet in silence.
+    @discardableResult
+    func play(_ song: ImunCatalogItem? = nil) -> Bool {
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show("暂无可播放的歌曲")
+            return false
+        }
         let startIndex = song.flatMap { indexByKey[$0.key] }
+        if song != nil, startIndex == nil {
+            ToastCenter.shared.show("这首歌暂时无法播放")
+            return false
+        }
         let start = startIndex.map { tracks[$0] }
         PlayerService.shared.playSourcedTracks(tracks, startAt: start,
                                                startAtIndex: startIndex)
+        return true
     }
 }

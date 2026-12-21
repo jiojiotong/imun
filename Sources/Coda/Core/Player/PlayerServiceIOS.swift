@@ -439,7 +439,12 @@ final class PlayerService: ObservableObject {
         if currentIndex < 0 { return list.first }
         let next = currentIndex + 1
         if next < list.count { return list[next] }
-        if repeatMode == .all, source.qishuiFeed == nil { return list.first }
+        // Endless feed at the tail: the next song is the refill
+        // still in flight, not the repeat-all wrap to the head
+        // (advance no longer wraps while appends are expected),
+        // so preview nothing and let the loading page show.
+        if repeatMode == .all, source.qishuiFeed == nil,
+           !queueAppendExpected { return list.first }
         return nil
     }
 
@@ -1420,7 +1425,11 @@ final class PlayerService: ObservableObject {
             var durationMS: Int?
             var trial = false
             var external: ResolvedAudioSource?
-            let requestedQuality = alwaysHighest ? .hires : (quality ?? settings.preferredPlaybackQuality)
+            // alwaysHighest was just written to settings, so
+            // preferredPlaybackQuality resolves its tier (.jymaster);
+            // asking .hires here re-resolved this song one tier
+            // below what every following song would get.
+            let requestedQuality = alwaysHighest ? settings.preferredPlaybackQuality : (quality ?? settings.preferredPlaybackQuality)
             let resolution = await UnblockResolver.resolveMusicSource(
                 track,
                 quality: requestedQuality,
@@ -2334,7 +2343,8 @@ final class PlayerService: ObservableObject {
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
             offlineHasCandidates: usesOfflineQueue && !nextCandidates().isEmpty,
             repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
-            isLoadingQishuiFeed: isLoadingQishuiFeed)
+            isLoadingQishuiFeed: isLoadingQishuiFeed,
+            appendExpected: queueAppendExpected)
         switch step {
         case .offline:
             if offlineScan != nil {

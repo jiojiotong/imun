@@ -33,6 +33,13 @@ _background_draw = contextvars.ContextVar(
     'imun_qishui_background_draw', default=False)
 
 
+def _is_limiter(exc) -> bool:
+    return isinstance(exc, UpstreamProviderError) and (
+        exc.status_code == 429
+        or (bool(exc.retry_after)
+            and exc.status_code in (403, 408, 425, 503)))
+
+
 def _term(s: str) -> str:
     # Punctuation-insensitive: "周杰伦-晴天" / "周杰伦·晴天"
     # missed every corpus song whose index is title+artist
@@ -180,6 +187,9 @@ class QishuiCatalog(CatalogProvider):
     _SEEN_PERSIST_MAX_AGE = 30 * 86400.0
     _seen_persist_loaded = False
     _seen_persist_cache = None  # (feed_rows, radio_rows) or None
+    _seen_snapshot_seq = 0
+    _seen_last_write_key = (0, 0.0)
+    _seen_seq_lock = threading.Lock()
     # Radio meta refill backoff: a shelf redraw that did not
     # yield this radio (not in the random draw, or refill
     # failed) must not repeat on every refill -- at the old 60s
@@ -472,7 +482,16 @@ class QishuiCatalog(CatalogProvider):
                         data = await account_qishui.playlist_detail(
                             remote_id, cursor, self._DETAIL_PAGE)
                     from_account = data is not None
-                except Exception:
+                except Exception as exc:
+                    if _is_limiter(exc):
+                        if songs:
+                            log.warning('qishui playlist detail '
+                                        'limited playlist=%s '
+                                        'songs=%d; serving partial',
+                                        remote_id, len(songs))
+                            degraded = True
+                            break
+                        raise
                     log.warning('qishui playlist detail account page '
                                 'failed playlist=%s', remote_id,
                                 exc_info=True)
@@ -665,6 +684,7 @@ class QishuiCatalog(CatalogProvider):
                                     for s in ordered]), degraded
 
     async def _seed_corpus(self) -> None:
+        seed_flag = self._feed_account_flag
         async with self._lock:
             if self._songs and time.monotonic() - self._seeded <= 1800:
                 return
@@ -725,7 +745,14 @@ class QishuiCatalog(CatalogProvider):
                                 # stale entries behind it never
                                 # expired).
                                 self._songs.move_to_end(song.id)
-                if self._songs:
+                if self._feed_account_flag != seed_flag:
+                    # Account switched while seeding: the corpus
+                    # just gathered is the old account's
+                    # selection (detail draws wrote it as they
+                    # landed, after the switch clear).
+                    self._songs.clear()
+                    self._seeded = 0.0
+                elif self._songs:
                     self._seeded = time.monotonic()
                 else:
                     # Every detail/feed failed: stamping _seeded
@@ -974,7 +1001,9 @@ class QishuiCatalog(CatalogProvider):
                     1.0, min(8.0, radios_deadline
                              - time.monotonic() - 4.0))):
                 result = await account_qishui.discover_mix(-2)
-        except Exception:
+        except Exception as exc:
+            if _is_limiter(exc):
+                raise
             log.warning('qishui radios account page failed', exc_info=True)
         stations = self._parse_radios(
             result, expected_flag=account_flag) if result else {}
@@ -1193,6 +1222,14 @@ class QishuiCatalog(CatalogProvider):
                                                    sessions[key])
                         sessions.pop(key, None)
             self._last_shelf_ids = set()
+            # Search corpus was seeded from the previous
+            # account's shelf/details: it kept answering B's
+            # (or anonymous) corpus search with A's selection,
+            # and _seeded blocked a reseed for 30 minutes
+            # (measured A->B: corpus + fresh seed stamp both
+            # survived). Public songs, personal selection.
+            self._songs.clear()
+            self._seeded = 0.0
             self._radio_meta.clear()
             self._radio_meta_at.clear()
             # Prefetch slots belong to the old account's session:
@@ -1480,7 +1517,11 @@ class QishuiCatalog(CatalogProvider):
                     radio_id, account, rows(state.get('seen')),
                     rows(state.get('fill_seen'))]
                 radio.move_to_end(key)  # live = newest (above)
-        return {'version': 1, 'saved_at': time.time(),
+        cls = type(self)
+        with cls._seen_seq_lock:
+            cls._seen_snapshot_seq += 1
+            seq = cls._seen_snapshot_seq
+        return {'version': 1, 'saved_at': time.time(), '_seq': seq,
                 'feed': [r for r in feed.values()
                          if r[3] or r[4]][-self._ARCHIVE_LIMIT:],
                 'radio': [r for r in radio.values()
@@ -1543,6 +1584,19 @@ class QishuiCatalog(CatalogProvider):
         if payload is None or not self._seen_persist_ready():
             return
         with self._seen_write_lock:
+            # Writes can land out of order (a cancelled worker's
+            # to_thread write vs the shutdown flush): an older
+            # snapshot overwriting a newer one replayed the
+            # last batch after restart (measured new-then-old
+            # write left the old ring on disk).
+            key = (payload.get('_seq') or 0,
+                   payload.get('saved_at') or 0)
+            cls = type(self)
+            if key < cls._seen_last_write_key:
+                return
+            cls._seen_last_write_key = key
+            payload = {k: v for k, v in payload.items()
+                       if k != '_seq'}
             try:
                 path = self._seen_path()
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1963,7 +2017,18 @@ class QishuiCatalog(CatalogProvider):
                                     min(8, remaining)):
                                 page = await account_qishui.radio_feed_page_full(
                                     payload_for('account'))
-                        except Exception:
+                        except Exception as exc:
+                            if _is_limiter(exc):
+                                if collected:
+                                    return collected, True, anon_fallback
+                                if not background:
+                                    # Cool down until the hint
+                                    # expires, not a flat 60s.
+                                    self._radio_failed_at = \
+                                        time.monotonic() + max(
+                                            0, (exc.retry_after or 60)
+                                            - 60)
+                                raise
                             if not background and not \
                                     self._account_changed_since(
                                         work.get('account_flag')):
@@ -2170,15 +2235,22 @@ class QishuiCatalog(CatalogProvider):
             from . import account_qishui
             async with asyncio.timeout(timeout):
                 page = await account_qishui.mode_feed_page(payload)
-        except Exception:
+        except Exception as exc:
             # A background draw never writes the cooldown, and
             # an orphaned old-account draw must not poison the
             # new account's reset cooldown.
             if not background and not \
                     self._account_changed_since(identity):
-                self._account_page_failed_at = time.monotonic()
+                self._account_page_failed_at = time.monotonic() + (
+                    max(0, (exc.retry_after or 60) - 60)
+                    if _is_limiter(exc) else 0)
             log.warning('qishui mode feed account page failed mode=%s',
                         mode['id'], exc_info=True)
+            if _is_limiter(exc):
+                # Anonymous fill is the same host: a second hit
+                # inside the window, masking the typed wait.
+                # The assembly serves collected songs or raises.
+                raise
             return None
         if page is None:
             if not background and not \
