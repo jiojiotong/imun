@@ -137,6 +137,12 @@ class QishuiCatalog(CatalogProvider):
         # background draw runs, then (songs, degraded, work,
         # ready_at) with the uncommitted session-state copy.
         self._feed_prefetch: dict[str, dict] = {}
+        # Seen rings survive session expiry (idle 2h / max age):
+        # expiring reset request_count, but wiping seen made the
+        # upstream hand back the same opening familiar batch every
+        # listening session (2026-12-21). Archive keyed by mode,
+        # restored only for same account+scene.
+        self._feed_seen_archive: OrderedDict[str, dict] = OrderedDict()
         self._radio_sessions: OrderedDict[str, dict] = OrderedDict()
         self._radio_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._radio_meta: OrderedDict[str, dict] = OrderedDict()
@@ -1029,6 +1035,8 @@ class QishuiCatalog(CatalogProvider):
             if now - state.get('last_used', now) > self._SESSION_IDLE \
                     or now - state.get('created_at', now) \
                     > self._SESSION_MAX_AGE:
+                if sessions is self._feed_sessions:
+                    self._archive_feed_seen(key, state)
                 sessions.pop(key, None)
                 locks.pop(key, None)
         while len(sessions) > self._SESSION_LIMIT:
@@ -1065,6 +1073,20 @@ class QishuiCatalog(CatalogProvider):
         returned [] on every refill forever."""
         for _ in range(max(1, len(seen) // 2) if seen else 0):
             seen.popitem(last=False)
+
+    def _archive_feed_seen(self, mode_id, state):
+        seen = state.get('seen') or OrderedDict()
+        fill = state.get('fill_seen') or OrderedDict()
+        if not seen and not fill:
+            return
+        self._feed_seen_archive[mode_id] = {
+            'account_flag': state.get('account_flag'),
+            'scene': state.get('scene', ''),
+            'seen': OrderedDict(seen),
+            'fill_seen': OrderedDict(fill)}
+        self._feed_seen_archive.move_to_end(mode_id)
+        while len(self._feed_seen_archive) > self._SESSION_LIMIT:
+            self._feed_seen_archive.popitem(last=False)
 
     def _session_expired(self, state, now):
         return (now - state.get('last_used', now) > self._SESSION_IDLE
@@ -1579,9 +1601,30 @@ class QishuiCatalog(CatalogProvider):
                     or state.get('account_flag',
                                  self._feed_account_flag) \
                     != self._feed_account_flag:
+                # Carry the seen rings across expiry (same
+                # account+scene only): a fresh upstream session
+                # with an empty ring replays the opening batch.
+                carry_seen, carry_fill = OrderedDict(), OrderedDict()
+                if state is not None \
+                        and state.get('scene', '') == mode.get('scene', '') \
+                        and state.get('account_flag',
+                                      self._feed_account_flag) \
+                        == self._feed_account_flag:
+                    carry_seen = OrderedDict(state.get('seen') or ())
+                    carry_fill = OrderedDict(
+                        state.get('fill_seen') or ())
+                else:
+                    archived = self._feed_seen_archive.get(mode['id'])
+                    if archived is not None \
+                            and archived.get('scene', '') \
+                            == mode.get('scene', '') \
+                            and archived.get('account_flag') \
+                            == self._feed_account_flag:
+                        carry_seen = OrderedDict(archived['seen'])
+                        carry_fill = OrderedDict(archived['fill_seen'])
                 state = {'request_count': 0,
                          'started_at': int(time.time()),
-                         'seen': OrderedDict(), 'fill_seen': OrderedDict(),
+                         'seen': carry_seen, 'fill_seen': carry_fill,
                          'scene': mode.get('scene', ''),
                          'account_flag': self._feed_account_flag,
                          'created_at': now, 'last_used': now}

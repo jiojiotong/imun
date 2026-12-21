@@ -520,6 +520,17 @@ private struct ImunPublicModes: View {
     @State private var pending: String?
     @State private var task: Task<Void, Never>?
     @State private var recent: [String] = []
+    // Persisted served ring per mode: @State alone reset on app
+    // relaunch / view recreation, so familiar mode replayed the
+    // same opening batch every session (2026-12-21).
+    private func loadRecent(_ modeID: String) -> [String] {
+        UserDefaults.standard.stringArray(
+            forKey: "imun.modeRecent.\(modeID)") ?? []
+    }
+    private func saveRecent(_ modeID: String, _ keys: [String]) {
+        UserDefaults.standard.set(Array(keys.suffix(300)),
+            forKey: "imun.modeRecent.\(modeID)")
+    }
     @State private var generation = UUID()
     @State private var failed = false
     /// Distinguishes "still loading" from "loaded, server returned no
@@ -629,6 +640,7 @@ private struct ImunPublicModes: View {
                 // it in the same order from the same first song is the
                 // repeat this guards against. No fallback to a recent
                 // song: an all-recent batch means ask again, not replay.
+                recent = loadRecent(mode.id)
                 let recentKeys = Set(recent)
                 let currentID = current?.platformSong?.lxPlatformID
                 let currentName = current?.name
@@ -648,11 +660,18 @@ private struct ImunPublicModes: View {
                     guard generation == id, !Task.isCancelled else { return }
                     eligible = eligibleSongs(songs)
                 }
+                if eligible.isEmpty {
+                    // Pool exhausted against the 300-song ring:
+                    // replaying the least-recent batch beats
+                    // toasting with nothing played.
+                    eligible = songs.filter { $0.id != currentID }.shuffled()
+                }
                 guard let start = eligible.first else {
                     ToastCenter.shared.show("暂无其他推荐歌曲，请稍后再试")
                     return
                 }
-                recent = Array(([start.key] + recent).prefix(12))
+                recent = Array((recent + eligible.map(\.key)).suffix(300))
+                saveRecent(mode.id, recent)
                 ImunSongQueue(eligible).play()
                 selected = mode.id
                 #if os(iOS)
@@ -663,7 +682,7 @@ private struct ImunPublicModes: View {
                 // never re-append either.
                 ImunModeContinuation.shared.start(mode: mode,
                                                   queueTrackIDs: PlayerService.shared.queue.map(\.id),
-                                                  recentKeys: recent + eligible.map(\.key))
+                                                  recentKeys: recent)
                 #endif
             } catch { if generation == id && !Task.isCancelled { ToastCenter.shared.show(error.localizedDescription) } }
         }
@@ -778,6 +797,8 @@ private final class ImunModeContinuation {
             guard !appended.isEmpty else { throw URLError(.badServerResponse) }
             player.appendToQueue(appended.map { $0.1 })
             recentKeys = Array((recentKeys + appended.map { $0.0.key }).suffix(300))
+            UserDefaults.standard.set(recentKeys,
+                forKey: "imun.modeRecent.\(mode.id)")
             // Resync to whatever the append actually landed. Ownership was
             // checked synchronously above and appendToQueue only appends,
             // so the live queue is ours including the fresh tail (which

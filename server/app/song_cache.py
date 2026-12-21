@@ -470,6 +470,7 @@ _ready_locks = {}            # cache key -> cold-check single-flight lock
 _NAS_SLOW_SECONDS = 0.35
 _NAS_SLOW_SKIP_SECONDS = 20.0
 _nas_slow_until = 0.0
+_nas_lookup_probe_at = None  # monotonic start of in-flight NAS touch
 _prune_last = None  # monotonic of last scan; None = never
 
 
@@ -972,7 +973,7 @@ def _invalidate_index(directory=None):
     # whose rebuild is a ~2ms local listdir. NAS mutations use
     # _index_add instead; dropping the NAS index here would put a
     # ~2s listdir back on the next resolve.
-    global _nas_slow_until
+    global _nas_slow_until, _nas_lookup_probe_at
     with _lock:
         if directory is None:
             for key in list(_index) + list(_index_pending):
@@ -982,6 +983,7 @@ def _invalidate_index(directory=None):
             _index_pending.clear()
             _ready_cache.clear()
             _nas_slow_until = 0.0
+            _nas_lookup_probe_at = None
         else:
             key = str(directory)
             _index_generation[key] = \
@@ -1177,6 +1179,33 @@ def _nas_lookup_skipped():
         return time.monotonic() < _nas_slow_until
 
 
+def _claim_nas_lookup_probe():
+    """Single-flight NAS touches from lookup(): the slow breaker
+    only opens after a touch RETURNS, so a hung CIFS stat (NAS
+    relay down, 2026-12-21 Host is down / lax relay) let every
+    lookup pile into the mount, exhausting resolve's 8 lookup
+    slots -- even local hits waited on a maybe-better NAS tier.
+    One probe at a time; others serve local / miss fast. A probe
+    older than the skip spell may be superseded (its thread is
+    hung in the mount), bounding pile-up to one per spell."""
+    global _nas_lookup_probe_at
+    now = time.monotonic()
+    with _lock:
+        if now < _nas_slow_until:
+            return False
+        if _nas_lookup_probe_at is not None \
+                and now - _nas_lookup_probe_at < _NAS_SLOW_SKIP_SECONDS:
+            return False
+        _nas_lookup_probe_at = now
+        return True
+
+
+def _release_nas_lookup_probe():
+    global _nas_lookup_probe_at
+    with _lock:
+        _nas_lookup_probe_at = None
+
+
 def _note_nas_lookup_latency(started, what):
     """Open the NAS-slow breaker after one slow archive touch in
     lookup(); see _NAS_SLOW_SECONDS. Only the opening is logged,
@@ -1226,12 +1255,13 @@ def lookup(digest, quality):
             # spell: serve local now, the upgrade race / next
             # play finds the better copy once the breaker closes.
             nas_better = None
-            if not _nas_lookup_skipped():
+            if _claim_nas_lookup_probe():
                 nas_started = time.monotonic()
                 try:
                     nas_better = _nas_better_pick(digest, quality, hit)
                 finally:
                     _note_nas_lookup_latency(nas_started, "better-pick")
+                    _release_nas_lookup_probe()
             if nas_better is not None:
                 schedule_pull_back(nas_better["filename"])
                 return nas_better, "nas"
@@ -1250,8 +1280,8 @@ def lookup(digest, quality):
             schedule_sync(hit["filename"])
             return hit, "local"
     nas = _nas_dir()
-    if nas is not None and not _nas_lookup_skipped() \
-            and _nas_readable():
+    claimed = nas is not None and _claim_nas_lookup_probe()
+    if claimed and _nas_readable():
         nas_started = time.monotonic()
         try:
             hit = _indexed_pick(nas, digest, quality)
@@ -1269,6 +1299,9 @@ def lookup(digest, quality):
                     schedule_tier_alias(above, quality)
         finally:
             _note_nas_lookup_latency(nas_started, "archive-pick")
+            _release_nas_lookup_probe()
+    elif claimed:
+        _release_nas_lookup_probe()
     return None
 
 
