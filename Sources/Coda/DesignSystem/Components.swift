@@ -211,6 +211,7 @@ struct PlayOverlayButton: View {
         .animation(AppAnimation.spring, value: visible)
         // Opacity alone leaves it clickable while invisible.
         .allowsHitTesting(visible)
+        .accessibilityHidden(!visible)
         #else
         EmptyView()
         #endif
@@ -286,6 +287,36 @@ struct PlayerSlider: View {
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
+    /// VoiceOver adjustable-action identity. A bare gesture slider
+    /// is invisible to VoiceOver: no element, no way to seek or
+    /// change volume without sighted dragging.
+    var accessibilityLabelText: String? = nil
+    var accessibilityValueText: String? = nil
+    var accessibilityStep: Double = 0.05
+
+    // Explicit initializer: call sites pass the accessibility
+    // arguments after onCancelled, in this exact order.
+    init(fraction: Double, axis: Axis = .horizontal, fillColor: Color = .white,
+         trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity),
+         trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight,
+         onChanged: @escaping (Double) -> Void,
+         onEnded: @escaping (Double) -> Void = { _ in },
+         onCancelled: @escaping () -> Void = { },
+         accessibilityLabelText: String? = nil,
+         accessibilityValueText: String? = nil,
+         accessibilityStep: Double = 0.05) {
+        self.fraction = fraction
+        self.axis = axis
+        self.fillColor = fillColor
+        self.trackColor = trackColor
+        self.trackHeight = trackHeight
+        self.onChanged = onChanged
+        self.onEnded = onEnded
+        self.onCancelled = onCancelled
+        self.accessibilityLabelText = accessibilityLabelText
+        self.accessibilityValueText = accessibilityValueText
+        self.accessibilityStep = accessibilityStep
+    }
 
     @State private var isHovering = false
     @State private var isDragging = false
@@ -362,6 +393,10 @@ struct PlayerSlider: View {
             acceptedGesture = false
             isDragging = false
         }
+        .modifier(PlayerSliderAccessibility(
+            label: accessibilityLabelText, value: accessibilityValueText,
+            fraction: fraction, step: accessibilityStep,
+            onChanged: onChanged, onEnded: onEnded))
     }
 
     private func fraction(at point: CGPoint, size: CGSize) -> Double? {
@@ -369,6 +404,38 @@ struct PlayerSlider: View {
         let position = axis == .horizontal ? point.x : size.height - point.y
         guard length.isFinite, length > 0, position.isFinite else { return nil }
         return Double(min(max(position / length, 0), 1))
+    }
+}
+
+private struct PlayerSliderAccessibility: ViewModifier {
+    let label: String?
+    let value: String?
+    let fraction: Double
+    let step: Double
+    let onChanged: (Double) -> Void
+    let onEnded: (Double) -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let label {
+            content
+                .accessibilityElement()
+                .accessibilityLabel(label)
+                .accessibilityValue(value ?? "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%")
+                .accessibilityAdjustableAction { direction in
+                    let base = fraction.isFinite ? min(max(fraction, 0), 1) : 0
+                    let next: Double
+                    switch direction {
+                    case .increment: next = min(1, base + step)
+                    case .decrement: next = max(0, base - step)
+                    @unknown default: return
+                    }
+                    onChanged(next)
+                    onEnded(next)
+                }
+        } else {
+            content
+        }
     }
 }
 
