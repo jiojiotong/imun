@@ -226,14 +226,19 @@ actor OfflineMetadataStore {
         if components?.queryItems?.isEmpty == true { components?.queryItems = nil }
         // http/https and thumbnail sizes refer to the same artwork.
         components?.scheme = "https"
-        components?.host = components?.host?.lowercased()
+        // Copy out before assigning back: reading `components` on the
+        // right while mutating it on the left is an overlapping
+        // access and does not compile.
+        let host = components?.host?.lowercased()
+        components?.host = host
         components?.fragment = nil
         if components?.port == 80 || components?.port == 443 {
             components?.port = nil
         }
-        components?.queryItems = components?.queryItems?.sorted {
+        let sortedQueryItems = components?.queryItems?.sorted {
             ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "")
         }
+        components?.queryItems = sortedQueryItems
         return folder(scope).appendingPathComponent("art-\(Self.key(components?.string ?? url.absoluteString))")
     }
 
