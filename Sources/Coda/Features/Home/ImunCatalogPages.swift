@@ -251,6 +251,10 @@ struct ImunSaveButton: View {
 @MainActor
 struct ImunSongRows: View {
     let queue: ImunSongQueue
+    /// Playback entry override (the radio page hands its queue
+    /// to the endless-feed coordinator so the tail refills);
+    /// nil keeps the plain finite-queue play.
+    var playAction: ((ImunCatalogItem) -> Void)? = nil
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @StateObject private var playing = ImunPlayingState()
     @Environment(\.openLogin) private var openLogin
@@ -259,7 +263,7 @@ struct ImunSongRows: View {
     var body: some View {
         ForEach(queue.songs, id: \.key) { item in
             HStack(spacing: 4) {
-                Button { queue.play(item) } label: {
+                Button { play(item) } label: {
                     HStack(spacing: 10) {
                         CachedAsyncImage(url: item.coverURL.resizedImageURL(128))
                             .frame(width: 46, height: 46)
@@ -293,7 +297,7 @@ struct ImunSongRows: View {
                 ImunSaveButton(item: item)
             }
             .contextMenu {
-                Button("播放") { queue.play(item) }
+                Button("播放") { play(item) }
                 Button("添加到歌单…") {
                     guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
                     guard let track = item.track() else {
@@ -315,6 +319,10 @@ struct ImunSongRows: View {
         .sheet(item: $addToPlaylistTrack) { track in
             ImunPersonalLists(track: track)
         }
+    }
+
+    private func play(_ item: ImunCatalogItem) {
+        if let playAction { playAction(item) } else { queue.play(item) }
     }
 
     private func isCurrent(_ item: ImunCatalogItem) -> Bool {
@@ -350,6 +358,25 @@ struct ImunPlaylistView: View {
     @State private var loadedScope: String?
     private var filterTerm: String {
         filter.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// A radio detail is one feed batch (the server draws a
+    /// fresh page per request), not a finite playlist: playing
+    /// it as a plain queue stranded the listener at the batch
+    /// tail ("已经是最后一首了" after a handful of swipes, no
+    /// refill request ever sent). Unfiltered radio playback
+    /// goes through the endless-feed coordinator, which refills
+    /// the tail like a listening mode. A filtered subset stays
+    /// finite: refilling it with unfiltered radio songs would
+    /// break the filter the listener asked for.
+    private func playQueue(_ queue: ImunSongQueue,
+                           startAt song: ImunCatalogItem? = nil) {
+        if FeedContinuationPlan.isEndlessRadio(
+            kind: item.kind, filterIsEmpty: filterTerm.isEmpty) {
+            ImunModeContinuation.shared.playRadio(item, queue: queue,
+                                                  startAt: song)
+        } else {
+            queue.play(song)
+        }
     }
     private var visible: ImunSongQueue {
         guard !filterTerm.isEmpty else { return queue }
@@ -407,7 +434,7 @@ struct ImunPlaylistView: View {
                         // With a filter active the buttons act on the
                         // rows on screen, not the whole playlist
                         // behind them; the label says which.
-                        Button { visibleQueue.play() } label: {
+                        Button { playQueue(visibleQueue) } label: {
                             Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(Theme.Mono.background(colorScheme))
@@ -418,7 +445,7 @@ struct ImunPlaylistView: View {
                         .buttonStyle(.plain)
                         .disabled(visibleQueue.songs.isEmpty)
                         .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
-                        Button { ImunSongQueue(visibleQueue.songs.shuffled()).play() } label: {
+                        Button { playQueue(ImunSongQueue(visibleQueue.songs.shuffled())) } label: {
                             Label("随机播放", systemImage: "shuffle")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
@@ -468,7 +495,8 @@ struct ImunPlaylistView: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity).padding()
                     } else {
-                        ImunSongRows(queue: visibleQueue)
+                        ImunSongRows(queue: visibleQueue,
+                                     playAction: { playQueue(visibleQueue, startAt: $0) })
                     }
                 }
                 PlayerClearanceSpacer()
@@ -636,13 +664,17 @@ private struct ImunPublicModes: View {
     }
 }
 
-/// Owns listening-mode playback end to end: the entry fetch, the
+/// Owns endless-feed playback end to end — a listening mode or
+/// a radio station, one at a time: the entry fetch, the
 /// selected/pending tile state, the per-account served ring and
-/// (on iOS) the endless tail refill. It lives outside the home
-/// view so leaving the page neither cancels a start nor ends a
-/// mode, and it stops as soon as the queue it owns is replaced —
-/// a different playlist, search queue or FM session never gets
-/// mode songs appended to it, and the tile unlights with it.
+/// (on iOS) the endless tail refill. One coordinator for both
+/// feeds, not one each: two owners would each clear the
+/// player's append-expected flag on their way out and strand
+/// the other's tail. It lives outside the home view so leaving
+/// the page neither cancels a start nor ends a feed, and it
+/// stops as soon as the queue it owns is replaced — a different
+/// playlist, search queue or FM session never gets feed songs
+/// appended to it, and the tile unlights with it.
 ///
 /// Ownership is the player's queue-session identity, not track
 /// membership. Membership mistook a foreign queue built from a
@@ -658,9 +690,50 @@ private final class ImunModeContinuation: ObservableObject {
     @Published private(set) var activeModeID: String?
     @Published private(set) var pendingModeID: String?
 
-    private var mode: ImunServerAPI.Mode?
-    /// Account the active mode was started under; a switch
-    /// stops the mode instead of refilling the next account's
+    /// The feed whose queue is being refilled: a listening
+    /// mode (entry fetch owned here) or a radio station (the
+    /// detail page already drew the first batch; refills draw
+    /// the next ones from the same radio feed).
+    private enum FeedSource: Sendable {
+        case mode(ImunServerAPI.Mode)
+        case radio(ImunCatalogItem)
+
+        /// Served-ring identity; the radio prefix keeps a
+        /// station id from colliding with a mode id.
+        var ringID: String {
+            switch self {
+            case .mode(let mode): return mode.id
+            case .radio(let item):
+                return FeedContinuationPlan.radioRingID(itemKey: item.key)
+            }
+        }
+        var isMode: Bool {
+            if case .mode = self { return true }
+            return false
+        }
+        func fetchBatch() async throws -> [ImunCatalogItem] {
+            switch self {
+            case .mode(let mode):
+                return try await ImunServerAPI.shared.modeSongs(mode)
+            case .radio(let item):
+                // Radio details are never client- or
+                // server-cached: each request is the next feed
+                // page from the station's server session.
+                return try await ImunServerAPI.shared.playlist(item).items
+            }
+        }
+        var stoppedToast: String {
+            isMode ? "模式自动续播已停止，点模式可重试"
+                   : "电台自动续播已停止，重新播放电台可重试"
+        }
+        var retryToast: String {
+            isMode ? "模式补歌失败，正在重试" : "电台补歌失败，正在重试"
+        }
+    }
+
+    private var source: FeedSource?
+    /// Account the active feed was started under; a switch
+    /// stops the feed instead of refilling the next account's
     /// queue or writing its served ring.
     private var scope: String?
     private var queueSessionID: UUID?
@@ -711,20 +784,20 @@ private final class ImunModeContinuation: ObservableObject {
     /// account's served songs must not suppress another
     /// account's, or a guest's. The pre-scope key named no
     /// account, so it is dropped rather than inherited.
-    private static func recentKey(modeID: String, scope: String) -> String {
-        "imun.modeRecent.\(scope).\(modeID)"
+    private static func recentKey(feedID: String, scope: String) -> String {
+        "imun.modeRecent.\(scope).\(feedID)"
     }
 
-    private static func loadRecent(modeID: String, scope: String) -> [String] {
+    private static func loadRecent(feedID: String, scope: String) -> [String] {
         let stored = UserDefaults.standard.stringArray(
-            forKey: recentKey(modeID: modeID, scope: scope)) ?? []
+            forKey: recentKey(feedID: feedID, scope: scope)) ?? []
         return normalizedRing(stored)
     }
 
-    private static func saveRecent(_ keys: [String], modeID: String, scope: String) {
+    private static func saveRecent(_ keys: [String], feedID: String, scope: String) {
         UserDefaults.standard.set(normalizedRing(keys),
-            forKey: recentKey(modeID: modeID, scope: scope))
-        UserDefaults.standard.removeObject(forKey: "imun.modeRecent.\(modeID)")
+            forKey: recentKey(feedID: feedID, scope: scope))
+        UserDefaults.standard.removeObject(forKey: "imun.modeRecent.\(feedID)")
     }
 
     /// De-duplicated, latest occurrence wins, capped. The
@@ -790,6 +863,47 @@ private final class ImunModeContinuation: ObservableObject {
         }
     }
 
+    /// Radio entry: the detail page already drew the first
+    /// batch, so playback starts at once and this coordinator
+    /// only owns the tail — checkTail draws the next batch
+    /// from the same station before the queue runs out, and
+    /// the player's append-expected flag keeps the swipe-up
+    /// page alive at the tail while a draw is in flight.
+    /// Without this the batch was a finite queue: a handful of
+    /// swipes hit "已经是最后一首了" and no refill request
+    /// was ever sent (2026-12-22 log: 8-song queue, prefetch
+    /// list counting down 6→1, no feed request at all).
+    func playRadio(_ item: ImunCatalogItem, queue: ImunSongQueue,
+                   startAt song: ImunCatalogItem? = nil) {
+        guard let firstTrack = queue.tracks.first else { return }
+        // A mode start still fetching must not land over the
+        // radio queue the listener just chose.
+        entryTask?.cancel()
+        entryTask = nil
+        entryGeneration = UUID()
+        pendingModeID = nil
+        let scope = ImunCatalogSnapshotStore.currentScope
+        let sessionAtTap = PlayerService.shared.queueSessionID
+        let startTrack = song.flatMap { picked in
+            zip(queue.songs, queue.tracks)
+                .first { $0.0.key == picked.key }?.1
+        } ?? firstTrack
+        queue.play(song)
+        let player = PlayerService.shared
+        guard player.queueSessionID != sessionAtTap,
+              player.currentTrack?.id == startTrack.id else {
+            // Playback did not take the queue over; leave it
+            // finite rather than refilling a queue we do not own.
+            return
+        }
+        let source = FeedSource.radio(item)
+        let ring = Self.mergedRing(
+            Self.loadRecent(feedID: source.ringID, scope: scope),
+            adding: queue.songs.map(\.key))
+        Self.saveRecent(ring, feedID: source.ringID, scope: scope)
+        begin(source: source, scope: scope, recentKeys: ring)
+    }
+
     /// A start is superseded by a newer mode tap, an account
     /// switch, or the listener starting something else while
     /// the batch loaded — landing then would hijack playback
@@ -812,7 +926,7 @@ private final class ImunModeContinuation: ObservableObject {
         var songs = try await ImunServerAPI.shared.modeSongs(mode)
         guard stillCurrent(generation: generation, scope: scope,
                            sessionAtTap: sessionAtTap) else { return }
-        let recent = Self.loadRecent(modeID: mode.id, scope: scope)
+        let recent = Self.loadRecent(feedID: mode.id, scope: scope)
         let recentKeys = Set(recent)
         func isCurrent(_ item: ImunCatalogItem) -> Bool {
             guard let current = PlayerService.shared.currentTrack else { return false }
@@ -917,32 +1031,32 @@ private final class ImunModeContinuation: ObservableObject {
         // served; unplayable rows dropped above stay eligible
         // for a later draw.
         let ring = Self.mergedRing(recent, adding: queue.songs.map(\.key))
-        Self.saveRecent(ring, modeID: mode.id, scope: scope)
-        begin(mode: mode, scope: scope, recentKeys: ring)
+        Self.saveRecent(ring, feedID: mode.id, scope: scope)
+        begin(source: .mode(mode), scope: scope, recentKeys: ring)
     }
 
-    private func begin(mode: ImunServerAPI.Mode, scope: String,
+    private func begin(source: FeedSource, scope: String,
                        recentKeys: [String]) {
-        // Invalidate any refill of the previous mode before it
+        // Invalidate any refill of the previous feed before it
         // can land in this queue; its wrapper sees a stale
         // generation and leaves the new refill alone.
         refillTask?.cancel()
         refillTask = nil
         refillGeneration = nil
-        self.mode = mode
+        self.source = source
         self.scope = scope
         queueSessionID = PlayerService.shared.queueSessionID
         // Tell the player this queue refills endlessly, so the
         // swipe-up page survives the tail while a refill loads.
         PlayerService.shared.setQueueAppendExpected(sessionID: queueSessionID)
         self.recentKeys = recentKeys
-        activeModeID = mode.id
+        activeModeID = source.isMode ? source.ringID : nil
         consecutiveFailures = 0
         checkTail()
     }
 
     private func stop() {
-        mode = nil
+        source = nil
         scope = nil
         queueSessionID = nil
         PlayerService.shared.setQueueAppendExpected(sessionID: nil)
@@ -957,7 +1071,7 @@ private final class ImunModeContinuation: ObservableObject {
     // MARK: - Tail refill (iOS)
 
     private func ownsQueue() -> Bool {
-        guard mode != nil, let scope, let queueSessionID else { return false }
+        guard source != nil, let scope, let queueSessionID else { return false }
         let player = PlayerService.shared
         return scope == ImunCatalogSnapshotStore.currentScope
             && queueSessionID == player.queueSessionID
@@ -965,26 +1079,25 @@ private final class ImunModeContinuation: ObservableObject {
     }
 
     private func checkTail() {
-        guard mode != nil else { return }
+        guard source != nil else { return }
         guard ownsQueue() else { stop(); return }
         #if os(iOS)
-        guard refillTask == nil, let mode, let scope,
+        guard refillTask == nil, let source, let scope,
               let queueSessionID else { return }
         let player = PlayerService.shared
-        // currentIndex walks the active (possibly shuffled)
-        // order; an insert interlude leaves it on the
-        // interrupted row, so the tail count plus the inserts
-        // still queued is the true remaining either way.
         guard player.currentIndex >= 0,
               player.currentIndex < player.activeQueue.count else { return }
-        let remaining = player.activeQueue.count - player.currentIndex - 1
-            + player.playNextList.count
-        guard remaining <= 3 else { return }
+        let remaining = FeedContinuationPlan.remaining(
+            activeCount: player.activeQueue.count,
+            currentIndex: player.currentIndex,
+            playNextCount: player.playNextList.count)
+        guard FeedContinuationPlan.shouldRefill(remaining: remaining)
+        else { return }
         let token = UUID()
         refillGeneration = token
         refillTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performRefill(mode, scope: scope,
+            await self.performRefill(source, scope: scope,
                                      queueSessionID: queueSessionID,
                                      token: token)
             // A superseded refill must not clear the handle of
@@ -998,17 +1111,18 @@ private final class ImunModeContinuation: ObservableObject {
     }
 
     #if os(iOS)
-    private func performRefill(_ mode: ImunServerAPI.Mode, scope: String,
+    private func performRefill(_ source: FeedSource, scope: String,
                                queueSessionID: UUID, token: UUID) async {
         let player = PlayerService.shared
         func stillOwned() -> Bool {
-            refillGeneration == token && self.mode?.id == mode.id
+            refillGeneration == token && self.source?.ringID == source.ringID
+                && self.source?.isMode == source.isMode
                 && scope == ImunCatalogSnapshotStore.currentScope
                 && queueSessionID == player.queueSessionID
                 && !player.isFMMode
         }
         do {
-            let songs = try await ImunServerAPI.shared.modeSongs(mode)
+            let songs = try await source.fetchBatch()
             guard stillOwned() else { return }
             let existingIDs = Set(player.queue.map(\.id)
                 + player.playNextList.map(\.id)
@@ -1057,28 +1171,28 @@ private final class ImunModeContinuation: ObservableObject {
             player.appendToQueue(appended.map { $0.1 })
             recentKeys = Self.mergedRing(recentKeys,
                                          adding: appended.map { $0.0.key })
-            Self.saveRecent(recentKeys, modeID: mode.id, scope: scope)
+            Self.saveRecent(recentKeys, feedID: source.ringID, scope: scope)
             consecutiveFailures = 0
         } catch {
             guard stillOwned() else { return }
             consecutiveFailures += 1
             // Terminal failure is not silent: the tile unlights
-            // and the listener is told the mode will end with
+            // and the listener is told the feed will end with
             // the queue and how to restart it. Returning without
             // stopping let the wrapper immediately start another
-            // refill, hammering modeSongs with no backoff.
+            // refill, hammering the feed with no backoff.
             guard consecutiveFailures < 5 else {
                 stop()
                 // A newer mode start already pending supersedes
                 // this notice; its own outcome is what matters.
                 if pendingModeID == nil {
-                    ToastCenter.shared.show("模式自动续播已停止，点模式可重试")
+                    ToastCenter.shared.show(source.stoppedToast)
                 }
                 return
             }
             if consecutiveFailures == 1, pendingModeID == nil,
                player.queueDrainedAwaitingAppend {
-                ToastCenter.shared.show("模式补歌失败，正在重试")
+                ToastCenter.shared.show(source.retryToast)
             }
             // Back off inside the refill task so a failing
             // server is not hammered on every track change; the

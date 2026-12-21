@@ -85,6 +85,7 @@ struct NowPlayingView: View {
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
     @State private var portraitArtworkPageFrame: CGRect = .zero
+    @State private var portraitMetadataTop: CGFloat = 0
     #if os(iOS)
     @StateObject private var systemVolume = SystemVolume()
     #endif
@@ -747,6 +748,12 @@ struct NowPlayingView: View {
                 portraitArtworkPageFrame = frame
             }
         }
+        .onPreferenceChange(PortraitMetadataTopKey.self) { top in
+            guard top > 0, top.isFinite else { return }
+            if abs(top - portraitMetadataTop) > 0.5 {
+                portraitMetadataTop = top
+            }
+        }
         .padding(.top, UIDevice.current.userInterfaceIdiom == .pad ? 64 : 34)
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -869,6 +876,18 @@ struct NowPlayingView: View {
                     .frame(width: controlsWidth, alignment: .leading)
                     .frame(minHeight: iPadMetadataHeight)
                     .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        // Measure the visible title row (before its 20pt top
+                        // padding) so the shared artwork overlay can be kept
+                        // above it; the hidden measurement copy must not
+                        // report a second, competing value.
+                        if !measuresArtwork {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: PortraitMetadataTopKey.self,
+                                    value: geometry.frame(in: .named("NowPlayingPortraitArtwork")).minY)
+                            }
+                        }
+                    }
                     .padding(.top, 20)
                     .padding(.bottom, 12)
 
@@ -930,7 +949,21 @@ struct NowPlayingView: View {
             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
             let fullBleed = portraitUsesFullBleedArtwork
             let pausedInset = expanded && !player.isPlaying && !fullBleed ? frame.width * (1 - 0.74) / 2 : 0
-            let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+            var displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
+            // Never let the overlay cover the song title: keep its bottom
+            // edge at least the metadata row's 20pt top padding above the
+            // measured title top. The stationary artwork frame comes from a
+            // hidden measurement copy, while the title moves with the
+            // visible copy (lyric capsule and artist row height changes,
+            // entrance offset), so the two can disagree and the artwork
+            // bottom edge would otherwise slice across the title. When the
+            // frames agree this clamp is a no-op.
+            if expanded, fullBleed, portraitMetadataTop > 0 {
+                let maxBottom = portraitMetadataTop - 20
+                if displayedFrame.maxY > maxBottom {
+                    displayedFrame.size.height = max(0, maxBottom - displayedFrame.minY)
+                }
+            }
             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, fullBleed: fullBleed, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)

@@ -36,6 +36,12 @@ struct NowPlayingPortraitArtwork: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: fullBleed && isArtworkPage ? 0 : 12, style: .continuous))
         .scaleEffect(bounceScale)
+        // Full-bleed artwork is a panel, not a card: contain the bounce
+        // pulse inside the panel bounds. Scaling about the centre would
+        // otherwise push the bottom edge past the layout frame by 2.75% of
+        // the panel height at the 1.055 peak, eating most of the song
+        // title's 20pt top padding below it.
+        .modifier(FullBleedArtworkClip(enabled: fullBleed))
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: ArtworkBounceID(isArtworkPage: isArtworkPage, trackID: trackID)) { await animateBounce() }
@@ -77,11 +83,37 @@ struct NowPlayingPortraitArtwork: View {
     }
 }
 
+/// Clips the full-bleed panel's bounce pulse to its layout bounds; the
+/// iPad card keeps its expanding bounce and shadow.
+private struct FullBleedArtworkClip: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.clipped()
+        } else {
+            content
+        }
+    }
+}
+
 struct PortraitArtworkFrameKey: PreferenceKey {
     static let defaultValue: CGRect = .zero
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
         let next = nextValue()
         if next.width > 0, next.height > 0 { value = next }
+    }
+}
+
+/// Top edge of the visible metadata (song title) row in the portrait
+/// artwork coordinate space, used to keep the shared artwork overlay from
+/// ever covering the title.
+struct PortraitMetadataTopKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
     }
 }
 

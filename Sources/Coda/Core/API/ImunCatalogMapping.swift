@@ -227,6 +227,45 @@ enum ModeRedrawPlan {
     }
 }
 
+/// Endless-feed (listening mode / radio station) tail policy.
+/// A radio detail is one feed batch, not a finite playlist:
+/// playing it as a plain queue hit "已经是最后一首了" after a
+/// handful of swipes with no refill request ever sent
+/// (2026-12-22). Unfiltered radio playback therefore joins the
+/// mode continuation: the tail refills before it runs out and
+/// the swipe-up page stays alive while a draw is in flight. A
+/// filtered subset stays finite — refilling it with unfiltered
+/// radio songs would break the filter.
+enum FeedContinuationPlan {
+    /// Refill once this many songs (or fewer) remain after the
+    /// current one, so a slow feed draw lands before the tail.
+    static let refillRemainingThreshold = 3
+
+    static func isEndlessRadio(kind: String, filterIsEmpty: Bool) -> Bool {
+        kind == "radio" && filterIsEmpty
+    }
+
+    /// Served-ring identity for a station, namespaced so a
+    /// station id can never collide with a mode id.
+    static func radioRingID(itemKey: String) -> String {
+        "radio:\(itemKey)"
+    }
+
+    /// Songs still ahead of the playhead. currentIndex walks
+    /// the active (possibly shuffled) order; an insert
+    /// interlude leaves it on the interrupted row, so the tail
+    /// count plus the inserts still queued is the true
+    /// remaining either way.
+    static func remaining(activeCount: Int, currentIndex: Int,
+                          playNextCount: Int) -> Int {
+        activeCount - currentIndex - 1 + playNextCount
+    }
+
+    static func shouldRefill(remaining: Int) -> Bool {
+        remaining <= refillRemainingThreshold
+    }
+}
+
 @MainActor
 struct ImunSongQueue {
     let songs: [ImunCatalogItem]
