@@ -167,8 +167,20 @@ def clean_payload(data: dict) -> dict:
             continue
         if isinstance(value, bool) or value is None:
             continue
-        if isinstance(value, (int, float)):
+        if isinstance(value, int):
+            # A several-thousand-digit stored integer raised
+            # ValueError (digit cap) out of the favorites read;
+            # coerce_metadata_input already drops these on write.
+            if abs(value) > 10 ** 18:
+                continue
             value = str(value)
+        elif isinstance(value, float):
+            # inf/nan stored as the literal strings "inf"/"nan"
+            # rode to the client as metadata values.
+            if value != value or abs(value) == float("inf"):
+                continue
+            value = str(int(value)) if value.is_integer() \
+                else str(value)
         if isinstance(value, str) and value.strip():
             # Handle keys keep handle cleaning on read too:
             # clean_text turned a stored tab into a space
@@ -336,11 +348,18 @@ class CatalogItem(BaseModel):
                 # Numeric metadata (duration_ms: 123 in a
                 # licensed export) coerces like clean_payload
                 # instead of dropping silently.
-                if isinstance(v, (int, float)) \
-                        and not isinstance(v, bool) \
+                if isinstance(v, int) and not isinstance(v, bool):
+                    # float(10**400) raised OverflowError out of
+                    # validation (not a ValidationError): a licensed
+                    # export carrying one crashed reload_exports at
+                    # boot instead of being refused. Drop like
+                    # coerce_metadata_input does on write.
+                    if abs(v) > 10 ** 18:
+                        continue
+                    v = str(v)
+                elif isinstance(v, float) \
                         and v == v and abs(v) != float("inf"):
-                    v = str(int(v)) if float(v).is_integer() \
-                        else str(v)
+                    v = str(int(v)) if v.is_integer() else str(v)
                 if not (isinstance(k, str) and len(k) <= 64
                         and isinstance(v, str) and v.strip()):
                     continue
@@ -460,7 +479,11 @@ class FavoriteResponse(BaseModel):
         if isinstance(value, str):
             try:
                 value = json.loads(value)
-            except json.JSONDecodeError:
+            except ValueError:
+                # JSONDecodeError, plus the plain ValueError a
+                # several-thousand-digit integer in the stored
+                # payload raises at json.loads (digit cap): one
+                # corrupt row 500ed the whole favorites list.
                 # A corrupt stored payload reads as empty metadata;
                 # the favorite keeps its title but loses its
                 # playback handles, which must not be silent.

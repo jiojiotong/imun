@@ -312,9 +312,14 @@ globalThis.__lx_setup__ = (key, infoJson) => {
 
   const timers = new Map()
   let timerSeq = 1
-  const armTimer = (callback, delay, repeat, args) => {
+  const armTimer = (callback, delay, repeat, args, internal) => {
     if (typeof callback !== 'function') throw new Error('callback required a function')
-    if (timers.size >= 1000) throw new Error('Too many timers')
+    // Internal timers (the request timeout below) bypass the
+    // script cap: a script holding 1000 timers made armTimer
+    // throw, the catch left pending.timer null, and a request
+    // the parent dropped leaked its pending slot forever --
+    // the exact wedge the timeout exists to prevent.
+    if (!internal && timers.size >= 1000) throw new Error('Too many timers')
     const id = timerSeq++
     const ms = Math.min(Math.max(repeat ? 10 : 0, Number(delay) || 0), 600000)
     timers.set(id, { callback, args, repeat })
@@ -523,7 +528,7 @@ globalThis.__lx_setup__ = (key, infoJson) => {
           forward({ type: 'cancelRequest', reqId: message.reqId })
           callback(new Error('request timeout'), null, null)
         }
-      }, timeoutMs, false, [])
+      }, timeoutMs, false, [], true)
     } catch (e) { pending.timer = null }
     const cancelRequest = () => {
       if (pendingRequests.delete(message.reqId)) {

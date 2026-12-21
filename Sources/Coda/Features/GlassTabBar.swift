@@ -71,6 +71,10 @@ struct GlassTabBar: View {
     /// can still fire on release, and a drag that stayed inside
     /// the selected tab read as a reselect (pop-to-root).
     @State private var lastDragEnd: Date?
+    /// Resets itself when the system cancels the drag (call,
+    /// sheet, gesture arbitration), where `onEnded` never fires:
+    /// without it the pill stayed parked at the finger position.
+    @GestureState private var dragIsActive = false
 
     private let innerInset: CGFloat = 4
     private let contentHeight: CGFloat = 56
@@ -120,6 +124,18 @@ struct GlassTabBar: View {
                 isDragging = false
                 dragX = nil
             }
+            .onChange(of: dragIsActive) { active in
+                guard !active else { return }
+                // A normal release clears drag state in `onEnded`
+                // first; only a cancelled drag reaches here still
+                // dragging. Defer a turn so a fresh drag starting
+                // immediately is not cleared by this reset.
+                DispatchQueue.main.async {
+                    guard !dragIsActive, isDragging else { return }
+                    isDragging = false
+                    dragX = nil
+                }
+            }
         }
         .frame(height: contentHeight)
         .padding(innerInset)
@@ -159,6 +175,7 @@ struct GlassTabBar: View {
 
     private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
         DragGesture(minimumDistance: 8)
+            .updating($dragIsActive) { _, active, _ in active = true }
             .onChanged { value in
                 // Wait for a clear horizontal intent before "lifting" the pill,
                 // so a plain tap slides rather than teleporting to the finger.

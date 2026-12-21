@@ -332,6 +332,15 @@ final class PlayerService: ObservableObject {
     /// belongs to: once playback moves on by any other route the
     /// entry is stale and `previous()` must not jump back through it.
     private var playNextHistory: [(track: Track, queueIndex: Int, forTrackID: Int)] = []
+    /// Seed for the next shuffle cycle at the repeat-all tail.
+    /// The swipe preview and the advance both derive the cycle
+    /// from it, so they agree on the song; it advances once a
+    /// cycle is consumed, so each lap is a new order.
+    private var shuffleCycleSeed = UInt64.random(in: 0..<UInt64.max)
+    private var shuffleCycleCount: UInt64 = 0
+    private var nextShuffleCycleSeed: UInt64 {
+        shuffleCycleSeed &+ shuffleCycleCount &* 0x9E37_79B9_7F4A_7C15
+    }
 
     private func enterFMPreferences() {
         guard !isFMMode else { return }
@@ -444,7 +453,19 @@ final class PlayerService: ObservableObject {
         // (advance no longer wraps while appends are expected),
         // so preview nothing and let the loading page show.
         if repeatMode == .all, source.qishuiFeed == nil,
-           !queueAppendExpected { return list.first }
+           !queueAppendExpected {
+            // At the shuffle tail the advance starts a re-shuffled
+            // cycle, not the head of the old order: preview the
+            // deterministic cycle's head, which is the song the
+            // swipe will actually land on.
+            if shuffleEnabled, list.count > 1,
+               currentIndex == list.count - 1 {
+                return PlaybackQueuePlan.reshuffledCycle(
+                    shuffledQueue, avoidingFirstID: currentTrack?.id,
+                    seed: nextShuffleCycleSeed).first
+            }
+            return list.first
+        }
         return nil
     }
 
@@ -468,6 +489,17 @@ final class PlayerService: ObservableObject {
     }
 
     var hasCurrentTrack: Bool { currentTrack != nil }
+
+    /// State one advance must change to count as consumed (see
+    /// `RememberedAdvancePlan`): a duplicate copy starting, or
+    /// the advance being remembered by another refill, both
+    /// leave the current track's id unchanged.
+    private var rememberedAdvanceSnapshot: RememberedAdvancePlan.Snapshot {
+        .init(generation: resolveGeneration, currentIndex: currentIndex,
+              currentTrackID: currentTrack?.id,
+              pendingCounts: [pendingAdvanceCount, offlineAdvancePendingCount,
+                              fmAdvancePendingCount])
+    }
 
     // MARK: - Engine
 
@@ -1899,6 +1931,17 @@ final class PlayerService: ObservableObject {
         let occurrence = currentTrack.map { current in
             activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == current.id }.count - 1
         } ?? 0
+        // Listed slot for an inserted current song, derived from
+        // the interrupted song in the order being left (before
+        // the flip changes what `activeQueue` means).
+        let insertedSlot = currentTrack.map { current in
+            PlaybackQueuePlan.insertedCurrentSlot(
+                queue: queue, activeQueue: activeQueue,
+                currentIndex: currentIndex, currentID: current.id,
+                historyTrackID: playNextHistory.last?.track.id,
+                historyQueueIndex: playNextHistory.last?.queueIndex,
+                historyForTrackID: playNextHistory.last?.forTrackID)
+        } ?? 0
         shuffleEnabled.toggle()
         guard let current = currentTrack else {
             // No playhead to keep: the shuffled order must still be
@@ -1917,7 +1960,6 @@ final class PlayerService: ObservableObject {
         if shuffleEnabled {
             // Leaving the listed order: currentIndex is the exact
             // queue occurrence being kept at the head.
-            let interruptedIndex = currentIndex
             reshuffle(keeping: current, atQueueIndex: wasShuffled ? nil : currentIndex)
             currentIndex = 0
             // The current song arrived via play-next and is not a
@@ -1927,7 +1969,7 @@ final class PlayerService: ObservableObject {
             // song it interrupted so both orders hold the same songs.
             if queue.filter({ $0.id == current.id }).count
                 < shuffledQueue.filter({ $0.id == current.id }).count {
-                queue.insert(current, at: min(max(0, interruptedIndex) + 1, queue.count))
+                queue.insert(current, at: min(insertedSlot, queue.count))
             }
         } else {
             let copies = queue.indices.filter { queue[$0].id == current.id }
@@ -1935,7 +1977,7 @@ final class PlayerService: ObservableObject {
                 // Play-next insert with no queue copy: give it the
                 // listed slot after the interrupted song instead of
                 // teleporting the playhead to the queue head.
-                let slot = min(max(0, currentIndex) + 1, queue.count)
+                let slot = min(insertedSlot, queue.count)
                 queue.insert(current, at: slot)
                 currentIndex = slot
             } else {
@@ -2115,8 +2157,21 @@ final class PlayerService: ObservableObject {
         }
         guard upcomingTracks.map(\.id) == trackIDs,
               offsets.allSatisfy({ trackIDs.indices.contains($0) }),
-              (0...trackIDs.count).contains(destination),
-              let reordered = PlaybackQueuePlan.reorderingUpcoming(
+              (0...trackIDs.count).contains(destination) else { return false }
+        // No queue row for the playhead (the current song arrived
+        // via play-next over an empty queue): priority rows still
+        // reorder among themselves instead of snapping back.
+        if !activeQueue.indices.contains(currentIndex),
+           offsets.allSatisfy({ playNextList.indices.contains($0) }),
+           destination <= playNextList.count,
+           let reorderedInserted = PlaybackQueuePlan.reorderingInserted(
+               playNextList, from: offsets, to: destination) {
+            playNextList = reorderedInserted
+            persistState()
+            prefetchQishuiContinuationIfNeeded()
+            return true
+        }
+        guard let reordered = PlaybackQueuePlan.reorderingUpcoming(
                 queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
                 from: offsets, to: destination, repeatAll: repeatAll
               ) else { return false }
@@ -2376,7 +2431,9 @@ final class PlayerService: ObservableObject {
             let wrapsCycle = idx == 0 && shuffleEnabled && repeatMode == .all
                 && activeQueue.count > 1 && currentIndex == activeQueue.count - 1
             let newCycle = wrapsCycle
-                ? PlaybackQueuePlan.reshuffledCycle(shuffledQueue, avoidingFirstID: currentTrack?.id)
+                ? PlaybackQueuePlan.reshuffledCycle(
+                    shuffledQueue, avoidingFirstID: currentTrack?.id,
+                    seed: nextShuffleCycleSeed)
                 : nil
             let target = newCycle?.first ?? activeQueue[idx]
             if userInitiated, !canStartPlaying(target) {
@@ -2398,7 +2455,10 @@ final class PlayerService: ObservableObject {
                     : String(localized: "已经是最后一首了"))
                 return
             }
-            if let newCycle { shuffledQueue = newCycle }
+            if let newCycle {
+                shuffledQueue = newCycle
+                shuffleCycleCount &+= 1
+            }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
             startPlaying(target, userInitiated: userInitiated)
@@ -2602,9 +2662,12 @@ final class PlayerService: ObservableObject {
                         var advancesLeft = background ? pendingExtras : pendingExtras + 1
                         while advancesLeft > 0 {
                             advancesLeft -= 1
-                            let beforeID = self.currentTrack?.id
+                            let before = self.rememberedAdvanceSnapshot
                             self.advanceToNext(userInitiated: userInitiated || pendingUserInitiated)
-                            if self.currentTrack?.id == beforeID { break }
+                            if !RememberedAdvancePlan.advanceWasConsumed(
+                                before: before, after: self.rememberedAdvanceSnapshot) {
+                                break
+                            }
                         }
                     }
                     return
@@ -4141,14 +4204,20 @@ final class PlayerService: ObservableObject {
             var advancesLeft = extraAdvances
             while advancesLeft > 0 {
                 advancesLeft -= 1
-                let beforeID = self.currentTrack?.id
                 self.offlineAdvancePendingCount = advancesLeft
+                let before = self.rememberedAdvanceSnapshot
                 self.advanceToNext(userInitiated: true)
                 // A fresh scan carries the remaining count; a
-                // synchronous advance loops here; no track change
-                // means the advance was remembered elsewhere.
+                // synchronous advance loops here. An advance that
+                // changed nothing (end of queue, wrong platform)
+                // drops the rest instead of leaving them counted
+                // for a later advance to replay unasked.
                 if self.offlineScan != nil { break }
-                if self.currentTrack?.id == beforeID { break }
+                if !RememberedAdvancePlan.advanceWasConsumed(
+                    before: before, after: self.rememberedAdvanceSnapshot) {
+                    self.offlineAdvancePendingCount = 0
+                    break
+                }
             }
         }
     }

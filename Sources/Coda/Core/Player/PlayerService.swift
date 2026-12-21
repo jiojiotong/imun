@@ -263,6 +263,14 @@ final class PlayerService: ObservableObject {
     /// `forTrackID`: the inserted song this entry belongs to; once
     /// playback moves on by another route the entry is stale.
     private var playNextHistory: [(track: Track, queueIndex: Int, forTrackID: Int)] = []
+    /// Seed for the next shuffle cycle at the repeat-all tail,
+    /// shared by the preview derivation and the advance so they
+    /// agree on the song; it advances once a cycle is consumed.
+    private var shuffleCycleSeed = UInt64.random(in: 0..<UInt64.max)
+    private var shuffleCycleCount: UInt64 = 0
+    private var nextShuffleCycleSeed: UInt64 {
+        shuffleCycleSeed &+ shuffleCycleCount &* 0x9E37_79B9_7F4A_7C15
+    }
 
     private func enterFMPreferences() {
         guard !isFMMode else { return }
@@ -1316,7 +1324,16 @@ final class PlayerService: ObservableObject {
             activeQueue.prefix(max(0, currentIndex + 1)).filter { $0.id == track.id }.count - 1
         } ?? 0
         let listedIndex = queueOrder == .listed ? currentIndex : nil
-        let interruptedIndex = currentIndex
+        // Listed slot for an inserted current song, derived from
+        // the interrupted song in the order being left.
+        let insertedSlot = current.map { track in
+            PlaybackQueuePlan.insertedCurrentSlot(
+                queue: queue, activeQueue: activeQueue,
+                currentIndex: currentIndex, currentID: track.id,
+                historyTrackID: playNextHistory.last?.track.id,
+                historyQueueIndex: playNextHistory.last?.queueIndex,
+                historyForTrackID: playNextHistory.last?.forTrackID)
+        } ?? 0
         queueOrder = order
         syncQueueOrderSelector()
         autoMixPickCommitted = false
@@ -1332,7 +1349,7 @@ final class PlayerService: ObservableObject {
                     // instead of teleporting the pointer to the
                     // queue head (which also left the session's
                     // index pointing at a different song).
-                    let slot = min(max(0, interruptedIndex) + 1, queue.count)
+                    let slot = min(insertedSlot, queue.count)
                     queue.insert(current, at: slot)
                     currentIndex = slot
                 } else {
@@ -1353,7 +1370,7 @@ final class PlayerService: ObservableObject {
             }
             reshuffle(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
-            spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
+            spliceInsertedCurrentIntoQueue(current, atSlot: insertedSlot,
                                            orderedQueue: shuffledQueue)
         case .autoMix:
             shuffledQueue = []
@@ -1364,7 +1381,7 @@ final class PlayerService: ObservableObject {
             }
             reorderForAutoMix(keeping: current, atQueueIndex: listedIndex)
             currentIndex = 0
-            spliceInsertedCurrentIntoQueue(current, after: interruptedIndex,
+            spliceInsertedCurrentIntoQueue(current, atSlot: insertedSlot,
                                            orderedQueue: autoMixQueue)
         }
         persistState()
@@ -1376,11 +1393,11 @@ final class PlayerService: ObservableObject {
     /// the two drifted apart in length and membership (and the
     /// persisted session then failed its own validation). Splice
     /// it into the listed order after the song it interrupted.
-    private func spliceInsertedCurrentIntoQueue(_ current: Track, after interruptedIndex: Int,
+    private func spliceInsertedCurrentIntoQueue(_ current: Track, atSlot slot: Int,
                                                 orderedQueue ordered: [Track]) {
         if queue.filter({ $0.id == current.id }).count
             < ordered.filter({ $0.id == current.id }).count {
-            queue.insert(current, at: min(max(0, interruptedIndex) + 1, queue.count))
+            queue.insert(current, at: min(max(0, slot), queue.count))
         }
     }
 
@@ -1497,8 +1514,22 @@ final class PlayerService: ObservableObject {
         }
         guard upcomingTracks.map(\.id) == trackIDs,
               offsets.allSatisfy({ trackIDs.indices.contains($0) }),
-              (0...trackIDs.count).contains(destination),
-              let reordered = PlaybackQueuePlan.reorderingUpcoming(
+              (0...trackIDs.count).contains(destination) else { return false }
+        // No queue row for the playhead (the current song arrived
+        // via play-next over an empty queue): priority rows still
+        // reorder among themselves instead of snapping back.
+        if !activeQueue.indices.contains(currentIndex),
+           offsets.allSatisfy({ playNextList.indices.contains($0) }),
+           destination <= playNextList.count,
+           let reorderedInserted = PlaybackQueuePlan.reorderingInserted(
+               playNextList, from: offsets, to: destination) {
+            playNextList = reorderedInserted
+            refreshAutoMixLookahead(force: true)
+            schedulePrefetch()
+            persistState()
+            return true
+        }
+        guard let reordered = PlaybackQueuePlan.reorderingUpcoming(
                 queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
                 from: offsets, to: destination, repeatAll: repeatAll
               ) else { return false }
@@ -1705,7 +1736,9 @@ final class PlayerService: ObservableObject {
             let wrapsCycle = idx == 0 && queueOrder == .shuffled && repeatMode == .all
                 && activeQueue.count > 1 && currentIndex == activeQueue.count - 1
             let newCycle = wrapsCycle
-                ? PlaybackQueuePlan.reshuffledCycle(shuffledQueue, avoidingFirstID: currentTrack?.id)
+                ? PlaybackQueuePlan.reshuffledCycle(
+                    shuffledQueue, avoidingFirstID: currentTrack?.id,
+                    seed: nextShuffleCycleSeed)
                 : nil
             let target = newCycle?.first ?? activeQueue[idx]
             if userInitiated, !canStartPlaying(target) {
@@ -1720,7 +1753,10 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show(String(localized: "已经是最后一首了"))
                 return
             }
-            if let newCycle { shuffledQueue = newCycle }
+            if let newCycle {
+                shuffledQueue = newCycle
+                shuffleCycleCount &+= 1
+            }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
             startPlaying(target)

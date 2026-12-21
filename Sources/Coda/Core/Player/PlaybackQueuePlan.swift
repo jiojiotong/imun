@@ -114,6 +114,62 @@ enum PlaybackQueuePlan {
             + Array(others.prefix(others.count - currentIndex))
     }
 
+    /// Reorders only the priority ("play next") entries, in place.
+    /// `reorderingUpcoming` needs a queue row for the playhead, so
+    /// a queue panel whose rows are all priority entries -- the
+    /// current song itself arrived via play-next over an empty
+    /// queue, `currentIndex == -1` -- rejected every drag and the
+    /// rows snapped back with no explanation. Keeping the entries
+    /// as priority entries (instead of promoting them into the
+    /// queue) preserves the interrupted-song history `previous()`
+    /// walks after the first of them starts.
+    static func reorderingInserted(_ inserted: [Track], from offsets: IndexSet,
+                                   to destination: Int) -> [Track]? {
+        guard !offsets.isEmpty,
+              offsets.allSatisfy({ inserted.indices.contains($0) }),
+              (0...inserted.count).contains(destination) else { return nil }
+        let moving = offsets.map { inserted[$0] }
+        var reordered = inserted.enumerated()
+            .filter { !offsets.contains($0.offset) }.map(\.element)
+        let insertion = destination - offsets.filter { $0 < destination }.count
+        reordered.insert(contentsOf: moving, at: insertion)
+        return reordered
+    }
+
+    /// Where an inserted current song belongs in the listed queue:
+    /// right after the song it interrupted. `currentIndex` names
+    /// the interrupted row in the *active* order, so using it as a
+    /// listed index (the old splice) dropped the insert at an
+    /// arbitrary listed slot whenever shuffle was on -- turning
+    /// shuffle off then skipped or replayed listed songs. The
+    /// interrupted song is the history entry recorded for this
+    /// insert, else the active row at `currentIndex`; its
+    /// occurrence ordinal among duplicates carries over to the
+    /// listed order. Falls back to the old slot when neither
+    /// names a queue song.
+    static func insertedCurrentSlot(queue: [Track], activeQueue: [Track],
+                                    currentIndex: Int, currentID: Int,
+                                    historyTrackID: Int?, historyQueueIndex: Int?,
+                                    historyForTrackID: Int?) -> Int {
+        let fallback = min(max(0, currentIndex) + 1, queue.count)
+        let interrupted: (id: Int, activeIndex: Int)?
+        if let historyTrackID, let historyQueueIndex,
+           historyForTrackID == currentID {
+            interrupted = (historyTrackID, historyQueueIndex)
+        } else if activeQueue.indices.contains(currentIndex),
+                  activeQueue[currentIndex].id != currentID {
+            interrupted = (activeQueue[currentIndex].id, currentIndex)
+        } else {
+            interrupted = nil
+        }
+        guard let interrupted else { return fallback }
+        let occurrence = activeQueue.prefix(max(0, interrupted.activeIndex + 1))
+            .filter { $0.id == interrupted.id }.count - 1
+        let copies = queue.indices.filter { queue[$0].id == interrupted.id }
+        guard copies.indices.contains(occurrence) else { return fallback }
+        return copies[occurrence] + 1
+    }
+
     /// Rows the queue header counts: the current song plus the
     /// upcoming list. Under repeat-all the upcoming list already
     /// ends with the current song's next-cycle copy, so adding the
@@ -135,6 +191,38 @@ enum PlaybackQueuePlan {
     /// appear later in the cycle.
     static func reshuffledCycle(_ queue: [Track], avoidingFirstID: Int?) -> [Track] {
         var cycle = queue.shuffled()
+        if let avoidingFirstID, cycle.count > 1, cycle[0].id == avoidingFirstID,
+           let swap = cycle.indices.dropFirst().first(where: { cycle[$0].id != avoidingFirstID }) {
+            cycle.swapAt(0, swap)
+        }
+        return cycle
+    }
+
+    /// The same fresh cycle, deterministically from `seed`: the
+    /// swipe-up page previews the song a manual next at the
+    /// shuffle tail would start, and a cycle re-rolled with
+    /// `shuffled()` inside the advance landed on a different song
+    /// than the preview page the listener just slid up. Preview
+    /// and advance compute the identical cycle from the player's
+    /// seed; the seed advances once a cycle is consumed, so each
+    /// lap still gets a new order.
+    static func reshuffledCycle(_ queue: [Track], avoidingFirstID: Int?,
+                                seed: UInt64) -> [Track] {
+        var cycle = queue
+        var state = seed &+ 0x9E37_79B9_7F4A_7C15
+        func nextRandom() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        if cycle.count > 1 {
+            for index in stride(from: cycle.count - 1, through: 1, by: -1) {
+                let swap = Int(nextRandom() % UInt64(index + 1))
+                if swap != index { cycle.swapAt(index, swap) }
+            }
+        }
         if let avoidingFirstID, cycle.count > 1, cycle[0].id == avoidingFirstID,
            let swap = cycle.indices.dropFirst().first(where: { cycle[$0].id != avoidingFirstID }) {
             cycle.swapAt(0, swap)
@@ -691,6 +779,69 @@ enum PersonalFMPlan {
         var seen = Set(upcoming.map(\.id))
         if let currentID { seen.insert(currentID) }
         return batch.filter { seen.insert($0.id).inserted }
+    }
+}
+
+/// Which list row is the playing song. A list that is the queue
+/// lights only the occurrence at the playhead, so duplicates do
+/// not all light at once -- but the playhead row is the
+/// *interrupted* song while a play-next insert is playing
+/// (`currentIndex` still points at it), and lighting it claimed
+/// a song that was not sounding. The current track's id must
+/// match before the occurrence logic applies; any other list
+/// falls back to song identity.
+enum TrackRowCurrentPlan {
+    static func isCurrent(trackID: Int, listIndex: Int?, listTrackIDs: [Int]?,
+                          currentTrackID: Int?, currentIndex: Int,
+                          queueIDs: [Int], shuffledQueueIDs: [Int],
+                          listedOrder: Bool) -> Bool {
+        if let listIndex, let listTrackIDs,
+           listTrackIDs == queueIDs,
+           listTrackIDs.indices.contains(listIndex) {
+            guard currentTrackID == trackID else { return false }
+            if listedOrder {
+                return queueIDs.indices.contains(currentIndex)
+                    && listIndex == currentIndex
+            }
+            // Shuffled: the current index walks the shuffled order,
+            // so compare occurrence ordinals -- the nth copy in the
+            // list lights only when the nth copy is the one playing.
+            let shuffled = shuffledQueueIDs
+            if shuffled.count == queueIDs.count,
+               shuffled.indices.contains(currentIndex),
+               shuffled[currentIndex] == trackID,
+               shuffled.sorted() == queueIDs.sorted() {
+                let rowOccurrence = listTrackIDs[...listIndex]
+                    .filter { $0 == trackID }.count
+                let playingOccurrence = shuffled[...currentIndex]
+                    .filter { $0 == trackID }.count
+                return rowOccurrence == playingOccurrence
+            }
+        }
+        return currentTrackID == trackID
+    }
+}
+
+/// Whether one remembered advance actually went somewhere, for
+/// the loops that replay counted extra swipes after a refill or
+/// an offline scan. Judging by the current track's id alone
+/// stopped the loop when the advance landed on a duplicate copy
+/// of the same song (the remaining swipes were dropped, or left
+/// counted for a later advance to replay unasked), and when the
+/// advance was remembered by another refill instead of starting
+/// a song. A consumed advance changes the resolve generation,
+/// the playhead, the current song, or a remembered-advance
+/// count; a toast-only no-op changes none of them.
+enum RememberedAdvancePlan {
+    struct Snapshot: Equatable {
+        var generation: Int
+        var currentIndex: Int
+        var currentTrackID: Int?
+        var pendingCounts: [Int]
+    }
+
+    static func advanceWasConsumed(before: Snapshot, after: Snapshot) -> Bool {
+        before != after
     }
 }
 

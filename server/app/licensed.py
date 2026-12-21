@@ -7,7 +7,7 @@ import json
 import logging
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from .provider_base import search_norm, search_tokens
+from .provider_base import clamp_int, search_norm, search_tokens
 from .schemas import CatalogDetail, CatalogItem
 from .ops import runtime, PROVIDERS
 from .providers import PROVIDERS as PUBLIC
@@ -65,7 +65,9 @@ class LicensedCatalog:
         # wrong end, the summary dropped play_count the detail
         # carried, and shared objects let a caller's mutation
         # rewrite the export for every later request.
-        limit=max(0,min(int(limit),100))
+        # clamp_int, not int(): a nan/str limit raised ValueError
+        # out of the shelf (every public provider clamps).
+        limit=clamp_int(limit,0,100,30)
         return [CatalogItem(id=r.id,provider=self.name,kind='playlist',title=r.title,subtitle=r.subtitle,
                             track_count=len(r.items),play_count=r.play_count,
                             cover_url=r.cover_url) for r in list(self.playlist_map.values())[:limit]]
@@ -111,7 +113,7 @@ class LicensedCatalog:
         substring hits (measured 晴天娃娃 before 晴天), and
         page length alone claimed a next page on an exact-fill
         final page."""
-        limit=max(0,min(int(limit),100)); offset=max(0,min(int(offset),100000))
+        limit=clamp_int(limit,0,100,30); offset=clamp_int(offset,0,100000,0)
         # Token AND, order-free, punctuation/width-insensitive
         # like the other providers' corpus search: "周杰伦 晴天"
         # and "周杰伦-晴天" missed a song titled 晴天 by 周杰伦
@@ -152,7 +154,9 @@ def reload_exports():
             data=Export.model_validate_json(file.read_bytes())
             if data.provider!=name or not data.expires.tzinfo: raise ValueError('invalid manifest')
             _PARTNERS[name]=LicensedCatalog(name,data)
-        except (OSError,ValueError,ValidationError) as exc:
+        except (OSError,ValueError,ValidationError,OverflowError) as exc:
+            # OverflowError: a validator numeric overflow in the
+            # export must refuse the export, not crash boot.
             # Invalid partner export reads as 'invalid' in the
             # console; why it was refused belongs in the log.
             log.warning('partner export refused provider=%s: %s',

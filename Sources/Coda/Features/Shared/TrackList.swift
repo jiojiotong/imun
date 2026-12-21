@@ -153,32 +153,11 @@ struct TrackRow: View {
 
     private var isCurrent: Bool {
         let snapshot = playback.snapshot
-        // Duplicate rows in the playing list: only the occurrence
-        // at the queue's current index is current (by occurrence
-        // ordinal when shuffled). Any other list falls back to
-        // song identity.
-        if let listIndex, let listTrackIDs,
-           listTrackIDs == snapshot.queueIDs,
-           listTrackIDs.indices.contains(listIndex) {
-            if snapshot.listedOrder {
-                return snapshot.queueIDs.indices.contains(snapshot.currentIndex)
-                    && listIndex == snapshot.currentIndex
-            }
-            // Shuffled: the current index walks the shuffled order,
-            // so compare occurrence ordinals -- the nth copy in the
-            // list lights only when the nth copy is the one playing,
-            // instead of every duplicate row lighting at once.
-            let shuffled = snapshot.shuffledQueueIDs
-            if shuffled.count == snapshot.queueIDs.count,
-               shuffled.indices.contains(snapshot.currentIndex),
-               shuffled[snapshot.currentIndex] == track.id,
-               shuffled.sorted() == snapshot.queueIDs.sorted() {
-                let rowOccurrence = listTrackIDs[...listIndex].filter { $0 == track.id }.count
-                let playingOccurrence = shuffled[...snapshot.currentIndex].filter { $0 == track.id }.count
-                return rowOccurrence == playingOccurrence
-            }
-        }
-        return snapshot.trackID == track.id
+        return TrackRowCurrentPlan.isCurrent(
+            trackID: track.id, listIndex: listIndex, listTrackIDs: listTrackIDs,
+            currentTrackID: snapshot.trackID, currentIndex: snapshot.currentIndex,
+            queueIDs: snapshot.queueIDs, shuffledQueueIDs: snapshot.shuffledQueueIDs,
+            listedOrder: snapshot.listedOrder)
     }
     private var isHovering: Bool { hoveredTrackID == track.id }
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }

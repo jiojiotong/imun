@@ -299,7 +299,12 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # cooldown: a refresh that just failed upstream must
             # not re-hammer it on every tap while a usable entry
             # is still in hand.
-            _cache.move_to_end(key)
+            # platform_login drops the cache from a worker thread
+            # on an account transition: the key can vanish between
+            # the get above and this touch (KeyError 500ed the
+            # shelf the transition was meant to refresh).
+            if key in _cache:
+                _cache.move_to_end(key)
             return hit[1]
     # Stale-if-error fallback: playlist details are immutable
     # enough, and the radio/mode shelves are lists the client
@@ -352,9 +357,13 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             ttl = seconds(result) if callable(seconds) else seconds
             _refresh_failed.pop(key, None)
             _cache[key] = time.monotonic() + ttl, result, time.monotonic()
-            _cache.move_to_end(key)
+            if key in _cache:
+                _cache.move_to_end(key)
             while len(_cache) > 128:
-                _cache.popitem(last=False)
+                try:
+                    _cache.popitem(last=False)
+                except KeyError:
+                    break  # account-transition clear raced us
             return result
         except (TimeoutError, UpstreamProviderError) as exc:
             if (stale is not None and epoch == runtime.version and _cache.get(key) is hit

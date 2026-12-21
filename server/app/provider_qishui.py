@@ -255,6 +255,15 @@ class QishuiCatalog(CatalogProvider):
 
     async def _read(self, url: str, **options) -> dict:
         retry = options.pop('_retry', True)
+        # Explicit empty Cookie header: the shared pool is
+        # account-free by design, but clear-on-acquire does not
+        # stop a concurrent response from dropping a cookie
+        # into the jar between acquire and send, and httpx then
+        # merges it into this anonymous request (measured on
+        # the netease pool; same shared_client shape here).
+        headers = dict(options.get('headers') or {})
+        headers.setdefault('Cookie', '')
+        options['headers'] = headers
         root = await request_json(
             self.shared_client(settings.request_timeout_seconds),
             self.name, 'POST' if 'json' in options else 'GET', url,
@@ -656,6 +665,30 @@ class QishuiCatalog(CatalogProvider):
             # list must not pin for the full detail TTL, like
             # the media_resources=null branch already ensured.
             degraded = True
+        elif summary.track_count and len(ordered) > summary.track_count:
+            # More rows than the playlist holds: cursor pages
+            # overlapped (page 2 repeats page 1's last track),
+            # so the excess copies are page overlap, not the
+            # legit duplicate tracks ordered[] preserves when
+            # the total agrees (count=2, pages [1]/[1,2] served
+            # [1,1,2] with track_count=3). Drop later duplicate
+            # copies down to the upstream total; a list still
+            # over total with no duplicates left is upstream
+            # count drift and serves as-is.
+            seen_ids = set()
+            trimmed = []
+            excess = len(ordered) - summary.track_count
+            for song in ordered:
+                if excess and song.id in seen_ids:
+                    excess -= 1
+                    continue
+                seen_ids.add(song.id)
+                trimmed.append(song)
+            if len(trimmed) != len(ordered):
+                log.warning('qishui playlist page overlap trimmed '
+                            'playlist=%s songs=%d->%d',
+                            remote_id, len(ordered), len(trimmed))
+                ordered = trimmed
         now = time.monotonic()
         for song in songs.values():
             key = _term(' '.join((song.title, song.subtitle, song.metadata.get('album', ''))))

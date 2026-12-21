@@ -1091,6 +1091,39 @@ def _nas_better_pick(digest, quality, local_hit):
     return _pick(candidates, quality)
 
 
+def _nas_above_ceiling_pick(digest, quality):
+    """Above-ceiling NAS file for an explicit tier, or None.
+
+    Cached-index only like _nas_better_pick (never a cold
+    listdir on a local hit), stat-verified. A low local/NAS
+    hit beside an above-ceiling NAS file used to return the
+    low copy forever -- the tier alias that unpins the same
+    combination locally was only scheduled when NOTHING
+    at/below the ceiling existed, so explicit-tier plays
+    stayed at 320k and re-ran the upgrade race every tap
+    while flac24bit bytes sat on the archive."""
+    nas = _nas_dir()
+    if nas is None or not _nas_readable():
+        return None
+    with _lock:
+        cached = _index.get(str(nas))
+    if cached is None:
+        return None
+    want = TOKEN_RANK.get(quality, 0)
+    above = [info for info in list(cached[1].get(digest, []))
+             if TOKEN_RANK.get(info["quality"], 0) > want]
+    if not above:
+        return None
+    candidates = []
+    for info in above:
+        stat = _candidate_stat(info)
+        if stat is None:
+            continue
+        candidates.append({**info, "size": stat.st_size,
+                           "mtime": stat.st_mtime})
+    return _pick(candidates, quality, exact_or_better=True)
+
+
 def _write_sidecar(path, data):
     """Atomic sidecar write (unique part + fsync + replace): a
     torn .json from a crash mid-write parsed as {} -- duration
@@ -1282,6 +1315,20 @@ def lookup(digest, quality):
                 nas_started = time.monotonic()
                 try:
                     nas_better = _nas_better_pick(digest, quality, hit)
+                    if nas_better is None and quality != "auto" \
+                            and TOKEN_RANK.get(hit["quality"], 0) \
+                            < TOKEN_RANK.get(quality, 0):
+                        # No at/below-ceiling NAS copy beats the
+                        # local hit, but an above-ceiling NAS
+                        # file can be tier-aliased to the
+                        # requested tier (see
+                        # _nas_above_ceiling_pick); serve the
+                        # local copy now, the alias lands for
+                        # the next play.
+                        above = _nas_above_ceiling_pick(
+                            digest, quality)
+                        if above is not None:
+                            schedule_tier_alias(above, quality)
                 finally:
                     _note_nas_lookup_latency(nas_started, "better-pick")
                     _release_nas_lookup_probe(probe_token)
@@ -1311,6 +1358,22 @@ def lookup(digest, quality):
         try:
             hit = _indexed_pick(nas, digest, quality)
             if hit:
+                if quality != "auto" and TOKEN_RANK.get(
+                        hit["quality"], 0) < TOKEN_RANK.get(
+                        quality, 0):
+                    # Low NAS hit beside an above-ceiling NAS
+                    # file: alias the high file to the
+                    # requested tier in the background (the
+                    # local combination already does this
+                    # synchronously); without it this song
+                    # stayed at the low tier and re-ran the
+                    # upgrade race on every explicit play.
+                    above = _indexed_pick(nas, digest, quality,
+                                          exact_or_better=True)
+                    if above is not None and TOKEN_RANK.get(
+                            above["quality"], 0) > TOKEN_RANK.get(
+                            quality, 0):
+                        schedule_tier_alias(above, quality)
                 schedule_pull_back(hit["filename"])
                 return hit, "nas"
             if quality != "auto":

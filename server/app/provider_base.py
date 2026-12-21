@@ -115,6 +115,11 @@ def string(value: Any) -> str:
     # (and an id "True" that passed the qishui id regex).
     if value is None or isinstance(value, (dict, list, bool)):
         return ""
+    if isinstance(value, int) and value.bit_length() > 14000:
+        # str() of a >4300-digit int raises ValueError (digit
+        # cap) out of every parser that stringifies an upstream
+        # id/title/cursor; it is not display text either way.
+        return ""
     # Invisible format/bidi characters are not a title/id/artist
     # either: a zero-width-only name passed first_text, then the
     # schema cleaned it to "" and the shelf/search row rendered
@@ -373,8 +378,12 @@ def bounded_int(value: Any, default: int = 0) -> int:
                 text = text[:-len(suffix)].strip()
                 break
         try:
-            return min(10 ** 15,
-                       max(0, int(float(text) * multiplier)))
+            number = float(text) * multiplier
+            if number == float('inf'):
+                # "1e308万" overflowed to inf and read as 0,
+                # below a plain "9999万"; cap like 1e308 does.
+                return 10 ** 15
+            return min(10 ** 15, max(0, int(number)))
         except (TypeError, ValueError, OverflowError):
             return default
     try:

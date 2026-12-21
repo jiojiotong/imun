@@ -94,6 +94,10 @@ def _uid_text(value) -> str:
         if not value.is_integer() or not 0 < value < 10 ** 20:
             return ''
         return str(int(value))
+    if isinstance(value, int):
+        # str() of a several-thousand-digit int raises ValueError
+        # (digit cap); it is not a uid either way.
+        return str(value) if 0 < value < 10 ** 20 else ''
     text = str(value).strip()
     if re.fullmatch(r'[0-9]+[.]0+', text):
         text = text.split('.')[0]

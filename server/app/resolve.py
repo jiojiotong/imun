@@ -3964,6 +3964,14 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     fallback = None
     race_started = time.monotonic()
     failed_sources = set()   # (source_id, script_hash)
+    # Every source that delivered a playable-looking but
+    # unconfirmed address this race, not just the current
+    # fallback holder: a displaced/losing fallback delivered
+    # too, and health-failing it for a sibling candidate's
+    # death demoted a source that had just produced an
+    # address (the fallback-winner protection only covered
+    # whichever fallback happened to be current at settle).
+    delivered_unconfirmed_ids = set()
     if wait_cap is not None:
         budget_end = min(budget_end, time.monotonic() + wait_cap)
     pending = {}          # task -> candidate
@@ -4043,12 +4051,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             _record_health(source_id, True, script_hash=script_hash)
         delivered_ids = {item[3][0].source["id"] for item in live
                          if not item[3][0].undeclared}
-        if fallback is not None and not fallback[0].undeclared:
-            # Same rule as the fallback-winner path below: a
-            # source that delivered a playable-looking
-            # (unconfirmed) address is not health-failed for
-            # its sibling candidate's death.
-            delivered_ids.add(fallback[0].source["id"])
+        # Same rule as the fallback-winner path below: a
+        # source that delivered a playable-looking
+        # (unconfirmed) address is not health-failed for
+        # its sibling candidate's death -- including a
+        # fallback since displaced by a better one.
+        delivered_ids |= delivered_unconfirmed_ids
         for source_id, script_hash in failed_sources:
             if source_id not in delivered_ids:
                 _record_health(source_id, False,
@@ -4167,6 +4175,9 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     live.append((candidate.rank, batch_at, candidate.seq,
                                  (candidate, url, True, ms)))
                 elif kind == "unreachable":
+                    if not candidate.undeclared:
+                        delivered_unconfirmed_ids.add(
+                            candidate.source["id"])
                     # Best tier wins among unconfirmed addresses
                     # too: the first to arrive used to win even
                     # when a higher-tier unconfirmed address was
@@ -4340,12 +4351,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     "success", "验活通过（未胜出）", item[3][3]))
         delivered_ids = {item[3][0].source["id"] for item in live
                          if not item[3][0].undeclared}
-        if fallback is not None and not fallback[0].undeclared:
-            # The fallback loser delivered too: recording its
-            # sibling candidate's failure demoted a source
-            # whose address was playable-looking, exactly
-            # what the fallback-winner rule forbids.
-            delivered_ids.add(fallback[0].source["id"])
+        # Unconfirmed deliverers (current, displaced, or
+        # losing fallback) delivered too: recording a sibling
+        # candidate's failure demoted a source whose address
+        # was playable-looking, exactly what the
+        # fallback-winner rule forbids.
+        delivered_ids |= delivered_unconfirmed_ids
         failed_sources = {item for item in failed_sources
                           if item[0] not in delivered_ids}
         for source_id, script_hash in failed_sources:
@@ -4368,14 +4379,13 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     # address; the probe timeout is the server's network, not the
     # source's failure. Recording it as a health failure demoted
     # exactly the sources that were winning slow-CDN songs.
-    if fallback is not None and not fallback[0].undeclared:
-        # An undeclared-tier fallback earns no health accounting
-        # (see _tokens), so it must not suppress a genuine
-        # declared-tier failure of the same source either -- the
-        # live path already excludes undeclared deliveries from
-        # delivered_ids for exactly this reason.
+    # An undeclared-tier delivery earns no health accounting
+    # (see _tokens) and is excluded from the delivered set, so
+    # it must not suppress a genuine declared-tier failure of
+    # the same source either.
+    if delivered_unconfirmed_ids:
         failed_sources = {item for item in failed_sources
-                          if item[0] != fallback[0].source["id"]}
+                          if item[0] not in delivered_unconfirmed_ids}
     for source_id, script_hash in failed_sources:
         _record_health(source_id, False, script_hash=script_hash)
     return fallback
@@ -7766,66 +7776,78 @@ async def _resolve_track_inner(req, user_id, background=False,
                    else HIGHER_TIER_GRACE
                    if not background and not upgrade
                    and req.quality != "auto" else None)
-    while pending:
-        # Once one phase holds an unconfirmed (probe-timeout)
-        # fallback, the sibling gets only PHASE_FALLBACK_GRACE to
-        # confirm something better -- it used to hold playback
-        # for the full 9s budget even though a playable address
-        # was in hand. Background/upgrade below-desired fallbacks
-        # get the tier grace instead, for the same reason as
-        # confirmed outcomes above.
-        wait_end = budget_end if fallback_deadline is None \
-            else min(budget_end, fallback_deadline)
-        remaining = wait_end - time.monotonic()
-        if remaining <= 0:
-            break
-        done, pending = await asyncio.wait(
-            pending, timeout=remaining,
-            return_when=asyncio.FIRST_COMPLETED)
-        if not done:
-            break
-        for task in done:
-            if task.cancelled():
-                outcomes[phase_tasks[task]] = None
-            elif task.exception() is not None:
-                # A phase bug was indistinguishable from "every
-                # source failed": log it, keep racing the sibling.
-                log.warning("resolve phase %s failed title=%s",
-                            phase_tasks[task], req.title[:64],
-                            exc_info=task.exception())
-                outcomes[phase_tasks[task]] = None
-            else:
-                outcomes[phase_tasks[task]] = task.result()
-        confirmed = [o for o in outcomes.values()
-                     if o is not None and o[2]]
-        if confirmed:
-            best = min(confirmed,
-                       key=lambda o: (o[0].rank, o[3]))
-            if not pending \
-                    or not _below_desired(req, best[0].token) \
-                    or (phase_grace is None and not upgrade):
+    try:
+        while pending:
+            # Once one phase holds an unconfirmed (probe-timeout)
+            # fallback, the sibling gets only PHASE_FALLBACK_GRACE to
+            # confirm something better -- it used to hold playback
+            # for the full 9s budget even though a playable address
+            # was in hand. Background/upgrade below-desired fallbacks
+            # get the tier grace instead, for the same reason as
+            # confirmed outcomes above.
+            wait_end = budget_end if fallback_deadline is None \
+                else min(budget_end, fallback_deadline)
+            remaining = wait_end - time.monotonic()
+            if remaining <= 0:
                 break
-            if phase_grace is not None:
-                if fallback_deadline is None:
-                    fallback_deadline = \
-                        time.monotonic() + phase_grace
-                elif time.monotonic() >= fallback_deadline:
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for task in done:
+                if task.cancelled():
+                    outcomes[phase_tasks[task]] = None
+                elif task.exception() is not None:
+                    # A phase bug was indistinguishable from "every
+                    # source failed": log it, keep racing the sibling.
+                    log.warning("resolve phase %s failed title=%s",
+                                phase_tasks[task], req.title[:64],
+                                exc_info=task.exception())
+                    outcomes[phase_tasks[task]] = None
+                else:
+                    outcomes[phase_tasks[task]] = task.result()
+            confirmed = [o for o in outcomes.values()
+                         if o is not None and o[2]]
+            if confirmed:
+                best = min(confirmed,
+                           key=lambda o: (o[0].rank, o[3]))
+                if not pending \
+                        or not _below_desired(req, best[0].token) \
+                        or (phase_grace is None and not upgrade):
                     break
-            continue
-        if fallback_deadline is None and any(
-                o is not None and not o[2]
-                for o in outcomes.values()):
-            fallback = min(
-                (o for o in outcomes.values()
-                 if o is not None and not o[2]),
-                key=lambda o: (o[0].rank, o[3]))
-            if upgrade and _below_desired(req, fallback[0].token):
-                continue  # wait the sibling out, as above
-            wait = PHASE_FALLBACK_GRACE
-            if phase_grace is not None and _below_desired(
-                    req, fallback[0].token):
-                wait = max(wait, phase_grace)
-            fallback_deadline = time.monotonic() + wait
+                if phase_grace is not None:
+                    if fallback_deadline is None:
+                        fallback_deadline = \
+                            time.monotonic() + phase_grace
+                    elif time.monotonic() >= fallback_deadline:
+                        break
+                continue
+            if fallback_deadline is None and any(
+                    o is not None and not o[2]
+                    for o in outcomes.values()):
+                fallback = min(
+                    (o for o in outcomes.values()
+                     if o is not None and not o[2]),
+                    key=lambda o: (o[0].rank, o[3]))
+                if upgrade and _below_desired(req, fallback[0].token):
+                    continue  # wait the sibling out, as above
+                wait = PHASE_FALLBACK_GRACE
+                if phase_grace is not None and _below_desired(
+                        req, fallback[0].token):
+                    wait = max(wait, phase_grace)
+                fallback_deadline = time.monotonic() + wait
+    except asyncio.CancelledError:
+        # This resolve was cancelled (a joined leader won, or
+        # the caller went away): the phase tasks are not
+        # children of this task, so without this they kept
+        # racing/searching as orphans -- the identity search
+        # even STARTED after the cancellation -- holding LX
+        # workers against the playback that replaced us, with
+        # nobody left to receive (or health-account) the
+        # outcome.
+        _cancel_background(pending)
+        raise
     _cancel_background(pending)
     # First confirmed phase wins (latency); when both confirm
     # in the same wait batch, the better tier wins instead of
@@ -8724,9 +8746,19 @@ async def _prefetch_one(req, user_id, generation=0,
             # a grant, for a leader that appeared while this
             # item queued.
             joined_won = False
-            for _slot_round in range(3):
+            # Three join/hand-back rounds, then a final round
+            # that races in its slot no matter what appeared:
+            # leaders kept materialising during the queue wait
+            # and losing, each round handed the slot back, and
+            # after three rounds the item gave up without ever
+            # racing itself (status stayed None and the done
+            # log's %d raised). _resolve_track dedupes against
+            # a live leader itself, so the final round is safe.
+            for _slot_round in range(4):
+                final_round = _slot_round == 3
                 leader = _inflight.get(_dedupe_key(req))
-                if leader is not None and not leader[0].done():
+                if not final_round and leader is not None \
+                        and not leader[0].done():
                     leader_duration = _inflight_durations.get(
                         _dedupe_key(req), 0)
                     if not (leader_duration and req.duration_ms
@@ -8775,8 +8807,10 @@ async def _prefetch_one(req, user_id, generation=0,
                 # queued: hand the slot back and join / fast-path
                 # outside it instead of waiting inside.
                 leader = _inflight.get(_dedupe_key(req))
-                if (leader is not None and not leader[0].done()) \
-                        or _resolved_peek_warm(req):
+                if not final_round and (
+                        (leader is not None
+                         and not leader[0].done())
+                        or _resolved_peek_warm(req)):
                     gate.release(priority, key)
                     if _resolved_peek_warm(req):
                         status, _body = await _resolve_track(
@@ -8813,7 +8847,7 @@ async def _prefetch_one(req, user_id, generation=0,
         # (production 2026-12-20 cold prefetch 3.4-15.8s).
         log.info("prefetch done title=%s status=%d ms=%d "
                  "queue_ms=%d attempts=%d priority=%d",
-                 req.title[:64], status,
+                 req.title[:64], status or 0,
                  int((time.monotonic() - started) * 1000),
                  queue_ms, attempts_used, priority)
     except Exception:

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select, func, case, or_
 from sqlalchemy.orm import mapped_column, Mapped
 from .db import Base, SessionLocal
-from .provider_base import search_tokens
+from .provider_base import clamp_int, search_tokens
 from .schemas import CatalogItem, CatalogDetail
 
 
@@ -147,16 +147,30 @@ def store(provider,kind,value,limit=0):
             new=data.get(key)
             if not new or not isinstance(old,dict):
                 continue
+            # A corrupt existing payload (metadata as a list,
+            # cover_url as a number) raised AttributeError here
+            # and poisoned the whole store batch: every song in
+            # it stayed unindexed on every later sighting too
+            # (measured: the healthy second song never landed).
+            # Only well-typed old fields merge back.
             for field in ('cover_url','subtitle'):
-                if not new.get(field) and old.get(field):
+                if not new.get(field) and isinstance(
+                        old.get(field), str) and old[field]:
                     new[field]=old[field]
-            if not new.get('duration_ms') and old.get('duration_ms'):
+            if not new.get('duration_ms') and isinstance(
+                    old.get('duration_ms'), (int, float)) \
+                    and not isinstance(old.get('duration_ms'), bool):
                 new['duration_ms']=old['duration_ms']
             for field in ('play_count','track_count'):
-                if not new.get(field) and old.get(field):
+                if not new.get(field) and isinstance(
+                        old.get(field), (int, float)) \
+                        and not isinstance(old.get(field), bool):
                     new[field]=old[field]
-            for field,value in (old.get('metadata') or {}).items():
-                new['metadata'].setdefault(field,value)
+            old_meta = old.get('metadata')
+            if isinstance(old_meta, dict):
+                for field,value in old_meta.items():
+                    if isinstance(value, str):
+                        new['metadata'].setdefault(field,value)
             # Subtitle may have been restored from the old
             # payload above; the normalized relevance keys must
             # describe the payload actually stored.
@@ -270,8 +284,10 @@ def matches(provider,kind,text,limit,offset,admin=False):
     # matching index instead of a page (measured).
     # 101, not 100: catalog's local fallback asks count+1
     # (count max 100) for a has-more witness row.
-    limit=max(1,min(int(limit),101))
-    offset=max(0,min(int(offset),100000))
+    # clamp_int: int(nan)/int('x') raised out of matches()
+    # instead of paging like every provider search does.
+    limit=clamp_int(limit,1,101,30)
+    offset=clamp_int(offset,0,100000,0)
     query=select(Entry).where(Entry.kind==kind)
     if provider:
         query=query.where(Entry.provider==provider)
@@ -299,10 +315,21 @@ def matches(provider,kind,text,limit,offset,admin=False):
         query=query.where(Entry.updated>int(time.time())-90*86400,
                           Entry.updated<=int(time.time())+300)
     with SessionLocal() as db:
+        def _row_item(entry):
+            # Payload identity must match its row, like read():
+            # a drifted payload (remote=111, payload id=999, or
+            # provider=qishui under a netease row) read back as
+            # that other song/provider in search fill (measured).
+            item=_item(entry.payload)
+            if item is None or item.id!=entry.remote \
+                    or item.kind!=entry.kind \
+                    or (provider and item.provider!=provider):
+                return None
+            return item
         if admin:
             order=(Entry.updated.desc(),Entry.provider,Entry.remote)
             items=[item for e in db.scalars(query.order_by(*order).limit(limit).offset(offset))
-                   if (item:=_item(e.payload)) is not None]
+                   if (item:=_row_item(e)) is not None]
         else:
             # Relevance ordering pushed into SQL, pagination after
             # sorting: exact title, exact artist, title prefix, then
@@ -365,10 +392,10 @@ def matches(provider,kind,text,limit,offset,admin=False):
                 rows=list(db.scalars(
                     query.order_by(*order).limit(limit).offset(offset)))
                 items=[item for e in rows
-                       if (item:=_item(e.payload)) is not None]
+                       if (item:=_row_item(e)) is not None]
             else:
                 rows=[e for e in db.scalars(query)
-                      if _item(e.payload) is not None]
+                      if _row_item(e) is not None]
                 def rank(entry):
                     item=_item(entry.payload)
                     title_text=_norm_text(item.title)
@@ -382,7 +409,7 @@ def matches(provider,kind,text,limit,offset,admin=False):
                                         for t in tokens),
                             -entry.updated, entry.remote)
                 rows.sort(key=rank)
-                items=[_item(e.payload)
+                items=[_row_item(e)
                        for e in rows[offset:offset+limit]]
         if not admin:
             return items

@@ -40,7 +40,11 @@ def _status_failed_value(value) -> bool:
     if not text:
         return False
     if re.fullmatch(r'[+-]?[0-9]+([.]0+)?([eE][+-]?[0-9]+)?', text):
-        return int(re.split('[.eE]', text)[0]) != 0
+        # int() of a several-thousand-digit status string raised
+        # ValueError (digit cap) out of unwrap/status_failed; the
+        # code is zero iff its mantissa digits are all zero.
+        mantissa = re.split('[.eE]', text.lstrip('+-'))[0]
+        return bool(mantissa.strip('0'))
     return True
 
 
@@ -423,7 +427,14 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
                      entries[0] if entries else album)
         album_covers = [a.get(key) for a in entries
                         for key in ('url_cover', 'cover_url', 'cover')]
-    meta = {'artist': names[0] if names else '', 'artist_id': id_text(artists[0].get('id')) if artists else '',
+    meta = {'artist': names[0] if names else '',
+            # Validated like album_id below: a garbage artist id
+            # ("!! !!") rode into metadata (schema handle-clean
+            # even rewrote it to "!!!!") and identity matching
+            # keyed on an id no platform issued.
+            'artist_id': _first_valid_id(
+                artists[0], ('id',), '[A-Za-z0-9_-]{1,64}')
+            if artists else '',
             # Joined credits like NetEase: without metadata.artists
             # the client fell back to metadata.artist (first singer
             # only) for identity search on multi-artist songs.

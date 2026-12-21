@@ -353,10 +353,17 @@ class NeteaseCatalog(CatalogProvider):
         # Shared keep-alive client; account cookies ride as a header
         # so the pool itself stays account-free. No environment proxy
         # or redirect to another host.
-        extra = {}
-        if cookies:
-            extra["headers"] = {"Cookie": "; ".join(
-                f"{key}={value}" for key, value in cookies.items())}
+        # Explicit Cookie header even when anonymous: clear-on-
+        # acquire does not stop a concurrent account response
+        # from dropping a rotated MUSIC_U into the shared jar
+        # between this request's acquire and its send, and httpx
+        # then merges the jar into the anonymous request
+        # (measured) -- defeating the stale-cookie withholding.
+        # An explicit header (empty included) suppresses the
+        # jar merge at request build.
+        extra = {"headers": {"Cookie": "; ".join(
+            f"{key}={value}" for key, value in cookies.items())
+            if cookies else ""}}
         client = self.shared_client(settings.request_timeout_seconds)
         from . import account_netease as _acct
         owner = _acct.account_identity() if cookies else None
@@ -557,10 +564,14 @@ class NeteaseCatalog(CatalogProvider):
             return list(found.values())[:limit], has_more
 
         try:
-            headers = {"Referer": "https://music.163.com/"}
-            if cookies:
-                headers["Cookie"] = "; ".join(
-                    f"{key}={value}" for key, value in cookies.items())
+            headers = {"Referer": "https://music.163.com/",
+                       # Explicit even when anonymous (jar race,
+                       # see _get): a withheld stale cookie must
+                       # not re-enter via a concurrent rotation.
+                       "Cookie": "; ".join(
+                           f"{key}={value}"
+                           for key, value in cookies.items())
+                       if cookies else ""}
             owner = account_netease.account_identity() \
                 if cookies else None
             rotated = {}
@@ -848,8 +859,21 @@ class NeteaseCatalog(CatalogProvider):
                     songs[song.id] = song
         if failed_batches:
             degraded = True
-        raw_membership = (len(raw_ids) if isinstance(raw_ids, list)
+        # raw_ids may be the {id: row} map variant (converted to
+        # a list above); counting preview there marked a complete
+        # detail degraded on every draw. And membership past the
+        # 10000 cap is truncation like a short trackIds list:
+        # served healthy, the missing tail never re-drew for the
+        # full detail TTL (measured 15000 -> 10000, degraded
+        # False).
+        raw_membership = (len(raw_ids)
+                          if isinstance(raw_ids, (list, dict))
                           else len(preview))
+        if raw_membership > 10000:
+            degraded = True
+            log.warning("netease playlist membership capped "
+                        "playlist=%s ids=%d",
+                        remote_id, raw_membership)
         if summary.track_count > raw_membership:
             # trackIds truncated/shelled (summary says 100,
             # membership lists 2): the partial list served as
