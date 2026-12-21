@@ -35,13 +35,15 @@ struct SyncSettingsSection: View {
                     }
                 ))
                 .disabled(isWorking)
-                #if os(macOS)
-                Text("在设备间接续播放，同步设置与登录账号。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
-                #else
-                Text("在设备间接续播放，同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
-                #endif
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(.secondary)
+                Group {
+                    #if os(macOS)
+                    Text("在设备间接续播放，同步设置与登录账号。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
+                    #else
+                    Text("在设备间接续播放，同步设置。开启后请选择 iCloud Drive 中的文件夹，各设备选同一个")
+                    #endif
+                }
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
             }
             if !sync.connected, sync.enabled || errorMessage != nil {
                 Button("重新连接") {
