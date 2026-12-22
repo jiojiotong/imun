@@ -1,0 +1,57 @@
+name: tvOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "ios/**"
+      - "Config/**"
+      - "Package.swift"
+      - "Package.resolved"
+      - ".github/workflows/tvos.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tvos
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Regenerate Xcode project (XcodeGen)
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build unsigned tvOS IPA
+        run: |
+          VERSION="$(awk -F'[[:space:]=]+' '$1 == "MARKETING_VERSION" { print $2; exit }' "Sources/tvOS/Config/Shared.xcconfig")"
+          [ -n "$VERSION" ] || { echo "no MARKETING_VERSION in tvOS Shared.xcconfig" >&2; exit 1; }
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaTV \
+            -configuration Release -destination 'generic/platform=tvOS' \
+            -derivedDataPath "$RUNNER_TEMP/tvos-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$((1000 + GITHUB_RUN_NUMBER))" \
+            build
+          APP="$RUNNER_TEMP/tvos-dd/Build/Products/Release-appletvos/CodaTV.app"
+          [ -d "$APP" ] || { echo "missing $APP" >&2; ls -R "$RUNNER_TEMP/tvos-dd/Build/Products" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Imun-tvOS.ipa" Payload)
+          ls -lh Imun-tvOS.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Imun-tvOS
+          path: Imun-tvOS.ipa
