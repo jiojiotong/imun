@@ -326,7 +326,31 @@ _lock = threading.Lock()
 # on every tap/prefetch re-ensure; a fresh race winning a
 # different address retries at once.
 _DOWNLOAD_BACKOFF_SECONDS = 600.0
+# Connection-reset class failures (production 2026-12-22
+# 《绝情晃一杯》): a reset is a fast, often transient drop --
+# or a CDN refusing the parallel segment connections -- not a
+# dead address. It used to fail straight into the 600s
+# per-url backoff with no retry, so the file never landed and
+# every rewarm inside 10 minutes re-ensured into the backoff.
+# One single-stream retry after a short pause (download
+# worker only; schedule_download never blocks a prefetch
+# slot), then a short backoff so a later rewarm can try again
+# soon. Timeouts are NOT retried: a stalled host re-paying
+# its read timeout is exactly what the host breaker exists
+# to stop.
+_DOWNLOAD_RESET_RETRY_DELAY_SECONDS = 0.5
+_DOWNLOAD_RESET_BACKOFF_SECONDS = 60.0
+_DOWNLOAD_RESET_RETRY_MAX_ELAPSED_SECONDS = 30.0
 _download_failed = {}
+
+
+def _is_connection_reset_failure(exc):
+    httpx = audio_sources.httpx
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        return True
+    return isinstance(
+        exc, (httpx.NetworkError, httpx.RemoteProtocolError)) \
+        and not isinstance(exc, httpx.TimeoutException)
 # (digest, url) -> (actual quality, retry-after monotonic). A
 # claimed-flac address whose bytes land as 128k used to be
 # re-downloaded whole on every play: finish() re-ensures the
@@ -2299,7 +2323,8 @@ def _download_segment_count(remainder):
     return max(2, min(DOWNLOAD_SEGMENTS, count))
 
 
-def _fetch_song_file(meta, part, started, title):
+def _fetch_song_file(meta, part, started, title,
+                     single_stream=False):
     """Fetch the whole song into part; returns fetch facts.
 
     First request asks for a Range head: a 206 reveals the total
@@ -2694,6 +2719,15 @@ def _fetch_song_file(meta, part, started, title):
 
     current = audio_sources.validate_public_url(meta["url"])
     try:
+        if single_stream:
+            # Reset-retry path (see _download): the segmented
+            # try was connection-reset, possibly by a CDN
+            # refusing the parallel connections; one plain GET
+            # is the cheapest different shape. Rate clock
+            # restarts with the retry (the deadline clock,
+            # `started`, does not).
+            state["rate_origin"] = time.monotonic()
+            raise _SegmentFallback("reset-retry-single-stream")
         try:
             ctx, response, current = open_response(
                 current, f"bytes=0-{DOWNLOAD_FIRST_RANGE_BYTES - 1}")
@@ -2774,7 +2808,7 @@ def _download(meta):
     wall_started = time.time()
     title = str(meta.get("title") or "")[:64]
 
-    def fail(reason, backoff=True):
+    def fail(reason, backoff=True, backoff_seconds=None):
         if backoff:
             with _lock:
                 key = _download_key(meta["digest"], meta["url"])
@@ -2783,7 +2817,10 @@ def _download(meta):
                     _download_failed.pop(
                         next(iter(_download_failed)), None)
                 _download_failed[key] = (
-                    time.monotonic() + _DOWNLOAD_BACKOFF_SECONDS)
+                    time.monotonic() + (
+                        _DOWNLOAD_BACKOFF_SECONDS
+                        if backoff_seconds is None
+                        else backoff_seconds))
         # ms is worker time only; queue_ms is the wait before a
         # worker picked it up. The old log had only ms, so a file
         # landing late could not be split into queue vs transfer
@@ -2886,7 +2923,22 @@ def _download(meta):
     host = urlsplit(meta["url"]).hostname or "-"
     try:
         try:
-            fetched = _fetch_song_file(meta, part, started, title)
+            try:
+                fetched = _fetch_song_file(
+                    meta, part, started, title)
+            except Exception as exc:
+                if not _is_connection_reset_failure(exc) \
+                        or _shutdown.is_set() \
+                        or time.monotonic() - started \
+                        > _DOWNLOAD_RESET_RETRY_MAX_ELAPSED_SECONDS:
+                    raise
+                log.info("song download reset retry title=%s "
+                         "reason=%s", title,
+                         f"{type(exc).__name__}:{exc}"[:96])
+                time.sleep(_DOWNLOAD_RESET_RETRY_DELAY_SECONDS)
+                fetched = _fetch_song_file(
+                    meta, part, started, title,
+                    single_stream=True)
         except _DownloadFail as exc:
             # download-too-slow / download-deadline deliberately
             # do NOT count toward the host breaker: they are
@@ -3096,7 +3148,11 @@ def _download(meta):
             # dead CDNs.
             _prune_local(force=True)
             return fail("disk-full", backoff=False)
-        return fail(f"{type(exc).__name__}:{exc}"[:96])
+        return fail(
+            f"{type(exc).__name__}:{exc}"[:96],
+            backoff_seconds=(
+                _DOWNLOAD_RESET_BACKOFF_SECONDS
+                if _is_connection_reset_failure(exc) else None))
     except Exception as exc:
         # Charge the host that actually timed out (redirect
         # target), not the redirector in meta["url"].
@@ -3110,7 +3166,13 @@ def _download(meta):
                 type(exc).__name__)
         # Name alone ("ScriptError") hid why every download of a
         # dead-host address failed instantly (2026-12-19).
-        return fail(f"{type(exc).__name__}:{exc}"[:96])
+        # A reset that survived the single-stream retry is
+        # still transient-class: short backoff, not 600s.
+        return fail(
+            f"{type(exc).__name__}:{exc}"[:96],
+            backoff_seconds=(
+                _DOWNLOAD_RESET_BACKOFF_SECONDS
+                if _is_connection_reset_failure(exc) else None))
     finally:
         try:
             part.unlink(missing_ok=True)

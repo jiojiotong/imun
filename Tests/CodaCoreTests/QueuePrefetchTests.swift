@@ -123,14 +123,15 @@ struct PlaybackQueuePlanTests {
     }
 
     @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() {
-        // A 4-minute song: the fill opens 2s in, so the next song
-        // is a local file for any later skip -- including a run
-        // of quick skips. It used to open at 150s, then 8s,
-        // leaving every earlier skip on the network path.
-        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 2)
-        #expect(!PrefetchWindowPlan.shouldOpen(position: 1.9, duration: 240))
-        #expect(PrefetchWindowPlan.shouldOpen(position: 2, duration: 240))
-        #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 2)
+        // A 4-minute song: the fill opens 10s in. At 2s it landed
+        // exactly when the playing stream had only its start-up
+        // cushion, and the next song's download starved it into
+        // play-two-seconds-then-stall on device; by 10s the
+        // stream's buffer is built and the fill yields to it.
+        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 10)
+        #expect(!PrefetchWindowPlan.shouldOpen(position: 9.9, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpen(position: 10, duration: 240))
+        #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 10)
         // Short and unknown durations open at once, as before.
         #expect(PrefetchWindowPlan.openThreshold(duration: 90) == 0)
         #expect(PrefetchWindowPlan.openThreshold(duration: 0) == 0)
@@ -619,8 +620,9 @@ struct QueuePrefetchTests {
         #expect(entry.fileURL.pathExtension == "wav")
         #expect(entry.metadata.byteCount == Int64(wav.count))
         // The next song on a metered network: allowed to use it,
-        // and not in the background service-type lane.
-        #expect(seen.values.0 && !seen.values.1)
+        // but still in the background service-type lane so it
+        // yields the link to the playing stream.
+        #expect(seen.values.0 && seen.values.1)
     }
 }
 

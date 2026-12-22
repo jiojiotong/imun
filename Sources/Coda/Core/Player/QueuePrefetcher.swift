@@ -443,21 +443,22 @@ final class QueuePrefetcher {
         // a stalled CDN (URLSession's default resource timeout is
         // days), so the rest of the window never prefetched.
         urlRequest.timeoutInterval = 30
-        // Background service type for the songs after next, not
-        // just low task priority: priority only orders tasks
-        // inside one session and throttles nothing, so a lossless
-        // fill still saturated the link next to the playing
-        // stream's avStreaming traffic. The system yields
-        // background transfers to it. The next song itself is
-        // what a skip lands on, so it transfers at the default
-        // service type -- in the background lane a lossless next
-        // song could still be in flight when the skip came, and
-        // the switch buffered like nothing had been prefetched.
-        // The buffering suspend still yields the whole link to
-        // the playing stream whenever it starves.
-        if !isNextTrack {
-            urlRequest.networkServiceType = .background
-        }
+        // Background service type for every fill download, the
+        // next song included, not just low task priority:
+        // priority only orders tasks inside one session and
+        // throttles nothing. The next song briefly transferred
+        // at the default service type so it would land before a
+        // skip; on device that put a lossless download head-to-
+        // head with the playing stream's avStreaming traffic
+        // seconds into the song, and the stream starved --
+        // played two seconds, stalled, played. Smooth current
+        // playback outranks a faster fill: the system yields
+        // background transfers to the stream, the window opens
+        // 10s in with minutes of song left to land in, and the
+        // buffering suspend still yields the whole link
+        // whenever the stream starves anyway.
+        _ = isNextTrack
+        urlRequest.networkServiceType = .background
         urlRequest.allowsExpensiveNetworkAccess = allowsExpensiveNetwork
         urlRequest.allowsConstrainedNetworkAccess = false
         // Cap the transfer at this song's remaining window budget

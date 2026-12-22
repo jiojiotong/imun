@@ -263,7 +263,7 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
                     caps({101: "kw"}), ["kw"], 0.35, background=True))
         self.assertTrue(all(picks))
 
-    async def test_dead_endpoint_second_wave_and_host_shortcut(self):
+    async def test_dead_endpoint_no_race_and_host_shortcut(self):
         srcs = [
             {"id": 201, "name": "幻音音源", "script_hash": "h201",
              "capabilities": {"kw": {"actions": ["musicUrl"],
@@ -313,14 +313,16 @@ class ColdPrefetchTests(unittest.IsolatedAsyncioTestCase):
             # The NXDOMAIN verdict benched the endpoint even though
             # the winner's grace cancelled the candidate.
             self.assertTrue(R._dead_endpoint_benched(srcs[0], "kw"))
-            # Next race: second wave, and the healthy winner means
-            # the dead source is never even called.
+            # Next race: the dead-benched source does not race at
+            # all (second-wave demotion still launched it whenever
+            # the healthy wave took over the wave delay), so it is
+            # never even called.
             calls.clear()
             buckets = R._build_buckets(song, srcs, bucket_caps,
                                        {"kw": "kw1"})
-            delays = {c.source["id"]: c.delay
-                      for b in buckets.values() for c in b}
-            self.assertEqual(delays[201], R.WAVE_DELAY)
+            raced = [c.source["id"] for b in buckets.values()
+                     for c in b]
+            self.assertEqual(raced, [202])
             outcome = await R._race_buckets(
                 buckets, song, time.monotonic() + 5, [],
                 background=True)

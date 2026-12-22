@@ -225,7 +225,7 @@ class R6IdentityTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(5)
             return {"results": [hit()]}
         with patch.object(R.pool, "call", fake), \
-                patch.object(R, "SEARCHER_HEDGE_SECONDS", 0.24):
+                patch.object(R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 0.24):
             # Hedge due at 0.24 with 0.06 left to the deadline:
             # launching it only burns a worker + abandoned count.
             pick = await R._search_identity(

@@ -232,8 +232,12 @@ struct PlaybackAdvancePlanTests {
         #expect(UpNextSwipePlan.shouldAdvanceOnEnd(
             wasClaimed: true, dx: 40, dy: -160, dragOffset: 160,
             predictedDistance: 170, pageHeight: 800))
-        // A short, slow claimed drag still bounces back.
+        // A short, slow claimed drag still bounces back; a
+        // deliberate 60pt drag advances.
         #expect(!UpNextSwipePlan.shouldAdvanceOnEnd(
+            wasClaimed: true, dx: 4, dy: -30, dragOffset: 30,
+            predictedDistance: 40, pageHeight: 800))
+        #expect(UpNextSwipePlan.shouldAdvanceOnEnd(
             wasClaimed: true, dx: 4, dy: -60, dragOffset: 60,
             predictedDistance: 70, pageHeight: 800))
         // A horizontal drag drifting up never advances, claimed

@@ -95,10 +95,12 @@ class OptIdentityTests(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     # -- 1. zero-answer hedge ------------------------------------
-    async def test_zero_answer_hedge_launches_at_soft_cap(self):
-        # Scaled production arithmetic: hedge 0.15 + min window
-        # 0.16 > soft cap 0.25, first searcher hangs to its
-        # call timeout, deadline leaves no keyword-2 window.
+    async def test_zero_answer_hedge_launches_at_window(self):
+        # Scaled production arithmetic: foreground hedge 0.15
+        # + min window 0.16 > soft cap 0.25, first searcher
+        # hangs to its call timeout. The zero-answer hedge
+        # launches at its window (soft cap extends), not at
+        # the cap; deadline leaves no keyword-2 window.
         calls = []
 
         async def fake(source, platform, action, info,
@@ -114,7 +116,7 @@ class OptIdentityTests(unittest.IsolatedAsyncioTestCase):
         caps = {i: {"kw": {"actions": ["search"]}} for i in (101, 102)}
         with patch.object(R.pool, "call", fake), \
                 patch.object(R, "IDENTITY_KEYWORD_SOFT_CAP", 0.25), \
-                patch.object(R, "SEARCHER_HEDGE_SECONDS", 0.15), \
+                patch.object(R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 0.15), \
                 patch.object(R, "HEDGE_MIN_WINDOW_SECONDS", 0.16), \
                 patch.object(R, "SEARCH_CALL_TIMEOUT_SECONDS", 0.6):
             started = time.monotonic()
@@ -127,7 +129,7 @@ class OptIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_answer_after_hedge_does_not_cut_it(self):
         # First searcher answers empty just after the hedge
-        # launched at the soft cap: arming the (past) soft cap
+        # launched: arming the soft cap
         # must not abandon the hedge before it answers.
         calls = []
 
@@ -135,7 +137,10 @@ class OptIdentityTests(unittest.IsolatedAsyncioTestCase):
                        timeout=None, background=False, **kw):
             calls.append(source["id"])
             if source["id"] == 101:
-                await asyncio.sleep(0.3)
+                # Answers after the 0.15 hedge launch, before
+                # the hedge answers at 0.29: the armed 0.25 soft
+                # cap must extend, not cut the hedge.
+                await asyncio.sleep(0.2)
                 return {"results": [{"name": "别的歌",
                                      "singer": "周杰伦",
                                      "id": "x", "interval": "04:29"}]}
@@ -146,7 +151,7 @@ class OptIdentityTests(unittest.IsolatedAsyncioTestCase):
         caps = {i: {"kw": {"actions": ["search"]}} for i in (101, 102)}
         with patch.object(R.pool, "call", fake), \
                 patch.object(R, "IDENTITY_KEYWORD_SOFT_CAP", 0.25), \
-                patch.object(R, "SEARCHER_HEDGE_SECONDS", 0.15), \
+                patch.object(R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 0.15), \
                 patch.object(R, "HEDGE_MIN_WINDOW_SECONDS", 0.16):
             pick = await R._search_identity(
                 req(), srcs, caps, ["kw"], 2.0)

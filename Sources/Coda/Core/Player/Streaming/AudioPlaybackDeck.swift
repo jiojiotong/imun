@@ -100,6 +100,26 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     static func sanitizedPosition(_ seconds: TimeInterval) -> TimeInterval {
         seconds.isFinite ? max(seconds, 0) : 0
     }
+
+    /// Start/underrun cushions for a load. The caller passes the
+    /// 8s floor for local files (cannot underrun on a network)
+    /// and a deep buffer for remote streams. Remote used to
+    /// start on 0.3s of audio: the CDN's first burst sounded
+    /// instantly, then its sustained rate (shared with the
+    /// prefetch fill opening seconds in) drained the cushion
+    /// and the song played two seconds, stalled, played,
+    /// stalled. A remote start now waits for 2s of audio --
+    /// on a fast CDN that arrives in well under a second of
+    /// wall time -- and an underrun resume waits for half the
+    /// buffer (capped), one real pause instead of a stutter
+    /// cycle. Local files keep the snappy floor.
+    static func bufferingPlan(bufferDuration: TimeInterval)
+        -> (startSeconds: Double, seekGraceSeconds: Double, underrunSeconds: Int) {
+        guard bufferDuration.isFinite, bufferDuration > 8 else {
+            return (0.3, 0.1, 2)
+        }
+        return (2, 0.5, min(8, max(5, Int(bufferDuration / 2))))
+    }
     var rate: Float {
         get { state == .playing ? playbackRate : 0 }
         set {
@@ -152,19 +172,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         // NaN/inf/huge bufferDuration trapped the Int() below.
         let bufferDuration = bufferDuration.isFinite
             ? min(max(bufferDuration, 8), 60) : 8
+        let plan = Self.bufferingPlan(bufferDuration: bufferDuration)
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: bufferDuration,
-                secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1,
-                // After an underrun the initializer's default
-                // resumed on 1s of audio: on a marginal link the
-                // stream played that second, starved, and repeated
-                // (播一下卡一下) instead of taking one longer
-                // pause and recovering a real cushion. Require a
-                // third of the buffer, capped so a local file's
-                // floor stays snappy; first start stays at 0.3s.
-                secondsRequiredToStartPlayingAfterBufferUnderrun:
-                    min(5, max(2, Int(bufferDuration / 3)))),
+                secondsRequiredToStartPlaying: plan.startSeconds,
+                gracePeriodAfterSeekInSeconds: plan.seekGraceSeconds,
+                secondsRequiredToStartPlayingAfterBufferUnderrun: plan.underrunSeconds),
             outputFormat: format, httpDataSink: httpDataSink)
         self.player = player
         player.applyEqualizer(EqualizerSettings.shared.configuration)

@@ -25,6 +25,22 @@ final class DeckTests: XCTestCase {
         XCTAssertEqual(AudioPlaybackDeck.sanitizedPosition(12.5), 12.5)
     }
 
+    func testRemoteStreamsStartAndResumeOnARealCushion() {
+        // Local floor (8s buffer): snappy start, small resume.
+        let local = AudioPlaybackDeck.bufferingPlan(bufferDuration: 8)
+        XCTAssertEqual(local.startSeconds, 0.3)
+        XCTAssertEqual(local.underrunSeconds, 2)
+        // Remote (20s / 30s lossless): starting on 0.3s played
+        // two seconds then stalled on device; require 2s to
+        // start and half the buffer (capped) to resume.
+        let remote = AudioPlaybackDeck.bufferingPlan(bufferDuration: 20)
+        XCTAssertEqual(remote.startSeconds, 2)
+        XCTAssertEqual(remote.seekGraceSeconds, 0.5)
+        XCTAssertEqual(remote.underrunSeconds, 8)
+        XCTAssertEqual(AudioPlaybackDeck.bufferingPlan(bufferDuration: 30).underrunSeconds, 8)
+        XCTAssertEqual(AudioPlaybackDeck.bufferingPlan(bufferDuration: .nan).startSeconds, 0.3)
+    }
+
     private func fixture(_ name: String, _ ext: String) -> URL {
         Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures")!
     }

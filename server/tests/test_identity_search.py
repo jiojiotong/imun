@@ -210,7 +210,8 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(5)
             return {"results": [hit(song_id="kw2")]}
         with patch.object(R.pool, "call", fake), \
-                patch.object(R, "SEARCHER_HEDGE_SECONDS", 0.15):
+                patch.object(
+                    R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 0.15):
             started = time.monotonic()
             pick = await R._search_identity(
                 req(), sources(101, 102), caps(101, 102), ["kw"],
@@ -219,6 +220,255 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pick["id"], "kw2")
         self.assertEqual(calls, [101, 102])
         self.assertLess(elapsed, 1.0)
+
+    # -- foreground hedge pace (production 2026-12-22 first
+    # song: resolve 5.5s, both kw searchers timed out at 3.5s).
+    # Scaled production arithmetic: soft cap 0.25, foreground
+    # hedge 0.16, background hedge 0.18, min window 0.16 (hedge
+    # + min window > soft cap), healthy answer 0.14, call
+    # timeout 0.35.
+    def _scaled_hedge_patches(self, fake):
+        return (patch.object(R.pool, "call", fake),
+                patch.object(R, "IDENTITY_KEYWORD_SOFT_CAP", 0.25),
+                patch.object(R, "BACKGROUND_KEYWORD_SOFT_CAP", 0.25),
+                patch.object(
+                    R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 0.16),
+                patch.object(R, "SEARCHER_HEDGE_SECONDS", 0.18),
+                patch.object(R, "HEDGE_MIN_WINDOW_SECONDS", 0.16),
+                patch.object(
+                    R, "KEYWORD_LAUNCH_FLOOR_SECONDS", 0.16),
+                patch.object(R, "SEARCH_CALL_TIMEOUT_SECONDS", 0.35))
+
+    def _clear_identity_state(self):
+        R._identity_cache.clear()
+        R._identity_miss_cache.clear()
+        R._identity_inflight.clear()
+        R._search_error_until.clear()
+        R._search_error_streak.clear()
+        R._identity_retry_streak.clear()
+        R._identity_retry_logged.clear()
+
+    async def test_foreground_hedge_before_soft_cap(self):
+        # The foreground window sits just past the healthy
+        # 1.3-1.5s band and inside the background window.
+        self.assertGreater(
+            R.FOREGROUND_SEARCHER_HEDGE_SECONDS, 1.5)
+        self.assertLess(R.FOREGROUND_SEARCHER_HEDGE_SECONDS,
+                        R.SEARCHER_HEDGE_SECONDS)
+        launches = []
+        started = time.monotonic()
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            launches.append((round(time.monotonic() - started, 3),
+                             source["id"]))
+            if source["id"] == 101:
+                await asyncio.sleep(timeout)
+                raise lx_runtime.LXTimeout("search timeout")
+            await asyncio.sleep(0.14)
+            return {"results": [hit(song_id="kw2")]}
+        patches = self._scaled_hedge_patches(fake)
+        for p in patches:
+            p.start()
+        try:
+            pick = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6)
+            fg_elapsed = time.monotonic() - started
+            fg_launches = list(launches)
+            # Background keeps the soft-cap hedge: same shape,
+            # hedge only at the 0.25 cap, pick a soft-cap later.
+            self._clear_identity_state()
+            launches.clear()
+            started = time.monotonic()
+            pick_bg = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6, background=True)
+            bg_elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(pick["id"], "kw2")
+        self.assertEqual(pick_bg["id"], "kw2")
+        # Foreground hedge at ~0.16 (not the 0.25 soft cap),
+        # pick at ~0.30; background hedge at ~0.25, pick ~0.39.
+        self.assertLess(fg_launches[1][0], 0.22, fg_launches)
+        self.assertLess(fg_elapsed, 0.36)
+        self.assertGreaterEqual(launches[1][0], 0.23, launches)
+        self.assertGreater(bg_elapsed, fg_elapsed + 0.05)
+
+    async def test_foreground_hedge_spares_healthy_first(self):
+        calls = []
+
+        async def healthy(source, platform, action, info,
+                          timeout=None, background=False, **kw):
+            calls.append(source["id"])
+            await asyncio.sleep(0.14)
+            return {"results": [hit()]}
+        patches = self._scaled_hedge_patches(healthy)
+        for p in patches:
+            p.start()
+        try:
+            pick = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6)
+            self.assertEqual(pick["id"], "kw1")
+            # Healthy band answer: no hedge call at all.
+            self.assertEqual(calls, [101])
+
+            # Slow-but-healthy first (0.22): the hedge races it
+            # but never cuts it; the first pick still wins.
+            self._clear_identity_state()
+            calls.clear()
+
+            async def slow_first(source, platform, action, info,
+                                 timeout=None, background=False,
+                                 **kw):
+                calls.append(source["id"])
+                await asyncio.sleep(
+                    0.22 if source["id"] == 101 else 0.14)
+                return {"results": [hit(
+                    song_id=f"kw{source['id'] - 100}")]}
+            with patch.object(R.pool, "call", slow_first):
+                started = time.monotonic()
+                pick = await R._search_identity(
+                    req(), sources(101, 102), caps(101, 102),
+                    ["kw"], 0.6)
+                elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(pick["id"], "kw1")
+        self.assertEqual(calls, [101, 102])
+        self.assertLess(elapsed, 0.28)
+
+    async def test_answer_after_foreground_hedge_keeps_it(self):
+        # First searcher answers empty just after the foreground
+        # hedge launched: arming the soft cap must not abandon
+        # the hedge before its minimum window (the cap extends).
+        calls = []
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            calls.append((source["id"], info["keyword"]))
+            if source["id"] == 101:
+                await asyncio.sleep(0.17)
+                return {"results": [hit(name="别的歌")]}
+            await asyncio.sleep(0.14)
+            return {"results": [hit(song_id="kw2")]}
+        patches = self._scaled_hedge_patches(fake)
+        for p in patches:
+            p.start()
+        try:
+            started = time.monotonic()
+            pick = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6)
+            elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(pick["id"], "kw2")
+        self.assertEqual([c[0] for c in calls], [101, 102])
+        self.assertLess(elapsed, 0.36)
+
+    async def test_foreground_both_hung_miss_not_negative(self):
+        # Both searchers hang to their call timeout: the miss
+        # lands before the identity deadline (hedge timeout
+        # starts at 0.16, not the soft cap), absence is NOT
+        # proven, and only the retry cooldown is written.
+        calls = []
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            calls.append(source["id"])
+            await asyncio.sleep(timeout)
+            raise lx_runtime.LXTimeout("search timeout")
+        patches = self._scaled_hedge_patches(fake)
+        for p in patches:
+            p.start()
+        try:
+            started = time.monotonic()
+            pick = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6)
+            elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertIsNone(pick)
+        self.assertEqual(calls, [101, 102])
+        self.assertLess(elapsed, 0.57)
+        key = R._identity_cache_key(req(), ["kw"])
+        self.assertNotIn(key, R._identity_miss_cache)
+        self.assertIn(R._identity_retry_key(key),
+                      R._identity_miss_cache)
+
+    async def test_foreground_proven_absence_negative_caches(self):
+        # Answered no-exact on both keywords: no hedge is
+        # launched into the short answered window, and the
+        # proven absence still negative-caches.
+        calls = []
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            calls.append(source["id"])
+            await asyncio.sleep(0.14)
+            return {"results": [hit(name="别的歌")]}
+        patches = self._scaled_hedge_patches(fake)
+        for p in patches:
+            p.start()
+        try:
+            started = time.monotonic()
+            pick = await R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6)
+            elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertIsNone(pick)
+        self.assertEqual(calls, [101, 101])
+        self.assertLess(elapsed, 0.4)
+        key = R._identity_cache_key(req(), ["kw"])
+        self.assertIn(key, R._identity_miss_cache)
+
+    async def test_promoted_leader_hedges_foreground_pace(self):
+        # A tap joining a background leader promotes it: the
+        # shared search hedges at the foreground window, not
+        # the background soft cap.
+        launches = []
+        started = time.monotonic()
+
+        async def fake(source, platform, action, info,
+                       timeout=None, background=False, **kw):
+            launches.append((round(time.monotonic() - started, 3),
+                             source["id"]))
+            if source["id"] == 101:
+                await asyncio.sleep(timeout)
+                raise lx_runtime.LXTimeout("search timeout")
+            await asyncio.sleep(0.14)
+            return {"results": [hit(song_id="kw2")]}
+        patches = self._scaled_hedge_patches(fake)
+        for p in patches:
+            p.start()
+        try:
+            bg = asyncio.create_task(R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6, background=True))
+            await asyncio.sleep(0.05)
+            fg = asyncio.create_task(R._search_identity(
+                req(), sources(101, 102), caps(101, 102), ["kw"],
+                0.6))
+            bg_pick, fg_pick = await asyncio.gather(bg, fg)
+            elapsed = time.monotonic() - started
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(bg_pick["id"], "kw2")
+        self.assertEqual(fg_pick["id"], "kw2")
+        self.assertLess(launches[1][0], 0.22, launches)
+        self.assertLess(elapsed, 0.38)
 
     async def test_second_searcher_on_error_and_no_exact(self):
         calls = []
@@ -263,7 +513,8 @@ class IdentitySearchTests(unittest.IsolatedAsyncioTestCase):
             return {"results": [hit()]}
         with patch.object(R.pool, "call", slow), \
                 patch.object(R, "IDENTITY_KEYWORD_SOFT_CAP", 0.2), \
-                patch.object(R, "SEARCHER_HEDGE_SECONDS", 10.0):
+                patch.object(
+                    R, "FOREGROUND_SEARCHER_HEDGE_SECONDS", 10.0):
             pick = await R._search_identity(
                 req(), sources(101, 102), caps(101, 102), ["kw"],
                 5.0)

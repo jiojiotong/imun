@@ -82,12 +82,21 @@ final class QishuiQueueContinuation {
     func load(_ state: QishuiFeedState, excluding tracks: [Track], played: [QishuiPlayedMedia]? = nil,
               completion: @escaping (Result<(tracks: [Track], state: QishuiFeedState), Error>) -> Void) {
         let context = MusicProviderContext.shared
-        guard task == nil, context.current == .qishui else { return }
+        // Busy / wrong provider must still call back: the caller
+        // already set its loading flag, and a silent return left
+        // every later swipe waiting on a load that never lands.
+        guard task == nil, context.current == .qishui else {
+            completion(.failure(URLError(.cancelled)))
+            return
+        }
         let ticket = context.ticket
         let ids = Set(tracks.compactMap { $0.platformSong?.qishui?.trackID })
         let played = played ?? history
         task = Task {
             defer { if !Task.isCancelled { task = nil } }
+            // Cleared again right before completion below so a
+            // re-entrant load from the completion is not dropped
+            // as busy while this task's defer has not run yet.
             do {
                 let page = try await QishuiMusicAPI.shared.continueFeed(state, excluding: ids, played: played)
                 // A cancel that lands after the response must not deliver:
@@ -95,9 +104,12 @@ final class QishuiQueueContinuation {
                 // batch would append to (or hijack) that queue.
                 try Task.checkCancellation()
                 try context.check(ticket)
-                completion(.success((try PlatformMusicAPI.shared.tracks(page.songs), page.state)))
+                let tracks = try PlatformMusicAPI.shared.tracks(page.songs)
+                task = nil
+                completion(.success((tracks, page.state)))
             } catch {
                 guard !Task.isCancelled, context.ticket == ticket else { return }
+                task = nil
                 completion(.failure(error))
             }
         }

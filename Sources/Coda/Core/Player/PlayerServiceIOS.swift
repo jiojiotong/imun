@@ -153,7 +153,18 @@ final class PlayerService: ObservableObject {
     /// player stopped at the old end. Cleared by pause, seek,
     /// replay and every new track start, so a listener who
     /// chose to stop is never auto-resumed.
-    private(set) var queueDrainedAwaitingAppend = false
+    private(set) var queueDrainedAwaitingAppend = false {
+        didSet { if !queueDrainedAwaitingAppend { queueDrainedManualAdvance = false; queueDrainedAdvanceCount = 0 } }
+    }
+    /// The drained wait came from a manual next/swipe: the
+    /// append must advance even under repeat-one, with a
+    /// play-next insert queued, or while the tail song is
+    /// still resolving -- all of which blocked the resume
+    /// and left the swipe on the same song.
+    private var queueDrainedManualAdvance = false
+    /// Manual swipes remembered while drained (Bool swallowed
+    /// all but the first).
+    private var queueDrainedAdvanceCount = 0
     @Published private(set) var currentTrack: Track? {
         didSet {
             guard currentTrack?.id != oldValue?.id else { return }
@@ -464,7 +475,9 @@ final class PlayerService: ObservableObject {
                     shuffledQueue, avoidingFirstID: currentTrack?.id,
                     seed: nextShuffleCycleSeed).first
             }
-            return list.first
+            // One-song repeat-all wraps onto itself; next()
+            // refuses that, so do not preview it as a next page.
+            return list.count > 1 ? list.first : nil
         }
         return nil
     }
@@ -1792,7 +1805,7 @@ final class PlayerService: ObservableObject {
             warmNextSourceIfNeeded()
         }
         // The queue cache-fill window opens early (see
-        // PrefetchWindowPlan): 2s into the song the next tracks
+        // PrefetchWindowPlan): 10s into the song the next tracks
         // start landing on the phone, so
         // an early skip is a local file instead of a resolve plus
         // CDN buffering. The old 90s-from-the-end opening left
@@ -2534,7 +2547,11 @@ final class PlayerService: ObservableObject {
             Task { await fmAdvance(extraAdvanceIfLoading: userInitiated, userInitiated: userInitiated) }
         case .playNext:
             if userInitiated, let head = playNextList.first, !canStartPlaying(head) {
+                // Skip the unplayable insert instead of stranding
+                // every swipe on the current song.
+                playNextList.removeFirst()
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
+                advanceToNext(userInitiated: true)
                 return
             }
             let track = playNextList.removeFirst()
@@ -2557,6 +2574,18 @@ final class PlayerService: ObservableObject {
                 : nil
             let target = newCycle?.first ?? activeQueue[idx]
             if userInitiated, !canStartPlaying(target) {
+                // Land on the next playable row instead of
+                // refusing every swipe while playable songs sit
+                // behind a wrong-provider one.
+                if newCycle == nil,
+                   let playable = (idx..<activeQueue.count).first(where: {
+                       canStartPlaying(activeQueue[$0]) }) {
+                    currentIndex = playable
+                    pendingAutoAdvance = false
+                    startPlaying(activeQueue[playable], userInitiated: true)
+                    prefetchQishuiContinuationIfNeeded()
+                    return
+                }
                 ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
                 return
             }
@@ -2570,6 +2599,8 @@ final class PlayerService: ObservableObject {
             // landing afterwards still advances.
             if userInitiated, idx == currentIndex, target.id == currentTrack?.id {
                 queueDrainedAwaitingAppend = true
+                queueDrainedManualAdvance = true
+                queueDrainedAdvanceCount = min(queueDrainedAdvanceCount + 1, 20)
                 ToastCenter.shared.show(queueAppendExpected
                     ? String(localized: "正在为你补歌，稍等一下")
                     : String(localized: "已经是最后一首了"))
@@ -2591,6 +2622,7 @@ final class PlayerService: ObservableObject {
             // instead of stranding playback at the old tail.
             // Pause/seek/replay clear it (see the flag).
             queueDrainedAwaitingAppend = true
+            if userInitiated { queueDrainedManualAdvance = true; queueDrainedAdvanceCount = min(queueDrainedAdvanceCount + 1, 20) }
             if userInitiated {
                 // A mode refill is on its way; "last song" would
                 // tell the listener the endless queue ended.
@@ -2677,16 +2709,24 @@ final class PlayerService: ObservableObject {
         // already swiped away from until it ends. An insert
         // interlude that drained over the tail resumes the same
         // way: currentIndex still points at the interrupted row.
-        let resume = queueDrainedAwaitingAppend
-            && !isFMMode && repeatMode != .one
-            && playNextList.isEmpty && trackResolution == nil
+        let resume = queueDrainedAwaitingAppend && !isFMMode
             && currentIndex >= 0 && currentIndex == activeQueue.count - 1
+            && (queueDrainedManualAdvance
+                || (repeatMode != .one && playNextList.isEmpty
+                    && trackResolution == nil))
         queue.append(contentsOf: tracks)
         if shuffleEnabled { shuffledQueue.append(contentsOf: tracks) }
         persistState()
         if resume {
+            let advances = max(queueDrainedAdvanceCount, 1)
+            let manual = queueDrainedManualAdvance
             queueDrainedAwaitingAppend = false
-            advanceToNext(userInitiated: false)
+            for _ in 0..<advances {
+                let before = rememberedAdvanceSnapshot
+                advanceToNext(userInitiated: manual)
+                if !RememberedAdvancePlan.advanceWasConsumed(
+                    before: before, after: rememberedAdvanceSnapshot) { break }
+            }
         }
     }
 
@@ -3491,13 +3531,16 @@ final class PlayerService: ObservableObject {
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         // Remote streams get a deep buffer whatever tier was
         // served (an unknown tier used to fall to the 8s floor
-        // even when the bytes were lossless): with the cache fill
-        // opening 2s into the song, an 8s cushion is what a
-        // marginal CDN drains between underruns. Local files
-        // cannot underrun on the network and keep the floor.
+        // even when the bytes were lossless): a CDN that bursts
+        // then throttles to near the bitrate drains a shallow
+        // cushion between underruns, and the prefetch fill
+        // shares the link once it opens. 20s (30s lossless) of
+        // decoded audio is ~8-12MB of ring buffer. Local files
+        // cannot underrun on the network and keep the floor;
+        // the deck reads >8 as remote for its start cushion.
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
-        let bufferDuration: TimeInterval = asset.url.isFileURL ? 8 : (extendedBuffer ? 16 : 12)
+        let bufferDuration: TimeInterval = asset.url.isFileURL ? 8 : (extendedBuffer ? 30 : 20)
         // Autoplay follows the intent recorded for this generation,
         // not the live `isPlaying` flag: an unrelated asynchronous
         // callback flipping the flag during the resolve/install

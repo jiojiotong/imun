@@ -379,7 +379,7 @@ struct PrefetchLimits: Equatable {
 /// or resume landing deep in the song, a short song).
 enum PrefetchWindowPlan {
     /// Seconds of playback before the window opens on a long song.
-    static let earlyOpenSeconds: TimeInterval = 2
+    static let earlyOpenSeconds: TimeInterval = 10
     /// The window opens no later than this long before the end.
     static let latestOpenBeforeEnd: TimeInterval = 90
 
@@ -765,18 +765,22 @@ enum PlaybackWatchdogPlan {
 /// are dx-dominant, which the claim rule still refuses.
 enum UpNextSwipePlan {
     static func claims(dx: Double, dy: Double) -> Bool {
-        dy < 0 && abs(dy) > abs(dx)
+        // Thumb arcs drift sideways: requiring strict vertical
+        // dominance dropped clear diagonal swipe-ups. A mostly
+        // horizontal scrub still fails this ratio.
+        dy < -8 && abs(dy) > abs(dx) * 0.6
     }
 
     static func shouldAdvance(distance: Double, predictedDistance: Double,
                               pageHeight: Double) -> Bool {
         guard pageHeight.isFinite, pageHeight > 0,
               distance.isFinite, distance > 0 else { return false }
-        if distance > pageHeight * 0.16 { return true }
-        // Flick: little travel, but the predicted end carries
-        // well past the page's advance line.
-        return distance > 24 && predictedDistance.isFinite
-            && predictedDistance > pageHeight * 0.3
+        // A deliberate upward drag of ~50pt is a swipe, not a
+        // peek: the old 16%-of-page line (~130pt) bounced
+        // medium swipes back onto the same song.
+        if distance > max(48, pageHeight * 0.07) { return true }
+        return distance > 16 && predictedDistance.isFinite
+            && predictedDistance > pageHeight * 0.18
     }
 
     /// The release decision, from the final translation as well

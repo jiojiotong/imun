@@ -48,12 +48,14 @@ struct Hist2ClientPlaybackTests {
         #expect(UpNextSwipePlan.shouldAdvance(distance: 30, predictedDistance: 700, pageHeight: 800))
         // Slow drag past the line advances; a short slow drag does not.
         #expect(UpNextSwipePlan.shouldAdvance(distance: 200, predictedDistance: 200, pageHeight: 800))
-        #expect(!UpNextSwipePlan.shouldAdvance(distance: 60, predictedDistance: 80, pageHeight: 800))
+        #expect(UpNextSwipePlan.shouldAdvance(distance: 60, predictedDistance: 80, pageHeight: 800))
+        #expect(!UpNextSwipePlan.shouldAdvance(distance: 30, predictedDistance: 80, pageHeight: 800))
         #expect(!UpNextSwipePlan.shouldAdvance(distance: 10, predictedDistance: 700, pageHeight: 800))
         #expect(!UpNextSwipePlan.shouldAdvance(distance: .nan, predictedDistance: 700, pageHeight: 800))
         // Diagonal swipe-up claims; horizontal scrubber movement does not.
         #expect(UpNextSwipePlan.claims(dx: 90, dy: -100))
-        #expect(!UpNextSwipePlan.claims(dx: 100, dy: -90))
+        #expect(UpNextSwipePlan.claims(dx: 100, dy: -90))
+        #expect(!UpNextSwipePlan.claims(dx: 200, dy: -90))
         #expect(!UpNextSwipePlan.claims(dx: 0, dy: 100))
     }
 

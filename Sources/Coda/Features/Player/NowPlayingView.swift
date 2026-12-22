@@ -127,7 +127,6 @@ struct NowPlayingView: View {
         UIDevice.current.userInterfaceIdiom == .phone
             && usesPortraitLayout(size: size)
             && portraitShowsArtwork
-            && player.hasUpNextPage
         #else
         false
         #endif
@@ -187,6 +186,7 @@ struct NowPlayingView: View {
                 .offset(y: -pageDragOffset)
             }
             .frame(width: geo.size.width, height: pageHeight)
+            .contentShape(Rectangle())
             #if os(iOS)
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
                                  including: pageSwipeAllowed ? .all : .none)
@@ -196,7 +196,7 @@ struct NowPlayingView: View {
                 // drained, panel opened, rotation) cancels the drag
                 // without an onEnded: offset/claimed stayed behind
                 // and the page sat displaced with a dead gesture.
-                if !allowed { cancelPageSwipe() }
+                if !allowed { resetPageDrag() }
             }
             #endif
         }
@@ -247,7 +247,7 @@ struct NowPlayingView: View {
         .onChange(of: scenePhase) { phase in
             // Backgrounding mid-drag cancels the gesture without an
             // onEnded, same stuck-offset residue as a mask change.
-            if phase != .active { cancelPageSwipe() }
+            if phase != .active { resetPageDrag() }
         }
         #endif
         #if os(macOS)
@@ -489,20 +489,20 @@ struct NowPlayingView: View {
             .onChanged { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard dy > 8, abs(dy) > abs(dx) * 0.8 else { return }
+                guard abs(dy) > 8, abs(dy) > abs(dx) * 0.8 else { return }
                 suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
             }
             .onEnded { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if dy > 8, abs(dy) > abs(dx) * 0.8 {
+                if abs(dy) > 8, abs(dy) > abs(dx) * 0.8 {
                     suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
                 }
             }
     }
 
     private func upNextPageGesture(pageHeight: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
                 guard !isCompletingPageSwipe else { return }
                 let dx = value.translation.width
@@ -533,8 +533,7 @@ struct NowPlayingView: View {
                     // horizontal drag that happens to drift up used to
                     // queue an advance here, where onChanged (which
                     // checks dominance) never runs.
-                    if player.hasUpNextPage,
-                       UpNextSwipePlan.shouldAdvanceOnEnd(
+                    if UpNextSwipePlan.shouldAdvanceOnEnd(
                            wasClaimed: false,
                            dx: Double(value.translation.width),
                            dy: Double(value.translation.height),
@@ -551,8 +550,7 @@ struct NowPlayingView: View {
                 // diagonal (or whose samples coalesced) lifted
                 // unclaimed and was dropped, leaving the same
                 // song playing with no page movement at all.
-                let shouldAdvance = player.hasUpNextPage
-                    && UpNextSwipePlan.shouldAdvanceOnEnd(
+                let shouldAdvance = UpNextSwipePlan.shouldAdvanceOnEnd(
                         wasClaimed: wasClaimed,
                         dx: Double(value.translation.width),
                         dy: Double(value.translation.height),
@@ -567,6 +565,14 @@ struct NowPlayingView: View {
                     }
                 }
             }
+    }
+
+    /// Reset only the in-flight drag. Pending queued swipes and
+    /// a completing slide survive transient gate/scene flips;
+    /// clearing them dropped fast repeated swipes.
+    private func resetPageDrag() {
+        pageSwipeClaimed = false
+        if !isCompletingPageSwipe { pageDragOffset = 0 }
     }
 
     /// Reset every piece of pager state and void the completion
@@ -601,11 +607,10 @@ struct NowPlayingView: View {
             isCompletingPageSwipe = false
             if pendingPageSwipeCount > 0 {
                 pendingPageSwipeCount -= 1
-                if player.hasUpNextPage {
-                    completeUpNextPageSwipe(pageHeight: pageHeight)
-                } else {
-                    pendingPageSwipeCount = 0
-                }
+                // Advance even if the preview is momentarily
+                // unknown: next() arms the refill / toasts
+                // instead of the queued swipe being discarded.
+                completeUpNextPageSwipe(pageHeight: pageHeight)
             }
         }
     }
@@ -2664,4 +2669,3 @@ private struct DesktopPlayerHandle: View {
     }
 }
 #endif
-
