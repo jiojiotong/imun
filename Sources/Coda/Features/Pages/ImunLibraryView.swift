@@ -63,13 +63,23 @@ struct ImunLibraryView: View {
             }
             .padding(.top, 8)
         }
-        .background(alignment: .top) { coverWash(grouped["song"]?.first) }
-        .background(Theme.Mono.background(colorScheme))
+        .background {
+            // The wash must run to the physical top edge: sized
+            // to the scroll view it started below the status and
+            // navigation bars, leaving a plain strip above a
+            // hard horizontal seam where the tint began.
+            ZStack(alignment: .top) {
+                Theme.Mono.background(colorScheme)
+                coverWash(grouped["song"]?.first)
+            }
+            .ignoresSafeArea()
+        }
         .preference(key: AppPageBackgroundKey.self,
                     value: Theme.Mono.background(colorScheme))
         #if os(iOS)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .hidePhoneNavigationBar()
         #else
         .appRootNavigationTitle(String(localized: "我的"))
         #endif
@@ -250,7 +260,10 @@ struct ImunLibraryView: View {
     @ViewBuilder private func coverWash(_ first: ImunCatalogItem?) -> some View {
         if let cover = first?.coverURL, !cover.isEmpty {
             CachedAsyncImage(url: cover.resizedImageURL(256))
-                .frame(height: 300)
+                // 300pt of wash below the content top, plus the
+                // status/navigation strip it now extends through,
+                // so the fade still ends where it did.
+                .frame(height: 410)
                 .frame(maxWidth: .infinity)
                 .clipped()
                 .blur(radius: 48)
@@ -1499,3 +1512,20 @@ struct ImunLikedSongsDetail: View {
         }
     }
 }
+
+#if os(iOS)
+extension View {
+    /// The library page carries its own header (gear + account
+    /// row), so on phone the empty inline navigation bar was a
+    /// blank strip above it. Pushed destinations apply their
+    /// own bar visibility and keep their back button; iPad
+    /// chrome is untouched.
+    @ViewBuilder func hidePhoneNavigationBar() -> some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            toolbar(.hidden, for: .navigationBar)
+        } else {
+            self
+        }
+    }
+}
+#endif
