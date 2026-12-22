@@ -845,8 +845,10 @@ struct NowPlayingView: View {
                     .accessibilityLabel("当前歌词：\(line)")
                     .accessibilityHint("切换到歌词页")
                     .accessibilityIdentifier("lyricPreviewCapsule")
+                    .transition(.opacity)
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: cursor.activeIndex == nil)
         }
     }
 
@@ -913,7 +915,17 @@ struct NowPlayingView: View {
                         playlistTrack = nil
                         iPadPanel = .lyrics
                     }
-                    .frame(width: controlsWidth, alignment: .leading)
+                    // Reserve the capsule's height whether or not a lyric
+                    // line is active yet. The capsule is driven by the
+                    // lyrics cursor alone, so its appearance used to grow
+                    // this column by 40pt in a subview-only update: the
+                    // visible title moved up while the shared artwork
+                    // overlay's measured frame (from the hidden copy) and
+                    // the metadata-top clamp did not move with it, and the
+                    // artwork bottom edge covered the title top. With the
+                    // space reserved, artwork, title and capsule keep the
+                    // same positions before and after the first line.
+                    .frame(width: controlsWidth, height: 40, alignment: .leading)
 
                     Color.clear.frame(height: controlsHeight)
                         .accessibilityHidden(true)
