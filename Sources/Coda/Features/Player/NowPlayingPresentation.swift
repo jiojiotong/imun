@@ -35,6 +35,27 @@ enum NowPlayingPresentationMetrics {
             || (translation > 0 && predictedTranslation > dismissPrediction)
     }
 
+    /// Drag-follow geometry for the phone swipe-down. One owner (this
+    /// gesture) drives offset/scale/radius on every drag, so the follow
+    /// animation cannot depend on whether the system zoom recognizer or
+    /// the top strip happened to win the touch.
+    static let dragStartMaxY: CGFloat = 140
+    static let dragMinimumScale: CGFloat = 0.88
+    static let dragCornerRadius: CGFloat = 36
+
+    static func dragOffset(translation: CGFloat) -> CGFloat {
+        max(0, translation)
+    }
+
+    static func dragScale(offset: CGFloat, height: CGFloat) -> CGFloat {
+        let progress = min(1, max(0, offset) / max(1, height))
+        return 1 - (1 - dragMinimumScale) * progress
+    }
+
+    static func dragRadius(offset: CGFloat) -> CGFloat {
+        dragCornerRadius * min(1, max(0, offset) / 40)
+    }
+
     static func shouldExpandFromMiniPlayer(
         translation: CGFloat,
         predictedTranslation: CGFloat
@@ -95,6 +116,8 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     var deferDismissCompletion: (@escaping () -> Void) -> Void
     @ViewBuilder var content: () -> Content
     @State private var isDismissing = false
+    @State private var dragOffset: CGFloat = 0
+    @State private var dragBaseline: CGFloat?
     @Environment(\.nowPlayingBackgroundIsExternal) private var backgroundIsExternal
 
     var body: some View {
@@ -128,17 +151,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                             TapGesture().onEnded { dismiss() },
                             including: handleTapDismisses ? .all : .none
                         )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 8, coordinateSpace: .global)
-                                .onEnded { value in
-                                    guard NowPlayingPresentationMetrics.shouldDismiss(
-                                        translation: value.translation.height,
-                                        predictedTranslation: value.predictedEndTranslation.height
-                                    ) else { return }
-                                    dismiss()
-                                },
-                            including: isPad ? .none : .all
-                        )
                         .accessibilityLabel("下拉关闭播放页")
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
                 }
@@ -168,8 +180,61 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scaleEffect(NowPlayingPresentationMetrics.dragScale(offset: dragOffset, height: proxy.size.height))
+            .offset(y: dragOffset)
+            .clipShape(RoundedRectangle(
+                cornerRadius: NowPlayingPresentationMetrics.dragRadius(offset: dragOffset),
+                style: .continuous
+            ))
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard ownsDragDismiss,
+                              value.startLocation.y <= NowPlayingPresentationMetrics.dragStartMaxY
+                        else { return }
+                        if dragBaseline == nil {
+                            guard value.translation.height > abs(value.translation.width)
+                            else { return }
+                            dragBaseline = value.translation.height
+                        }
+                        dragOffset = NowPlayingPresentationMetrics.dragOffset(
+                            translation: value.translation.height - (dragBaseline ?? 0)
+                        )
+                    }
+                    .onEnded { value in
+                        let baseline = dragBaseline ?? 0
+                        dragBaseline = nil
+                        guard ownsDragDismiss, dragOffset > 0 else { return }
+                        if NowPlayingPresentationMetrics.shouldDismiss(
+                            translation: value.translation.height - baseline,
+                            predictedTranslation: value.predictedEndTranslation.height - baseline
+                        ) {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.92)) {
+                                dragOffset = proxy.size.height
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { dismiss() }
+                        } else {
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                dragOffset = 0
+                            }
+                        }
+                    },
+                including: ownsDragDismiss ? .all : .none
+            )
         }
+        // Phone on iOS 18+: the drag above is the single owner of
+        // swipe-down, so the system zoom recognizer must not also move
+        // (or intermittently win) the surface. Programmatic dismissal
+        // still zooms back into the mini player. Pre-18 the UIKit cover
+        // pan owns the follow; iPad keeps the system handle.
+        .interactiveDismissDisabled(ownsDragDismiss)
         .ignoresSafeArea(.keyboard, edges: UIDevice.current.userInterfaceIdiom == .pad ? .bottom : [])
+    }
+
+    private var ownsDragDismiss: Bool {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        if #available(iOS 18.0, *) { return true }
+        return false
     }
 
     /// The zoom presentation (iOS 18+) closes by its own drag; before it the
