@@ -278,6 +278,16 @@ private struct EqualizerBandSlider: View {
 
     private let range = EqualizerConfiguration.gainRange
 
+    /// Track height: shorter on tvOS where the chevron steppers take
+    /// the vertical space above and below.
+    private var sliderHeight: CGFloat {
+        #if os(tvOS)
+        104
+        #else
+        160
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             Text(gainText)
@@ -332,13 +342,11 @@ private struct EqualizerBandSlider: View {
                 )
                 #endif
             }
+            .frame(height: sliderHeight)
             #if os(tvOS)
-            .frame(height: 104)
             bandButton(systemImage: "chevron.down", label: "减小") {
                 gain = max(range.lowerBound, gain - 1)
             }
-            #else
-            .frame(height: 160)
             #endif
             Text(frequencyLabel)
                 .font(.system(size: 10, weight: .medium))
