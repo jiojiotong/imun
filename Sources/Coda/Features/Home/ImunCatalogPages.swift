@@ -614,6 +614,25 @@ private struct ImunPublicModes: View {
         min(maxTileSize,
             max(1, (availableWidth - 2 * Theme.Layout.contentInset - 30) / 4))
     }
+    /// Double-row columns in reading order, same as the shelves:
+    /// each screenful of eight lays out 1-4 on top, 5-8 below,
+    /// scrolling sideways for the rest — never a vertical grid
+    /// that unfolds every mode down the page. A short final
+    /// screenful keeps its top row full and pads the bottom.
+    private var columns: [[ImunServerAPI.Mode?]] {
+        var result: [[ImunServerAPI.Mode?]] = []
+        var start = 0
+        while start < modes.count {
+            let chunk = Array(modes[start..<min(start + 8, modes.count)])
+            let topCount = min(4, chunk.count)
+            for column in 0..<topCount {
+                let bottom = column + 4 < chunk.count ? chunk[column + 4] : nil
+                result.append([chunk[column], bottom])
+            }
+            start += 8
+        }
+        return result
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -636,19 +655,30 @@ private struct ImunPublicModes: View {
                 }.padding(.horizontal, Theme.Layout.contentInset)
             }
             else {
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileSize), spacing: 10), count: 4),
-                          alignment: .leading, spacing: 10) {
-                    ForEach(modes) { mode in
-                        ListeningModeTile(title: mode.title, icon: icon(mode.id),
-                                          isSelected: modePlayer.activeModeID == mode.id,
-                                          isPending: modePlayer.pendingModeID == mode.id) {
-                            modePlayer.play(mode)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 10) {
+                        ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
+                            VStack(spacing: 10) {
+                                ForEach(Array(column.enumerated()), id: \.offset) { _, mode in
+                                    if let mode {
+                                        ListeningModeTile(title: mode.title, icon: icon(mode.id),
+                                                          isSelected: modePlayer.activeModeID == mode.id,
+                                                          isPending: modePlayer.pendingModeID == mode.id) {
+                                            modePlayer.play(mode)
+                                        }
+                                        .frame(width: tileSize, height: tileSize)
+                                    } else {
+                                        Color.clear.frame(width: tileSize, height: tileSize)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                            }
                         }
-                            .frame(width: tileSize, height: tileSize)
                     }
+                    .padding(.horizontal, Theme.Layout.contentInset)
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: modes.count > 4 ? tileSize * 2 + 10 : tileSize,
+                       alignment: .top)
                 .background(GeometryReader { geometry in
                     Color.clear.onAppear { availableWidth = geometry.size.width }
                         .onChange(of: geometry.size.width) { availableWidth = $0 }
