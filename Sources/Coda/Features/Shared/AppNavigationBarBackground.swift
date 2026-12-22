@@ -91,9 +91,12 @@ private struct AppNavigationBarBackground: ViewModifier {
     #endif
     func body(content: Content) -> some View {
         titleTracking(content)
-            #if os(iOS) || os(tvOS)
+            #if os(iOS)
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled ? .visible : .hidden, for: .navigationBar)
+            .modifier(PhoneNavigationGlass(backgroundColor: pageBackground))
+            #elseif os(tvOS)
+            // No navigation-bar toolbar placement/role on tvOS.
             .modifier(PhoneNavigationGlass(backgroundColor: pageBackground))
             #else
             // MainWindowConfigurator controls NSToolbar visibility. Hiding the
@@ -183,6 +186,15 @@ private final class NavigationGlassController: UIViewController {
         applyAppearance()
     }
 
+    /// UIColor.systemBackground is unavailable on tvOS.
+    private var fallbackBackground: UIColor {
+        #if os(tvOS)
+        UIColor { traits in traits.userInterfaceStyle == .dark ? .black : .white }
+        #else
+        .systemBackground
+        #endif
+    }
+
     func applyAppearance() {
         // Updates can arrive while a retained tab is off screen. Its next
         // appearance will apply its own environment without recoloring another tab.
@@ -191,10 +203,15 @@ private final class NavigationGlassController: UIViewController {
         let appearance = UINavigationBarAppearance()
         appearance.configureWithTransparentBackground()
         if reduceTransparency {
-            appearance.backgroundColor = pageBackground ?? .systemBackground
+            appearance.backgroundColor = pageBackground ?? fallbackBackground
         } else {
+            #if os(tvOS)
+            // The system-material blur styles are unavailable on tvOS.
+            appearance.backgroundEffect = UIBlurEffect(style: dark ? .dark : .light)
+            #else
             appearance.backgroundEffect = UIBlurEffect(style: dark
                 ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
+            #endif
             appearance.backgroundColor = (dark ? UIColor.black : .white)
                 .withAlphaComponent(GlassSurfaceStyle.faceOpacity(dark: dark))
             appearance.backgroundImage = faceHighlight()
@@ -205,7 +222,7 @@ private final class NavigationGlassController: UIViewController {
         // At the scroll edge, match the page without a material tint or seam.
         let scrollEdge = UINavigationBarAppearance()
         scrollEdge.configureWithOpaqueBackground()
-        scrollEdge.backgroundColor = pageBackground ?? .systemBackground
+        scrollEdge.backgroundColor = pageBackground ?? fallbackBackground
         scrollEdge.shadowColor = .clear
         bar.scrollEdgeAppearance = scrollEdge
         #if os(iOS)

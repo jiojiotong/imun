@@ -429,27 +429,35 @@ struct VolumeControl: View {
                 PlayerIconButton(icon: volumeIcon, size: 13) { showPopover.toggle() }
             }
         }
-        .popover(isPresented: $showPopover, arrowEdge: .top) {
-            #if os(tvOS)
-            // The vertical drag slider has no remote equivalent;
-            // step buttons adjust the same player volume.
-            TVStepControl(
+        #if os(tvOS)
+        // Popovers are unavailable on tvOS; present as a sheet instead.
+        .sheet(isPresented: $showPopover) { volumeContent }
+        #else
+        .popover(isPresented: $showPopover, arrowEdge: .top) { volumeContent }
+        #endif
+        #if !os(tvOS)
+        .help("音量")
+        #endif
+    }
+
+    @ViewBuilder
+    private var volumeContent: some View {
+        #if os(tvOS)
+        // The vertical drag slider has no remote equivalent;
+        // step buttons adjust the same player volume.
+        TVStepControl(
                 value: Binding(get: { Double(player.volume) },
                                set: { player.volume = Float($0) }),
                 range: 0...1,
                 step: 0.1,
                 accessibilityLabelText: String(localized: "音量"),
                 valueText: "\(Int((player.volume * 100).rounded()))%")
-            .frame(width: 320)
-            .padding(16)
-            #else
-            VolumeSlider()
-                .padding(.vertical, 12)
-                .padding(.horizontal, 10)
-            #endif
-        }
-        #if !os(tvOS)
-        .help("音量")
+        .frame(width: 320)
+        .padding(16)
+        #else
+        VolumeSlider()
+            .padding(.vertical, 12)
+            .padding(.horizontal, 10)
         #endif
     }
 

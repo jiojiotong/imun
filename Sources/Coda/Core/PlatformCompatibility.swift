@@ -123,7 +123,15 @@ public enum Platform {
     }
 
     public static var windowBackgroundColor: Color {
+        #if os(tvOS)
+        // UIColor.systemBackground is unavailable on tvOS; match its
+        // light/dark values with a dynamic colour instead.
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? .black : .white
+        })
+        #else
         Color(uiColor: .systemBackground)
+        #endif
     }
 }
 #endif

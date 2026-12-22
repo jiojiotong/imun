@@ -2329,9 +2329,12 @@ struct NowPlayingTrackMoreMenu: View {
             } label: { Label("前往歌手", systemImage: "music.mic") }
         }
         Divider()
+        #if !os(tvOS)
+        // ShareLink / the share sheet are unavailable on tvOS.
         if let url = track.musicShareURL {
             ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
         }
+        #endif
         TrackDownloadActions(track: track, showsIcons: true)
         #if os(iOS) || os(tvOS)
         Divider()

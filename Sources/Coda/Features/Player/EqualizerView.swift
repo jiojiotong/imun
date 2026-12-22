@@ -180,7 +180,7 @@ struct EqualizerPanel: View {
                 .padding(.vertical, 8)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
-                .background(Capsule().fill(selected ? Theme.accentDeep : Color(uiColor: .tertiarySystemFill)))
+                .background(Capsule().fill(selected ? Theme.accentDeep : Theme.Mono.fill(colorScheme)))
                 .foregroundStyle(selected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)

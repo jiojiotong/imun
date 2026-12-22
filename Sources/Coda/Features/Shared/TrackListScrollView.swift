@@ -467,16 +467,25 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
             }
             .buttonStyle(.plain)
             .tvFocusLift()
+            #if os(tvOS)
+            // Popovers are unavailable on tvOS; present as a sheet instead.
+            .sheet(isPresented: $showDescription) { descriptionContent(description) }
+            #else
             .popover(isPresented: $showDescription, arrowEdge: .bottom) {
-                ScenePreservingScrollView {
-                    Text(description)
-                        .font(Theme.Typography.secondary)
-                        .padding(Theme.Spacing.phonePage)
-                        .frame(maxWidth: 380, alignment: .leading)
-                }
-                .frame(maxHeight: 400)
+                descriptionContent(description)
             }
+            #endif
         }
+    }
+
+    private func descriptionContent(_ description: String) -> some View {
+        ScenePreservingScrollView {
+            Text(description)
+                .font(Theme.Typography.secondary)
+                .padding(Theme.Spacing.phonePage)
+                .frame(maxWidth: 380, alignment: .leading)
+        }
+        .frame(maxHeight: 400)
     }
 
     private var controls: some View {
