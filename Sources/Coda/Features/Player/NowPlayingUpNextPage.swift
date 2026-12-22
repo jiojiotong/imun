@@ -54,8 +54,8 @@ struct NowPlayingUpNextPage: View, Equatable {
                 // Rasterize the full-screen blur once; during the drag only
                 // the offset changes and re-blurring every frame stalls it.
                 .drawingGroup()
-                .opacity(0.9)
-            LinearGradient(colors: [Color.black.opacity(0.18), Color.black.opacity(0.78)],
+                .opacity(1.0)
+            LinearGradient(colors: [Color.black.opacity(0.08), Color.black.opacity(0.62)],
                            startPoint: .top, endPoint: .bottom)
         }
         .frame(width: width, height: height)
@@ -86,10 +86,14 @@ struct NowPlayingUpNextPage: View, Equatable {
         }
         .clipShape(cardShape)
         .overlay {
-            cardShape.strokeBorder(.white.opacity(NowPlayingArtworkCardMetrics.borderOpacity),
-                                   lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
+            cardShape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(NowPlayingArtworkCardMetrics.borderOpacity),
+                             .white.opacity(0.03)],
+                    startPoint: .top, endPoint: .bottom),
+                lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
         }
-        .shadow(color: .black.opacity(0.34), radius: 26, y: 15)
+        .shadow(color: .black.opacity(0.18), radius: 36, y: 14)
     }
 
     private var metadata: some View {

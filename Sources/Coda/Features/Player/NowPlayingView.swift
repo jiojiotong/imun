@@ -1039,7 +1039,7 @@ struct NowPlayingView: View {
                 ? CGRect(x: (columnWidth - cardWidth) / 2, y: clampedFrame.minY,
                          width: cardWidth, height: clampedFrame.height)
                 : clampedFrame
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, isPhoneCard: isPhoneCard, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
+            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, isPhoneCard: isPhoneCard, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id, glowColor: colors.primary)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)

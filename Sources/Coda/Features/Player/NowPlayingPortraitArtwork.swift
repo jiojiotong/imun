@@ -15,7 +15,10 @@ import SwiftUI
 enum NowPlayingArtworkCardMetrics {
     static let horizontalMargin: CGFloat = 20
     static let cornerRadius: CGFloat = 18
-    static let borderOpacity: Double = 0.28
+    /// Faint top-light hairline only: a uniform bright border read as a
+    /// hard frame pasted over the backdrop instead of the cover melting
+    /// into its own blurred colours (the Qishui look).
+    static let borderOpacity: Double = 0.16
     static let borderWidth: CGFloat = 0.5
 }
 
@@ -27,6 +30,10 @@ struct NowPlayingPortraitArtwork: View {
     var isPhoneCard: Bool = false
     var panelHeight: CGFloat = 0
     var trackID: Int? = nil
+    /// The cover's dominant colour, cast as a soft glow around the card
+    /// so its edge dissolves into the backdrop's matching hues instead
+    /// of sitting on a black drop shadow.
+    var glowColor: Color? = nil
 
     var body: some View {
         ZStack {
@@ -49,9 +56,19 @@ struct NowPlayingPortraitArtwork: View {
         // play/pause — the card never grows or shrinks.
         .clipShape(cardShape)
         .overlay {
-            cardShape.strokeBorder(.white.opacity(isArtworkPage ? NowPlayingArtworkCardMetrics.borderOpacity : 0),
-                                   lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
+            // Top light catches the upper edge and fades out by the
+            // bottom, so there is no continuous hard outline.
+            cardShape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(isArtworkPage ? NowPlayingArtworkCardMetrics.borderOpacity : 0),
+                             .white.opacity(isArtworkPage ? 0.03 : 0)],
+                    startPoint: .top, endPoint: .bottom),
+                lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
         }
+        // Coloured halo first (the cover bleeding into its backdrop),
+        // then a much softer neutral shadow for depth.
+        .shadow(color: (glowColor ?? .black).opacity(isArtworkPage ? 0.55 : 0),
+                radius: 48, y: 10)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
     }
 
@@ -62,9 +79,9 @@ struct NowPlayingPortraitArtwork: View {
     // The phone card now floats over the blurred backdrop like the
     // iPad card always did, so both cast the same shadow; the small
     // header artwork stays flat.
-    private var shadowOpacity: Double { isArtworkPage ? 0.34 : 0 }
-    private var shadowRadius: CGFloat { isArtworkPage ? 26 : 0 }
-    private var shadowOffset: CGFloat { isArtworkPage ? 15 : 0 }
+    private var shadowOpacity: Double { isArtworkPage ? 0.18 : 0 }
+    private var shadowRadius: CGFloat { isArtworkPage ? 36 : 0 }
+    private var shadowOffset: CGFloat { isArtworkPage ? 14 : 0 }
 
 }
 

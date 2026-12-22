@@ -245,15 +245,15 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         float wide = smoothstep(1.0, 1.6, u.size.x / u.size.y);
         float2 center = float2(mix(0.5, 0.65, wide), 0.48);
         float t = u.time;
-        float2 drift = float2(sin(t * 0.27) * 0.085, sin(t * 0.21) * 0.055) * shortSide;
-        float tilt = sin(t * 0.19) * 0.11;
+        float2 drift = float2(sin(t * 0.27) * 0.04, sin(t * 0.21) * 0.026) * shortSide;
+        float tilt = sin(t * 0.19) * 0.05;
         float breathing = 1.0 + u.pulse * 0.055;
         float2 point = (screenUV - center) * u.size - drift;
         float2 motifUV = rotatePoint(point, tilt) / (motifSize * breathing) + 0.5;
         // Feather the cover into the moving colors so its rectangular edge disappears.
         float2 margin = min(motifUV, 1.0 - motifUV);
-        float2 feather = smoothstep(float2(0.0), float2(0.18), margin);
-        return mix(flow, image.sample(sampling, motifUV).rgb, 0.54 * feather.x * feather.y);
+        float2 feather = smoothstep(float2(0.0), float2(0.30), margin);
+        return mix(flow, image.sample(sampling, motifUV).rgb, 0.72 * feather.x * feather.y);
     }
     fragment float4 artworkFlowFragment(Vertex v [[stage_in]],
         constant Uniforms &u [[buffer(0)]], texture2d<float> current [[texture(0)]],
@@ -275,19 +275,19 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         else color = mix(artworkComposition(previous, v.uv, uv, u),
                          artworkComposition(current, v.uv, uv, u), u.blend);
         float luminance = dot(color, float3(0.299, 0.587, 0.114));
-        color = clamp(luminance + (color - luminance) * 0.75, 0.0, 1.0);
+        color = clamp(luminance + (color - luminance) * 0.88, 0.0, 1.0);
         // The system appearance controls brightness, keeping the cover's hue.
-        color *= mix(0.98, 0.73, u.darkness);
+        color *= mix(0.98, 0.80, u.darkness);
         // Compress near-white covers to leave room for the white player chrome.
         float peak = max(color.r, max(color.g, color.b));
         float brightness = dot(color, float3(0.299, 0.587, 0.114));
         // In light appearance a saturated channel can stay brighter than a near-white region.
         float colorAllowance = 0.65 * (1.0 - u.darkness) * (1.0 - u.contrast);
         float highlight = mix(peak, brightness, colorAllowance);
-        float ceiling = mix(0.80, 0.68, u.darkness) - u.contrast * 0.10;
+        float ceiling = mix(0.82, 0.75, u.darkness) - u.contrast * 0.10;
         color *= min(1.0, ceiling / max(highlight, 0.001));
         float lightBottomShade = smoothstep(0.55, 1.0, v.uv.y) * 0.05;
-        float darkBottomShade = smoothstep(0.15, 1.0, v.uv.y) * 0.14;
+        float darkBottomShade = smoothstep(0.15, 1.0, v.uv.y) * 0.10;
         float bottomShade = mix(lightBottomShade, darkBottomShade, u.darkness);
         float edgeShade = smoothstep(0.28, 0.75, length(p)) * (0.10 * u.darkness);
         color *= 1.0 - bottomShade - edgeShade - u.contrast * 0.10;
