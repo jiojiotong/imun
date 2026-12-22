@@ -364,15 +364,30 @@ struct NowPlayingView: View {
     /// Slider dimensions shared across devices; the iPhone also uses this spacing rhythm.
     private struct ControlMetrics {
         let scale: CGFloat
-        init(width: CGFloat) { scale = min(1.15, max(0.95, width / 356)) }
-        init(scale: CGFloat) { self.scale = scale }
+        /// Phone portrait only: the gaps below the progress bar were
+        /// loose, so they give up exactly the lyric capsule's 40pt
+        /// (16 + 24) instead of the artwork shrinking to make room.
+        /// The controls sit lower and tighter; the artwork keeps the
+        /// height it had before the capsule existed and never moves
+        /// when the first lyric line appears.
+        let compactGaps: Bool
+        init(width: CGFloat, compactGaps: Bool = false) {
+            scale = min(1.15, max(0.95, width / 356))
+            self.compactGaps = compactGaps
+        }
+        init(scale: CGFloat, compactGaps: Bool = false) {
+            self.scale = scale
+            self.compactGaps = compactGaps
+        }
         var progressHeight: CGFloat { 52 * scale }
-        var progressGap: CGFloat { 24 * scale }
+        var progressGap: CGFloat { compactGaps ? max(6, 24 * scale - 16) : 24 * scale }
         var transportHeight: CGFloat { 82 * scale }
-        var transportGap: CGFloat { 36 * scale }
+        var transportGap: CGFloat { compactGaps ? max(8, 36 * scale - 24) : 36 * scale }
         var utilityHeight: CGFloat { 50 * scale }
         var trackHeight: CGFloat { 7 * scale }
-        var totalHeight: CGFloat { 244 * scale }
+        var totalHeight: CGFloat {
+            progressHeight + progressGap + transportHeight + transportGap + utilityHeight
+        }
     }
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
@@ -857,10 +872,12 @@ struct NowPlayingView: View {
     private func portraitArtworkContent(width: CGFloat, fullWidth: CGFloat, measuresArtwork: Bool = false, reportsMetadataTop: Bool = false) -> some View {
         GeometryReader { available in
             let controlsWidth = portraitControlsWidth(availableWidth: width)
-            let metrics = ControlMetrics(width: controlsWidth)
-            let controlsHeight = metrics.progressHeight + metrics.progressGap
-                + metrics.transportHeight + metrics.transportGap
-                + metrics.utilityHeight
+            // Must match the metrics portraitPlaybackControls actually
+            // renders with, or the placeholder below disagrees with the
+            // real controls and the artwork column absorbs the error.
+            let metrics = ControlMetrics(width: controlsWidth,
+                                         compactGaps: portraitUsesFullBleedArtwork)
+            let controlsHeight = metrics.totalHeight
             let coverSize = max(0, min(width,
                 available.size.height - controlsHeight - iPadMetadataHeight - 32))
             VStack(spacing: 0) {
@@ -915,16 +932,20 @@ struct NowPlayingView: View {
                         playlistTrack = nil
                         iPadPanel = .lyrics
                     }
-                    // Reserve the capsule's height whether or not a lyric
-                    // line is active yet. The capsule is driven by the
-                    // lyrics cursor alone, so its appearance used to grow
-                    // this column by 40pt in a subview-only update: the
-                    // visible title moved up while the shared artwork
-                    // overlay's measured frame (from the hidden copy) and
-                    // the metadata-top clamp did not move with it, and the
-                    // artwork bottom edge covered the title top. With the
-                    // space reserved, artwork, title and capsule keep the
-                    // same positions before and after the first line.
+                    // The capsule's 40pt is always accounted for so the
+                    // first lyric line cannot move anything: the capsule
+                    // is driven by the lyrics cursor alone, and its
+                    // appearance used to grow this column by 40pt in a
+                    // subview-only update — the visible title moved up
+                    // while the shared artwork overlay's measured frame
+                    // (from the hidden copy) and the metadata-top clamp
+                    // did not move with it, and the artwork bottom edge
+                    // covered the title top. The height does not come
+                    // out of the artwork: compactGaps tightens the loose
+                    // gaps under the progress bar by the same 40pt, so
+                    // the artwork keeps its original height, the title
+                    // stays put, and the progress bar and transport
+                    // buttons sit lower in a tighter bottom half.
                     .frame(width: controlsWidth, height: 40, alignment: .leading)
 
                     Color.clear.frame(height: controlsHeight)
@@ -1073,6 +1094,10 @@ struct NowPlayingView: View {
     private func portraitPlaybackControls(width: CGFloat, allowsArtwork: Bool,
                                           metrics: ControlMetrics? = nil) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
+        // Phone portrait tightens the bottom gaps (see ControlMetrics);
+        // an explicit metrics (phone landscape) and iPad keep theirs.
+        let metrics = metrics ?? ControlMetrics(width: controlsWidth,
+                                                compactGaps: portraitUsesFullBleedArtwork)
         return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
