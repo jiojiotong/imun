@@ -569,3 +569,68 @@ extension View {
         modifier(ContentCrossfade(value: value))
     }
 }
+
+// MARK: - Playlist actions
+
+/// Play / shuffle / refresh for playlist and radio detail pages.
+/// One row, one height, one mono family: ink capsule for the
+/// primary play, quiet warm fill for shuffle, and refresh as a
+/// same-height circular icon instead of a stray grey pill on its
+/// own line (the three mismatched styles read as three unrelated
+/// controls stacked by accident).
+struct MonoPlaylistActions: View {
+    var playTitle: String = "播放全部"
+    var playEnabled: Bool = true
+    let onPlay: () -> Void
+    let onShuffle: () -> Void
+    var refreshLabel: String? = nil
+    var isRefreshing: Bool = false
+    var onRefresh: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onPlay) {
+                Label(playTitle, systemImage: "play.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.Mono.background(colorScheme))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.pressable)
+            .disabled(!playEnabled)
+            .opacity(playEnabled ? 1 : 0.35)
+            Button(action: onShuffle) {
+                Label("随机播放", systemImage: "shuffle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(Theme.Mono.fill(colorScheme), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.pressable)
+            .disabled(!playEnabled)
+            .opacity(playEnabled ? 1 : 0.35)
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    Group {
+                        if isRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+                    .background(Theme.Mono.fill(colorScheme), in: Circle())
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.pressable)
+                .disabled(isRefreshing)
+                .accessibilityLabel(refreshLabel ?? "刷新")
+            }
+        }
+    }
+}

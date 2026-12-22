@@ -427,45 +427,26 @@ struct ImunPlaylistView: View {
                                     .font(.subheadline).frame(minHeight: 44)
                             }
                         }.padding(.horizontal, Theme.Layout.contentInset)
-                    } else if loading {
-                        ProgressView().padding(.top, 4)
                     }
-                    HStack(spacing: 12) {
-                        // With a filter active the buttons act on the
-                        // rows on screen, not the whole playlist
-                        // behind them; the label says which.
-                        Button { playQueue(visibleQueue) } label: {
-                            Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(Theme.Mono.background(colorScheme))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color.primary, in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(visibleQueue.songs.isEmpty)
-                        .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
-                        Button { playQueue(ImunSongQueue(visibleQueue.songs.shuffled())) } label: {
-                            Label("随机播放", systemImage: "shuffle")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .overlay(Capsule().strokeBorder(
-                                    Theme.Mono.hairline(colorScheme), lineWidth: 1))
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(visibleQueue.songs.isEmpty)
-                        .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
-                    }.padding(.horizontal, Theme.Layout.contentInset)
-                    // A loaded playlist needs a refresh entry too:
-                    // songs added on the platform were invisible
-                    // until every cache layer expired on its own.
-                    Button(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单") {
-                        forceRefresh = true; request = UUID()
-                    }
-                    .frame(minHeight: 44).disabled(loading)
-                    .padding(.top, 2)
+                    // With a filter active the buttons act on the
+                    // rows on screen, not the whole playlist
+                    // behind them; the label says which. Refresh
+                    // rides the same row as a circular icon: a
+                    // loaded playlist needs a refresh entry too,
+                    // or songs added on the platform stay
+                    // invisible until every cache layer expires.
+                    MonoPlaylistActions(
+                        playTitle: filterTerm.isEmpty ? "播放全部" : "播放筛选结果",
+                        playEnabled: !visibleQueue.songs.isEmpty,
+                        onPlay: { playQueue(visibleQueue) },
+                        onShuffle: {
+                            playQueue(ImunSongQueue(visibleQueue.songs.shuffled()))
+                        },
+                        refreshLabel: item.kind == "radio" ? "刷新电台曲目" : "刷新歌单",
+                        isRefreshing: loading,
+                        onRefresh: { forceRefresh = true; request = UUID() }
+                    )
+                    .padding(.horizontal, Theme.Layout.contentInset)
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
@@ -489,7 +470,9 @@ struct ImunPlaylistView: View {
                     .frame(minHeight: 48)
                     .background(Theme.Mono.fill(colorScheme),
                                 in: RoundedRectangle(cornerRadius: 12))
-                    .padding(Theme.Layout.contentInset)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.top, 12)
+                    .padding(.bottom, Theme.Layout.contentInset)
                     if visibleQueue.songs.isEmpty {
                         Text("没有匹配「\(filter)」的歌曲")
                             .font(.subheadline).foregroundStyle(.secondary)

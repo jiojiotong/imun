@@ -1143,53 +1143,16 @@ struct ImunPersonalListDetail: View {
     }
 
     private var actionRow: some View {
-        HStack(spacing: 12) {
-            Button {
-                if ImunSongQueue(songs).play() { dismiss() }
-            } label: {
-                Label("播放全部", systemImage: "play.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Theme.Mono.background(colorScheme))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(songs.isEmpty)
-            .opacity(songs.isEmpty ? 0.35 : 1)
-            Button {
+        MonoPlaylistActions(
+            playEnabled: !songs.isEmpty,
+            onPlay: { if ImunSongQueue(songs).play() { dismiss() } },
+            onShuffle: {
                 if ImunSongQueue(songs.shuffled()).play() { dismiss() }
-            } label: {
-                Label("随机播放", systemImage: "shuffle")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .overlay(Capsule().strokeBorder(
-                        Theme.Mono.hairline(colorScheme), lineWidth: 1))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(songs.isEmpty)
-            .opacity(songs.isEmpty ? 0.35 : 1)
-            Button { Task { await load() } } label: {
-                Group {
-                    if loading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .frame(width: 44, height: 44)
-                .overlay(Circle().strokeBorder(
-                    Theme.Mono.hairline(colorScheme), lineWidth: 1))
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(loading)
-            .accessibilityLabel("刷新")
-        }
+            },
+            refreshLabel: "刷新",
+            isRefreshing: loading,
+            onRefresh: { Task { await load() } }
+        )
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.top, 20)
     }
