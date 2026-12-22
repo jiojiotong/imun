@@ -139,6 +139,37 @@ DOWNLOAD_SEGMENT_TARGET_BYTES = 512 * 1024
 # otherwise open 24 CDN connections at once and crowd out the
 # probe/lx.request traffic sharing the same HTTP client pool.
 _download_segment_slots = threading.Semaphore(16)
+# Whole-song downloads yield to the foreground stream.
+# Production 2026-12-22: flac24bit files of 36-46MB landed at
+# 0.5-3.4MB/s over 10-38s each, and with four workers running
+# whole-song downloads at up to 6 segments apiece the aggregate
+# transfer crowded the pipe the playing song streams over
+# (play-two-seconds-then-stutter) and starved the next prefetch
+# resolves sharing it. Queue priority alone cannot fix that: it
+# reorders queued work, never running work. Every scheduled
+# download is background relative to playback -- the address in
+# hand already plays, the file only serves a switch/replay --
+# including a foreground tap's own download, which otherwise
+# saturates the pipe against its own stream in its first
+# seconds (and rapid skipping stacks several). So scheduled
+# downloads share ONE aggregate rate allowance (token bucket in
+# _read_into, every path: head, segments, single-stream
+# fallback, reset retry) and a smaller segment cap; resolve
+# marks them all background=True. 2.0MB/s aggregate still lands
+# one 46MB flac24bit in ~23s alone -- well inside the playing
+# song -- and the next-three window inside a song even sharing
+# four ways (0.5MB/s each, far above the 64KiB/s min-rate
+# floor and the 180s deadline at 46MB/0.5MB/s ~= 92s), while
+# the foreground stream keeps the rest of the pipe for its
+# sustained ~0.2-0.5MB/s plus buffer-fill bursts (~20Mbps
+# combined). The tier is NOT capped: skipping the flac24bit
+# download would defeat the prefetch landing the switch wants;
+# rate, not quality, is what yields. 3 segments at the measured
+# ~0.7MB/s per connection still let one download fill the
+# whole allowance, with half the connections crowding the
+# shared pool.
+BACKGROUND_DOWNLOAD_RATE_BYTES = 2048 * 1024
+BACKGROUND_DOWNLOAD_SEGMENTS = 3
 COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
                               # pinned a sync worker indefinitely
@@ -332,15 +363,27 @@ _DOWNLOAD_BACKOFF_SECONDS = 600.0
 # dead address. It used to fail straight into the 600s
 # per-url backoff with no retry, so the file never landed and
 # every rewarm inside 10 minutes re-ensured into the backoff.
-# One single-stream retry after a short pause (download
-# worker only; schedule_download never blocks a prefetch
-# slot), then a short backoff so a later rewarm can try again
-# soon. Timeouts are NOT retried: a stalled host re-paying
-# its read timeout is exactly what the host breaker exists
-# to stop.
+# One retry after a short pause (download worker only;
+# schedule_download never blocks a prefetch slot), then a
+# short backoff so a later rewarm can try again soon.
+# Timeouts are NOT retried: a stalled host re-paying its read
+# timeout is exactly what the host breaker exists to stop.
+# The retry stays SEGMENTED, capped at 3 segments: it used to
+# retry single-stream, and production 2026-12-22 《客官不可以》
+# showed what that costs on a per-connection-throttled CDN --
+# one connection at 0.7MB/s held a worker (and its share of
+# the pipe) for 38.5s over a flac24bit file. Three segments
+# at ~0.7MB/s land the same file in ~19s, and halving the
+# segment count still backs off the concurrency a reset may
+# have been refusing; a second reset earns the short backoff
+# and a later rewarm tries segmented again. (An HTTP refusal
+# of segments -- 403/429/short -- still falls back to
+# single-stream inside _fetch_song_file: that is the CDN
+# saying no to Range, not a dropped connection.)
 _DOWNLOAD_RESET_RETRY_DELAY_SECONDS = 0.5
 _DOWNLOAD_RESET_BACKOFF_SECONDS = 60.0
 _DOWNLOAD_RESET_RETRY_MAX_ELAPSED_SECONDS = 30.0
+_DOWNLOAD_RESET_RETRY_SEGMENTS = 3
 _download_failed = {}
 
 
@@ -2015,13 +2058,22 @@ def _is_host_timeout_failure(exc):
 
 def schedule_download(url, digest, platform, song_id, quality,
                       title, artist, duration_ms, source_name,
-                      priority=DOWNLOAD_PRIORITY_NORMAL):
+                      priority=DOWNLOAD_PRIORITY_NORMAL,
+                      background=True):
     """Queue a whole-song download into the local cache + NAS sync.
 
     priority orders the QUEUE only (see _PriorityExecutor): the
     address in hand already plays, so this never blocks playback
     -- it decides whose file lands first when workers are busy.
-    Tier-upgrade downloads pass DOWNLOAD_PRIORITY_UPGRADE."""
+    Tier-upgrade downloads pass DOWNLOAD_PRIORITY_UPGRADE.
+    background=True (the default, and what resolve passes for
+    tap, prefetch, head and upgrade alike: the file serves a
+    future switch/replay, never the stream already playing)
+    rate-limits the transfer in aggregate and caps its segments
+    so running downloads yield the pipe to the foreground
+    stream (see BACKGROUND_DOWNLOAD_RATE_BYTES).
+    background=False is the explicit opt-out for a caller that
+    truly needs the file at full speed."""
     if not url or not url.startswith(("http://", "https://")):
         return False
     # The filename is the index key: a platform/quality/digest
@@ -2070,6 +2122,7 @@ def schedule_download(url, digest, platform, song_id, quality,
         "song_id": song_id, "quality": quality, "title": title,
         "artist": artist, "duration_ms": duration_ms,
         "source_name": source_name, "_priority": priority,
+        "_background": bool(background),
         "_queued_at": time.monotonic()},
         executor=_download_executor,
         max_pending=_MAX_PENDING_DOWNLOADS)
@@ -2315,16 +2368,72 @@ def _parse_content_range(value):
     return int(match.group(1)), int(match.group(2)), total
 
 
-def _download_segment_count(remainder):
+def _download_segment_count(remainder, cap=None):
     """Parallel segments for the bytes left after the head:
     ~DOWNLOAD_SEGMENT_TARGET_BYTES each, 2..DOWNLOAD_SEGMENTS
-    (see the constants for the bench numbers)."""
+    (see the constants for the bench numbers). cap lowers the
+    ceiling (background downloads, reset retry) without ever
+    dropping below the 2-segment floor."""
     count = -(-remainder // DOWNLOAD_SEGMENT_TARGET_BYTES)
-    return max(2, min(DOWNLOAD_SEGMENTS, count))
+    ceiling = DOWNLOAD_SEGMENTS if cap is None else max(
+        2, min(DOWNLOAD_SEGMENTS, cap))
+    return max(2, min(ceiling, count))
+
+
+class _RateLimiter:
+    """Aggregate token bucket shared by every background
+    download (see BACKGROUND_DOWNLOAD_RATE_BYTES).
+
+    GCRA-style reservation: each acquire() books its bytes
+    against a virtual clock under the lock, then sleeps the
+    deficit OUTSIDE the lock, so segment threads of several
+    downloads space their chunk pulls evenly instead of
+    serializing on the lock. Debt is bounded by the chunks
+    already in flight (workers x segments x 256KiB), so the
+    longest wait stays ~1s and an abort/shutdown noticed in
+    the sliced sleep never waits out a long reservation.
+    Sleeping between chunk pulls is what backpressures the
+    CDN connection: the socket read timeout bounds silence
+    from the CDN, and bytes already buffered by TCP make the
+    next read return at once after the sleep. A one-second
+    burst allowance (2MB aggregate, not per download) keeps
+    a small file's landing off the limiter entirely; the
+    sustained rate is what yields, a brief aggregate burst
+    is what the foreground buffer absorbs."""
+
+    def __init__(self, now=time.monotonic, sleep=time.sleep,
+                 burst_seconds=1.0):
+        self._lock = threading.Lock()
+        self._next_free = 0.0
+        self._now = now
+        self._sleep = sleep
+        self._burst_seconds = burst_seconds
+
+    def acquire(self, nbytes, abort=None, rate=None):
+        if rate is None:
+            rate = BACKGROUND_DOWNLOAD_RATE_BYTES
+        if rate <= 0 or nbytes <= 0:
+            return
+        with self._lock:
+            start = max(self._now() - self._burst_seconds,
+                        self._next_free)
+            self._next_free = start + nbytes / rate
+        while True:
+            wait = start - self._now()
+            if wait <= 0:
+                return
+            if abort is not None and abort.is_set():
+                raise _SegmentFallback("aborted")
+            if _shutdown.is_set():
+                raise _DownloadFail("shutdown")
+            self._sleep(min(wait, 0.25))
+
+
+_background_download_limiter = _RateLimiter()
 
 
 def _fetch_song_file(meta, part, started, title,
-                     single_stream=False):
+                     segment_cap=None):
     """Fetch the whole song into part; returns fetch facts.
 
     First request asks for a Range head: a 206 reveals the total
@@ -2336,9 +2445,30 @@ def _fetch_song_file(meta, part, started, title,
     ignored) streams whole exactly as before. Any segment
     refusal/shortfall falls back to one single-stream retry --
     never to a failure the old code would not have had.
+    segment_cap lowers the segment ceiling (the reset retry
+    stays segmented at fewer connections; see
+    _DOWNLOAD_RESET_RETRY_SEGMENTS). A background meta (every
+    scheduled download: tap/prefetch/head/upgrade) is
+    additionally rate-limited in aggregate and segment-capped
+    so it yields to the foreground stream
+    (BACKGROUND_DOWNLOAD_RATE_BYTES).
     Raises _DownloadFail for definitive failures; transport
     errors propagate to _download's generic handler."""
-    state = {"received": 0, "rate_origin": started,
+    background = bool(meta.get("_background"))
+    caps = [cap for cap in (segment_cap,
+                            BACKGROUND_DOWNLOAD_SEGMENTS
+                            if background else None)
+            if cap is not None]
+    effective_segment_cap = min(caps) if caps else None
+    # Reset retry (segment_cap set): the min-rate clock
+    # restarts with the retry -- received counts from zero
+    # again, so measuring it against the first try's start
+    # would trip download-too-slow on a healthy retry. The
+    # deadline clock (`started`) does not restart.
+    state = {"received": 0,
+             "rate_origin": (time.monotonic()
+                             if segment_cap is not None
+                             else started),
              "host": urlsplit(meta["url"]).hostname or "-"}
     # Per-thread host: segment threads share `state`, and
     # open_response writing state["host"] raced across them --
@@ -2459,6 +2589,14 @@ def _fetch_song_file(meta, part, started, title,
                 raise _SegmentFallback("segment-overlong")
             with received_lock:
                 state["received"] += len(chunk)
+            if background:
+                # Yield the pipe to the foreground stream:
+                # every background byte (head, segment,
+                # single-stream fallback, reset retry) books
+                # against the one aggregate allowance before
+                # the next chunk is pulled.
+                _background_download_limiter.acquire(
+                    len(chunk), abort=abort)
             check_limits()
             if hash_body:
                 digest.update(chunk)
@@ -2581,7 +2719,8 @@ def _fetch_song_file(meta, part, started, title,
                           hash_body=False)
         finally:
             close_ctx(ctx)
-        segment_count = _download_segment_count(total - first_len)
+        segment_count = _download_segment_count(
+            total - first_len, cap=effective_segment_cap)
         bounds = [first_len + (total - first_len) * i
                   // segment_count
                   for i in range(segment_count + 1)]
@@ -2719,15 +2858,6 @@ def _fetch_song_file(meta, part, started, title,
 
     current = audio_sources.validate_public_url(meta["url"])
     try:
-        if single_stream:
-            # Reset-retry path (see _download): the segmented
-            # try was connection-reset, possibly by a CDN
-            # refusing the parallel connections; one plain GET
-            # is the cheapest different shape. Rate clock
-            # restarts with the retry (the deadline clock,
-            # `started`, does not).
-            state["rate_origin"] = time.monotonic()
-            raise _SegmentFallback("reset-retry-single-stream")
         try:
             ctx, response, current = open_response(
                 current, f"bytes=0-{DOWNLOAD_FIRST_RANGE_BYTES - 1}")
@@ -2932,13 +3062,19 @@ def _download(meta):
                         or time.monotonic() - started \
                         > _DOWNLOAD_RESET_RETRY_MAX_ELAPSED_SECONDS:
                     raise
+                # Retry SEGMENTED at fewer connections, never
+                # single-stream: on a per-connection-throttled
+                # CDN one connection is 0.7MB/s and a 40MB
+                # flac24bit pins the worker ~38s (see
+                # _DOWNLOAD_RESET_RETRY_SEGMENTS).
                 log.info("song download reset retry title=%s "
-                         "reason=%s", title,
+                         "segments=%d reason=%s", title,
+                         _DOWNLOAD_RESET_RETRY_SEGMENTS,
                          f"{type(exc).__name__}:{exc}"[:96])
                 time.sleep(_DOWNLOAD_RESET_RETRY_DELAY_SECONDS)
                 fetched = _fetch_song_file(
                     meta, part, started, title,
-                    single_stream=True)
+                    segment_cap=_DOWNLOAD_RESET_RETRY_SEGMENTS)
         except _DownloadFail as exc:
             # download-too-slow / download-deadline deliberately
             # do NOT count toward the host breaker: they are
@@ -3125,12 +3261,13 @@ def _download(meta):
         # 2.5Mbps in production log reviews.
         log.info("song download landed title=%s quality=%s bytes=%d "
                  "ms=%d queue_ms=%d mb_s=%.2f host=%s segments=%d "
-                 "priority=%d",
+                 "priority=%d background=%d",
                  title, quality, total, elapsed_ms,
                  max(0, int((started - queued_at) * 1000)),
                  total / elapsed_ms / 1000, host, segments,
                  int(meta.get("_priority",
-                              DOWNLOAD_PRIORITY_NORMAL)))
+                              DOWNLOAD_PRIORITY_NORMAL)),
+                 1 if meta.get("_background") else 0)
         # The host just served a whole song: its timeout record
         # (and any open breaker from sibling failures) clears.
         _clear_host_timeouts(_download_host(meta["url"]))
@@ -3166,7 +3303,7 @@ def _download(meta):
                 type(exc).__name__)
         # Name alone ("ScriptError") hid why every download of a
         # dead-host address failed instantly (2026-12-19).
-        # A reset that survived the single-stream retry is
+        # A reset that survived the segmented retry is
         # still transient-class: short backoff, not 600s.
         return fail(
             f"{type(exc).__name__}:{exc}"[:96],

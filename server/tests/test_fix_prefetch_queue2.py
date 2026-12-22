@@ -15,7 +15,7 @@ Covered: queue-pressure shrink of the exposure/phase hunt
 shrinks; pressure arriving mid-hunt shrinks via poll),
 background identity queue priority (next ahead of
 head/upgrade queued earlier), and download connection-reset
-single-stream retry + short backoff (timeouts not retried).
+segmented retry + short backoff (timeouts not retried).
 """
 import asyncio
 import hashlib
@@ -349,41 +349,43 @@ class DownloadResetTests(unittest.TestCase):
             request=httpx.Request(
                 "GET", "https://cdn.example/a.flac"))
 
-    def test_reset_retries_single_stream_and_lands(self):
+    def test_reset_retries_segmented_and_lands(self):
         body = b"fLaC" + b"\x00" * 400_000
         calls = []
 
         def fake_fetch(meta, part, started, title,
-                       single_stream=False):
-            calls.append(single_stream)
-            if not single_stream:
+                       segment_cap=None):
+            calls.append(segment_cap)
+            if segment_cap is None:
                 raise self._reset()
             part.write_bytes(body)
             return {"total": len(body), "ext": "flac",
                     "declared": str(len(body)),
                     "content_encoding": "", "head": body[:64],
                     "sha256": hashlib.sha256(body).hexdigest(),
-                    "segments": 1, "host": "cdn.example"}
+                    "segments": segment_cap, "host": "cdn.example"}
 
         with patch.object(song_cache, "_fetch_song_file",
                           fake_fetch), \
                 patch.object(song_cache, "schedule_sync",
                              return_value=True):
             self.assertTrue(song_cache._download(self._meta()))
-        self.assertEqual(calls, [False, True])
+        self.assertEqual(calls, [None,
+                                song_cache._DOWNLOAD_RESET_RETRY_SEGMENTS])
 
     def test_reset_twice_short_backoff(self):
         calls = []
 
         def fake_fetch(meta, part, started, title,
-                       single_stream=False):
-            calls.append(single_stream)
+                       segment_cap=None):
+            calls.append(segment_cap)
             raise self._reset()
 
         with patch.object(song_cache, "_fetch_song_file",
                           fake_fetch):
             self.assertFalse(song_cache._download(self._meta()))
-        self.assertEqual(calls, [False, True])
+        self.assertEqual(calls, [None,
+                                song_cache._DOWNLOAD_RESET_RETRY_SEGMENTS])
         key = song_cache._download_key("a" * 16,
                                        "https://cdn.example/a.flac")
         backoff = song_cache._download_failed[key] - time.monotonic()
@@ -394,8 +396,8 @@ class DownloadResetTests(unittest.TestCase):
         calls = []
 
         def fake_fetch(meta, part, started, title,
-                       single_stream=False):
-            calls.append(single_stream)
+                       segment_cap=None):
+            calls.append(segment_cap)
             raise httpx.ReadTimeout(
                 "stalled",
                 request=httpx.Request(
@@ -404,7 +406,7 @@ class DownloadResetTests(unittest.TestCase):
         with patch.object(song_cache, "_fetch_song_file",
                           fake_fetch):
             self.assertFalse(song_cache._download(self._meta()))
-        self.assertEqual(calls, [False])
+        self.assertEqual(calls, [None])
         key = song_cache._download_key("a" * 16,
                                        "https://cdn.example/a.flac")
         backoff = song_cache._download_failed[key] - time.monotonic()

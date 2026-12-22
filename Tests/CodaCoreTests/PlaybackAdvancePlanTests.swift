@@ -250,6 +250,26 @@ struct PlaybackAdvancePlanTests {
             predictedDistance: -40, pageHeight: 800))
     }
 
+    @Test func swipeSuppressesTheTapUnderTheFinger() {
+        // The page follows the finger, so the button the swipe
+        // started on (lyric capsule, lyrics toggle, artwork)
+        // would fire on release. Every drag that can claim the
+        // page must suppress that tap, diagonal ones included:
+        // the old album-only guard's stricter ratio let a
+        // diagonal swipe advance and still open the album, and
+        // the capsule/toggle had no guard at all.
+        #expect(UpNextSwipePlan.suppressesTap(dx: 0, dy: -120))
+        #expect(UpNextSwipePlan.suppressesTap(dx: 100, dy: -90))
+        #expect(UpNextSwipePlan.suppressesTap(dx: -90, dy: -100))
+        // Swipe-down-to-dismiss follows the finger the same way.
+        #expect(UpNextSwipePlan.suppressesTap(dx: 20, dy: 120))
+        // A horizontal scrub and a plain tap keep their taps.
+        #expect(!UpNextSwipePlan.suppressesTap(dx: 200, dy: -90))
+        #expect(!UpNextSwipePlan.suppressesTap(dx: 200, dy: 90))
+        #expect(!UpNextSwipePlan.suppressesTap(dx: 2, dy: -4))
+        #expect(!UpNextSwipePlan.suppressesTap(dx: 0, dy: 0))
+    }
+
     @Test func fmRefillNeverQueuesThePlayingSong() throws {
         let batch = try [advanceTrack(7), advanceTrack(8), advanceTrack(8),
                          advanceTrack(9), advanceTrack(10)]

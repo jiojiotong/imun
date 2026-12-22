@@ -1817,7 +1817,7 @@ final class PlayerService: ObservableObject {
         }
         // The queue cache-fill window opens in stages (see
         // PrefetchWindowPlan): the next song alone starts landing
-        // a few seconds in, the full three-song window at 10s --
+        // a few seconds in, the full window at 10s --
         // widening the same window, not restarting it -- so an
         // early skip is a local file instead of a resolve plus
         // CDN buffering. A current song playing from a local
@@ -4017,7 +4017,7 @@ final class PlayerService: ObservableObject {
             guard let self else { return }
             self.prefetchUpdateScheduled = false
             // Current song started / queue changed: warm the next
-            // three on the server right away, independent of the
+            // tracks on the server right away, independent of the
             // local cache-fill gates in updatePrefetch.
             self.warmNextSourceIfNeeded()
             self.updatePrefetch()
@@ -4221,6 +4221,27 @@ final class PlayerService: ObservableObject {
                 lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
             headPrefetcher.update(nil)
         }
+        // Rolling advance: the window was already established
+        // for the previous song and this song sat inside it, so
+        // it stays fully open and admits one more at the tail
+        // (播一首补一首) instead of closing for the staged
+        // opening and cancelling downloads of songs still
+        // upcoming. A cold start / new queue -- this song was
+        // not in the old window, or the tail no longer overlaps
+        // -- still opens in stages. The prefetcher re-checks
+        // the same overlap before keeping its worker.
+        let quality = SettingsManager.shared.preferredPlaybackQuality.rawValue
+        var rolling = false
+        if let current = currentTrack,
+           let existing = queuePrefetcher.currentRequest,
+           existing.currentTrackID != current.id,
+           existing.scope == offlineAccountScope,
+           existing.quality == quality,
+           let advanced = existing.tracks.firstIndex(where: { $0.id == current.id }) {
+            let overlap = existing.tracks.dropFirst(advanced + 1).map(\.id)
+            let candidates = nextCandidates().map(\.track.id)
+            rolling = overlap == Array(candidates.prefix(overlap.count))
+        }
         // Buffering / still resolving the current song: hold the
         // existing window instead of letting its downloads compete
         // with the stream that is already starving (or with the
@@ -4230,21 +4251,29 @@ final class PlayerService: ObservableObject {
         // second of audio, played it, and starved again. The
         // window and its accounting survive the hold; the
         // isBuffering publisher re-runs this when sound returns
-        // and the same request resumes the fill.
-        if isPlaying, isBuffering || trackResolution != nil,
+        // and the same request resumes the fill. One exception:
+        // a rolling advance that is merely resolving (not yet
+        // buffering) keeps its window -- suspending on every
+        // track change discarded the in-flight song's partial
+        // transfer and re-downloaded it, on cellular spending
+        // the same bytes twice. The rollover update below drops
+        // the song now playing from the window; if the stream
+        // then actually buffers, this branch suspends as before.
+        if isPlaying, isBuffering || (trackResolution != nil && !rolling),
            SettingsManager.shared.enableAudioCache,
-           QueuePrefetcher.permitsNextOnly(network: networkState,
+           QueuePrefetcher.permitsMetered(network: networkState,
                                            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
             queuePrefetcher.suspend()
             return
         }
-        // A metered network still lands the next song (only that
-        // one -- see PrefetchLimits.nextOnly); Low Data Mode and
-        // Low Power land nothing. Gating the whole fill on an
-        // unmetered link left cellular switches buffering from
-        // the CDN despite the server warm-up.
+        // A metered network lands its narrower three-song
+        // window (see PrefetchLimits.cellular); Low Data Mode
+        // and Low Power land nothing on any network. Gating the
+        // whole fill on an unmetered link left cellular
+        // switches buffering from the CDN despite the server
+        // warm-up.
         guard SettingsManager.shared.enableAudioCache,
-              QueuePrefetcher.permitsNextOnly(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+              QueuePrefetcher.permitsMetered(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
         guard !isBuffering, let current = currentTrack else {
             if currentTrack == nil { queuePrefetcher.update(nil) }
@@ -4264,7 +4293,8 @@ final class PlayerService: ObservableObject {
         // of skips stays on local files. Once a stage has opened
         // for this track it stays open (a seek back to the start
         // does not cancel downloads already under way).
-        let fullWindowOpen = queuePrefetchWindowTrackID == current.id
+        let fullWindowOpen = rolling
+            || queuePrefetchWindowTrackID == current.id
             || PrefetchWindowPlan.shouldOpen(position: livePlaybackTime, duration: duration)
             || engine.sourceURL?.isFileURL == true
         let nextWindowOpen = fullWindowOpen
@@ -4274,19 +4304,19 @@ final class PlayerService: ObservableObject {
             queuePrefetcher.update(nil)
             return
         }
-        // Until the full window opens, only the next song lands
-        // (on a metered link that is the whole window anyway);
+        // Until the full window opens, only the next song lands;
         // the widening update at 10s adds the songs after it.
-        let limits = fullWindowOpen
-            && QueuePrefetcher.permits(network: networkState,
-                                       lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
-            ? PrefetchLimits.playback : PrefetchLimits.nextOnly
+        // Once open: five ahead on WiFi, three on cellular.
+        let limits = !fullWindowOpen ? PrefetchLimits.nextOnly
+            : QueuePrefetcher.permits(network: networkState,
+                                      lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+            ? PrefetchLimits.playback : PrefetchLimits.cellular
         let upcoming = limits.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let scope = offlineAccountScope
         let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))
         let request = QueuePrefetchRequest(scope: scope, currentTrackID: current.id, tracks: upcoming,
-                                     quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
+                                     quality: quality,
                                      pendingDownloadTrackIDs: pending, limits: limits,
                                      allowsExpensiveNetwork: networkState.expensive)
         // Paused: keep a still-valid window downloading instead of
@@ -4299,7 +4329,7 @@ final class PlayerService: ObservableObject {
         // fresh on resume; an unchanged one only re-checks
         // pending downloads.
         if !isPlaying {
-            if queuePrefetcher.currentRequest == request {
+            if queuePrefetcher.currentRequest == request || rolling {
                 queuePrefetcher.update(request)
             } else {
                 queuePrefetcher.update(nil)

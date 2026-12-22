@@ -114,12 +114,22 @@ struct PlaybackQueuePlanTests {
         #expect(fm.map(\.track.id) == Array(queue.prefix(limit)).map(\.id))
     }
 
-    @Test func playbackWindowCoversTheNextThreeTracks() throws {
-        // Matching the server warm-up: skipping twice must still
-        // land on a file already on the phone.
-        #expect(PrefetchLimits.playback.tracks == 3)
+    @Test func playbackWindowCoversTheNextFiveTracksOnWiFiAndThreeOnCellular() throws {
+        // WiFi提前缓存后5首、蜂窝后3首. The duration/byte budgets
+        // must admit that many ordinary songs, not cut the
+        // window short before the track cap binds: five
+        // 8-minute tracks fit the WiFi window, three fit the
+        // cellular one.
+        #expect(PrefetchLimits.playback.tracks == 5)
         #expect(PrefetchLimits.playback.window(
-            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
+            try (1...8).map { try queueTrack($0, seconds: 480) }).map(\.id) == [1, 2, 3, 4, 5])
+        #expect(PrefetchLimits.cellular.tracks == 3)
+        #expect(PrefetchLimits.cellular.window(
+            try (1...8).map { try queueTrack($0, seconds: 480) }).map(\.id) == [1, 2, 3])
+        // The staged opening still lands the next song alone
+        // first, on either network.
+        #expect(PrefetchLimits.nextOnly.window(
+            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1])
     }
 
     @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() throws {
@@ -172,16 +182,16 @@ struct PlaybackQueuePlanTests {
         #expect(!QueuePrefetcher.permits(network: .init(connected: true, expensive: false, constrained: true), lowPower: false))
         #expect(!QueuePrefetcher.permits(network: .init(connected: false, expensive: false, constrained: false), lowPower: false))
         #expect(!QueuePrefetcher.permits(network: .unknown, lowPower: false))
-        // Metered: the next song alone may land; Low Data Mode
-        // and Low Power still land nothing.
+        // Metered: its three-song window may land; Low Data
+        // Mode and Low Power still land nothing.
         let cellular = DownloadNetworkState(connected: true, expensive: true, constrained: false)
-        #expect(QueuePrefetcher.permitsNextOnly(network: cellular, lowPower: false))
-        #expect(!QueuePrefetcher.permitsNextOnly(network: cellular, lowPower: true))
-        #expect(!QueuePrefetcher.permitsNextOnly(
+        #expect(QueuePrefetcher.permitsMetered(network: cellular, lowPower: false))
+        #expect(!QueuePrefetcher.permitsMetered(network: cellular, lowPower: true))
+        #expect(!QueuePrefetcher.permitsMetered(
             network: .init(connected: true, expensive: true, constrained: true), lowPower: false))
-        #expect(!QueuePrefetcher.permitsNextOnly(network: .unknown, lowPower: false))
-        #expect(PrefetchLimits.nextOnly.window(
-            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1])
+        #expect(!QueuePrefetcher.permitsMetered(network: .unknown, lowPower: false))
+        #expect(PrefetchLimits.cellular.window(
+            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
     }
 
     @Test func offlineScanSkipsMissingAndOtherAccountAssetsButTakesTheCache() async throws {
@@ -248,6 +258,13 @@ struct QueuePrefetchTests {
         .init(scope: scope, currentTrackID: 1,
               tracks: try ids.filter { $0 != 1 }.map { try queueTrack($0) }, quality: "exhigh",
               pendingDownloadTrackIDs: pending, limits: limits)
+    }
+
+    private func windowRequest(current: Int, tracks ids: [Int], limits: PrefetchLimits,
+                               allowsExpensiveNetwork: Bool = false) throws -> QueuePrefetchRequest {
+        .init(scope: "a", currentTrackID: current, tracks: try ids.map { try queueTrack($0) },
+              quality: "exhigh", pendingDownloadTrackIDs: [], limits: limits,
+              allowsExpensiveNetwork: allowsExpensiveNetwork)
     }
 
     @Test func fillsTheCacheWithUpcomingSongsInOrder() async throws {
@@ -354,6 +371,105 @@ struct QueuePrefetchTests {
         prefetcher.update(try request([1, 2, 3], limits: .playback))
         try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
         #expect(log.resolved == [2, 3])
+    }
+
+    @Test func rollingAdvanceReplenishesOneWithoutRefetchingTheOverlap() async throws {
+        // 播一首补一首: song 2 starts playing, the window shifts
+        // from [2,3,4] to [3,4,5]. The overlap is already on the
+        // phone and must not be resolved or downloaded again;
+        // only the replenished tail song fills.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = prefetcher(cache: cache, server: server, fixture: fixture, log: log)
+
+        prefetcher.update(try windowRequest(current: 1, tracks: [2, 3, 4], limits: .cellular,
+                                            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3, 4] }
+        prefetcher.update(try windowRequest(current: 2, tracks: [3, 4, 5], limits: .cellular,
+                                            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [3, 4, 5] }
+        #expect(log.resolved.sorted() == [2, 3, 4, 5])
+        #expect(try await cache.entry(for: 5, requestedQuality: "exhigh") != nil)
+    }
+
+    @Test func rollingAdvanceMidFlightKeepsTheInFlightSongAndDropsThePlayedOne() async throws {
+        // The advance lands while song 3 is still resolving:
+        // song 2 (now playing) leaves the window, song 3's
+        // transfer is kept, and the tail replenishes after it.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = QueuePrefetcher(
+            cache: cache, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                if track.id == 3 { try await Task.sleep(for: .milliseconds(200)) }
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) })
+
+        prefetcher.update(try windowRequest(current: 1, tracks: [2, 3, 4], limits: .cellular,
+                                            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
+        // Let the fill loop pick song 3 up (it is still resolving).
+        try await Task.sleep(for: .milliseconds(50))
+        prefetcher.update(try windowRequest(current: 2, tracks: [3, 4, 5], limits: .cellular,
+                                            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [3, 4, 5] }
+        // Song 3 resolved once despite the rollover mid-flight.
+        #expect(log.resolved.filter { $0 == 3 }.count == 1)
+        #expect(log.resolved.sorted() == [2, 3, 4, 5])
+    }
+
+    @Test func cellularToWiFiWidensWithoutRestartingAndWiFiToCellularStopsBeyondTheWindow() async throws {
+        // Network change mid-window: cellular three widening to
+        // WiFi five keeps the in-flight song; narrowing back
+        // must not download songs beyond the cellular window.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = QueuePrefetcher(
+            cache: cache, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                if track.id == 2 { try await Task.sleep(for: .milliseconds(200)) }
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) })
+
+        prefetcher.update(try windowRequest(current: 1, tracks: [2, 3, 4], limits: .cellular,
+                                            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { log.resolved.contains(2) }
+        try await Task.sleep(for: .milliseconds(50))
+        // Handover to WiFi while song 2 is in flight.
+        prefetcher.update(try windowRequest(current: 1, tracks: [2, 3, 4, 5, 6], limits: .playback))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3, 4, 5, 6] }
+        #expect(log.resolved.filter { $0 == 2 }.count == 1)
+
+        // A fresh window on WiFi, narrowed to cellular before
+        // the tail songs fill: only the cellular three land.
+        let (cache2, directory2) = makeCache(), log2 = Log()
+        defer { try? FileManager.default.removeItem(at: directory2) }
+        let prefetcher2 = QueuePrefetcher(
+            cache: cache2, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log2.resolved(track.id)
+                if track.id == 2 { try await Task.sleep(for: .milliseconds(200)) }
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            completion: { track, scope in log2.kept(track.id, scope: scope) })
+        prefetcher2.update(try windowRequest(current: 1, tracks: [2, 3, 4, 5, 6], limits: .playback))
+        try await waitForPrefetch { log2.resolved.contains(2) }
+        prefetcher2.update(try windowRequest(current: 1, tracks: [2, 3, 4], limits: .cellular,
+                                             allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher2.completedTrackIDs == [2, 3, 4] }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(try await cache2.entry(for: 5, requestedQuality: "exhigh") == nil)
+        #expect(try await cache2.entry(for: 6, requestedQuality: "exhigh") == nil)
     }
 
     @Test func skipsDownloadedCachedAndPendingSongsAndRevisitsAfterCancellation() async throws {

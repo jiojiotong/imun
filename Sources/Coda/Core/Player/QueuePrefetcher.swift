@@ -8,14 +8,18 @@ struct QueuePrefetchRequest: Equatable {
     let quality: String
     let pendingDownloadTrackIDs: Set<Int>
     /// Window budget for this request; nil keeps the prefetcher's
-    /// own limits. The player narrows it to the next song only on
-    /// a metered network (see `PrefetchLimits.nextOnly`), so a
-    /// network change that widens/narrows the window is a new
-    /// request, not a silent continuation of the old budget.
+    /// own limits. The player sizes it by network (five ahead on
+    /// WiFi, three on cellular, the next song alone while the
+    /// window is still opening in stages), so a network change
+    /// that widens/narrows the window is a new request whose
+    /// budget the running worker adopts, not a silent
+    /// continuation of the old one.
     let limits: PrefetchLimits?
-    /// The transfer may use a metered (cellular) link. Only the
-    /// next song is ever fetched that way; the bytes are the same
-    /// ones playing it would spend, just earlier.
+    /// The transfer may use a metered (cellular) link: the
+    /// cellular window's three songs are fetched that way, and
+    /// only while the link actually is metered -- a WiFi window
+    /// forbids it, so a handover to cellular mid-download does
+    /// not silently spend cellular bytes on a five-song window.
     let allowsExpensiveNetwork: Bool
 
     init(scope: String?, currentTrackID: Int, tracks: [Track], quality: String,
@@ -86,6 +90,16 @@ final class QueuePrefetcher {
     private var worker: Task<Void, Never>?
     private var pendingDownloadTrackIDs: Set<Int> = []
     private var windowBytes: Int64 = 0
+    /// Per-song share of `windowBytes`, so a rolling window can
+    /// drop the song that just started playing (and its bytes)
+    /// from the budget instead of charging the replenished tail
+    /// song against bytes already spent on songs now behind.
+    private var windowTrackBytes: [Int: Int64] = [:]
+    /// The song the worker is resolving/downloading right now,
+    /// and the ticket that owns it: a continuation update keeps
+    /// the worker only while this song is still in the window.
+    private var inFlightTrackID: Int?
+    private var inFlightTicket: Int?
     private var visitedTrackIDs: Set<Int> = []
     /// Tracks whose window outcome is final (stored, cached,
     /// downloaded, unavailable, over the entry ceiling). A suspend
@@ -125,13 +139,14 @@ final class QueuePrefetcher {
         network.connected && !network.expensive && !network.constrained && !lowPower
     }
 
-    /// The next song alone may land on a metered network: gating
-    /// the whole fill on an unmetered link meant cellular
-    /// listening got only the server warm-up -- a fast resolve,
-    /// then the switch still buffered the stream from the CDN,
-    /// so the prefetch felt like it did nothing. Low Data Mode
-    /// (`constrained`) and Low Power still fill nothing.
-    nonisolated static func permitsNextOnly(network: DownloadNetworkState, lowPower: Bool) -> Bool {
+    /// A metered network may fill its (narrower, three-song)
+    /// window: gating the whole fill on an unmetered link meant
+    /// cellular listening got only the server warm-up -- a fast
+    /// resolve, then the switch still buffered the stream from
+    /// the CDN, so the prefetch felt like it did nothing. Low
+    /// Data Mode (`constrained`) and Low Power still fill
+    /// nothing, on any network.
+    nonisolated static func permitsMetered(network: DownloadNetworkState, lowPower: Bool) -> Bool {
         network.connected && !network.constrained && !lowPower
     }
 
@@ -151,34 +166,73 @@ final class QueuePrefetcher {
             }
             return
         }
-        // A pure widening of the same window -- the staged
-        // opening (next song alone a few seconds in, the full
-        // three-song window at 10s) -- must not cancel and
+        // A continuation of the same window must not cancel and
         // restart the transfer already under way: cancelling
-        // discarded the next song's partial download and started
-        // it over exactly when a skip was most likely. Keep the
-        // visited/settled/byte accounting, swap the request, and
-        // let the running worker finish its captured tracks; its
-        // completion restarts on the widened request, whose
-        // visited set already covers the songs it landed. A
-        // widening that arrives after the worker finished (or
-        // stopped on the narrower budget) starts it again here.
-        // An update carrying a
-        // request is the player's "sound is back" signal (it
-        // suspends instead while buffering), so a widening that
-        // lands on a suspended window resumes it too, exactly as
-        // a replacement request would.
-        if let next, let old = request, isWidening(from: old, to: next) {
+        // discarded the partial download and started it over
+        // exactly when a skip was most likely, and on cellular
+        // the re-download spends the same bytes twice.
+        // Continuations are the staged opening widening (next
+        // song alone a few seconds in, the full window at 10s),
+        // a network change widening or narrowing the window
+        // (cellular three <-> WiFi five), and the rolling
+        // advance: a song starts playing, the window shifts by
+        // one and admits one more at the tail. Keep the
+        // visited/settled/byte accounting for the songs still
+        // in the window, swap the request, and let the running
+        // worker adopt the new budget/membership at its next
+        // song; its completion restarts on the new request to
+        // fill whatever was appended. A continuation that
+        // arrives after the worker finished (or stopped on the
+        // old budget) starts it again here. An update carrying
+        // a request is the player's "sound is back" signal (it
+        // suspends instead while buffering), so a continuation
+        // that lands on a suspended window resumes it too,
+        // exactly as a replacement request would.
+        //
+        // The worker is kept only while the song it is fetching
+        // is still in the new window and the transfer may use
+        // the new link: a rollover whose in-flight song just
+        // started playing (or was skipped past) must not keep
+        // downloading it beside its own stream, and a transfer
+        // created on WiFi forbids expensive access, so keeping
+        // it after a handover to cellular would stall it
+        // against the link instead of filling the cellular
+        // window. Either way the accounting survives and the
+        // interrupted song -- if still in the window -- is
+        // retried by the restarted worker; only its partial
+        // transfer is lost (the bounded download has no resume).
+        if let next, let old = request, isContinuation(from: old, to: next) {
+            let newIDs = Set(next.tracks.map(\.id))
+            let keepWorker = worker != nil
+                && (inFlightTrackID.map { newIDs.contains($0) } ?? true)
+                && !(next.allowsExpensiveNetwork && !old.allowsExpensiveNetwork)
             request = next
+            visitedTrackIDs.formIntersection(newIDs)
+            settledTrackIDs.formIntersection(newIDs)
+            retriedTrackIDs.formIntersection(newIDs)
+            completedTrackIDs.removeAll { !newIDs.contains($0) }
+            windowTrackBytes = windowTrackBytes.filter { newIDs.contains($0.key) }
+            windowBytes = windowTrackBytes.values.reduce(0, +)
             windowStopped = false
             suspended = false
-            if worker == nil { startWorker(next) }
+            if !keepWorker {
+                if worker != nil {
+                    generation += 1
+                    worker?.cancel()
+                    worker = nil
+                    inFlightTrackID = nil
+                    inFlightTicket = nil
+                    visitedTrackIDs = settledTrackIDs
+                }
+                startWorker(next)
+            }
             return
         }
         cancel()
         request = next
         completedTrackIDs = []
         windowBytes = 0
+        windowTrackBytes = [:]
         settledTrackIDs = []
         retriedTrackIDs = []
         // Not seeded with the current id: when the next occurrence
@@ -196,11 +250,13 @@ final class QueuePrefetcher {
         suspended = false
         worker?.cancel()
         worker = nil
+        inFlightTrackID = nil
+        inFlightTicket = nil
     }
 
     /// Holds the window while the current song buffers or resolves.
     /// The fill used to keep downloading through a stall -- the
-    /// next three lossless files competing with the stream that
+    /// upcoming lossless files competing with the stream that
     /// was already starving, at a task priority that is only a
     /// scheduling hint and throttles nothing. The request and its
     /// byte/track accounting survive; the interrupted song is
@@ -214,6 +270,8 @@ final class QueuePrefetcher {
         generation += 1
         worker?.cancel()
         worker = nil
+        inFlightTrackID = nil
+        inFlightTicket = nil
         visitedTrackIDs = settledTrackIDs
     }
 
@@ -221,27 +279,25 @@ final class QueuePrefetcher {
     /// still-valid paused window from a stale one.
     var currentRequest: QueuePrefetchRequest? { request }
 
-    /// Same window, strictly more of it: same scope, current
-    /// song, quality and network allowance, the old tracks a
-    /// prefix of the new ones, and no limit narrower. Anything
-    /// else (a different queue, a quality change, a network
-    /// change narrowing the window) replaces the window as
-    /// before.
-    private func isWidening(from old: QueuePrefetchRequest, to new: QueuePrefetchRequest) -> Bool {
-        guard old.scope == new.scope,
-              old.currentTrackID == new.currentTrackID,
-              old.quality == new.quality,
-              old.allowsExpensiveNetwork == new.allowsExpensiveNetwork,
-              new.tracks.count >= old.tracks.count,
-              Array(new.tracks.prefix(old.tracks.count)) == old.tracks
-        else { return false }
-        let oldLimits = old.limits ?? limits
-        let newLimits = new.limits ?? limits
-        guard newLimits.tracks >= oldLimits.tracks,
-              newLimits.bytes >= oldLimits.bytes,
-              newLimits.seconds >= oldLimits.seconds
-        else { return false }
-        return new.tracks.count > old.tracks.count || newLimits != oldLimits
+    /// The same window, continued: same scope and quality, and
+    /// either the same current song with one track list a
+    /// prefix of the other (staged widening, network widening
+    /// or narrowing, a trimmed queue), or a rolling advance --
+    /// the new current song sat in the old window and the
+    /// overlap is the old window's tail at the new window's
+    /// head, with one song appended per song played/skipped.
+    /// Anything else (a different queue, a quality or account
+    /// change, a reshuffled order) replaces the window.
+    private func isContinuation(from old: QueuePrefetchRequest, to new: QueuePrefetchRequest) -> Bool {
+        guard old.scope == new.scope, old.quality == new.quality else { return false }
+        let oldIDs = old.tracks.map(\.id), newIDs = new.tracks.map(\.id)
+        if old.currentTrackID == new.currentTrackID {
+            let shared = min(oldIDs.count, newIDs.count)
+            return Array(oldIDs.prefix(shared)) == Array(newIDs.prefix(shared))
+        }
+        guard let advanced = oldIDs.firstIndex(of: new.currentTrackID) else { return false }
+        let overlap = Array(oldIDs.dropFirst(advanced + 1))
+        return overlap == Array(newIDs.prefix(overlap.count))
     }
 
     private func startWorker(_ request: QueuePrefetchRequest) {
@@ -294,7 +350,21 @@ final class QueuePrefetcher {
         }
     }
 
-    private func fill(_ tracks: [Track], request: QueuePrefetchRequest, limits: PrefetchLimits, ticket: Int,
+    /// The budget a running worker should obey now: a
+    /// continuation update may have swapped the request (and
+    /// its limits) under it since it captured its own.
+    private func effectiveLimits(captured: PrefetchLimits) -> PrefetchLimits {
+        request?.limits ?? captured
+    }
+
+    /// Whether a song from a worker's captured window is still
+    /// in the current window after a continuation swap.
+    private func stillInWindow(_ id: Int, captured: QueuePrefetchRequest) -> Bool {
+        guard let current = request, current != captured else { return true }
+        return current.tracks.contains { $0.id == id }
+    }
+
+    private func fill(_ tracks: [Track], request: QueuePrefetchRequest, limits capturedLimits: PrefetchLimits, ticket: Int,
                       resolveTasks: [Int: Task<QueuePrefetchSource?, Error>]) async {
         var prefetched = resolveTasks
         // Resolves for songs the window never reaches (budget stop,
@@ -310,15 +380,26 @@ final class QueuePrefetcher {
         // The first song actually transferred is the one a skip
         // lands on soonest; it gets the fast lane in store().
         var downloadedAny = false
+        // A continuation update swaps `self.request` under the
+        // running worker (staged widening, network widening or
+        // narrowing, rolling advance). The worker adopts the new
+        // budget and membership at each song instead of finishing
+        // its captured window: after a WiFi->cellular narrowing
+        // it must not keep downloading the fourth and fifth
+        // songs on cellular, and after a rollover it must not
+        // fetch songs already played past. Appended songs are
+        // filled by the completion restart on the new request.
         while true {
             let now = Date()
             guard let track = tracks.first(where: {
-                !visitedTrackIDs.contains($0.id)
+                stillInWindow($0.id, captured: request)
+                    && !visitedTrackIDs.contains($0.id)
                     && !pendingDownloadTrackIDs.contains($0.id)
                     && (retryNotBefore[$0.id].map { $0 <= now } ?? true)
             }) else {
                 let cooling = tracks.compactMap { candidate -> Date? in
-                    guard !visitedTrackIDs.contains(candidate.id),
+                    guard stillInWindow(candidate.id, captured: request),
+                          !visitedTrackIDs.contains(candidate.id),
                           !pendingDownloadTrackIDs.contains(candidate.id),
                           let until = retryNotBefore[candidate.id],
                           until > now else { return nil }
@@ -331,6 +412,11 @@ final class QueuePrefetcher {
                 continue
             }
             guard isCurrent(ticket) else { return }
+            inFlightTrackID = track.id
+            inFlightTicket = ticket
+            defer {
+                if inFlightTicket == ticket { inFlightTrackID = nil; inFlightTicket = nil }
+            }
             visitedTrackIDs.insert(track.id)
             // Settled unless the iteration is cut short (suspend /
             // replaced window: ticket no longer current) or it is
@@ -365,6 +451,11 @@ final class QueuePrefetcher {
                 }
                 guard let source else { continue }
                 guard isCurrent(ticket) else { return }
+                // The window may have narrowed or rolled while
+                // this song resolved; do not spend bytes on a
+                // song it no longer contains.
+                guard stillInWindow(track.id, captured: request) else { continue }
+                let limits = effectiveLimits(captured: capturedLimits)
                 guard !pendingDownloadTrackIDs.contains(track.id) else {
                     settled = false
                     visitedTrackIDs.remove(track.id)
@@ -387,11 +478,13 @@ final class QueuePrefetcher {
                 guard remainingBytes > 0 else { windowStopped = true; return }
                 let stored = try await store(source, track: track, quality: request.quality,
                                              limitMB: limitMB, maximumEntryBytes: remainingBytes, ticket: ticket,
-                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork,
+                                             allowsExpensiveNetwork: self.request?.allowsExpensiveNetwork
+                                                 ?? request.allowsExpensiveNetwork,
                                              isNextTrack: !downloadedAny)
                 guard isCurrent(ticket) else { return }
                 guard let stored else { continue }
                 windowBytes += stored
+                windowTrackBytes[track.id] = stored
                 downloadedAny = true
                 await completion(track, request.scope)
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
@@ -405,7 +498,7 @@ final class QueuePrefetcher {
                 // fill; a song over the remaining window budget ends
                 // the window, exactly like a known byteCount over it.
                 if (error as? URLError)?.code == .dataLengthExceedsMaximum {
-                    if limits.bytes - windowBytes
+                    if effectiveLimits(captured: capturedLimits).bytes - windowBytes
                         > AudioCache.automaticPlaybackEntryMaximumBytes {
                         continue
                     }

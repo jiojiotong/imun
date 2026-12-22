@@ -118,7 +118,14 @@ struct NowPlayingView: View {
     /// queued, not dropped: fast repeated swipes each advance one track.
     @State private var pendingPageSwipeCount = 0
     @State private var pageSwipeGeneration = 0
-    @State private var suppressAlbumTapUntil = Date.distantPast
+    /// While a page swipe is in flight (and briefly after it
+    /// lifts), button actions on the page are swallowed: the
+    /// page follows the finger, so the button under the
+    /// touch-down never sees the finger leave and would fire
+    /// on release -- a swipe starting on the lyric capsule or
+    /// the lyrics toggle used to land on the lyrics page.
+    @State private var suppressPageTapUntil = Date.distantPast
+    private var pageTapSuppressed: Bool { Date() < suppressPageTapUntil }
     @Environment(\.scenePhase) private var scenePhase
     /// The full-page swipe-up pager is only active on the phone artwork page:
     /// lyrics and queue panels scroll, and other layouts have no next page.
@@ -184,13 +191,28 @@ struct NowPlayingView: View {
                 }
                 #endif
                 .offset(y: -pageDragOffset)
+                // Once the swipe claims the page, nothing on it
+                // may take the touch: buttons keep tracking a
+                // finger that never leaves their (moving) bounds
+                // and fire on release, and the scrubber would
+                // seek on the swipe's sideways drift. The drag
+                // itself lives on the outer stack, so it keeps
+                // following. The action-level guard
+                // (suppressPageTapUntil) covers the entries that
+                // switch pages, for a flick that lifts before
+                // any sample claims the page.
+                .allowsHitTesting(!pageSwipeClaimed && !isCompletingPageSwipe)
             }
             .frame(width: geo.size.width, height: pageHeight)
             .contentShape(Rectangle())
             #if os(iOS)
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
                                  including: pageSwipeAllowed ? .all : .none)
-            .simultaneousGesture(albumTapGuardGesture(), including: .all)
+            // Only where the page can follow the finger: on the
+            // lyrics page a vertical drag is a scroll, and arming
+            // the guard there ate the next real tap.
+            .simultaneousGesture(pageTapGuardGesture(),
+                                 including: pageSwipeAllowed ? .all : .none)
             .onChange(of: pageSwipeAllowed) { allowed in
                 // The gesture mask turning off mid-drag (queue
                 // drained, panel opened, rotation) cancels the drag
@@ -278,7 +300,15 @@ struct NowPlayingView: View {
 
     private func openTrackDestination(_ destination: Destination) {
         #if os(iOS)
-        if case .album = destination, Date() < suppressAlbumTapUntil { return }
+        // The artwork and the artist capsules are buttons on the
+        // swipeable page; a swipe starting on either must not
+        // also open it on release.
+        if pageTapSuppressed {
+            switch destination {
+            case .album, .artist, .artistSection: return
+            default: break
+            }
+        }
         if UIDevice.current.userInterfaceIdiom == .pad,
            player.showNowPlaying,
            let dismissThen = dismissNowPlayingThenAction {
@@ -484,19 +514,23 @@ struct NowPlayingView: View {
     #if os(iOS)
     /// Shared vertical composition for iPad portrait and iPhone. The viewport
     /// reuses the landscape panels while the controls keep their own space.
-    private func albumTapGuardGesture() -> some Gesture {
+    /// Arms the tap guard as soon as a drag reads as a page
+    /// swipe, so the button under the touch-down cannot fire
+    /// when the finger lifts. onEnded re-arms it for a flick
+    /// whose samples coalesced past onChanged.
+    private func pageTapGuardGesture() -> some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dy) > 8, abs(dy) > abs(dx) * 0.8 else { return }
-                suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
+                guard UpNextSwipePlan.suppressesTap(
+                    dx: Double(value.translation.width),
+                    dy: Double(value.translation.height)) else { return }
+                suppressPageTapUntil = Date().addingTimeInterval(0.8)
             }
             .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                if abs(dy) > 8, abs(dy) > abs(dx) * 0.8 {
-                    suppressAlbumTapUntil = Date().addingTimeInterval(0.8)
+                if UpNextSwipePlan.suppressesTap(
+                    dx: Double(value.translation.width),
+                    dy: Double(value.translation.height)) {
+                    suppressPageTapUntil = Date().addingTimeInterval(0.8)
                 }
             }
     }
@@ -930,6 +964,11 @@ struct NowPlayingView: View {
                     .padding(.bottom, 12)
 
                     NowPlayingLyricPreviewCapsule {
+                        // Full-width and right where a swipe-up
+                        // starts: without this, the swipe's
+                        // release fired the capsule and landed
+                        // on the lyrics page.
+                        guard !pageTapSuppressed else { return }
                         var transaction = Transaction(animation: nil)
                         transaction.disablesAnimations = true
                         withTransaction(transaction) {
@@ -1493,6 +1532,7 @@ struct NowPlayingView: View {
     }
 
     private func togglePlaylistPanel() {
+        guard !pageTapSuppressed else { return }
         guard !ImunServerAPI.isConfigured else {
             ToastCenter.shared.show("imun 模式暂不支持添加到平台歌单")
             return
@@ -1547,7 +1587,12 @@ struct NowPlayingView: View {
     private func iPadPanelButton(_ icon: String, label: String, selected: Bool,
                                  customIcon: Image? = nil,
                                  action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        // The lyrics / queue / comments toggles sit on the
+        // swipeable artwork page; a swipe starting on one must
+        // not switch panels on release. The guard is only armed
+        // by a phone artwork-page swipe, so iPad and landscape
+        // taps are unaffected.
+        Button(action: { if !pageTapSuppressed { action() } }) {
             Group {
                 if let customIcon {
                     customIcon.resizable()

@@ -322,29 +322,46 @@ struct PrefetchLimits: Equatable {
     var seconds: TimeInterval = 20 * 60
     var bytes: Int64 = 100_000_000
 
-    /// The next three tracks, matching the server warm-up window:
-    /// with only the next track downloaded, skipping twice landed on
-    /// a song that existed at best as a server-side address, not as
-    /// a file on the phone, so it buffered like a cold song. The
-    /// byte budget holds three lossless files; the cache's own LRU
-    /// limit still bounds total storage.
-    static let playback = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
+    /// Unmetered (WiFi) playback: the next five tracks land on
+    /// the phone ahead of time, and the window rolls -- each
+    /// song played admits one more at the tail (the player
+    /// re-asks on every track change and the prefetcher keeps
+    /// the overlap instead of restarting it). The duration and
+    /// byte budgets are sized to actually admit five ordinary
+    /// songs (five 8-minute tracks, five lossless files at the
+    /// per-entry ceiling): the old 24-minute / 192MB budget
+    /// would have cut the window back to three or four before
+    /// the track cap ever bound. The cache's own LRU limit
+    /// still bounds total storage.
+    static let playback = Self(tracks: 5, seconds: 40 * 60, bytes: 320_000_000)
 
-    /// Metered network: only the next song lands on the phone.
-    /// Its bytes are the ones playing it would spend anyway;
-    /// songs after it wait for an unmetered link (the server
-    /// warm-up still covers their resolve).
+    /// Metered (cellular) playback: the next three tracks,
+    /// rolling the same way. Deliberately narrower than WiFi --
+    /// these are speculative bytes if listening stops early --
+    /// but wider than the old next-song-only window, under
+    /// which skipping twice on cellular landed on a song that
+    /// existed at best as a server-side address and buffered
+    /// like a cold song. Low Data Mode and Low Power still
+    /// land nothing (the player gates on `permitsMetered`).
+    static let cellular = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
+
+    /// The staged opening's first stage, on any network: the
+    /// next song alone starts landing a few seconds into the
+    /// current one; the full window (five on WiFi, three on
+    /// cellular) widens the same window at 10s. Not a network
+    /// policy -- `cellular` above is.
     static let nextOnly = Self(tracks: 1, seconds: 24 * 60, bytes: 64_000_000)
 
     /// A playlist / mode queue that has just appeared but is not
     /// playing yet: its first three songs land on the phone ahead
     /// of the tap, so play-all and an early row are local files,
-    /// not a resolve plus CDN buffering. Same budget as the
-    /// playback window -- the head becomes that window the moment
-    /// it starts playing. Unmetered links only (the player gates
-    /// it): browsing must not spend cellular bytes on songs that
-    /// may never be tapped.
-    static let head = playback
+    /// not a resolve plus CDN buffering. Kept at three, not the
+    /// playback window's five: browsing is speculative in a way
+    /// playing is not, and the head widens into the full window
+    /// the moment it starts playing. Unmetered links only (the
+    /// player gates it): browsing must not spend cellular bytes
+    /// on songs that may never be tapped.
+    static let head = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
 
     func window(_ candidates: [Track]) -> [Track] {
         // A NaN/negative budget admitted only the first track (or
@@ -384,7 +401,7 @@ struct PrefetchLimits: Equatable {
 /// transfer runs in the background network lane that yields to
 /// the stream; opening the full window at 2s with the next song
 /// at the default service type is what starved the stream into
-/// play-two-seconds-then-stall. The full three-song window opens
+/// play-two-seconds-then-stall. The full window opens
 /// at 10s, widening the same window without restarting the next
 /// song's transfer. A current song playing from a local file has
 /// no stream to protect, so the player opens the full window at
@@ -794,6 +811,22 @@ enum UpNextSwipePlan {
         // dominance dropped clear diagonal swipe-ups. A mostly
         // horizontal scrub still fails this ratio.
         dy < -8 && abs(dy) > abs(dx) * 0.6
+    }
+
+    /// Whether this drag must also swallow the tap of whatever
+    /// button it started on. The page follows the finger 1:1, so
+    /// the finger never leaves that button's bounds and SwiftUI
+    /// fires its action on release however far the swipe
+    /// travelled: a swipe starting on the lyric capsule or the
+    /// lyrics toggle landed on the lyrics page, one starting on
+    /// the artwork opened the album. The downward arm covers the
+    /// swipe-down-to-dismiss surface, which follows the finger
+    /// the same way. This must accept every drag `claims`
+    /// accepts -- the old album-only guard used a stricter 0.8
+    /// ratio, so a diagonal swipe could claim and advance the
+    /// page while its tap still went through.
+    static func suppressesTap(dx: Double, dy: Double) -> Bool {
+        claims(dx: dx, dy: dy) || (dy > 8 && dy > abs(dx) * 0.6)
     }
 
     static func shouldAdvance(distance: Double, predictedDistance: Double,

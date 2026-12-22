@@ -362,6 +362,22 @@ IDENTITY_KEYWORD_SOFT_CAP = 2.5  # a keyword that has an answer never eats
                                 # then re-searched from zero on the same
                                 # two kw workers
 BACKGROUND_IDENTITY_TIMEOUT = 6.0  # prefetch has no listener: search longer
+BACKGROUND_IDENTITY_SLOW_ROUND_SECONDS = 1.8
+                              # depleted searcher pool (<= the
+                              # bench floor) + a first keyword
+                              # round slower than this (healthy
+                              # kw answers in 1.3-1.5s) that every
+                              # platform answered with no exact
+                              # hit: the remaining keyword
+                              # variants are speculative re-asks
+                              # of the same 1-2 searchers, and
+                              # running them serially held the
+                              # prefetch slot for a 4.3s miss
+                              # (production 2026-12-22, searchers
+                              # 1-2) while queue_ms behind it hit
+                              # 9.6s. Background stops there and
+                              # takes the retry cooldown; a tap
+                              # still searches every keyword fresh
 BACKGROUND_KEYWORD_SOFT_CAP = 2.5
 BACKGROUND_IDENTITY_CONCURRENCY = 4  # prefetch identity searches running
                                 # at once, globally, matching prefetch
@@ -830,6 +846,23 @@ _prefetch_inflight_owners = {}  # key -> owner token of the queued
                                 # marker (it did: the re-queued song
                                 # read as not-inflight and queued
                                 # twice, bypassing the queue limit)
+_prefetch_song_inflight = {}  # dedupe key -> {key, owner, priority,
+                                # protect_user, protect_key}: the
+                                # same song queued under two
+                                # prefetch keys (catalog warm as
+                                # user 0/head, the client's next
+                                # window as the real user/next --
+                                # the per-user key never matched)
+                                # ran twice, each copy holding a
+                                # gate slot and re-racing or
+                                # joining the leader inside its
+                                # slot (production 2026-12-22
+                                # 19:31-19:34: four songs done at
+                                # priority 0 AND 1, queue_ms to
+                                # 9.6s). One song, one queued item:
+                                # a later request merges into it
+                                # and promotes it instead of
+                                # queueing a second race
 _prefetch_generation = {}   # user_id -> latest next-track batch number
 _prefetch_latest_keys = {}  # user_id -> keys of the latest next batch
 # Playlist-head preheat keeps its own generation table: opening a
@@ -914,10 +947,20 @@ class _PrefetchGate:
 
     def promote(self, key):
         """A queued head item entered the next-track window: it
-        keeps its place in line but at next-track priority."""
+        keeps its place in line but at next-track priority. An
+        already-running head item promoted the same way stops
+        counting against the reserved-slot head cap (its release
+        then also releases as next-track): it IS a next track
+        now, and counting it as head held the reserved slot
+        shut against the rest of the window."""
         for waiter in self.waiters:
             if waiter["key"] == key and waiter["priority"] > 0:
                 waiter["priority"] = PREFETCH_PRIORITY_NEXT
+        granted = self._running_priorities.get(key) or []
+        for index, priority in enumerate(granted):
+            if priority > PREFETCH_PRIORITY_NEXT:
+                granted[index] = PREFETCH_PRIORITY_NEXT
+                self.running_head = max(0, self.running_head - 1)
         self._pump()
 
     def _eligible(self, waiter):
@@ -1022,6 +1065,48 @@ _prefetch_semaphore = None
 def _prefetch_stale_drop(key):
     _prefetch_inflight.discard(key)
     _prefetch_inflight_owners.pop(key, None)
+    for song_key, entry in list(_prefetch_song_inflight.items()):
+        if entry["key"] == key:
+            _prefetch_song_inflight.pop(song_key, None)
+
+
+def _prefetch_song_entry(req):
+    """Live song-level inflight entry for req, or None. An entry
+    whose per-user marker is gone (stale-dropped, finished, or
+    cleared by a test double that never ran _prefetch_one) is
+    dead: drop it instead of merging into a ghost and never
+    queueing the song again."""
+    song_key = _dedupe_key(req)
+    entry = _prefetch_song_inflight.get(song_key)
+    if entry is None:
+        return None
+    if entry["key"] not in _prefetch_inflight or \
+            _prefetch_inflight_owners.get(entry["key"]) \
+            is not entry["owner"]:
+        _prefetch_song_inflight.pop(song_key, None)
+        return None
+    return entry
+
+
+def _prefetch_merge_inflight(req, user_id, priority):
+    """True when this song already has a queued/running prefetch
+    (any user, any priority): merge into it instead of queueing
+    a second race. A next-track request promotes the existing
+    item in the gate and protects it from stale-drop while it
+    stays in the requester's latest next window (a catalog-warm
+    item is governed by user 0's head generations, which a feed
+    refill would otherwise use to drop the listener's actual
+    next track)."""
+    entry = _prefetch_song_entry(req)
+    if entry is None:
+        return False
+    if priority < entry["priority"]:
+        entry["priority"] = priority
+    if priority == PREFETCH_PRIORITY_NEXT:
+        entry["protect_user"] = user_id
+        entry["protect_key"] = _prefetch_key(req, user_id)
+        _get_prefetch_gate().promote(entry["key"])
+    return True
 
 
 _prefetch_owner_var = contextvars.ContextVar(
@@ -1100,6 +1185,9 @@ def _queue_prefetch(req, user_id, generation, priority):
     owner = object()
     _prefetch_inflight.add(key)
     _prefetch_inflight_owners[key] = owner
+    _prefetch_song_inflight[_dedupe_key(req)] = {
+        "key": key, "owner": owner, "priority": priority,
+        "protect_user": None, "protect_key": None}
     token = _prefetch_owner_var.set(owner)
     priority_token = _background_priority_var.set(priority)
     try:
@@ -6265,6 +6353,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
     # search (benched_round, applied at the end).
     excluded = set()  # (source_id, platform)
     answered_by_keyword = []  # answered platforms per keyword round
+    keyword_round_seconds = []  # wall time per keyword round
     skipped_keywords = 0  # trailing keywords never launched: less
     # than a search latency remained (KEYWORD_LAUNCH_FLOOR_SECONDS)
     duration_gated_exact = False  # exact hit rejected only by a
@@ -6275,6 +6364,24 @@ async def _identity_keyword_search(req, searchers, deadline_at,
         if time.monotonic() >= deadline_at:
             skipped_keywords = len(keywords) - keyword_index
             break
+        if keyword_index and background \
+                and not foreground_pace() \
+                and len(searchers) <= SEARCH_MIN_SEARCHERS \
+                and answered_by_keyword \
+                and answered_by_keyword[-1] >= search_platforms \
+                and keyword_round_seconds \
+                and keyword_round_seconds[-1] \
+                > BACKGROUND_IDENTITY_SLOW_ROUND_SECONDS:
+            # Depleted pool, slow first round, every platform
+            # already answered with no exact hit: the remaining
+            # keyword variants re-ask the same 1-2 searchers
+            # serially and held the prefetch slot for a 4.3s
+            # miss (see BACKGROUND_IDENTITY_SLOW_ROUND_SECONDS).
+            # Stop as an unproven miss (retry cooldown below,
+            # never the negative cache: the unlaunched keywords
+            # might have found it, and a tap searches them all).
+            skipped_keywords = len(keywords) - keyword_index
+            break
         if keyword_index and deadline_at - time.monotonic() \
                 < KEYWORD_LAUNCH_FLOOR_SECONDS:
             # Launching this keyword cannot produce an answer in
@@ -6282,6 +6389,7 @@ async def _identity_keyword_search(req, searchers, deadline_at,
             # cache, and holds the identity slot to the deadline.
             skipped_keywords = len(keywords) - keyword_index
             break
+        keyword_started = time.monotonic()
         queues = {}
         for source, platform, action, effective in searchers:
             if (source["id"], platform) in excluded:
@@ -6690,6 +6798,8 @@ async def _identity_keyword_search(req, searchers, deadline_at,
                     _search_active.pop(active_key, None)
         exact = [h for h in hits if is_exact(h)]
         answered_by_keyword.append(set(answered_platforms))
+        keyword_round_seconds.append(
+            time.monotonic() - keyword_started)
         for h in exact:
             if h["duration_ms"] and req.duration_ms and abs(
                     h["duration_ms"] - req.duration_ms) > 15000 \
@@ -7708,7 +7818,17 @@ async def _resolve_track_inner(req, user_id, background=False,
                 # behind tap/prefetch downloads for the next
                 # switch.
                 priority=song_cache.DOWNLOAD_PRIORITY_UPGRADE
-                if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL))
+                if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL,
+                # Every whole-song download is background
+                # relative to playback -- the address in hand
+                # already plays, the file serves a switch or
+                # replay -- so tap, prefetch, head and upgrade
+                # downloads alike are rate-limited in aggregate
+                # (and segment-capped) to yield the pipe to the
+                # foreground stream instead of stuttering it
+                # with running flac24bit transfers
+                # (song_cache.BACKGROUND_DOWNLOAD_RATE_BYTES).
+                background=True))
         if confirmed and candidate.source["id"] is not None \
                 and not candidate.undeclared \
                 and candidate.claimed_token == candidate.token:
@@ -9220,9 +9340,22 @@ async def _prefetch_one(req, user_id, generation=0,
         # head table, which a next-track batch also bumps (with
         # its own keys), so preheat outside the playing window
         # drops while preheat inside it survives to be promoted.
-        return bool(generation
-                    and generations.get(user_id, 0) > generation
-                    and key not in latest_keys.get(user_id, ()))
+        if not (generation
+                and generations.get(user_id, 0) > generation
+                and key not in latest_keys.get(user_id, ())):
+            return False
+        # Merged into a listener's next window (see
+        # _prefetch_merge_inflight): while the song stays in
+        # that window, a superseding batch of THIS item's own
+        # class (a feed refill bumping user 0's head table)
+        # must not drop it. Once the window moves on, the
+        # protection lapses and the normal stale rule applies.
+        entry = _prefetch_song_inflight.get(_dedupe_key(req))
+        if entry is not None and entry["key"] == key \
+                and entry["protect_key"] in _prefetch_latest_keys.get(
+                    entry["protect_user"], ()):
+            return False
+        return True
 
     try:
         status = None
@@ -9320,6 +9453,16 @@ async def _prefetch_one(req, user_id, generation=0,
                 # superseded while queued drops without holding
                 # a slot. queue_ms therefore measures only races
                 # actually running ahead of this song.
+                # A merge may have promoted this item before it
+                # reached the gate (promote() then had no waiter
+                # to move): queue at the merged priority, and
+                # let its identity search queue there too.
+                entry = _prefetch_song_inflight.get(
+                    _dedupe_key(req))
+                if entry is not None and entry["key"] == key \
+                        and entry["priority"] < priority:
+                    priority = entry["priority"]
+                    _background_priority_var.set(priority)
                 gate = _get_prefetch_gate()
                 granted = await gate.acquire(priority, stale, key)
                 if attempt == 0 and _slot_round == 0:
@@ -9329,6 +9472,15 @@ async def _prefetch_one(req, user_id, generation=0,
                     log.info("prefetch stale-drop title=%s",
                              req.title[:64])
                     return
+                # Promoted while queued: the gate granted it as
+                # next-track; the done log and the identity
+                # queue priority must say so too.
+                entry = _prefetch_song_inflight.get(
+                    _dedupe_key(req))
+                if entry is not None and entry["key"] == key \
+                        and entry["priority"] < priority:
+                    priority = entry["priority"]
+                    _background_priority_var.set(priority)
                 # A leader (or a warm address) appeared while
                 # queued: hand the slot back and join / fast-path
                 # outside it instead of waiting inside.
@@ -9390,6 +9542,10 @@ async def _prefetch_one(req, user_id, generation=0,
         if _prefetch_inflight_owners.get(key) is _owner:
             _prefetch_inflight_owners.pop(key, None)
             _prefetch_inflight.discard(key)
+            song_key = _dedupe_key(req)
+            entry = _prefetch_song_inflight.get(song_key)
+            if entry is not None and entry["owner"] is _owner:
+                _prefetch_song_inflight.pop(song_key, None)
 
 
 def warm_catalog_songs(items, limit=6):
@@ -9438,6 +9594,9 @@ def warm_catalog_songs(items, limit=6):
         key = _prefetch_key(req, 0)
         if key in _prefetch_inflight:
             continue
+        if _prefetch_merge_inflight(
+                req, 0, PREFETCH_PRIORITY_HEAD):
+            continue  # already warming (e.g. next window)
         if _prefetch_satisfied_warm(req):
             continue  # just warmed and still warm; see registry
         # Head priority: nobody pressed play on these yet, so a
@@ -9563,14 +9722,14 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
         # behind it; _prefetch_one re-checks the cache and joins
         # the dedupe slot if the leader is still running, or
         # races fresh (with its retry) if the leader lost.
-        if key in _prefetch_inflight or (
+        if _prefetch_merge_inflight(req, user.id, priority) or (
                 leader is not None and leader[1]
                 and not leader[0].done()):
-            # Already queued as head preheat and now wanted as a
-            # next track: promote it in the gate instead of
-            # leaving the actual next song behind other preheat.
-            if priority == PREFETCH_PRIORITY_NEXT:
-                _get_prefetch_gate().promote(key)
+            # Already queued/running for this song -- as this
+            # user's head preheat, or as catalog warm under
+            # user 0: merged (and promoted to next-track when
+            # wanted there) instead of queueing a second race
+            # of the same song in another gate slot.
             inflight += 1
         elif is_cached:
             cached += 1
