@@ -759,7 +759,7 @@ struct NowPlayingView: View {
                 .accessibilityHidden(true)
         }
         .overlay {
-            portraitSharedArtwork(expanded: showsArtwork, headerLeading: (width - contentWidth) / 2)
+            portraitSharedArtwork(expanded: showsArtwork, headerLeading: (width - contentWidth) / 2, columnWidth: width, fullWidth: size.width)
         }
         .coordinateSpace(name: "NowPlayingPortraitArtwork")
         .onPreferenceChange(PortraitArtworkFrameKey.self) { frame in
@@ -1009,7 +1009,7 @@ struct NowPlayingView: View {
     /// One overlay travels between the stationary artwork-page measurement and
     /// the 72pt song header; page details animate independently underneath it.
     @ViewBuilder
-    private func portraitSharedArtwork(expanded: Bool, headerLeading: CGFloat) -> some View {
+    private func portraitSharedArtwork(expanded: Bool, headerLeading: CGFloat, columnWidth: CGFloat, fullWidth: CGFloat) -> some View {
         if portraitArtworkPageFrame.width > 0 {
             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
             let isPhoneCard = portraitUsesPhoneArtworkCard
@@ -1027,16 +1027,22 @@ struct NowPlayingView: View {
             // applies to both idioms: the iPad card bounce can also
             // reach the title.)
             let maxBottom = portraitMetadataTop - 20
-            let displayedFrame = expanded && portraitMetadataTop > 0 && insetFrame.maxY > maxBottom
+            let clampedFrame = expanded && portraitMetadataTop > 0 && insetFrame.maxY > maxBottom
                 ? CGRect(x: insetFrame.minX, y: insetFrame.minY,
                          width: insetFrame.width, height: max(0, maxBottom - insetFrame.minY))
                 : insetFrame
+            // Phone card is a constant framed size: exact card width
+            // centred on the column, whatever the measured slot
+            // reported, so it can never render full-bleed or drift.
+            let cardWidth = max(0, fullWidth - NowPlayingArtworkCardMetrics.horizontalMargin * 2)
+            let displayedFrame = expanded && isPhoneCard
+                ? CGRect(x: (columnWidth - cardWidth) / 2, y: clampedFrame.minY,
+                         width: cardWidth, height: clampedFrame.height)
+                : clampedFrame
             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, isPhoneCard: isPhoneCard, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
-                .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
-                           value: player.isPlaying)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -1956,18 +1962,25 @@ private struct NowPlayingTrackInfoRow: View {
 
                 trackActions
             }
-            if let track = player.currentTrack {
-                if artistCapsule {
-                    artistCapsules(for: track)
-                } else {
-                    NowPlayingTrackDestinationLinks(
-                        track: track,
-                        font: subtitleFont,
-                        color: .white.opacity(artistLinkOpacity),
-                        onOpenDestination: onOpenDestination
-                    )
+            .frame(height: 44)
+            // Reserve the artist row even while the next track is
+            // still loading: losing it for a beat grew the artwork
+            // slot above, then the card shrank back.
+            Group {
+                if let track = player.currentTrack {
+                    if artistCapsule {
+                        artistCapsules(for: track)
+                    } else {
+                        NowPlayingTrackDestinationLinks(
+                            track: track,
+                            font: subtitleFont,
+                            color: .white.opacity(artistLinkOpacity),
+                            onOpenDestination: onOpenDestination
+                        )
+                    }
                 }
             }
+            .frame(height: 44, alignment: .leading)
         }
         .multilineTextAlignment(.leading)
         .accessibilityElement(children: .contain)

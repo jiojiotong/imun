@@ -117,7 +117,7 @@ struct NowPlayingUpNextPage: View, Equatable {
                 }
             }
         }
-        .frame(width: controlsWidth, alignment: .leading)
+        .frame(width: controlsWidth, height: 90, alignment: .topLeading)
         .padding(.top, 20)
         .padding(.bottom, 12)
     }
@@ -135,7 +135,7 @@ struct NowPlayingUpNextPage: View, Equatable {
         .padding(.vertical, 10)
         .background(Capsule().fill(.white.opacity(0.22)))
         .overlay(Capsule().stroke(.white.opacity(0.3), lineWidth: 0.5))
-        .frame(width: controlsWidth, alignment: .leading)
+        .frame(width: controlsWidth, height: 40, alignment: .leading)
     }
 
     private var capsuleText: String {
