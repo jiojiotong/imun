@@ -134,6 +134,96 @@ class PressureExposureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome[0].token, "320k")
         self.assertGreater(elapsed, 1.4)
 
+    def _queue_waiter(self, priority):
+        gate = R._PrefetchGate(R.PREFETCH_CONCURRENCY)
+        gate.waiters.append({
+            "priority": priority, "seq": 0,
+            "event": asyncio.Event(), "granted": False,
+            "stale": lambda: False, "key": "queued"})
+        R._prefetch_gate = gate
+        return gate
+
+    async def _race_as(self, priority):
+        token = R._background_priority_var.set(priority)
+        try:
+            return await self._race()
+        finally:
+            R._background_priority_var.reset(token)
+
+    async def test_head_batch_queued_behind_itself_shrinks(self):
+        # Mode/radio feed warm + playlist-head preheat: a
+        # 6-song head batch runs 3 wide (reserved slot), the
+        # other three queued. Counting only next-track
+        # waiters as pressure left every song paying identity
+        # + the full exposure floor in two serial waves
+        # (~11.8s production scale to warm the batch).
+        self._queue_waiter(R.PREFETCH_PRIORITY_HEAD)
+        elapsed, outcome = await self._race_as(
+            R.PREFETCH_PRIORITY_HEAD)
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertLess(elapsed, 0.9)
+
+    async def test_head_queue_does_not_shrink_next_race(self):
+        # Speculative head work queued behind the playing
+        # queue must not cut a next-track race's tier hunt.
+        self._queue_waiter(R.PREFETCH_PRIORITY_HEAD)
+        elapsed, outcome = await self._race_as(
+            R.PREFETCH_PRIORITY_NEXT)
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertGreater(elapsed, 1.4)
+
+    async def test_running_batch_mates_shrink_last_wave(self):
+        # Last wave of a batch: nobody queued, but batch-mates
+        # are still running unwarm. Waiter-only pressure let
+        # exactly those songs hunt the full floor in-slot, so
+        # their playable address was filed seconds after it
+        # was in hand.
+        gate = R._PrefetchGate(R.PREFETCH_CONCURRENCY)
+        gate._running_priorities = {
+            "self": [R.PREFETCH_PRIORITY_HEAD],
+            "mate": [R.PREFETCH_PRIORITY_HEAD]}
+        R._prefetch_gate = gate
+        elapsed, outcome = await self._race_as(
+            R.PREFETCH_PRIORITY_HEAD)
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertLess(elapsed, 0.9)
+
+    async def test_head_batch_of_six_warms_in_two_short_waves(self):
+        # Whole-batch replay at scaled constants: identity
+        # 0.28s in-slot + race settle. Full-floor service was
+        # 0.28+1.6 per song, makespan ~3.8s; pressure service
+        # is 0.28+0.4, makespan ~1.4s (production scale
+        # 11.8s -> 5.2s for identity 1.4s + exposure
+        # 4.5s/1.2s).
+        gate = R._PrefetchGate(R.PREFETCH_CONCURRENCY)
+        R._prefetch_gate = gate
+        done = []
+
+        async def item(i):
+            token = R._background_priority_var.set(
+                R.PREFETCH_PRIORITY_HEAD)
+            try:
+                granted = await gate.acquire(
+                    R.PREFETCH_PRIORITY_HEAD, lambda: False,
+                    f"k{i}")
+                self.assertTrue(granted)
+                try:
+                    await asyncio.sleep(0.28)  # identity search
+                    outcome = await R._race_buckets(
+                        self._buckets(), REQ,
+                        time.monotonic() + 9, [], background=True)
+                    done.append(outcome[0].token)
+                finally:
+                    gate.release(R.PREFETCH_PRIORITY_HEAD, f"k{i}")
+            finally:
+                R._background_priority_var.reset(token)
+
+        started = time.monotonic()
+        await asyncio.gather(*(item(i) for i in range(6)))
+        elapsed = time.monotonic() - started
+        self.assertEqual(done, ["320k"] * 6)
+        self.assertLess(elapsed, 2.0)
+
 
 class IdentityPriorityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

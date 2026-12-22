@@ -118,9 +118,14 @@ BACKGROUND_PRESSURE_EXPOSURE = 1.2
                                 # (identity ~1.4s + 4.5s exposure
                                 # service) queues items 5-8 ~5.9s
                                 # and 9-10 ~11.8s behind 4 slots.
-                                # No queued next item -> full
-                                # floor, unchanged. Upgrade races
-                                # never shrink (no slot held).
+                                # No queued item at the race's
+                                # own priority or higher -> full
+                                # floor, unchanged (a head batch
+                                # queued behind its own wave DOES
+                                # shrink it: see
+                                # _prefetch_queue_pressure).
+                                # Upgrade races never shrink
+                                # (no slot held).
 BACKGROUND_PRESSURE_PHASE_GRACE = 1.2  # same shrink for the
                                 # cross-phase sibling wait
                                 # (phase_grace in _resolve_track_inner)
@@ -380,7 +385,13 @@ BACKGROUND_IDENTITY_CONCURRENCY = 4  # prefetch identity searches running
 IDENTITY_PHASE_DELAY = 0.3   # carried race gets a head start over searching;
                             # qs carried sources almost never win in
                             # production, so 0.7s was pure added latency
-                            # on every cold qs song
+                            # on every cold qs song. A qs-ONLY carried
+                            # race now skips the delay entirely (see
+                            # identity_phase): the search is the only
+                            # realistic path to a pick, and holding it
+                            # 0.3s behind a race that almost never wins
+                            # added that 0.3s to every cold qs resolve
+                            # (search 1.3-1.5s + pick race after it)
 SEARCHER_HEDGE_SECONDS = 1.8  # per platform only the healthiest searcher
                             # launches first; the second launches on its
                             # error/busy, on an answer with no exact hit,
@@ -1031,18 +1042,52 @@ _background_priority_var = contextvars.ContextVar(
 
 
 def _prefetch_queue_pressure():
-    """Next-track items are queued on the gate right now: a
-    running background race holding a playable winner should
-    settle (see BACKGROUND_PRESSURE_EXPOSURE) instead of
-    tier-hunting in the slot those songs need."""
+    """Items at this race's priority or higher are queued on
+    the gate right now: a running background race holding a
+    playable winner should settle (see
+    BACKGROUND_PRESSURE_EXPOSURE) instead of tier-hunting in
+    the slot those songs need.
+
+    The queued waiter must outrank or match the caller, not
+    merely exist. Next-track races (priority 0) still shrink
+    only for queued next-track items -- a speculative head
+    batch must not cut the playing queue's tier hunt. But a
+    head race (mode/radio feed warm, playlist-head preheat:
+    a 6-song batch at capacity-1=3 running) shrinks for its
+    own batch queued behind it: counting only next-track
+    waiters left the whole batch paying identity (~1.4s) +
+    the full 4.5s exposure per song in two serial waves
+    (~11.8s to warm all six, replayed 2026-12-22), so a tap
+    or skip inside that window still resolved cold even
+    though three songs had been queued, address-less, the
+    entire time. The low winner cut here is below-desired,
+    so finish() schedules the slotless upgrade race to
+    recover the tier, exactly as under next-track pressure."""
     gate = _prefetch_gate
     if gate is None:
         return False
+    own = _background_priority_var.get()
     for waiter in gate.waiters:
-        if waiter["priority"] == PREFETCH_PRIORITY_NEXT \
+        if waiter["priority"] <= own \
                 and not waiter["stale"]():
             return True
-    return False
+    # Batch-mates still running count too: the last wave of a
+    # batch has nobody queued behind it, so waiter-only
+    # pressure let exactly those songs tier-hunt the full
+    # 4.5s in-slot -- a playable address in hand at ~2s
+    # (identity + low win) was not filed to the resolved
+    # cache until ~5.9s, and a tap/skip landing on a
+    # last-wave song joined its leader and waited out the
+    # hunt. Two or more running at this priority or higher
+    # (self included) means a batch is still warming; a lone
+    # race keeps the full floor. A next-track race beside a
+    # head wave does not count the head mates (priority 1 >
+    # 0), so the playing queue's hunt is still only cut by
+    # its own window.
+    running = sum(
+        1 for priorities in gate._running_priorities.values()
+        for priority in priorities if priority <= own)
+    return running >= 2
 
 
 def _queue_prefetch(req, user_id, generation, priority):
@@ -3430,7 +3475,8 @@ def _identity_key(req, include_duration=True, legacy=False):
 class _Candidate:
     __slots__ = ("source", "platform", "token", "info", "delay",
                  "started", "called", "called_at", "rank", "seq",
-                 "undeclared", "claimed_token", "delivered")
+                 "undeclared", "claimed_token", "delivered",
+                 "launch_event")
 
     def __init__(self, source, platform, token, info, rank=0):
         self.source = source
@@ -3443,6 +3489,12 @@ class _Candidate:
         self.claimed_token = token
         self.info = info
         self.delay = 0.0
+        # Set by _race_buckets for a delayed candidate: the race
+        # sets it to launch the candidate early once every
+        # earlier-delay candidate has finished (see
+        # release_delayed there). None outside a race, where the
+        # plain delay sleep applies.
+        self.launch_event = None
         self.started = False
         # pool.call actually issued. A candidate still in its
         # launch delay (or cut off before issuing) was never
@@ -3925,7 +3977,22 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
     call_timeout = 0.0
     try:
         if candidate.delay:
-            await asyncio.sleep(candidate.delay)
+            if candidate.launch_event is not None:
+                # The stagger/wave delay is a head start for the
+                # earlier field, not a fixed sleep: _race_buckets
+                # sets this event when that field has finished
+                # without settling the race, and waiting out the
+                # rest of the delay then is pure serial latency
+                # (first wave dead at 0.2s, second wave still
+                # asleep until 1.0s).
+                try:
+                    await asyncio.wait_for(
+                        candidate.launch_event.wait(),
+                        candidate.delay)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(candidate.delay)
         candidate.started = True
         if _dead_endpoint_benched(candidate.source,
                                   candidate.platform):
@@ -4129,8 +4196,20 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
         min_higher_exposure = (BACKGROUND_MIN_HIGHER_EXPOSURE
                                if background else 0.0)
 
+    # Latched: pressure that forced this race to settle must
+    # not lift mid-hunt just because the queue drained (it
+    # drained BECAUSE batch-mates settled) and re-extend the
+    # deadline to the full floor on the next candidate wake.
+    _pressure_seen = False
+
+    def queue_pressure():
+        nonlocal _pressure_seen
+        if not _pressure_seen and _prefetch_queue_pressure():
+            _pressure_seen = True
+        return _pressure_seen
+
     def effective_exposure():
-        if pressure_shrinkable and _prefetch_queue_pressure():
+        if pressure_shrinkable and queue_pressure():
             return min(min_higher_exposure,
                        BACKGROUND_PRESSURE_EXPOSURE)
         return min_higher_exposure
@@ -4159,13 +4238,53 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     fallback_at = None
     fallback_key = None   # (rank, batch_at, seq) of the fallback
     seq = 0
+    all_candidates = []
     for rank in sorted(buckets):
         for candidate in buckets[rank]:
             candidate.seq = seq
             seq += 1
+            all_candidates.append(candidate)
+            if candidate.delay:
+                candidate.launch_event = asyncio.Event()
             task = asyncio.create_task(
                 _run_candidate(candidate, req, budget_end, background))
             pending[task] = candidate
+
+    def release_delayed():
+        """Launch a delayed candidate early once its head-start
+        field is gone.
+
+        Tier stagger / second-wave delay exists so the earlier
+        field can win without contention. When every candidate
+        with a smaller delay has already finished, nobody is
+        left for the delay to protect: the delayed candidate
+        would launch at delay expiry anyway (no winner yet), so
+        sleeping the remainder only serialises the race behind
+        a field that already lost (foreground wave 1.0s: first
+        wave dead at ~0.2s, winner asleep until 1.0s, then its
+        call+probe on top). With a live winner in hand only a
+        HIGHER tier is released -- it is what the grace clock
+        is waiting to judge, and a second-wave higher tier used
+        to sleep straight through the whole 0.3s foreground
+        grace; same/lower tiers stay asleep for the grace cut.
+        An unconfirmed fallback releases any tier: a confirmed
+        address inside the fallback grace still beats it."""
+        pending_ids = {id(c) for c in pending.values()}
+        best_live_rank = min((item[0] for item in live),
+                             default=None)
+        for candidate in pending.values():
+            event = candidate.launch_event
+            if not candidate.delay or event is None \
+                    or event.is_set() or candidate.started:
+                continue
+            if best_live_rank is not None \
+                    and candidate.rank >= best_live_rank:
+                continue
+            earlier = [c for c in all_candidates
+                       if c.delay < candidate.delay - 1e-9]
+            if earlier and not any(id(c) in pending_ids
+                                   for c in earlier):
+                event.set()
 
     def best_live():
         # Same-batch ties break by health order (seq), not by set
@@ -4263,7 +4382,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     # candidate's own call is the floor that
                     # still protects a genuinely fast flac.
                     grace = (min(tier_grace, HIGHER_TIER_GRACE)
-                             if _prefetch_queue_pressure()
+                             if queue_pressure()
                              else tier_grace)
                     grace_end = max(
                         grace_since + grace,
@@ -4341,7 +4460,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             # nothing playable there is nothing to settle for.
             poll = (pressure_shrinkable
                     and (live or fallback is not None)
-                    and not _prefetch_queue_pressure())
+                    and not queue_pressure())
             done, _ = await asyncio.wait(
                 set(pending),
                 timeout=min(remaining, 0.25) if poll else remaining,
@@ -4430,6 +4549,9 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         failed_sources.add(
                             (candidate.source["id"],
                              candidate.source.get("script_hash")))
+            # This batch may have exhausted the earlier field a
+            # delayed candidate was giving a head start to.
+            release_delayed()
     except asyncio.CancelledError:
         # The sibling phase won and cancelled this race, but
         # candidates that already completed really did fail (or
@@ -7968,8 +8090,16 @@ async def _resolve_track_inner(req, user_id, background=False,
         # races confirm inside the delay, so the search never fires.
         # No delay when there is nothing carried to race (qs tracks)
         # or the identity pick is already cached (no search cost).
-        if carried_buckets and not background and _identity_cache_peek(
-                req, search_platforms) is None:
+        # A qs-ONLY carried race gets no head start either: qs
+        # carried sources almost never win in production, so the
+        # delay never saved the search -- it only pushed the
+        # 1.3-1.5s kw search (and the pick race after it) 0.3s
+        # later on every cold qs song. Any other carried platform
+        # in the mix keeps the head start.
+        if carried_buckets and not background \
+                and set(carried) != {"qs"} \
+                and _identity_cache_peek(
+                    req, search_platforms) is None:
             await asyncio.sleep(IDENTITY_PHASE_DELAY)
             if time.monotonic() >= budget_end:
                 return None

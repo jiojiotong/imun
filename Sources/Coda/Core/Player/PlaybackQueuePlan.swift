@@ -336,6 +336,16 @@ struct PrefetchLimits: Equatable {
     /// warm-up still covers their resolve).
     static let nextOnly = Self(tracks: 1, seconds: 24 * 60, bytes: 64_000_000)
 
+    /// A playlist / mode queue that has just appeared but is not
+    /// playing yet: its first three songs land on the phone ahead
+    /// of the tap, so play-all and an early row are local files,
+    /// not a resolve plus CDN buffering. Same budget as the
+    /// playback window -- the head becomes that window the moment
+    /// it starts playing. Unmetered links only (the player gates
+    /// it): browsing must not spend cellular bytes on songs that
+    /// may never be tapped.
+    static let head = playback
+
     func window(_ candidates: [Track]) -> [Track] {
         // A NaN/negative budget admitted only the first track (or
         // none) forever; treat it as the default window's budget.
@@ -366,19 +376,26 @@ struct PrefetchLimits: Equatable {
 /// It used to open 90 seconds from the end, so an early manual skip
 /// always landed on a song that existed at best as a server-side
 /// address: the switch still paid a resolve plus CDN buffering even
-/// though the server warm-up had long finished. Two seconds in
-/// -- the current stream is sounding (the player's buffering
-/// gate holds the fill until then, and suspends it outright
-/// whenever the stream starves) and its cushion is building --
-/// the next song starts landing, so a skip after the opening
-/// seconds is a local file; waiting 8s left a run of quick
-/// skips (trying songs one after another) on the resolve +
-/// CDN path every time, even though the server warm-up had
-/// long finished. The 90-seconds-
-/// from-the-end point remains the latest the window opens (a seek
-/// or resume landing deep in the song, a short song).
+/// though the server warm-up had long finished. The window is now
+/// staged. The next song alone starts landing a few seconds in --
+/// the current stream is sounding (the player's buffering gate
+/// holds the fill until then, and suspends it outright whenever
+/// the stream starves), its start cushion is built, and the
+/// transfer runs in the background network lane that yields to
+/// the stream; opening the full window at 2s with the next song
+/// at the default service type is what starved the stream into
+/// play-two-seconds-then-stall. The full three-song window opens
+/// at 10s, widening the same window without restarting the next
+/// song's transfer. A current song playing from a local file has
+/// no stream to protect, so the player opens the full window at
+/// once. The 90-seconds-from-the-end point remains the latest
+/// the window opens (a seek or resume landing deep in the song,
+/// a short song).
 enum PrefetchWindowPlan {
-    /// Seconds of playback before the window opens on a long song.
+    /// Seconds of playback before the next song alone starts
+    /// landing on a long song.
+    static let nextOpenSeconds: TimeInterval = 3
+    /// Seconds of playback before the full window opens on a long song.
     static let earlyOpenSeconds: TimeInterval = 10
     /// The window opens no later than this long before the end.
     static let latestOpenBeforeEnd: TimeInterval = 90
@@ -395,6 +412,14 @@ enum PrefetchWindowPlan {
 
     static func shouldOpen(position: TimeInterval, duration: TimeInterval) -> Bool {
         position.isFinite && position >= openThreshold(duration: duration)
+    }
+
+    /// The staged opening: the next song alone may start landing
+    /// before the full window. Never later than the full window
+    /// itself (short songs open everything at once).
+    static func shouldOpenNext(position: TimeInterval, duration: TimeInterval) -> Bool {
+        position.isFinite
+            && position >= min(nextOpenSeconds, openThreshold(duration: duration))
     }
 }
 

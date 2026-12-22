@@ -122,10 +122,11 @@ struct PlaybackQueuePlanTests {
             try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
     }
 
-    @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() {
-        // A 4-minute song: the fill opens 10s in. At 2s it landed
-        // exactly when the playing stream had only its start-up
-        // cushion, and the next song's download starved it into
+    @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() throws {
+        // A 4-minute song: the full fill opens 10s in. At 2s it
+        // landed exactly when the playing stream had only its
+        // start-up cushion, and the next song's download (then
+        // at the default service type) starved it into
         // play-two-seconds-then-stall on device; by 10s the
         // stream's buffer is built and the fill yields to it.
         #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 10)
@@ -138,6 +139,18 @@ struct PlaybackQueuePlanTests {
         #expect(PrefetchWindowPlan.shouldOpen(position: 0, duration: 60))
         // A bogus position never opens the window.
         #expect(!PrefetchWindowPlan.shouldOpen(position: .nan, duration: 240))
+        // The staged opening: the next song alone may land from
+        // 3s (sounding, background lane, suspends on a stall),
+        // never before, and never later than the full window.
+        #expect(!PrefetchWindowPlan.shouldOpenNext(position: 2.9, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpenNext(position: 3, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpenNext(position: 0, duration: 60))
+        #expect(!PrefetchWindowPlan.shouldOpenNext(position: .nan, duration: 240))
+        // A just-appeared playlist head fills its first three
+        // songs ahead of the tap, first song included.
+        #expect(PrefetchLimits.head.tracks == 3)
+        #expect(PrefetchLimits.head.window(
+            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1, 2, 3])
     }
 
     @Test func countAndDurationLimitsStopAtFirstExcess() throws {
@@ -225,7 +238,8 @@ struct QueuePrefetchTests {
                         completion: { track, scope in log.kept(track.id, scope: scope) })
     }
 
-    private func request(_ ids: [Int], scope: String? = "a", pending: Set<Int> = []) throws -> QueuePrefetchRequest {
+    private func request(_ ids: [Int], scope: String? = "a", pending: Set<Int> = [],
+                         limits: PrefetchLimits? = nil) throws -> QueuePrefetchRequest {
         // Production passes the upcoming tracks only (the current
         // song, id 1 here, is not in the window unless a repeat
         // wrap puts its next occurrence there). The helper takes
@@ -233,7 +247,7 @@ struct QueuePrefetchTests {
         // drops it, matching that contract.
         .init(scope: scope, currentTrackID: 1,
               tracks: try ids.filter { $0 != 1 }.map { try queueTrack($0) }, quality: "exhigh",
-              pendingDownloadTrackIDs: pending)
+              pendingDownloadTrackIDs: pending, limits: limits)
     }
 
     @Test func fillsTheCacheWithUpcomingSongsInOrder() async throws {
@@ -295,6 +309,51 @@ struct QueuePrefetchTests {
         try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
         #expect(log.resolved == [2, 2])
         #expect(try await cache.entry(for: 2, requestedQuality: "exhigh") != nil)
+    }
+
+    @Test func wideningTheWindowMidFlightDoesNotRestartTheNextSong() async throws {
+        // The staged opening: next song alone a few seconds in,
+        // full window at 10s. The widening update must not cancel
+        // and re-resolve/re-download the song already landing --
+        // that discarded its partial transfer exactly when a
+        // skip was most likely -- and the added songs fill after
+        // it with the accounting intact.
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = QueuePrefetcher(
+            cache: cache, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                if track.id == 2 {
+                    // Still resolving when the window widens.
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                return .init(url: server.url, servedQuality: "exhigh",
+                             byteCount: Int64(fixture.data.count), fileExtension: "mp3")
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) })
+
+        prefetcher.update(try request([1, 2], limits: .nextOnly))
+        try await waitForPrefetch { log.resolved == [2] }
+        prefetcher.update(try request([1, 2, 3, 4], limits: .playback))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3, 4] }
+        // Each song resolved once; the next song first.
+        #expect(log.resolved.first == 2 && log.resolved.sorted() == [2, 3, 4])
+        #expect(log.kept.map(\.0) == [2, 3, 4])
+    }
+
+    @Test func wideningAfterTheNextSongLandedFillsOnlyTheAddedSongs() async throws {
+        let fixture = try OfflineAudioFixture(), (cache, directory) = makeCache(), log = Log()
+        let server = try await AudioFixtureServer(fixture: fixture, mode: .sequential)
+        defer { server.stop(); try? FileManager.default.removeItem(at: directory) }
+        let prefetcher = prefetcher(cache: cache, server: server, fixture: fixture, log: log)
+
+        prefetcher.update(try request([1, 2], limits: .nextOnly))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
+        prefetcher.update(try request([1, 2, 3], limits: .playback))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
+        #expect(log.resolved == [2, 3])
     }
 
     @Test func skipsDownloadedCachedAndPendingSongsAndRevisitsAfterCancellation() async throws {

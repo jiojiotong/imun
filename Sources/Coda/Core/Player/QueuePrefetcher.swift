@@ -151,6 +151,30 @@ final class QueuePrefetcher {
             }
             return
         }
+        // A pure widening of the same window -- the staged
+        // opening (next song alone a few seconds in, the full
+        // three-song window at 10s) -- must not cancel and
+        // restart the transfer already under way: cancelling
+        // discarded the next song's partial download and started
+        // it over exactly when a skip was most likely. Keep the
+        // visited/settled/byte accounting, swap the request, and
+        // let the running worker finish its captured tracks; its
+        // completion restarts on the widened request, whose
+        // visited set already covers the songs it landed. A
+        // widening that arrives after the worker finished (or
+        // stopped on the narrower budget) starts it again here.
+        // An update carrying a
+        // request is the player's "sound is back" signal (it
+        // suspends instead while buffering), so a widening that
+        // lands on a suspended window resumes it too, exactly as
+        // a replacement request would.
+        if let next, let old = request, isWidening(from: old, to: next) {
+            request = next
+            windowStopped = false
+            suspended = false
+            if worker == nil { startWorker(next) }
+            return
+        }
         cancel()
         request = next
         completedTrackIDs = []
@@ -197,12 +221,45 @@ final class QueuePrefetcher {
     /// still-valid paused window from a stale one.
     var currentRequest: QueuePrefetchRequest? { request }
 
+    /// Same window, strictly more of it: same scope, current
+    /// song, quality and network allowance, the old tracks a
+    /// prefix of the new ones, and no limit narrower. Anything
+    /// else (a different queue, a quality change, a network
+    /// change narrowing the window) replaces the window as
+    /// before.
+    private func isWidening(from old: QueuePrefetchRequest, to new: QueuePrefetchRequest) -> Bool {
+        guard old.scope == new.scope,
+              old.currentTrackID == new.currentTrackID,
+              old.quality == new.quality,
+              old.allowsExpensiveNetwork == new.allowsExpensiveNetwork,
+              new.tracks.count >= old.tracks.count,
+              Array(new.tracks.prefix(old.tracks.count)) == old.tracks
+        else { return false }
+        let oldLimits = old.limits ?? limits
+        let newLimits = new.limits ?? limits
+        guard newLimits.tracks >= oldLimits.tracks,
+              newLimits.bytes >= oldLimits.bytes,
+              newLimits.seconds >= oldLimits.seconds
+        else { return false }
+        return new.tracks.count > old.tracks.count || newLimits != oldLimits
+    }
+
     private func startWorker(_ request: QueuePrefetchRequest) {
         let ticket = generation
         worker = Task { [weak self] in
             guard let self, self.isCurrent(ticket) else { return }
             await self.run(request, ticket: ticket)
-            if self.isCurrent(ticket) { self.worker = nil }
+            guard self.isCurrent(ticket) else { return }
+            self.worker = nil
+            // The window widened while this worker ran its
+            // captured tracks (or stopped on the narrower
+            // budget): continue on the widened request with the
+            // accounting intact instead of leaving the added
+            // songs unfilled for the rest of the song.
+            if let current = self.request, current != request, !self.suspended {
+                self.windowStopped = false
+                self.startWorker(current)
+            }
         }
     }
 

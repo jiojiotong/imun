@@ -676,6 +676,17 @@ final class PlayerService: ObservableObject {
     /// The queue cache-fill window opens once per current track;
     /// the warm-up check above is the one that may repeat.
     private var queuePrefetchWindowTrackID: Int?
+    /// The staged opening's first stage (next song alone) also
+    /// opens once per current track, a few seconds before the
+    /// full window above.
+    private var queuePrefetchNextTrackID: Int?
+    /// Local fill for a playlist / mode queue that has just
+    /// appeared but is not playing yet: its first songs land on
+    /// the phone ahead of the tap (see `warmPlaylistHead`). Its
+    /// own worker so browsing never disturbs the playing queue's
+    /// window; it only runs while nothing is playing, so the two
+    /// never split the link.
+    private let headPrefetcher = QueuePrefetcher()
 
     private enum ResolvedURLLoadResult {
         case loaded
@@ -1804,16 +1815,29 @@ final class PlayerService: ObservableObject {
         } else {
             warmNextSourceIfNeeded()
         }
-        // The queue cache-fill window opens early (see
-        // PrefetchWindowPlan): 10s into the song the next tracks
-        // start landing on the phone, so
-        // an early skip is a local file instead of a resolve plus
-        // CDN buffering. The old 90s-from-the-end opening left
-        // every skip before that point on the network path.
+        // The queue cache-fill window opens in stages (see
+        // PrefetchWindowPlan): the next song alone starts landing
+        // a few seconds in, the full three-song window at 10s --
+        // widening the same window, not restarting it -- so an
+        // early skip is a local file instead of a resolve plus
+        // CDN buffering. A current song playing from a local
+        // file has no stream to protect, so its full window
+        // opens at once. The old 90s-from-the-end opening left
+        // every skip before that point on the network path, and
+        // waiting the whole 10s for even the next song left a
+        // run of quick skips on it too.
         if isPlaying, duration.isFinite, duration > 0,
-           PrefetchWindowPlan.shouldOpen(position: seconds, duration: duration),
+           PrefetchWindowPlan.shouldOpenNext(position: seconds, duration: duration),
+           currentTrack?.id != queuePrefetchNextTrackID {
+            queuePrefetchNextTrackID = currentTrack?.id
+            scheduleUpdatePrefetch()
+        }
+        if isPlaying, duration.isFinite, duration > 0,
+           PrefetchWindowPlan.shouldOpen(position: seconds, duration: duration)
+               || engine.sourceURL?.isFileURL == true,
            currentTrack?.id != queuePrefetchWindowTrackID {
             queuePrefetchWindowTrackID = currentTrack?.id
+            queuePrefetchNextTrackID = currentTrack?.id
             scheduleUpdatePrefetch()
         }
         if isPlaying,
@@ -2998,6 +3022,12 @@ final class PlayerService: ObservableObject {
         endOfTrackClock = nil
         warmAttempt = nil
         queuePrefetchWindowTrackID = nil
+        queuePrefetchNextTrackID = nil
+        // A song is starting: the speculative head fill yields
+        // the link to it (whatever it already landed stays in
+        // the cache and plays instantly; the playing queue's
+        // own window takes over the songs after this one).
+        headPrefetcher.update(nil)
         playbackAccountID = ImunServerAPI.isConfigured
             ? ImunServerAPI.shared.userID
             : AccountStore.shared.profile?.userId
@@ -4086,7 +4116,14 @@ final class PlayerService: ObservableObject {
     /// browsing playlists cannot starve playback. Same cooldown
     /// shape as the next-track warm: accepted repeats after
     /// 3 minutes, failures retry after 30s.
+    ///
+    /// The server warm alone still left the tap itself paying
+    /// CDN buffering: the address was warm, the bytes were not
+    /// on the phone. So the head's first songs also land in the
+    /// local cache ahead of the tap (`prefetchPlaylistHead`),
+    /// under stricter gates than the server warm.
     func warmPlaylistHead(_ tracks: [Track]) {
+        prefetchPlaylistHead(tracks)
         // A head asked for while a warm is in flight is not
         // dropped: the latest one warms when it lands (the
         // next-track warm already re-checks this way).
@@ -4127,7 +4164,63 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Lands a just-appeared playlist / mode queue's first songs
+    /// in the local cache before the tap, so play-all and the
+    /// first skips are local files. Speculative bytes, so the
+    /// gates are stricter than the playing queue's window:
+    /// unmetered link only (browsing must not spend cellular
+    /// data on songs that may never be tapped -- the server
+    /// warm still covers their resolve), cache enabled, and
+    /// nothing playing or resolving and no paused queue window
+    /// still filling, so it never splits the link with the
+    /// stream or the real next tracks. `startPlaying` cancels
+    /// it; whatever already landed plays instantly and the
+    /// queue window takes over from there. Re-asking with the
+    /// same head is a no-op in the prefetcher, so a page that
+    /// warms twice (seeded snapshot, then fresh detail) does
+    /// not restart the fill.
+    private func prefetchPlaylistHead(_ tracks: [Track]) {
+        guard SettingsManager.shared.enableAudioCache,
+              QueuePrefetcher.permits(network: networkState,
+                                      lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled),
+              !isPlaying, trackResolution == nil,
+              queuePrefetcher.currentRequest == nil
+        else {
+            headPrefetcher.update(nil)
+            return
+        }
+        var seen: Set<Int> = []
+        let head = PrefetchLimits.head.window(
+            tracks.filter { seen.insert($0.id).inserted })
+        guard !head.isEmpty else {
+            headPrefetcher.update(nil)
+            return
+        }
+        let scope = offlineAccountScope
+        let pending = Set(DownloadManager.shared.pendingJobs
+            .filter { $0.accountScope == scope }.map(\.track.id))
+        // No current song: 0 is the sentinel, the window is the
+        // head itself, first song included.
+        headPrefetcher.update(QueuePrefetchRequest(
+            scope: scope, currentTrackID: 0, tracks: head,
+            quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
+            pendingDownloadTrackIDs: pending, limits: .head,
+            allowsExpensiveNetwork: false))
+    }
+
     private func updatePrefetch() {
+        // The speculative head fill only runs while nothing is
+        // playing on an unmetered link; a resume, a switch to
+        // cellular, Low Power or turning the cache off stops it
+        // here (its triggers are the same publishers that re-run
+        // this). Starting a song cancels it in `startPlaying`.
+        if isPlaying
+            || !SettingsManager.shared.enableAudioCache
+            || !QueuePrefetcher.permits(
+                network: networkState,
+                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            headPrefetcher.update(nil)
+        }
         // Buffering / still resolving the current song: hold the
         // existing window instead of letting its downloads compete
         // with the stream that is already starving (or with the
@@ -4157,21 +4250,36 @@ final class PlayerService: ObservableObject {
             if currentTrack == nil { queuePrefetcher.update(nil) }
             return
         }
-        // The local cache fill opens early in the song (the clock
-        // re-triggers then; see PrefetchWindowPlan). Before that
-        // point it would compete with the current song's own
-        // start-up buffering; the server warm-up above covers a
-        // skip in the first seconds. Once opened for this track
-        // the window stays open (a seek back to the start does
-        // not cancel downloads already under way).
-        if isPlaying,
-           !PrefetchWindowPlan.shouldOpen(position: livePlaybackTime, duration: duration),
-           queuePrefetchWindowTrackID != current.id {
+        // The local cache fill opens in stages (the clock
+        // re-triggers at each stage; see PrefetchWindowPlan):
+        // the next song alone a few seconds in -- sounding, not
+        // buffering, background lane, suspended outright if the
+        // stream starves -- then the full window at 10s, widening
+        // the same window without restarting the next song's
+        // transfer. Before the first stage it would compete with
+        // the current song's own start-up buffering; the server
+        // warm-up above covers a skip in the first seconds. A
+        // current song playing from a local file has no stream
+        // to protect, so its full window opens at once and a run
+        // of skips stays on local files. Once a stage has opened
+        // for this track it stays open (a seek back to the start
+        // does not cancel downloads already under way).
+        let fullWindowOpen = queuePrefetchWindowTrackID == current.id
+            || PrefetchWindowPlan.shouldOpen(position: livePlaybackTime, duration: duration)
+            || engine.sourceURL?.isFileURL == true
+        let nextWindowOpen = fullWindowOpen
+            || queuePrefetchNextTrackID == current.id
+            || PrefetchWindowPlan.shouldOpenNext(position: livePlaybackTime, duration: duration)
+        if isPlaying, !nextWindowOpen {
             queuePrefetcher.update(nil)
             return
         }
-        let limits = QueuePrefetcher.permits(network: networkState,
-                                             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        // Until the full window opens, only the next song lands
+        // (on a metered link that is the whole window anyway);
+        // the widening update at 10s adds the songs after it.
+        let limits = fullWindowOpen
+            && QueuePrefetcher.permits(network: networkState,
+                                       lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
             ? PrefetchLimits.playback : PrefetchLimits.nextOnly
         let upcoming = limits.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
@@ -4677,7 +4785,9 @@ final class PlayerService: ObservableObject {
         headWarmAttempt = nil
         pendingHeadWarmTracks = nil
         queuePrefetchWindowTrackID = nil
+        queuePrefetchNextTrackID = nil
         queuePrefetcher.update(nil)
+        headPrefetcher.update(nil)
         showNowPlaying = false
         audioQualityBadgeState = nil
         lyricsLoad?.task.cancel(); lyricsLoad = nil
