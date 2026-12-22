@@ -1792,8 +1792,8 @@ final class PlayerService: ObservableObject {
             warmNextSourceIfNeeded()
         }
         // The queue cache-fill window opens early (see
-        // PrefetchWindowPlan): 8s into the song the next tracks
-        // start landing on the phone at low transfer priority, so
+        // PrefetchWindowPlan): 2s into the song the next tracks
+        // start landing on the phone, so
         // an early skip is a local file instead of a resolve plus
         // CDN buffering. The old 90s-from-the-end opening left
         // every skip before that point on the network path.
@@ -3492,7 +3492,7 @@ final class PlayerService: ObservableObject {
         // Remote streams get a deep buffer whatever tier was
         // served (an unknown tier used to fall to the 8s floor
         // even when the bytes were lossless): with the cache fill
-        // opening 8s into the song, an 8s cushion is what a
+        // opening 2s into the song, an 8s cushion is what a
         // marginal CDN drains between underruns. Local files
         // cannot underrun on the network and keep the floor.
         let extendedBuffer = !asset.url.isFileURL
@@ -4097,13 +4097,18 @@ final class PlayerService: ObservableObject {
         // and the same request resumes the fill.
         if isPlaying, isBuffering || trackResolution != nil,
            SettingsManager.shared.enableAudioCache,
-           QueuePrefetcher.permits(network: networkState,
-                                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+           QueuePrefetcher.permitsNextOnly(network: networkState,
+                                           lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
             queuePrefetcher.suspend()
             return
         }
+        // A metered network still lands the next song (only that
+        // one -- see PrefetchLimits.nextOnly); Low Data Mode and
+        // Low Power land nothing. Gating the whole fill on an
+        // unmetered link left cellular switches buffering from
+        // the CDN despite the server warm-up.
         guard SettingsManager.shared.enableAudioCache,
-              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+              QueuePrefetcher.permitsNextOnly(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { queuePrefetcher.update(nil); return }
         guard !isBuffering, let current = currentTrack else {
             if currentTrack == nil { queuePrefetcher.update(nil) }
@@ -4122,13 +4127,17 @@ final class PlayerService: ObservableObject {
             queuePrefetcher.update(nil)
             return
         }
-        let upcoming = PrefetchLimits.playback.window(nextCandidates().map(\.track))
+        let limits = QueuePrefetcher.permits(network: networkState,
+                                             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+            ? PrefetchLimits.playback : PrefetchLimits.nextOnly
+        let upcoming = limits.window(nextCandidates().map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let scope = offlineAccountScope
         let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))
         let request = QueuePrefetchRequest(scope: scope, currentTrackID: current.id, tracks: upcoming,
                                      quality: SettingsManager.shared.preferredPlaybackQuality.rawValue,
-                                     pendingDownloadTrackIDs: pending)
+                                     pendingDownloadTrackIDs: pending, limits: limits,
+                                     allowsExpensiveNetwork: networkState.expensive)
         // Paused: keep a still-valid window downloading instead of
         // cancelling it and re-resolving every address on resume.
         // But a queue/quality change while paused used to leave

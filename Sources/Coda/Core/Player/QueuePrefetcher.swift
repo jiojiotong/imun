@@ -7,10 +7,33 @@ struct QueuePrefetchRequest: Equatable {
     let tracks: [Track]
     let quality: String
     let pendingDownloadTrackIDs: Set<Int>
+    /// Window budget for this request; nil keeps the prefetcher's
+    /// own limits. The player narrows it to the next song only on
+    /// a metered network (see `PrefetchLimits.nextOnly`), so a
+    /// network change that widens/narrows the window is a new
+    /// request, not a silent continuation of the old budget.
+    let limits: PrefetchLimits?
+    /// The transfer may use a metered (cellular) link. Only the
+    /// next song is ever fetched that way; the bytes are the same
+    /// ones playing it would spend, just earlier.
+    let allowsExpensiveNetwork: Bool
+
+    init(scope: String?, currentTrackID: Int, tracks: [Track], quality: String,
+         pendingDownloadTrackIDs: Set<Int>, limits: PrefetchLimits? = nil,
+         allowsExpensiveNetwork: Bool = false) {
+        self.scope = scope
+        self.currentTrackID = currentTrackID
+        self.tracks = tracks
+        self.quality = quality
+        self.pendingDownloadTrackIDs = pendingDownloadTrackIDs
+        self.limits = limits
+        self.allowsExpensiveNetwork = allowsExpensiveNetwork
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.scope == rhs.scope && lhs.currentTrackID == rhs.currentTrackID && lhs.tracks == rhs.tracks
-            && lhs.quality == rhs.quality
+            && lhs.quality == rhs.quality && lhs.limits == rhs.limits
+            && lhs.allowsExpensiveNetwork == rhs.allowsExpensiveNetwork
     }
 }
 
@@ -102,6 +125,16 @@ final class QueuePrefetcher {
         network.connected && !network.expensive && !network.constrained && !lowPower
     }
 
+    /// The next song alone may land on a metered network: gating
+    /// the whole fill on an unmetered link meant cellular
+    /// listening got only the server warm-up -- a fast resolve,
+    /// then the switch still buffered the stream from the CDN,
+    /// so the prefetch felt like it did nothing. Low Data Mode
+    /// (`constrained`) and Low Power still fill nothing.
+    nonisolated static func permitsNextOnly(network: DownloadNetworkState, lowPower: Bool) -> Bool {
+        network.connected && !network.constrained && !lowPower
+    }
+
     func update(_ next: QueuePrefetchRequest?) {
         // Pending explicit downloads are handled by the background session.
         let pending = next?.pendingDownloadTrackIDs ?? []
@@ -176,6 +209,7 @@ final class QueuePrefetcher {
     private func isCurrent(_ ticket: Int) -> Bool { ticket == generation && !Task.isCancelled }
 
     private func run(_ request: QueuePrefetchRequest, ticket: Int) async {
+        let limits = request.limits ?? self.limits
         let tracks = limits.window(request.tracks)
         // Resolve the whole window's addresses concurrently, but
         // pipeline the downloads behind them: the fill loop awaits
@@ -197,13 +231,13 @@ final class QueuePrefetcher {
         // a replaced window's resolves must not run to completion
         // and compete with the new window's.
         await withTaskCancellationHandler {
-            await fill(tracks, request: request, ticket: ticket, resolveTasks: resolveTasks)
+            await fill(tracks, request: request, limits: limits, ticket: ticket, resolveTasks: resolveTasks)
         } onCancel: {
             resolveTasks.values.forEach { $0.cancel() }
         }
     }
 
-    private func fill(_ tracks: [Track], request: QueuePrefetchRequest, ticket: Int,
+    private func fill(_ tracks: [Track], request: QueuePrefetchRequest, limits: PrefetchLimits, ticket: Int,
                       resolveTasks: [Int: Task<QueuePrefetchSource?, Error>]) async {
         var prefetched = resolveTasks
         // Resolves for songs the window never reaches (budget stop,
@@ -216,6 +250,9 @@ final class QueuePrefetcher {
         // fill for the whole delay; now later tracks fill first
         // and the retry runs when its delay expires.
         var retryNotBefore: [Int: Date] = [:]
+        // The first song actually transferred is the one a skip
+        // lands on soonest; it gets the fast lane in store().
+        var downloadedAny = false
         while true {
             let now = Date()
             guard let track = tracks.first(where: {
@@ -292,10 +329,13 @@ final class QueuePrefetcher {
                 let remainingBytes = limits.bytes - windowBytes
                 guard remainingBytes > 0 else { windowStopped = true; return }
                 let stored = try await store(source, track: track, quality: request.quality,
-                                             limitMB: limitMB, maximumEntryBytes: remainingBytes, ticket: ticket)
+                                             limitMB: limitMB, maximumEntryBytes: remainingBytes, ticket: ticket,
+                                             allowsExpensiveNetwork: request.allowsExpensiveNetwork,
+                                             isNextTrack: !downloadedAny)
                 guard isCurrent(ticket) else { return }
                 guard let stored else { continue }
                 windowBytes += stored
+                downloadedAny = true
                 await completion(track, request.scope)
                 if isCurrent(ticket) { completedTrackIDs.append(track.id) }
             } catch {
@@ -395,19 +435,30 @@ final class QueuePrefetcher {
     /// the cache would not keep it: too large for the limit, cleared meanwhile,
     /// or of a type it cannot name.
     private func store(_ source: QueuePrefetchSource, track: Track, quality: String, limitMB: Int,
-                       maximumEntryBytes: Int64, ticket: Int) async throws -> Int64? {
+                       maximumEntryBytes: Int64, ticket: Int,
+                       allowsExpensiveNetwork: Bool = false,
+                       isNextTrack: Bool = false) async throws -> Int64? {
         var urlRequest = URLRequest(url: source.url)
         // Idle timeout: the single worker used to hang forever on
         // a stalled CDN (URLSession's default resource timeout is
         // days), so the rest of the window never prefetched.
         urlRequest.timeoutInterval = 30
-        // Background service type, not just low task priority:
-        // priority only orders tasks inside one session and
-        // throttles nothing, so a lossless fill still saturated
-        // the link next to the playing stream's avStreaming
-        // traffic. The system yields background transfers to it.
-        urlRequest.networkServiceType = .background
-        urlRequest.allowsExpensiveNetworkAccess = false
+        // Background service type for the songs after next, not
+        // just low task priority: priority only orders tasks
+        // inside one session and throttles nothing, so a lossless
+        // fill still saturated the link next to the playing
+        // stream's avStreaming traffic. The system yields
+        // background transfers to it. The next song itself is
+        // what a skip lands on, so it transfers at the default
+        // service type -- in the background lane a lossless next
+        // song could still be in flight when the skip came, and
+        // the switch buffered like nothing had been prefetched.
+        // The buffering suspend still yields the whole link to
+        // the playing stream whenever it starves.
+        if !isNextTrack {
+            urlRequest.networkServiceType = .background
+        }
+        urlRequest.allowsExpensiveNetworkAccess = allowsExpensiveNetwork
         urlRequest.allowsConstrainedNetworkAccess = false
         // Cap the transfer at this song's remaining window budget
         // (and the cache's per-entry ceiling): an unknown-size song
@@ -416,8 +467,11 @@ final class QueuePrefetcher {
         let cap = min(maximumEntryBytes, AudioCache.automaticPlaybackEntryMaximumBytes)
         let (temporary, response) = try await download(urlRequest, cap)
         let fileManager = FileManager.default
+        // The downloaded file, renamed below once its real type
+        // is known; cleanup follows the rename.
+        var downloaded = temporary
         var kept = false
-        defer { if !kept { try? fileManager.removeItem(at: temporary) } }
+        defer { if !kept { try? fileManager.removeItem(at: downloaded) } }
         guard isCurrent(ticket) else { return nil }
         let http = response as? HTTPURLResponse
         guard let http, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
@@ -435,11 +489,42 @@ final class QueuePrefetcher {
         }
         guard byteCount <= maximumEntryBytes,
               CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
+        // Name the file by its real type BEFORE probing it. The
+        // transfer lands as `prefetch-<uuid>.part`, and
+        // AVURLAsset picks its parser from the extension: on a
+        // `.part` file the duration load fails / is indefinite,
+        // so the probe below read every real song (>30s) as
+        // unmeasured and discarded the download it had just
+        // finished -- the cache fill ran, spent the bytes, and
+        // kept nothing, leaving only the server warm-up. (The
+        // tests never saw it: their tracks are 3s, under the
+        // probe gate.) An extension the URL/content type cannot
+        // name (extensionless signed URL, octet-stream) is
+        // sniffed from the file's own header instead of
+        // discarding a complete song for want of a name.
+        let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
+        var fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
+            ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType)
+        if fileExtension == nil
+            || CachingAudioResourceLoader.resourceContentType(for: fileExtension!) == nil {
+            fileExtension = Self.sniffedFileExtension(of: temporary) ?? fileExtension
+        }
+        guard let fileExtension else { return nil }
+        if temporary.pathExtension.lowercased() != fileExtension {
+            let named = temporary.deletingPathExtension()
+                .appendingPathExtension(fileExtension)
+            do {
+                try fileManager.moveItem(at: temporary, to: named)
+                downloaded = named
+            } catch {
+                return nil
+            }
+        }
         // Duration probe: a spoken notice must not enter the cache
         // as the song (playback would reject and evict it, but the
         // window budget was spent fetching it).
         if track.duration > 30 {
-            let seconds = (try? await AVURLAsset(url: temporary).load(.duration).seconds) ?? -1
+            let seconds = (try? await AVURLAsset(url: downloaded).load(.duration).seconds) ?? -1
             guard isCurrent(ticket) else { return nil }
             // A spoken notice is a few seconds whatever the song's
             // length; the old >60s gate cached notices as short
@@ -451,18 +536,16 @@ final class QueuePrefetcher {
             guard seconds.isFinite, seconds >= 0 else { return nil }
             if seconds < min(15, track.duration / 2) { return nil }
         }
-        let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
-        guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
-            ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
                                                  source: source.source, fileExtension: fileExtension,
                                                  maximumSizeMB: limitMB, maximumEntryBytes: maximumEntryBytes)
         do {
             // Same-volume move, but still file IO on the main actor.
             let partial = session.partialFileURL
+            let fileToMove = downloaded
             try await Task.detached(priority: .utility) {
                 try FileManager.default.removeItem(at: partial)
-                try FileManager.default.moveItem(at: temporary, to: partial)
+                try FileManager.default.moveItem(at: fileToMove, to: partial)
             }.value
             kept = true
         } catch {
@@ -491,6 +574,27 @@ final class QueuePrefetcher {
         }
     }
 
+    /// The audio type a downloaded file's own header declares,
+    /// for addresses that carry no usable extension and a
+    /// generic content type. Only formats the cache can name
+    /// and the deck can play.
+    nonisolated static func sniffedFileExtension(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 16), head.count >= 4 else { return nil }
+        let bytes = [UInt8](head)
+        func ascii(_ range: Range<Int>) -> String {
+            String(bytes: bytes[range], encoding: .ascii) ?? ""
+        }
+        if ascii(0..<4) == "fLaC" { return "flac" }
+        if ascii(0..<3) == "ID3" { return "mp3" }
+        if ascii(0..<4) == "OggS" { return "ogg" }
+        if bytes.count >= 12, ascii(0..<4) == "RIFF", ascii(8..<12) == "WAVE" { return "wav" }
+        if bytes.count >= 8, ascii(4..<8) == "ftyp" { return "m4a" }
+        // MPEG audio frame sync without an ID3 tag.
+        if bytes[0] == 0xFF, bytes[1] & 0xE0 == 0xE0, bytes[1] & 0x06 != 0 { return "mp3" }
+        return nil
+    }
 
     /// Default transfer with a hard byte cap: aborts as soon as the
     /// declared Content-Length or the received bytes exceed the

@@ -516,6 +516,14 @@ struct PlayerArtworkFrame: ViewModifier {
             .frame(width: size, height: size)
             .clipShape(shape)
             .contentShape(shape)
+            // Large player covers get the same hairline border as the
+            // portrait artwork card; small header/dock covers stay
+            // borderless.
+            .overlay {
+                if style == .detail, size > 100 {
+                    shape.strokeBorder(.white.opacity(0.28), lineWidth: 0.5)
+                }
+            }
     }
 }
 

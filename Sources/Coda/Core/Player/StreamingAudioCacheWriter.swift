@@ -27,8 +27,14 @@ final class StreamingAudioCacheWriter {
                     Task { @MainActor in
                         do {
                             let completed = try result.get()
+                            // An opaque address with a generic
+                            // content type names nothing; sniff
+                            // the bytes instead of discarding a
+                            // complete song (same fallback as
+                            // the queue prefetcher).
                             guard SettingsManager.shared.enableAudioCache,
-                                  let ext = fileExtension(url: url, contentType: completed.contentType) else {
+                                  let ext = fileExtension(url: url, contentType: completed.contentType)
+                                    ?? QueuePrefetcher.sniffedFileExtension(of: session.partialFileURL) else {
                                 try? await cache.discard(session)
                                 return
                             }

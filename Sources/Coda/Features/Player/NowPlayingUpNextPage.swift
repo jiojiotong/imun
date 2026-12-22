@@ -63,7 +63,12 @@ struct NowPlayingUpNextPage: View, Equatable {
     }
 
     private var artwork: some View {
-        CachedAsyncImage(url: artworkURL) {
+        // Mirror the real artwork page's inset card: same side
+        // margins, corner radius and hairline border, same height,
+        // so the revealed preview and the page it becomes line up.
+        let cardShape = RoundedRectangle(cornerRadius: NowPlayingArtworkCardMetrics.cornerRadius,
+                                         style: .continuous)
+        return CachedAsyncImage(url: artworkURL) {
             ZStack {
                 Color.white.opacity(0.06)
                 Image(systemName: "music.note")
@@ -71,15 +76,20 @@ struct NowPlayingUpNextPage: View, Equatable {
                     .foregroundStyle(.white.opacity(0.3))
             }
         }
-        .frame(width: width)
+        .frame(width: max(0, width - NowPlayingArtworkCardMetrics.horizontalMargin * 2))
         .frame(maxHeight: .infinity)
-        .clipped()
         .overlay(alignment: .bottom) {
             LinearGradient(colors: [.clear, Color.black.opacity(0.42)],
                            startPoint: .top, endPoint: .bottom)
                 .frame(height: 110)
                 .allowsHitTesting(false)
         }
+        .clipShape(cardShape)
+        .overlay {
+            cardShape.strokeBorder(.white.opacity(NowPlayingArtworkCardMetrics.borderOpacity),
+                                   lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
+        }
+        .shadow(color: .black.opacity(0.34), radius: 26, y: 15)
     }
 
     private var metadata: some View {

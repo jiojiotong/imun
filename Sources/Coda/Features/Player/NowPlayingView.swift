@@ -826,7 +826,10 @@ struct NowPlayingView: View {
         .accessibilityIdentifier("portraitNowPlaying")
     }
 
-    private var portraitUsesFullBleedArtwork: Bool {
+    /// Phone portrait shows the inset artwork card (and the compact
+    /// bottom gaps / title actions that go with it); iPad portrait
+    /// keeps its centred square card.
+    private var portraitUsesPhoneArtworkCard: Bool {
         UIDevice.current.userInterfaceIdiom == .phone
     }
 
@@ -876,13 +879,13 @@ struct NowPlayingView: View {
             // renders with, or the placeholder below disagrees with the
             // real controls and the artwork column absorbs the error.
             let metrics = ControlMetrics(width: controlsWidth,
-                                         compactGaps: portraitUsesFullBleedArtwork)
+                                         compactGaps: portraitUsesPhoneArtworkCard)
             let controlsHeight = metrics.totalHeight
             let coverSize = max(0, min(width,
                 available.size.height - controlsHeight - iPadMetadataHeight - 32))
             VStack(spacing: 0) {
-                if portraitUsesFullBleedArtwork {
-                    portraitFullBleedArtworkLink(fullWidth: fullWidth)
+                if portraitUsesPhoneArtworkCard {
+                    portraitArtworkCardLink(fullWidth: fullWidth)
                         .background {
                             if measuresArtwork {
                                 GeometryReader { geometry in
@@ -1004,8 +1007,8 @@ struct NowPlayingView: View {
     private func portraitSharedArtwork(expanded: Bool, headerLeading: CGFloat) -> some View {
         if portraitArtworkPageFrame.width > 0 {
             let frame = expanded ? portraitArtworkPageFrame : CGRect(x: headerLeading, y: 0, width: 72, height: 72)
-            let fullBleed = portraitUsesFullBleedArtwork
-            let pausedInset = expanded && !player.isPlaying && !fullBleed ? frame.width * (1 - 0.74) / 2 : 0
+            let isPhoneCard = portraitUsesPhoneArtworkCard
+            let pausedInset = expanded && !player.isPlaying && !isPhoneCard ? frame.width * (1 - 0.74) / 2 : 0
             let insetFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             // Never let the overlay cover the song title: keep its bottom
             // edge at least the metadata row's 20pt top padding above the
@@ -1016,14 +1019,14 @@ struct NowPlayingView: View {
             // bottom edge would otherwise slice across the title. When the
             // frames agree this clamp is a no-op. (Computed as a ternary:
             // a mutating if inside @ViewBuilder is parsed as a View. Clamp
-            // applies to both idioms, not only full-bleed: the iPad card
-            // bounce can also reach the title.)
+            // applies to both idioms: the iPad card bounce can also
+            // reach the title.)
             let maxBottom = portraitMetadataTop - 20
             let displayedFrame = expanded && portraitMetadataTop > 0 && insetFrame.maxY > maxBottom
                 ? CGRect(x: insetFrame.minX, y: insetFrame.minY,
                          width: insetFrame.width, height: max(0, maxBottom - insetFrame.minY))
                 : insetFrame
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, fullBleed: fullBleed, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
+            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying, isPhoneCard: isPhoneCard, panelHeight: portraitArtworkPageFrame.height, trackID: player.currentTrack?.id)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
@@ -1056,23 +1059,32 @@ struct NowPlayingView: View {
     }
 
     // 须 @ViewBuilder：无专辑时须回 Color.clear，否则 some View 无返回值编不过
+    /// The phone artwork card's slot (tap target and the frame the
+    /// shared artwork overlay is measured from): inset from both
+    /// screen edges so the blurred backdrop frames the cover, but
+    /// the flexible height is untouched, so the card is exactly as
+    /// tall as the old full-bleed panel and nothing below it moves.
+    /// The column centres this slot, so the overflow past the
+    /// column width splits evenly into the two side margins.
     @ViewBuilder
-    private func portraitFullBleedArtworkLink(fullWidth: CGFloat) -> some View {
+    private func portraitArtworkCardLink(fullWidth: CGFloat) -> some View {
+        let cardWidth = max(0, fullWidth - NowPlayingArtworkCardMetrics.horizontalMargin * 2)
         if let album = player.currentTrack?.album, album.id != 0 {
             Button {
                 openTrackDestination(.album(album.id))
             } label: {
                 Color.clear
-                    .frame(width: fullWidth)
+                    .frame(width: cardWidth)
                     .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
+                    .contentShape(RoundedRectangle(cornerRadius: NowPlayingArtworkCardMetrics.cornerRadius,
+                                                   style: .continuous))
             }
             .buttonStyle(.plain)
             .noFocusRing()
             .accessibilityLabel("打开专辑：\(album.name)")
             .accessibilityIdentifier("portraitLargeArtwork")
         } else {
-            Color.clear.frame(width: fullWidth).frame(maxHeight: .infinity)
+            Color.clear.frame(width: cardWidth).frame(maxHeight: .infinity)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -1083,7 +1095,7 @@ struct NowPlayingView: View {
         // gaps, so the title gets the freed 42pt and shows in full.
         // iPad card keeps 44pt buttons with small gaps.
         if player.currentTrack == nil { return 0 }
-        return portraitUsesFullBleedArtwork ? 3 * 36 + 3 * 2 : 132 + 3 * Theme.Spacing.small
+        return portraitUsesPhoneArtworkCard ? 3 * 36 + 3 * 2 : 132 + 3 * Theme.Spacing.small
     }
 
     private var usesPortraitLyricsInterface: Bool {
@@ -1101,7 +1113,7 @@ struct NowPlayingView: View {
         // Phone portrait tightens the bottom gaps (see ControlMetrics);
         // an explicit metrics (phone landscape) and iPad keep theirs.
         let metrics = metrics ?? ControlMetrics(width: controlsWidth,
-                                                compactGaps: portraitUsesFullBleedArtwork)
+                                                compactGaps: portraitUsesPhoneArtworkCard)
         return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }

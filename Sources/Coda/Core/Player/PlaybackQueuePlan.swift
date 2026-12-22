@@ -330,6 +330,12 @@ struct PrefetchLimits: Equatable {
     /// limit still bounds total storage.
     static let playback = Self(tracks: 3, seconds: 24 * 60, bytes: 192_000_000)
 
+    /// Metered network: only the next song lands on the phone.
+    /// Its bytes are the ones playing it would spend anyway;
+    /// songs after it wait for an unmetered link (the server
+    /// warm-up still covers their resolve).
+    static let nextOnly = Self(tracks: 1, seconds: 24 * 60, bytes: 64_000_000)
+
     func window(_ candidates: [Track]) -> [Track] {
         // A NaN/negative budget admitted only the first track (or
         // none) forever; treat it as the default window's budget.
@@ -360,23 +366,20 @@ struct PrefetchLimits: Equatable {
 /// It used to open 90 seconds from the end, so an early manual skip
 /// always landed on a song that existed at best as a server-side
 /// address: the switch still paid a resolve plus CDN buffering even
-/// though the server warm-up had long finished. The fill only runs
-/// on a free, unmetered network (`QueuePrefetcher.permits`) and its
-/// transfers run at low task priority, so once the current stream
-/// has had a few seconds to establish itself the next tracks can
-/// land on the phone without starving it. Eight seconds in --
-/// the stream's own cushion is already established, the fill
-/// transfers run at background service type + low priority, and
-/// the player's buffering gate suspends the fill outright while
-/// the current song starves -- the next song starts landing, so
-/// a skip after the opening seconds is a local file; waiting
-/// 20s left every earlier skip on the resolve + CDN path even
-/// though the server warm-up had long finished. The 90-seconds-
+/// though the server warm-up had long finished. Two seconds in
+/// -- the current stream is sounding (the player's buffering
+/// gate holds the fill until then, and suspends it outright
+/// whenever the stream starves) and its cushion is building --
+/// the next song starts landing, so a skip after the opening
+/// seconds is a local file; waiting 8s left a run of quick
+/// skips (trying songs one after another) on the resolve +
+/// CDN path every time, even though the server warm-up had
+/// long finished. The 90-seconds-
 /// from-the-end point remains the latest the window opens (a seek
 /// or resume landing deep in the song, a short song).
 enum PrefetchWindowPlan {
     /// Seconds of playback before the window opens on a long song.
-    static let earlyOpenSeconds: TimeInterval = 8
+    static let earlyOpenSeconds: TimeInterval = 2
     /// The window opens no later than this long before the end.
     static let latestOpenBeforeEnd: TimeInterval = 90
 

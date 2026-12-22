@@ -123,15 +123,14 @@ struct PlaybackQueuePlanTests {
     }
 
     @Test func windowOpensEarlyInTheSongNotNinetySecondsFromTheEnd() {
-        // A 4-minute song: the fill opens 8s in, so the next song
-        // is a local file for any later skip. It used to open at
-        // 150s, leaving every earlier skip on the network path.
-        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 8)
-        #expect(!PrefetchWindowPlan.shouldOpen(position: 7.9, duration: 240))
-        #expect(PrefetchWindowPlan.shouldOpen(position: 8, duration: 240))
-        // The 90s-from-the-end point is still the latest opening:
-        // a 100s song opens at 10s, not 20s.
-        #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 10)
+        // A 4-minute song: the fill opens 2s in, so the next song
+        // is a local file for any later skip -- including a run
+        // of quick skips. It used to open at 150s, then 8s,
+        // leaving every earlier skip on the network path.
+        #expect(PrefetchWindowPlan.openThreshold(duration: 240) == 2)
+        #expect(!PrefetchWindowPlan.shouldOpen(position: 1.9, duration: 240))
+        #expect(PrefetchWindowPlan.shouldOpen(position: 2, duration: 240))
+        #expect(PrefetchWindowPlan.openThreshold(duration: 100) == 2)
         // Short and unknown durations open at once, as before.
         #expect(PrefetchWindowPlan.openThreshold(duration: 90) == 0)
         #expect(PrefetchWindowPlan.openThreshold(duration: 0) == 0)
@@ -151,7 +150,7 @@ struct PlaybackQueuePlanTests {
         #expect(limits.window(try [queueTrack(1, seconds: 1201), queueTrack(2)]).map(\.id) == [1])
     }
 
-    @Test func onlyAFreeNetworkOnAChargedDeviceFillsTheCacheAhead() {
+    @Test func onlyAFreeNetworkOnAChargedDeviceFillsTheCacheAhead() throws {
         let wifi = DownloadNetworkState(connected: true, expensive: false, constrained: false)
         #expect(QueuePrefetcher.permits(network: wifi, lowPower: false))
         #expect(!QueuePrefetcher.permits(network: wifi, lowPower: true))
@@ -159,6 +158,16 @@ struct PlaybackQueuePlanTests {
         #expect(!QueuePrefetcher.permits(network: .init(connected: true, expensive: false, constrained: true), lowPower: false))
         #expect(!QueuePrefetcher.permits(network: .init(connected: false, expensive: false, constrained: false), lowPower: false))
         #expect(!QueuePrefetcher.permits(network: .unknown, lowPower: false))
+        // Metered: the next song alone may land; Low Data Mode
+        // and Low Power still land nothing.
+        let cellular = DownloadNetworkState(connected: true, expensive: true, constrained: false)
+        #expect(QueuePrefetcher.permitsNextOnly(network: cellular, lowPower: false))
+        #expect(!QueuePrefetcher.permitsNextOnly(network: cellular, lowPower: true))
+        #expect(!QueuePrefetcher.permitsNextOnly(
+            network: .init(connected: true, expensive: true, constrained: true), lowPower: false))
+        #expect(!QueuePrefetcher.permitsNextOnly(network: .unknown, lowPower: false))
+        #expect(PrefetchLimits.nextOnly.window(
+            try (1...8).map { try queueTrack($0, seconds: 240) }).map(\.id) == [1])
     }
 
     @Test func offlineScanSkipsMissingAndOtherAccountAssetsButTakesTheCache() async throws {
@@ -539,6 +548,79 @@ struct QueuePrefetchTests {
         #expect(try await cache.entry(for: 3, requestedQuality: "exhigh") == nil)
         gate.open()
         try await waitForPrefetch { prefetcher.completedTrackIDs == [2, 3] }
+    }
+
+    @Test func aRealLengthSongDownloadedToAPartFileIsKeptNotDiscarded() async throws {
+        // Regression: the transfer lands as `prefetch-<uuid>.part`
+        // and the duration probe ran AVURLAsset on that name.
+        // AVFoundation picks its parser from the extension, so
+        // every real song (>30s, the probe gate) read as
+        // unmeasured and the finished download was discarded --
+        // the fill spent the bytes and kept nothing. The other
+        // tests use 3s tracks, under the gate, so they never saw
+        // it. Here the address also carries no extension and a
+        // generic content type, so the type must be sniffed.
+        let (cache, directory) = makeCache(), log = Log()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // 20 seconds of silent 8kHz mono WAV, built byte by byte.
+        func le16(_ value: UInt16) -> Data {
+            withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        }
+        func le32(_ value: UInt32) -> Data {
+            withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        }
+        let dataBytes = 8000 * 2 * 20
+        var wav = Data()
+        wav.append(Data("RIFF".utf8)); wav.append(le32(UInt32(36 + dataBytes)))
+        wav.append(Data("WAVEfmt ".utf8)); wav.append(le32(16))
+        wav.append(le16(1)); wav.append(le16(1)); wav.append(le32(8000))
+        wav.append(le32(16000)); wav.append(le16(2)); wav.append(le16(16))
+        wav.append(Data("data".utf8)); wav.append(le32(UInt32(dataBytes)))
+        wav.append(Data(count: dataBytes))
+        final class Seen: @unchecked Sendable {
+            private let lock = NSLock()
+            private var expensive = false
+            private var background = true
+            func record(_ request: URLRequest) {
+                lock.lock()
+                expensive = request.allowsExpensiveNetworkAccess
+                background = request.networkServiceType == .background
+                lock.unlock()
+            }
+            var values: (Bool, Bool) { lock.lock(); defer { lock.unlock() }; return (expensive, background) }
+        }
+        let seen = Seen()
+        let prefetcher = QueuePrefetcher(
+            cache: cache, cacheLimitMB: { 500 }, isDownloaded: { _ in false },
+            resolver: { track, _ in
+                log.resolved(track.id)
+                return .init(url: URL(string: "https://example.invalid/stream")!,
+                             servedQuality: "exhigh", byteCount: 0, fileExtension: nil)
+            },
+            download: { request, _ in
+                seen.record(request)
+                let temporary = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("prefetch-\(UUID().uuidString).part")
+                try wav.write(to: temporary)
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/octet-stream",
+                                   "Content-Length": "\(wav.count)"])!
+                return (temporary, response)
+            },
+            completion: { track, scope in log.kept(track.id, scope: scope) })
+        prefetcher.update(QueuePrefetchRequest(
+            scope: "a", currentTrackID: 1,
+            tracks: [try queueTrack(2, seconds: 240)], quality: "exhigh",
+            pendingDownloadTrackIDs: [], limits: .nextOnly,
+            allowsExpensiveNetwork: true))
+        try await waitForPrefetch { prefetcher.completedTrackIDs == [2] }
+        let entry = try #require(try await cache.entry(for: 2, requestedQuality: "exhigh"))
+        #expect(entry.fileURL.pathExtension == "wav")
+        #expect(entry.metadata.byteCount == Int64(wav.count))
+        // The next song on a metered network: allowed to use it,
+        // and not in the background service-type lane.
+        #expect(seen.values.0 && !seen.values.1)
     }
 }
 
