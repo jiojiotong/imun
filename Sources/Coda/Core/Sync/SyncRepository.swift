@@ -164,12 +164,19 @@ actor SyncRepository {
     func readRecord<Payload: Codable>(at url: URL) throws -> SyncRecord<Payload> {
         let key = fileKey(for: url)
         do {
+            #if os(tvOS)
+            // No ubiquitous (iCloud Drive) items on tvOS; the sync
+            // directory is local, so there is no download to trigger.
+            let values = try url.resourceValues(forKeys: [.fileResourceIdentifierKey,
+                                                          .generationIdentifierKey])
+            #else
             let values = try url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey,
                                                          .fileResourceIdentifierKey, .generationIdentifierKey])
             if values.ubiquitousItemDownloadingStatus == .notDownloaded {
                 try FileManager.default.startDownloadingUbiquitousItem(at: url)
                 throw SyncError.downloading
             }
+            #endif
             let stamp: FileStamp?
             if let identity = values.fileResourceIdentifier, let generation = values.generationIdentifier {
                 stamp = FileStamp(identity: identity, generation: generation)
