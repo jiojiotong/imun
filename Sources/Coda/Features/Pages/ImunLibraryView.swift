@@ -52,8 +52,12 @@ struct ImunLibraryView: View {
             .mapValues { $0.map(\.item) }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 28) {
-                pageHeader
+                // No header row: the gear floats over the account
+                // row's top-trailing corner, so the account block
+                // sits directly under the status bar instead of
+                // below an empty 44pt strip plus stack spacing.
                 ImunAccountPanel(isSyncing: store.isLoading || listsLoading || profileLoading) { Task { await refreshAll() } }
+                    .overlay(alignment: .topTrailing) { settingsButton }
                 if api.isLoggedIn {
                     likedSection(grouped["song"] ?? [])
                     personalListsSection
@@ -240,19 +244,17 @@ struct ImunLibraryView: View {
 
     // MARK: - Header
 
-    private var pageHeader: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Spacer()
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape")
-                    .font(.title3).foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("设置")
+    private var settingsButton: some View {
+        Button { showSettings = true } label: {
+            Image(systemName: "gearshape")
+                .font(.title3).foregroundStyle(.primary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
+        .buttonStyle(.plain)
+        .accessibilityLabel("设置")
+        .padding(.trailing, Theme.Layout.contentInset - 11)
+        .offset(y: -8)
     }
 
     /// Faint blurred wash from the first liked cover behind the
