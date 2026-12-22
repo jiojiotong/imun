@@ -1878,6 +1878,8 @@ private struct NowPlayingTrackInfoRow: View {
                         NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
                     }
                 }
+            } else if usesArtworkPageSizing {
+                artworkPageMetadata
             } else {
                 HStack(spacing: Theme.Spacing.small) {
                     metadata(alignment: .leading, textAlignment: .leading)
@@ -1885,15 +1887,7 @@ private struct NowPlayingTrackInfoRow: View {
                         .clipped()
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if let track = player.currentTrack {
-                        if movesMoreToDeviceRow || ImunServerAPI.isConfigured {
-                            addToPlaylistButton
-                        }
-                        favoriteButton(for: track)
-                        if !movesMoreToDeviceRow || showsMoreBesideFavorite {
-                            NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
-                        }
-                    }
+                    trackActions
                 }
             }
         }
@@ -1901,6 +1895,58 @@ private struct NowPlayingTrackInfoRow: View {
             if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
             else { AddToPlaylistSheet(track: track) }
         }
+    }
+
+    @ViewBuilder
+    private var trackActions: some View {
+        if let track = player.currentTrack {
+            if movesMoreToDeviceRow || ImunServerAPI.isConfigured {
+                addToPlaylistButton
+            }
+            favoriteButton(for: track)
+            if !movesMoreToDeviceRow || showsMoreBesideFavorite {
+                NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
+            }
+        }
+    }
+
+    /// Artwork page: the title and the add-to-playlist / favorite /
+    /// more buttons share one row, vertically centered on each other.
+    /// They used to sit beside the whole title+artist block, centered
+    /// between the two lines. The row is as tall as the 44pt buttons,
+    /// 8pt more than the 30pt title line, so the gap to the artist
+    /// capsules drops from 10pt to 2pt: the block's total height, the
+    /// artist row, and everything below stay exactly where they were,
+    /// and the artwork above does not shrink.
+    private var artworkPageMetadata: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Theme.Spacing.small) {
+                Text(player.currentTrack?.name ?? "")
+                    .font(titleFont)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(width: metadataWidth, alignment: .leading)
+                    .clipped()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                trackActions
+            }
+            if let track = player.currentTrack {
+                if artistCapsule {
+                    artistCapsules(for: track)
+                } else {
+                    NowPlayingTrackDestinationLinks(
+                        track: track,
+                        font: subtitleFont,
+                        color: .white.opacity(artistLinkOpacity),
+                        onOpenDestination: onOpenDestination
+                    )
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("immersiveTrackMetadata")
     }
 
     private func metadata(
