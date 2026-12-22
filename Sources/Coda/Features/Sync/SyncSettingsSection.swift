@@ -72,6 +72,7 @@ struct SyncSettingsSection: View {
             if let error = errorMessage {
                 Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.danger)
             }
+            #endif
         }
         #if !os(tvOS)
         .fileImporter(isPresented: $showDirectoryPicker, allowedContentTypes: [.folder]) { result in
@@ -94,7 +95,6 @@ struct SyncSettingsSection: View {
                 }
             }
         }
-        #endif
         #endif
     }
 }

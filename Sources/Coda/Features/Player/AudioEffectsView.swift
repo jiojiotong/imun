@@ -85,14 +85,19 @@ struct AudioEffectsView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                // Each branch must be a complete ToolbarItem: splitting
+                // the opening brace across #if/#else is a parse error.
                 #if os(tvOS)
                 ToolbarItem(placement: .secondaryAction) {
-                #else
-                ToolbarItem(placement: .navigationBarLeading) {
-                #endif
                     Button("重置") { resetCurrentTab() }
                         .disabled(!canResetCurrentTab)
                 }
+                #else
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("重置") { resetCurrentTab() }
+                        .disabled(!canResetCurrentTab)
+                }
+                #endif
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }

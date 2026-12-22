@@ -2611,48 +2611,17 @@ struct NowPlayingScrubber: View {
     private func scrubber(fraction: Double, elapsed: TimeInterval) -> some View {
         GeometryReader { geo in
             VStack(spacing: 5) {
+                // Each branch is complete: opening the HStack in one
+                // #if and closing it in another is a parse error, so
+                // the slider itself lives in progressSlider below.
                 #if os(tvOS)
                 HStack(spacing: 12) {
                     seekButton(systemImage: "gobackward.10", label: "快退 10 秒", delta: -10)
-                #endif
-                PlayerSlider(fraction: fraction, fillColor: tint,
-                             trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
-                             trackHeight: trackHeight,
-                             onChanged: { value in
-                    guard !cancelledDuringGesture else { return }
-                    if !isDragging {
-                        guard player.duration.isFinite, player.duration > 0 else { return }
-                        dragDuration = player.duration
-                        dragTrackKey = currentTrackKey
-                        isDragging = true
-                        player.isScrubbing = true
-                    }
-                    guard dragTrackKey == currentTrackKey else {
-                        cancelledDuringGesture = true
-                        cancelScrubbing()
-                        return
-                    }
-                    dragProgress = value * dragDuration
-                }, onEnded: { value in
-                    if isDragging, dragTrackKey == currentTrackKey {
-                        player.seek(to: value * dragDuration)
-                    }
-                    cancelScrubbing()
-                    cancelledDuringGesture = false
-                }, onCancelled: {
-                    cancelScrubbing()
-                    cancelledDuringGesture = false
-                },
-                             accessibilityLabelText: String(localized: "播放进度"),
-                             accessibilityValueText: "\(Formatters.duration(elapsed)) / \(Formatters.duration(max(0, (isDragging ? dragDuration : player.duration).isFinite ? (isDragging ? dragDuration : player.duration) : 0)))",
-                             accessibilityStep: player.duration.isFinite && player.duration > 0
-                                 ? min(0.25, 10 / player.duration) : 0.05)
-                .frame(height: 24)
-                // The dock title is centered 9.5pt above the summary's midpoint.
-                .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
-                #if os(tvOS)
+                    progressSlider(fraction: fraction, elapsed: elapsed)
                     seekButton(systemImage: "goforward.10", label: "快进 10 秒", delta: 10)
                 }
+                #else
+                progressSlider(fraction: fraction, elapsed: elapsed)
                 #endif
 
                 if !alignsWithTrackSummary {
@@ -2670,6 +2639,44 @@ struct NowPlayingScrubber: View {
                 }
             }
         }
+    }
+
+    private func progressSlider(fraction: Double, elapsed: TimeInterval) -> some View {
+        PlayerSlider(fraction: fraction, fillColor: tint,
+                     trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
+                     trackHeight: trackHeight,
+                     onChanged: { value in
+            guard !cancelledDuringGesture else { return }
+            if !isDragging {
+                guard player.duration.isFinite, player.duration > 0 else { return }
+                dragDuration = player.duration
+                dragTrackKey = currentTrackKey
+                isDragging = true
+                player.isScrubbing = true
+            }
+            guard dragTrackKey == currentTrackKey else {
+                cancelledDuringGesture = true
+                cancelScrubbing()
+                return
+            }
+            dragProgress = value * dragDuration
+        }, onEnded: { value in
+            if isDragging, dragTrackKey == currentTrackKey {
+                player.seek(to: value * dragDuration)
+            }
+            cancelScrubbing()
+            cancelledDuringGesture = false
+        }, onCancelled: {
+            cancelScrubbing()
+            cancelledDuringGesture = false
+        },
+                     accessibilityLabelText: String(localized: "播放进度"),
+                     accessibilityValueText: "\(Formatters.duration(elapsed)) / \(Formatters.duration(max(0, (isDragging ? dragDuration : player.duration).isFinite ? (isDragging ? dragDuration : player.duration) : 0)))",
+                     accessibilityStep: player.duration.isFinite && player.duration > 0
+                         ? min(0.25, 10 / player.duration) : 0.05)
+        .frame(height: 24)
+        // The dock title is centered 9.5pt above the summary's midpoint.
+        .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
     }
 
     private func timeLabels(elapsed: TimeInterval, duration: TimeInterval) -> some View {
