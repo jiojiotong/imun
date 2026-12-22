@@ -1079,7 +1079,11 @@ struct NowPlayingView: View {
     }
 
     private var portraitMetadataActionsWidth: CGFloat {
-        player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small
+        // Phone artwork page: compact 36pt action buttons with 2pt
+        // gaps, so the title gets the freed 42pt and shows in full.
+        // iPad card keeps 44pt buttons with small gaps.
+        if player.currentTrack == nil { return 0 }
+        return portraitUsesFullBleedArtwork ? 3 * 36 + 3 * 2 : 132 + 3 * Theme.Spacing.small
     }
 
     private var usesPortraitLyricsInterface: Bool {
@@ -1905,7 +1909,8 @@ private struct NowPlayingTrackInfoRow: View {
             }
             favoriteButton(for: track)
             if !movesMoreToDeviceRow || showsMoreBesideFavorite {
-                NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
+                NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination,
+                                        buttonWidth: usesArtworkPageSizing ? 36 : 44)
             }
         }
     }
@@ -1920,11 +1925,14 @@ private struct NowPlayingTrackInfoRow: View {
     /// and the artwork above does not shrink.
     private var artworkPageMetadata: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: Theme.Spacing.small) {
+            HStack(spacing: 2) {
                 Text(player.currentTrack?.name ?? "")
                     .font(titleFont)
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    // Long titles shrink instead of truncating, so the
+                    // full name stays visible beside the compact buttons.
+                    .minimumScaleFactor(0.6)
                     .frame(width: metadataWidth, alignment: .leading)
                     .clipped()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2024,7 +2032,7 @@ private struct NowPlayingTrackInfoRow: View {
                 .scaledToFit()
                 .frame(width: 22, height: 22)
                 .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
+                .frame(width: usesArtworkPageSizing ? 36 : 44, height: 44)
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(.white.opacity((playlistPanelSelected || addToPlaylistTrack != nil) ? 0.16 : 0))
@@ -2039,7 +2047,7 @@ private struct NowPlayingTrackInfoRow: View {
     }
 
     private func favoriteButton(for track: Track) -> some View {
-        PlayerFavoriteButton(trackID: track.id, size: 22, side: 44, tint: .white)
+        PlayerFavoriteButton(trackID: track.id, size: 22, side: usesArtworkPageSizing ? 36 : 44, tint: .white)
             .accessibilityIdentifier("immersiveFavoriteButton")
     }
 }
@@ -2055,6 +2063,8 @@ struct NowPlayingTrackMoreMenu: View {
     var usesPortraitStyle = true
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
+    /// Compact width on the phone artwork page so the title fits.
+    var buttonWidth: CGFloat = 44
     @EnvironmentObject private var account: AccountStore
     #if os(iOS)
     @State private var showsEqualizer = false
@@ -2112,7 +2122,7 @@ struct NowPlayingTrackMoreMenu: View {
         .tint(.white)
         .preferredColorScheme(.dark)
         .buttonStyle(.pressable)
-        .frame(width: 44, height: 44)
+        .frame(width: buttonWidth, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
@@ -2128,7 +2138,7 @@ struct NowPlayingTrackMoreMenu: View {
         Image(systemName: "ellipsis")
             .font(usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium))
             .foregroundStyle(usesPortraitStyle ? .white : tint)
-            .frame(width: usesPortraitStyle ? 40 : 44, height: usesPortraitStyle ? 40 : 44)
+            .frame(width: usesPortraitStyle ? min(40, buttonWidth) : 44, height: usesPortraitStyle ? 40 : 44)
             .contentShape(Circle())
     }
 
@@ -2642,4 +2652,3 @@ private struct DesktopPlayerHandle: View {
     }
 }
 #endif
-

@@ -107,7 +107,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         dismiss(onDismissed: completion)
                     })
 
-                if showsDismissIndicator {
+                // Phone: no drag indicator bar over the artwork (user
+                // preference); the cover still dismisses by drag. iPad
+                // keeps its handle.
+                if showsDismissIndicator, isPad {
                     indicator
                         .frame(width: isPad ? proxy.size.width : NowPlayingPresentationMetrics.indicatorHitWidth,
                                height: isPad || proxy.size.height > proxy.size.width ? 44 : NowPlayingPresentationMetrics.indicatorHitHeight,
