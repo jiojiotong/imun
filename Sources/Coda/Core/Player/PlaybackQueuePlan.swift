@@ -260,6 +260,36 @@ enum PlaybackQueuePlan {
         return result
     }
 
+    /// The rows an offline "previous" may land on, nearest first:
+    /// backwards from the playhead, wrapping under repeat-all,
+    /// never the current occurrence itself (a duplicate copy
+    /// elsewhere is a different row and stays reachable, matching
+    /// `PlaybackAdvancePlan.previousIndex`). Offline next already
+    /// scanned forwards for a downloaded song; previous had no
+    /// scan at all, so it started the immediate neighbour, hit
+    /// the missing-offline stop, and killed the song that was
+    /// playing instead of stepping further back to a downloaded
+    /// one (or staying put when there is none).
+    static func previousCandidates(queue: [Track], currentIndex: Int,
+                                   repeatAll: Bool) -> [PlaybackQueueCandidate] {
+        guard queue.count > 1 else { return [] }
+        let indices: [Int]
+        if currentIndex < 0 {
+            // No playhead: `previousIndex` wraps to the tail under
+            // repeat-all and refuses otherwise; mirror it.
+            indices = repeatAll ? Array(queue.indices.reversed()) : []
+        } else {
+            var walk = Array(stride(from: min(currentIndex, queue.count) - 1,
+                                    through: 0, by: -1))
+            if repeatAll, currentIndex < queue.count {
+                walk += stride(from: queue.count - 1,
+                               through: currentIndex + 1, by: -1)
+            }
+            indices = walk
+        }
+        return indices.map { .init(track: queue[$0], origin: .queue($0)) }
+    }
+
     /// The candidates an offline advance may land on. Under
     /// repeat-all the wrap rows end with the current song's own
     /// copy, so when it is the only downloaded song the scan

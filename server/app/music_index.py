@@ -119,7 +119,15 @@ def store(provider,kind,value,limit=0):
             # whole store: no snapshot and none of the valid
             # songs indexed either (measured). Snapshot the
             # valid subset; entries below index regardless.
-            valid_ids=[i.id for i in rows if ('song',i.id) in data]
+            # Per-row validity, not id presence in data: an
+            # invalid twin (wrong provider, same id) counted
+            # into the snapshot and read() served the valid
+            # song twice (measured).
+            valid_ids=[i.id for i in rows
+                       if i.provider==provider and i.kind=='song'
+                       and i.title.strip()
+                       and 0<len(i.id)<=256
+                       and ('song',i.id) in data]
             if value.title.strip() and value.provider==provider and valid_ids:
                 summary=clean(value)
                 data['playlist',value.id]=summary
@@ -157,19 +165,29 @@ def store(provider,kind,value,limit=0):
                 if not new.get(field) and isinstance(
                         old.get(field), str) and old[field]:
                     new[field]=old[field]
+            # Finite positive only: an inf/negative legacy
+            # count merged back forever (JSON payload carried
+            # Infinity, which strict parsers refuse).
             if not new.get('duration_ms') and isinstance(
                     old.get('duration_ms'), (int, float)) \
-                    and not isinstance(old.get('duration_ms'), bool):
+                    and not isinstance(old.get('duration_ms'), bool) \
+                    and 0 < old['duration_ms'] <= 10**15:
                 new['duration_ms']=old['duration_ms']
             for field in ('play_count','track_count'):
                 if not new.get(field) and isinstance(
                         old.get(field), (int, float)) \
-                        and not isinstance(old.get(field), bool):
+                        and not isinstance(old.get(field), bool) \
+                        and 0 < old[field] <= 10**15:
                     new[field]=old[field]
             old_meta = old.get('metadata')
             if isinstance(old_meta, dict):
+                # Same whitelist clean() applies on write: a
+                # legacy payload's unknown keys (playback
+                # handles) resurrected into every later store.
                 for field,value in old_meta.items():
-                    if isinstance(value, str):
+                    if isinstance(value, str) and field in {
+                            'album','artists','artist',
+                            'album_id','artist_id'}:
                         new['metadata'].setdefault(field,value)
             # Subtitle may have been restored from the old
             # payload above; the normalized relevance keys must
@@ -323,7 +341,11 @@ def matches(provider,kind,text,limit,offset,admin=False):
             item=_item(entry.payload)
             if item is None or item.id!=entry.remote \
                     or item.kind!=entry.kind \
+                    or item.provider!=entry.provider \
                     or (provider and item.provider!=provider):
+                # entry.provider check is unconditional: the
+                # admin library (provider='') served a qishui
+                # payload filed under a netease row.
                 return None
             return item
         if admin:

@@ -18,7 +18,7 @@ import unicodedata
 
 from .config import settings
 from .provider_base import CatalogProvider, as_dict, as_list, clamp_int, first_text, is_true, search_tokens, string
-from .provider_qishui_data import cursor_text as _cursor_text, discover_playlists, qishui_playlist, qishui_song, status_failed, track_entity, unwrap
+from .provider_qishui_data import cursor_text as _cursor_text, id_text, discover_playlists, qishui_playlist, qishui_song, status_failed, track_entity, unwrap
 from .schemas import CatalogDetail, CatalogItem
 from .transport import UpstreamProviderError, request_json
 
@@ -316,9 +316,20 @@ class QishuiCatalog(CatalogProvider):
             # toward a full healthy shelf either.
             deduped = {}
             for row in rows:
-                if row.kind == 'playlist' and row.id.strip() \
-                        and row.provider == self.name and row.title:
-                    deduped.setdefault(row.id, row)
+                # Normalized identity, like catalog cleaning:
+                # "0123" beside "123" (and a "0" placeholder)
+                # counted toward a full healthy shelf, then
+                # catalog deduped/dropped them and the short
+                # shelf pinned for the long TTL.
+                rid = row.id.strip()
+                if rid.isascii() and rid.isdigit():
+                    rid = rid.lstrip('0')
+                if row.kind == 'playlist' and rid \
+                        and row.provider == self.name \
+                        and row.title.strip():
+                    deduped.setdefault(
+                        rid, row if rid == row.id else
+                        row.model_copy(update={'id': rid}))
             rows = sorted(deduped.values(),
                           key=lambda r: r.id in self._last_shelf_ids)
             rows = rows[:limit]
@@ -930,9 +941,18 @@ class QishuiCatalog(CatalogProvider):
                     continue
                 # id/title spelling variants; float id via
                 # cursor_text's integral-float rule.
-                rid = (_cursor_text(res.get('resource_id'))
-                       or _cursor_text(res.get('id'))
-                       or _cursor_text(res.get('radio_id')))
+                # id_text canonicalizes leading zeros like every
+                # other qishui id: "0123" is radio 123, but the
+                # cursor-text read kept the zeros and the [1-9]
+                # pattern below dropped the station whole
+                # (measured). First *valid* spelling wins, so a
+                # zero resource_id cannot shadow a real id.
+                rid = ''
+                for key in ('resource_id', 'id', 'radio_id'):
+                    value = id_text(res.get(key))
+                    if re.fullmatch('[1-9][0-9]{0,19}', value):
+                        rid = value
+                        break
                 style = as_dict(res.get('style'))
                 title = (string(style.get('title'))
                          or string(style.get('name'))
@@ -1413,10 +1433,20 @@ class QishuiCatalog(CatalogProvider):
         if isinstance(rows, list):
             for row in rows[-QishuiCatalog._FEED_SEEN_LIMIT:]:
                 if isinstance(row, (list, tuple)) and len(row) == 2:
-                    sid = str(row[0])[:64]
+                    if not isinstance(row[0], str) \
+                            or not row[0].strip() \
+                            or isinstance(row[1], bool):
+                        # str(True)/str({...}) minted junk sids
+                        # that occupied ring slots forever.
+                        continue
+                    sid = row[0].strip()[:64]
                     try:
                         ms = int(row[1])
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
+                        # int(inf) raises OverflowError, which
+                        # escaped the old guard; with _seen_loaded
+                        # already set, seen recovery died for the
+                        # process lifetime (measured).
                         continue
                     if sid:
                         # Duplicate id: newest sighting wins
@@ -1461,6 +1491,13 @@ class QishuiCatalog(CatalogProvider):
         if not cache:
             return
         feed_rows, radio_rows = cache
+        # A dict/str here (hand-edited or torn persist file)
+        # sliced into a TypeError outside the load try, after
+        # _seen_loaded was set: every ring stayed unrestored.
+        if not isinstance(feed_rows, list):
+            feed_rows = []
+        if not isinstance(radio_rows, list):
+            radio_rows = []
         restored = 0
         for row in feed_rows[-self._ARCHIVE_LIMIT:]:
             if not isinstance(row, list) or len(row) != 5:

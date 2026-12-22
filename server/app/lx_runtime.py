@@ -23,12 +23,14 @@ try:
     import resource
 except ImportError:  # non-Unix dev hosts; workers run uncapped there
     resource = None
+import heapq
+import itertools
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from . import audio_sources
@@ -64,8 +66,84 @@ BACKGROUND_YIELD_AT = 4      # prefetch calls wait past this many fg calls
 # get their own pool so a pile of dead forwards cannot queue the
 # file lookup or the winning candidate's probe behind them.
 EXECUTOR = ThreadPoolExecutor(max_workers=48, thread_name_prefix="lx-net")
-FORWARD_EXECUTOR = ThreadPoolExecutor(max_workers=32,
-                                      thread_name_prefix="lx-forward")
+
+
+class _PriorityExecutor:
+    """Thread pool whose QUEUED work runs by priority, then FIFO.
+
+    The forward reserve (FOREGROUND_FORWARD_RESERVE) only bounds
+    how many background forwards may be pending; with a FIFO
+    executor a foreground lx.request admitted under that reserve
+    still queued behind every background forward already waiting
+    for a thread (up to 64 of them, each holding its thread for
+    a script-chosen timeout), so the tap's request timed out in
+    the executor queue while the reserve sat unused. Running
+    work is never preempted; only the queue reorders. Lower
+    priority number runs first."""
+
+    def __init__(self, max_workers, thread_name_prefix):
+        self._cond = threading.Condition()
+        self._heap = []
+        self._seq = itertools.count()
+        self._shutdown = False
+        self._threads = []
+        for index in range(max_workers):
+            thread = threading.Thread(
+                target=self._worker,
+                name=f"{thread_name_prefix}_{index}", daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def submit(self, fn, *args, priority=0, **kwargs):
+        future = Future()
+        with self._cond:
+            if self._shutdown:
+                raise RuntimeError("executor shut down")
+            heapq.heappush(self._heap, (priority, next(self._seq),
+                                        future,
+                                        lambda: fn(*args, **kwargs)))
+            self._cond.notify()
+        return future
+
+    def _worker(self):
+        while True:
+            with self._cond:
+                while not self._heap:
+                    self._cond.wait()
+                _priority, _seq, future, fn = \
+                    heapq.heappop(self._heap)
+            if fn is None:  # shutdown sentinel
+                return
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # surfaced via the Future
+                future.set_exception(exc)
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        with self._cond:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            if cancel_futures:
+                for item in self._heap:
+                    if item[2] is not None:
+                        item[2].cancel()
+            for _ in self._threads:
+                heapq.heappush(self._heap, (10 ** 9,
+                                            next(self._seq), None,
+                                            None))
+            self._cond.notify_all()
+        if wait:
+            for thread in self._threads:
+                thread.join()
+
+
+FORWARD_EXECUTOR = _PriorityExecutor(
+    max_workers=32, thread_name_prefix="lx-forward")
+FORWARD_PRIORITY_FOREGROUND = 0
+FORWARD_PRIORITY_BACKGROUND = 10
 # Worker wire messages larger than this are JSON-parsed off the event
 # loop: a script may legally answer search with a fat payload, and
 # json.loads of a multi-MB line is milliseconds of loop stall.
@@ -697,7 +775,8 @@ class _Worker:
 
         self.request_calls[req_id] = owner
         task = asyncio.create_task(
-            self._forward_request(message, release_slot))
+            self._forward_request(message, release_slot,
+                                  background=background))
         self.requests[req_id] = task
 
         def _forward_done(done_task, req_id=req_id):
@@ -729,7 +808,8 @@ class _Worker:
                 self, "_forward_error_sends",
                 max(0, self._forward_error_sends - 1)))
 
-    async def _forward_request(self, message, release_slot=None):
+    async def _forward_request(self, message, release_slot=None,
+                               background=False):
         req_id = str(message.get("reqId") or "")
         try:
             body = message.get("body")
@@ -784,7 +864,11 @@ class _Worker:
                     message.get("formData"), bool(message.get("binary")),
                     message.get("timeout") or 0)
             try:
-                concurrent = FORWARD_EXECUTOR.submit(fetch)
+                concurrent = FORWARD_EXECUTOR.submit(
+                    fetch,
+                    priority=FORWARD_PRIORITY_BACKGROUND
+                    if background
+                    else FORWARD_PRIORITY_FOREGROUND)
             except RuntimeError:
                 if release_slot is not None:
                     release_slot()

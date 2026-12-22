@@ -50,6 +50,15 @@ class LicensedCatalog:
             for song in row.items:
                 if song.kind!='song' or song.provider!=name or not song.id or not song.title:
                     raise ValueError('incorrect provider')
+                # Numeric song ids canonicalize like every
+                # other surface: "0" is a placeholder (catalog
+                # cleaning dropped it downstream, search served
+                # it first) and "0123" beside "123" was one
+                # song under two identities (measured).
+                if song.id.isascii() and song.id.isdigit():
+                    song.id=song.id.lstrip('0')
+                    if not song.id:
+                        raise ValueError('invalid song id')
                 song.metadata={k:v for k,v in song.metadata.items() if k in allowed}
                 if song.cover_url and not song.cover_url.startswith('https://'):
                     song.cover_url=''

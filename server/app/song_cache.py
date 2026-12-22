@@ -142,12 +142,17 @@ _download_segment_slots = threading.Semaphore(16)
 COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
                               # pinned a sync worker indefinitely
-AUDIO_EXTS = {"flac", "mp3", "m4a", "aac", "wav", "ape", "wma"}
+AUDIO_EXTS = {"flac", "mp3", "m4a", "aac", "wav", "aiff", "ape", "wma"}
 # Containers AVPlayer can actually play. An ape/wma winner used to
 # land as a "flac"-tier file, win every auto pick over a playable
 # 320k mp3, block the upgrade race (desired tier already on disk)
 # and then fail on the phone -- a cache hit worse than a miss.
-PLAYABLE_EXTS = {"flac", "mp3", "m4a", "aac", "wav"}
+# AIFF belongs here too: the probe accepts it as lossless
+# (audio_sources.probe_actual_quality) and AVPlayer plays it,
+# but the cache refused the container, so an AIFF winner
+# streamed from the upstream on every play and its download
+# failed unknown-audio-type on every backoff spell.
+PLAYABLE_EXTS = {"flac", "mp3", "m4a", "aac", "wav", "aiff"}
 # LRU touch granularity, well under the 600s prune grace: at the
 # old 3600s threshold a file 700s old started streaming untouched,
 # so a prune triggered by downloads landing during playback could
@@ -155,12 +160,14 @@ PLAYABLE_EXTS = {"flac", "mp3", "m4a", "aac", "wav"}
 _LRU_TOUCH_SECONDS = 300
 EXT_MEDIA = {
     "flac": "audio/flac", "mp3": "audio/mpeg", "m4a": "audio/mp4",
-    "aac": "audio/aac", "wav": "audio/wav", "ape": "audio/ape",
+    "aac": "audio/aac", "wav": "audio/wav", "aiff": "audio/aiff",
+    "ape": "audio/ape",
     "wma": "audio/x-ms-wma",
 }
 CTYPE_EXT = {v: k for k, v in EXT_MEDIA.items()}
 CTYPE_EXT.update({"audio/x-flac": "flac", "audio/mp4a-latm": "m4a",
-                  "audio/x-m4a": "m4a", "audio/wave": "wav"})
+                  "audio/x-m4a": "m4a", "audio/wave": "wav",
+                  "audio/x-aiff": "aiff"})
 MAX_SONG_BYTES = 256 * 1024 * 1024
 # Signed stream URLs are bearer credentials (AVPlayer cannot
 # send the auth header): 6 hours was far longer than a play
@@ -719,7 +726,7 @@ def _regular_file_stat(path):
 # to the tier's nominal bitrate), then filename so the pick is
 # deterministic across index rebuilds.
 _EXT_PREFERENCE = {"flac": 0, "mp3": 1, "m4a": 2, "aac": 3,
-                   "wav": 4, "ape": 5, "wma": 6}
+                   "wav": 4, "aiff": 4, "ape": 5, "wma": 6}
 
 
 def _pick_tiebreak(candidate):
@@ -2090,6 +2097,8 @@ def _magic_ext(head):
     if head[:4] in (b"RIFF", b"RF64", b"BW64") \
             and head[8:12] == b"WAVE":
         return "wav"
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return "aiff"
     if head.startswith((b"MAC ", b"APETAGEX")):
         return "ape"
     if head.startswith(b"ADIF"):
@@ -2106,7 +2115,7 @@ def _file_magic(part):
     _magic_ext on the first bytes alone mislabels two real
     shapes: an ID3v2-tagged FLAC read as "mp3" (landed at the
     320k tier, streamed as audio/mpeg), and an exotic container
-    the probe's magic accepts (WavPack/DSD/AIFF/AMR/MIDI/...)
+    the probe's magic accepts (WavPack/DSD/AMR/MIDI/...)
     read as "" and then trusted the URL label -- a .flac URL
     serving WavPack landed as a flac-tier file the phone cannot
     play, winning every auto pick. Skip the ID3v2 tag (synchsafe
@@ -2152,15 +2161,15 @@ def _actual_quality(claimed, ext, head, total, duration_ms):
     decides the lossy tier; FLAC STREAMINFO decides 24-bit.
     Unknown duration keeps the claimed lossy tier but still
     caps a lossy container below lossless."""
-    if ext in ("flac", "wav", "ape"):
+    if ext in ("flac", "wav", "aiff", "ape"):
         # 24-bit WAV demoted to plain flac here while the probe
         # classified the same bytes flac24bit: an explicit
         # flac24bit request then re-raced the upgrade spell for
         # a tier already on disk, forever.
         if ext == "flac" and _flac_bits_per_sample(head) > 16:
             return "flac24bit"
-        if ext == "wav" and audio_sources._pcm_bits_per_sample(
-                head) > 16:
+        if ext in ("wav", "aiff") \
+                and audio_sources._pcm_bits_per_sample(head) > 16:
             return "flac24bit"
         return "flac"
     # Lossy container (mp3/aac/m4a/wma) -- except m4a, which

@@ -464,6 +464,15 @@ final class PlayerService: ObservableObject {
     private var offlinePlaybackLease: OfflinePlaybackLease?
     private var offlineScan: Task<Void, Never>?
     private var offlineScanID = UUID()
+    /// The scan a seek may cancel: an offline-previous scan runs
+    /// while the current song keeps sounding, so seeking (choosing
+    /// this song again) voids it. A forward scan has already
+    /// stopped the engine and must not be cancelled by a seek.
+    private var offlinePreviousScanID: UUID?
+    /// Extra previous presses remembered while a previous-scan
+    /// runs: restarting the scan per press recomputed from the
+    /// same index and two fast presses went back one song.
+    private var offlinePreviousPendingCount = 0
     private var networkState = DownloadNetworkState.unknown
     /// Playlist-open preheat state; see `warmPlaylistHead`.
     private var headWarmTask: Task<Void, Never>?
@@ -938,6 +947,7 @@ final class PlayerService: ObservableObject {
             offlineScan = nil
             offlineScanID = UUID()
             pendingAutoAdvance = false
+            offlinePreviousPendingCount = 0
         }
         if let resolution = trackResolution, resolution.generation == resolveGeneration {
             resolveGeneration += 1
@@ -986,6 +996,10 @@ final class PlayerService: ObservableObject {
 
     func previous() {
         pendingAutoAdvance = false
+        if usesOfflineQueue, !isFMMode {
+            previousOffline()
+            return
+        }
         if !isFMMode, let last = playNextHistory.last {
             if last.forTrackID != currentTrack?.id {
                 playNextHistory.removeAll()
@@ -1017,6 +1031,102 @@ final class PlayerService: ObservableObject {
         }
         currentIndex = idx
         startPlaying(activeQueue[idx])
+    }
+
+    /// Offline previous scans backwards for a song on this device,
+    /// like offline next scans forwards. The current song keeps
+    /// sounding while the scan runs: finding nothing downloaded
+    /// behind it leaves playback alone instead of stopping it on
+    /// a missing-track alert for the immediate neighbour.
+    private func previousOffline() {
+        if offlineScan != nil, offlineScanID == offlinePreviousScanID {
+            offlinePreviousPendingCount = min(offlinePreviousPendingCount + 1, 20)
+            return
+        }
+        let repeatAll = repeatMode == .all && source.qishuiFeed == nil
+        var candidates: [PlaybackQueueCandidate] = []
+        var historyForTrackID: Int?
+        if let last = playNextHistory.last {
+            if last.forTrackID != currentTrack?.id {
+                playNextHistory.removeAll()
+            } else {
+                historyForTrackID = last.forTrackID
+                let interruptedIndex: Int? =
+                    activeQueue.indices.contains(last.queueIndex)
+                        && activeQueue[last.queueIndex].id == last.track.id
+                    ? last.queueIndex
+                    : activeQueue.firstIndex(where: { $0.id == last.track.id })
+                if let interruptedIndex {
+                    candidates = [.init(track: activeQueue[interruptedIndex],
+                                        origin: .queue(interruptedIndex))]
+                        + PlaybackQueuePlan.previousCandidates(
+                            queue: activeQueue, currentIndex: interruptedIndex,
+                            repeatAll: repeatAll)
+                }
+            }
+        }
+        if candidates.isEmpty {
+            candidates = PlaybackQueuePlan.previousCandidates(
+                queue: activeQueue, currentIndex: currentIndex,
+                repeatAll: repeatAll)
+        }
+        let playable = candidates.filter { canStartPlaying($0.track) }
+        guard !playable.isEmpty else {
+            if !candidates.isEmpty {
+                ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
+            }
+            return
+        }
+        offlineScan?.cancel()
+        let requestID = UUID()
+        offlineScanID = requestID
+        offlinePreviousScanID = requestID
+        let generation = resolveGeneration
+        let scope = offlineAccountScope
+        let fromIndex = currentIndex
+        let fromTrackID = currentTrack?.id
+        offlineScan = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.offlineScanID == requestID else { return }
+            let selected = try? await OfflineQueueSelector.firstAvailable(playable, scope: scope,
+                quality: SettingsManager.shared.audioQuality.rawValue, store: .shared,
+                isCached: { await EngineAudioCache.shared.cachedFileURL(trackID: $0) != nil })
+            guard !Task.isCancelled, self.offlineScanID == requestID,
+                  self.resolveGeneration == generation,
+                  self.offlineAccountScope == scope,
+                  self.currentIndex == fromIndex,
+                  self.currentTrack?.id == fromTrackID else {
+                if let lease = selected?.lease { try? await OfflineStore.shared.release(lease) }
+                return
+            }
+            self.offlineScan = nil
+            guard let selected else {
+                self.offlinePreviousPendingCount = 0
+                ToastCenter.shared.show(String(localized: "没有上一首已下载歌曲"))
+                return
+            }
+            // The queue may have been edited while the scan ran;
+            // recompute from the rows as they now stand.
+            guard self.stillHolds(selected.candidate) else {
+                if let lease = selected.lease { try? await OfflineStore.shared.release(lease) }
+                self.previousOffline()
+                return
+            }
+            if let historyForTrackID,
+               self.playNextHistory.last?.forTrackID == historyForTrackID {
+                self.playNextHistory.removeLast()
+            }
+            if case .queue(let index) = selected.candidate.origin {
+                self.currentIndex = index
+            }
+            let extraPresses = self.offlinePreviousPendingCount
+            self.offlinePreviousPendingCount = 0
+            self.pendingAutoAdvance = false
+            self.startPlaying(selected.candidate.track, localLease: selected.lease)
+            if selected.skipped > 0 {
+                ToastCenter.shared.show(String(localized: "已跳过 \(selected.skipped) 首未下载歌曲"))
+            }
+            for _ in 0..<extraPresses { self.previousOffline() }
+        }
     }
 
     /// Recomputes the current lyric line, publishing only on a change.
@@ -1079,6 +1189,12 @@ final class PlayerService: ObservableObject {
     /// The legacy completion reports submission, not decoder readiness.
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         guard seconds.isFinite else { return }
+        if offlineScan != nil, offlineScanID == offlinePreviousScanID {
+            offlineScan?.cancel()
+            offlineScan = nil
+            offlineScanID = UUID()
+            offlinePreviousPendingCount = 0
+        }
         cancelQishuiFeedLoad()
         // Seeking is choosing this song again: a remembered advance
         // or armed backoff retry must not jump away when it lands.
@@ -1874,7 +1990,7 @@ final class PlayerService: ObservableObject {
         consecutiveFailures = 0
         scrobbleIfNeeded(completed: true)
 
-        if sleepTimer.consumeEndOfCurrentTrack() {
+        if sleepTimer.consumeEndOfCurrentTrack(trackID: currentTrack?.id) {
             cancelQishuiFeedLoad()
             // The deck has drained on its own — there is no hand-over, because
             // arming one is refused while this mode is on — so there is nothing
@@ -1952,6 +2068,8 @@ final class PlayerService: ObservableObject {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
+        sleepTimer.trackDidChange(to: track.id)
+        offlinePreviousPendingCount = 0
         fmLoadID = nil
         pendingUserAdvance = false
         qishuiAdvanceRetryID = UUID()

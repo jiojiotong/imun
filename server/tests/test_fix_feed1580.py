@@ -58,7 +58,7 @@ class FeedPagePathTests(unittest.IsolatedAsyncioTestCase):
         def handler(request):
             sent.append(request.headers["cookie"])
             return httpx.Response(
-                200, json={"items": [track(i) for i in range(6)],
+                200, json={"items": [track(i) for i in range(1, 7)],
                            "has_more": True},
                 headers={"set-cookie": "sessionid=rotated; Path=/"})
 

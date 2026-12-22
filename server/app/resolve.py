@@ -972,6 +972,10 @@ _foreground_digests = {}
 _FOREGROUND_DIGEST_TTL = 600.0
 _upgrade_inflight = set()    # digests with a low-tier upgrade race running
 _inflight = {}               # dedupe key -> Task[(status, body)]
+_own_race_waiters = {}       # own-race Task -> follower count:
+                             # the first follower to leave used to
+                             # cancel a shared own race a later
+                             # follower was still waiting on
 _inflight_durations = {}     # dedupe key -> leader duration_ms:
                              # a far-off-duration follower is a
                              # different take, not a dedupe hit
@@ -3558,7 +3562,7 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                 landed_path = urlsplit(result["url"]).path.lower()
                 if result["url"] != url and \
                         "json" not in content_type and landed_path.endswith(
-                            (".flac", ".mp3", ".m4a", ".aac", ".wav",
+                            (".flac", ".mp3", ".m4a", ".aac", ".wav", ".aiff",
                              ".ogg", ".opus", ".ape", ".wma")):
                     return result["url"]
                 # A redirect landing on an HTML/JSON envelope page
@@ -3665,7 +3669,7 @@ async def _unwrap_endpoint(url, timeout, source_name="",
                         continue
                     path = urlsplit(value).path.lower()
                     if path.endswith((".flac", ".mp3", ".m4a",
-                                      ".aac", ".wav", ".ogg",
+                                      ".aac", ".wav", ".aiff", ".ogg",
                                       ".opus", ".ape", ".wma")):
                         kind_rank = 0
                     elif path.endswith((".jpg", ".jpeg", ".png",
@@ -6910,7 +6914,10 @@ async def _resolve_track(req, user_id, log=True, background=False,
         current = _inflight.get(key)
         if current is not None and current is not entry \
                 and not current[0].done() \
+                and not current[0].cancelling() \
                 and not current[1]:
+            _own_race_waiters[current[0]] = \
+                _own_race_waiters.get(current[0], 0) + 1
             return current[0], False
         task = asyncio.create_task(own_inner(
             budget_seconds=budget_seconds))
@@ -6926,7 +6933,16 @@ async def _resolve_track(req, user_id, log=True, background=False,
             if not done.cancelled():
                 done.exception()
         task.add_done_callback(_forget_own)
+        _own_race_waiters[task] = 1
         return task, True
+
+    def release_own_race(own):
+        remaining_waiters = _own_race_waiters.get(own, 1) - 1
+        if remaining_waiters > 0:
+            _own_race_waiters[own] = remaining_waiters
+        else:
+            _own_race_waiters.pop(own, None)
+        return remaining_waiters
 
     if not leader and leader_duration and req.duration_ms \
             and abs(leader_duration - req.duration_ms) > 15000:
@@ -6959,26 +6975,36 @@ async def _resolve_track(req, user_id, log=True, background=False,
                 max(0.5, remaining))
             pending = {task, own_task}
             deadline = started + TOTAL_BUDGET
-            while pending and status != 200:
-                wait = deadline - time.monotonic()
-                if wait <= 0:
-                    break
-                done, pending = await asyncio.wait(
-                    pending, timeout=wait,
-                    return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    break
-                for finished in done:
-                    if finished.cancelled() \
-                            or finished.exception() is not None:
-                        continue
-                    result_status, result_body = finished.result()
-                    if result_status == 200:
-                        status, body = result_status, result_body
+            try:
+                while pending and status != 200:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0:
                         break
-                    if status is None:
-                        status, body = result_status, result_body
-            if own_task in pending and _own_registered:
+                    done, pending = await asyncio.wait(
+                        pending, timeout=wait,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for finished in done:
+                        if finished.cancelled() \
+                                or finished.exception() is not None:
+                            continue
+                        result_status, result_body = finished.result()
+                        if result_status == 200:
+                            status, body = result_status, result_body
+                            break
+                        if status is None:
+                            status, body = result_status, result_body
+            finally:
+                # Only the last waiter may cancel the shared
+                # own race: cancelling it when the first
+                # follower's deadline expired (or the leader
+                # won for it) failed a later follower still
+                # waiting on it inside its own budget, and
+                # own_task being set then blocked its fresh
+                # race too.
+                _own_waiters_left = release_own_race(own_task)
+            if own_task in pending and _own_waiters_left <= 0:
                 _cancel_background([own_task])
             if status is None:
                 status, body = 404, {
@@ -6995,7 +7021,18 @@ async def _resolve_track(req, user_id, log=True, background=False,
             if leader_background else TOTAL_BUDGET
         wait = leader_started + leader_budget \
             + LEADER_WAIT_SLACK_SECONDS - time.monotonic()
-        result = await await_leader(max(0.0, wait))
+        # Joining a registered own race directly (it replaced
+        # the dedupe entry): count as a waiter, or the follower
+        # that registered it cancels it out from under us at
+        # ITS deadline (see release_own_race).
+        _own_waiter = task in _own_race_waiters
+        if _own_waiter:
+            _own_race_waiters[task] += 1
+        try:
+            result = await await_leader(max(0.0, wait))
+        finally:
+            if _own_waiter:
+                release_own_race(task)
         if result is None:
             status, body = 404, {
                 "detail": "全部音源都没有返回可播地址",
@@ -7039,6 +7076,8 @@ async def _resolve_track(req, user_id, log=True, background=False,
                 status, body = 404, {
                     "detail": "全部音源都没有返回可播地址",
                     "attempts": []}
+            finally:
+                release_own_race(own_task)
     if status is None:
         # Leader finished in the gap between the grace check and
         # the own-race branch without a result being collected.

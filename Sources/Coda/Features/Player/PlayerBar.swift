@@ -99,17 +99,18 @@ private struct DockedPlayerBar: View {
             if showsPanelControls {
                 PlayerTransportButton(icon: "quote.bubble", label: "歌词", size: 19,
                                       width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .lyrics) {
+                                      active: player.activePanel == .lyrics, isToggle: true) {
                     player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
                 }
                 PlayerTransportButton(icon: "inset.filled.bottomthird.square", label: "桌面歌词", size: 19,
                                       width: 44, tint: .primary, height: 44,
-                                      active: settings.showDesktopLyrics) {
+                                      active: settings.showDesktopLyrics, isToggle: true) {
                     settings.showDesktopLyrics.toggle()
                 }
                 PlayerTransportButton(icon: "list.bullet", label: "播放列表", size: 19,
                                       width: 44, tint: .primary, height: 44,
-                                      active: player.activePanel == .queue, disabled: player.isFMMode) {
+                                      active: player.activePanel == .queue, disabled: player.isFMMode,
+                                      isToggle: true) {
                     player.activePanel = player.activePanel == .queue ? nil : .queue
                 }
             }
@@ -456,6 +457,18 @@ struct PlayerTransportControls: View {
         #endif
     }
 
+    private var orderLabel: String {
+        #if os(macOS)
+        switch player.queueOrder {
+        case .listed: return "顺序播放"
+        case .shuffled: return "随机播放"
+        case .autoMix: return "智能混音顺序"
+        }
+        #else
+        return "随机播放"
+        #endif
+    }
+
     private var orderActive: Bool {
         #if os(macOS)
         player.queueOrder != .listed
@@ -490,9 +503,10 @@ struct PlayerTransportControls: View {
             #else
             PlayerTransportButton(
                 icon: player.isFMMode ? "trash" : orderIcon,
-                label: player.isFMMode ? "不喜欢" : "随机播放",
+                label: player.isFMMode ? "不喜欢" : orderLabel,
                 size: 17 * glyphScale, width: width / 5, height: height,
-                active: !player.isFMMode && orderActive
+                active: !player.isFMMode && orderActive,
+                isToggle: !player.isFMMode
             ) {
                 if player.isFMMode { player.fmTrash() } else { cycleOrder() }
             }
@@ -509,12 +523,12 @@ struct PlayerTransportControls: View {
             PlayerTransportButton(icon: player.loopMode.icon,
                                   label: player.loopMode.title, size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off || player.shuffleEnabled, disabled: player.isFMMode,
-                                  action: player.cycleLoopMode)
+                                  isToggle: true, action: player.cycleLoopMode)
             #else
             PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
                                   label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off, disabled: player.isFMMode,
-                                  action: player.cycleRepeatMode)
+                                  isToggle: true, action: player.cycleRepeatMode)
             #endif
         }
     }
@@ -535,6 +549,9 @@ struct PlayerTransportButton: View {
     var height: CGFloat = 64
     var active = false
     var disabled = false
+    /// Toggle-like buttons announce 已开启/已关闭; momentary ones
+    /// (previous/next/trash) must not claim a state they do not have.
+    var isToggle = false
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -557,7 +574,7 @@ struct PlayerTransportButton: View {
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .accessibilityLabel(Text(label))
-        .accessibilityValue(active ? "已开启" : "已关闭")
+        .accessibilityValue(isToggle ? (active ? "已开启" : "已关闭") : "")
     }
 }
 

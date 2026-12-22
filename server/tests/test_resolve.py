@@ -1818,7 +1818,8 @@ def exercise():
                 await _asyncio.sleep(0.05)
                 # Foreground acceptance would spawn a real
                 # forward; stub it to a no-op coroutine.
-                async def noop_forward(message, counted=False):
+                async def noop_forward(message, counted=False,
+                                       background=False):
                     if counted:
                         lx_runtime._forward_pending = max(
                             0, lx_runtime._forward_pending - 1)

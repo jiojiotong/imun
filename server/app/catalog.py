@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 
 from .config import settings
 from .providers import PROVIDERS
-from .schemas import CatalogItem, CatalogDetail
+from .schemas import CatalogItem, CatalogDetail, clean_text
 from .transport import UpstreamProviderError
 from .licensed import backend, mode_info
 from .ops import runtime
@@ -20,6 +20,7 @@ router = APIRouter(prefix='/v1/catalog')
 log = logging.getLogger('imun.catalog')
 _cache = OrderedDict()
 _pending = {}
+_pending_refresh = set()
 _refresh_failed = {}
 _permits = asyncio.Semaphore(8)
 _qishui_search_failed_at = -3600.0
@@ -326,6 +327,13 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # Pre-(rows,degraded) cache shape.
             stale = (stale, True)
     if key in _pending:
+        if refresh:
+            # A refresh joining a draw an ordinary request
+            # started still observed its failure: without this
+            # mark the failure stamped no cooldown (the stamp
+            # keyed off the creator's refresh flag) and the
+            # next refresh tap re-hammered the upstream.
+            _pending_refresh.add(key)
         return await asyncio.shield(_pending[key])
     if len(_pending) >= 32:
         raise HTTPException(503, '目录繁忙，请稍后再试',
@@ -342,6 +350,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             await _acquire_permit(deadline)
         except HTTPException:
             _pending.pop(key, None)
+            _pending_refresh.discard(key)
             raise
         try:
             async with asyncio.timeout(
@@ -381,7 +390,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
                 return stale
-            if refresh:
+            if refresh or key in _pending_refresh:
                 _refresh_failed[key] = time.monotonic()
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
@@ -395,7 +404,8 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # With a usable entry the next tap must re-check
             # (a removed playlist must not serve stale), so no
             # stamp there.
-            if refresh and not (hit and hit[0] > time.monotonic()):
+            if (refresh or key in _pending_refresh) \
+                    and not (hit and hit[0] > time.monotonic()):
                 _refresh_failed[key] = time.monotonic()
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
@@ -424,7 +434,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
                 return stale
-            if refresh:
+            if refresh or key in _pending_refresh:
                 _refresh_failed[key] = time.monotonic()
                 while len(_refresh_failed) > 128:
                     _refresh_failed.pop(next(iter(_refresh_failed)))
@@ -433,6 +443,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
         finally:
             _permits.release()
             _pending.pop(key, None)
+            _pending_refresh.discard(key)
 
     task = asyncio.create_task(perform())
     _pending[key] = task
@@ -602,11 +613,17 @@ async def playlist(response: Response, provider: str, remote_id: str,
         # Duplicate tracks stay: a playlist may list one song
         # twice, and the client queue dedupes for playback.
         if detail.provider != provider or detail.id != remote_id \
-                or detail.kind != 'playlist':
+                or detail.kind != 'playlist' \
+                or not detail.title.strip():
+            # A blank-title detail is a shell like a mismatched
+            # one: shelf rows filter blank titles, but the
+            # opened playlist rendered an unidentifiable header
+            # and pinned it for the detail TTL (measured).
             raise UpstreamProviderError(
                 provider, 'Playlist detail identity mismatch')
         items = _clean_catalog_rows(
-            detail.items, provider, 'song', dedupe=False)
+            detail.items, provider, 'song', cap=10000,
+            dedupe=False)
         if len(items) != len(detail.items):
             # Keep a nonzero track_count on an all-garbage shell
             # so indexed() still treats it as empty-with-a-count
@@ -800,8 +817,22 @@ async def search(response: Response, q: str = Query(min_length=1),
                     log.warning('qishui account search failed; corpus fallback',
                                 exc_info=True)
                     rows = None
+                if rows:
+                    # Rows arrived but every one filtered out
+                    # (zero/wrong-provider/wrong-kind ids): a
+                    # shell page, not a legitimate zero result.
+                    # Serving it as healthy-empty (More=0, no
+                    # degraded header) hid the corpus fallback
+                    # and pinned the empty page; netease's
+                    # parse_search already raises for this shape.
+                    cleaned = songs_only(rows, cap=count)
+                    if not cleaned:
+                        log.warning('qishui account search rows '
+                                    'unusable; corpus fallback')
+                        rows = None
+                    else:
+                        rows = cleaned
                 if rows is not None:
-                    rows = songs_only(rows, cap=count)
                     # [] is a legitimate zero-result / past-the-end
                     # page, not a failure: corpus substring matches
                     # must not resurrect songs upstream ruled out.
@@ -1051,7 +1082,8 @@ async def radio(response: Response, remote_id: str):
             _permits.release()
     if degraded:
         _degraded_header(response, ['qishui'])
-    results = _clean_catalog_rows(results, 'qishui', 'song')
+    results = _clean_catalog_rows(results, 'qishui', 'song',
+                                  cap=100)
     log.info('catalog radio feed timing radio=%s songs=%d '
              'degraded=%s ms=%d', remote_id, len(results),
              degraded, int((time.monotonic() - (deadline - 25))
@@ -1102,15 +1134,20 @@ async def modes(response: Response = None, refresh: bool = False):
     # every other catalog list; an all-invalid list falls back
     # to the built-ins instead of blanking the row.
     seen = set()
+    seen_scenes = set()
     clean = []
     # A non-list answer (None/dict/str from a malformed draw)
     # is an all-invalid list, not a TypeError 500: it falls
     # back to the built-ins below like every other bad shape.
-    for row in rows if isinstance(rows, (list, tuple)) else []:
+    builtin_ids = {m['id'] for m in _BUILTIN_MODES}
+    for row in (rows[:4096] if isinstance(rows, (list, tuple))
+                else []):
         if not isinstance(row, dict):
             continue
         mode_id = str(row.get('id') or '')
-        title = str(row.get('title') or '').strip()[:64]
+        # clean_text, not strip: a bidi-override/zero-width
+        # mode title reversed the tile row's rendering.
+        title = clean_text(str(row.get('title') or ''), 64)
         if not re.fullmatch('[a-zA-Z0-9_]{1,64}', mode_id) \
                 or not title or mode_id in seen:
             continue
@@ -1126,13 +1163,26 @@ async def modes(response: Response = None, refresh: bool = False):
             and not isinstance(scene_raw, bool) else ''
         if not re.fullmatch('[1-9][0-9]{0,19}', scene):
             scene = ''
-            if mode_id not in {m['id'] for m in _BUILTIN_MODES}:
+            if mode_id not in builtin_ids:
                 continue
+        if scene and scene in seen_scenes:
+            # Same scene under two keys draws the same stream
+            # twice with separate seen rings (the provider
+            # dedupes this; the catalog surface did not).
+            continue
+        if len(clean) >= 64 and mode_id not in builtin_ids:
+            # Cap scene tiles at 64, but keep scanning: a
+            # scene-heavy list ahead of the built-ins pushed
+            # 熟悉/新鲜 out of the tile row entirely (their
+            # feeds still worked by id, no tile reached them).
+            # Built-ins the upstream did not list are not
+            # invented here.
+            continue
         seen.add(mode_id)
+        if scene:
+            seen_scenes.add(scene)
         clean.append({'id': mode_id, 'title': title,
                       'scene': scene})
-        if len(clean) >= 64:
-            break
     if not clean:
         clean = [dict(m) for m in _BUILTIN_MODES]
         if response is not None:

@@ -48,7 +48,7 @@ class Hist3CatalogTest(unittest.TestCase):
             async def playlist(self, rid):
                 return CatalogDetail(
                     id=rid, provider="netease", kind="playlist",
-                    items=[song(1)], track_count=1)
+                    title="P", items=[song(1)], track_count=1)
         class RadioOk:
             name = "qishui"
             async def feed(self, radio=None, mode=None):

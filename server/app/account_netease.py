@@ -401,10 +401,14 @@ async def _profile(client):
         # a shell profile beside it failed verification of a
         # live session.
         account = data.get('account')
-        if isinstance(account, dict) and _uid_text(
-                account.get('id') or account.get('userId')):
-            person = {'userId': account.get('id')
-                      or account.get('userId'),
+        # First *valid* spelling: a garbage account.id beside a
+        # real userId shadowed it and failed verification.
+        account_uid = ''
+        if isinstance(account, dict):
+            account_uid = (_uid_text(account.get('id'))
+                           or _uid_text(account.get('userId')))
+        if account_uid:
+            person = {'userId': account_uid,
                       'nickname': account.get('userName')
                       or account.get('nickname') or ''}
         elif not isinstance(person, dict):

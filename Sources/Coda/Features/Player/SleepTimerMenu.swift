@@ -25,7 +25,7 @@ struct SleepTimerMenu: View {
             }
 
             Button {
-                sleepTimer.scheduleAtEndOfCurrentTrack()
+                sleepTimer.scheduleAtEndOfCurrentTrack(trackID: player.currentTrack?.id)
             } label: {
                 Label("当前歌曲结束时停止", systemImage: "music.note")
             }
@@ -152,7 +152,7 @@ struct SleepTimerWheelSheet: View {
                 .frame(minWidth: 120, minHeight: 44)
                 .disabled(totalMinutes == 0 || !player.hasCurrentTrack)
                 Button {
-                    sleepTimer.scheduleAtEndOfCurrentTrack()
+                    sleepTimer.scheduleAtEndOfCurrentTrack(trackID: player.currentTrack?.id)
                     dismiss()
                 } label: {
                     Label("当前歌曲结束时停止", systemImage: "music.note")
@@ -203,7 +203,7 @@ struct SleepTimerTransportButton: View {
     var body: some View {
         PlayerTransportButton(icon: sleepTimer.state.isActive ? "timer.circle.fill" : "timer",
                               label: "睡眠定时", size: size, width: width, height: height,
-                              active: sleepTimer.state.isActive) {
+                              active: sleepTimer.state.isActive, isToggle: true) {
             showsSheet = true
         }
         .sheet(isPresented: $showsSheet) {

@@ -363,6 +363,13 @@ class CatalogItem(BaseModel):
                 if not (isinstance(k, str) and len(k) <= 64
                         and isinstance(v, str) and v.strip()):
                     continue
+                # Key identity cleans like values: " artist" and
+                # "artist<ZWSP>" stored beside "artist" as three
+                # keys, and identity matching read only one
+                # (measured). First spelling wins on collision.
+                k = ''.join(clean_text(k, 64).split())
+                if not k or k in cleaned:
+                    continue
                 # Id/handle metadata never contains whitespace:
                 # clean_text turned an internal tab into a
                 # space inside artist_id, a different identity.
@@ -372,7 +379,12 @@ class CatalogItem(BaseModel):
                         continue
                     cleaned[k] = v[:1024]
                 else:
-                    cleaned[k] = clean_text(v, 1024)
+                    # A zero-width-only value cleans to empty;
+                    # storing the empty key shadowed real
+                    # metadata downstream.
+                    v = clean_text(v, 1024)
+                    if v:
+                        cleaned[k] = v
             return cleaned
         return value
 

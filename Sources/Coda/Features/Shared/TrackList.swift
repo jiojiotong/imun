@@ -31,7 +31,10 @@ private final class TrackRowPlaybackState: ObservableObject {
         /// actually playing instead of every duplicate row.
         var currentIndex: Int
         var queueIDs: [Int]
-        var shuffledQueueIDs: [Int]
+        /// The active non-listed order (shuffled, or AutoMix on
+        /// macOS): currentIndex walks it, so duplicate rows compare
+        /// occurrence ordinals against it.
+        var orderedQueueIDs: [Int]
         var listedOrder: Bool
     }
 
@@ -43,15 +46,28 @@ private final class TrackRowPlaybackState: ObservableObject {
         let player = PlayerService.shared
         #if os(iOS)
         let listedOrder = player.$shuffleEnabled.map { !$0 }.eraseToAnyPublisher()
+        let orderedQueueIDs = player.$shuffledQueue
+            .map { $0.map(\.id) }.removeDuplicates().eraseToAnyPublisher()
+        let initialOrderedIDs = player.shuffledQueue.map(\.id)
+        let initialListedOrder = !player.shuffleEnabled
         #else
         let listedOrder = player.$queueOrder.map { $0 == .listed }.eraseToAnyPublisher()
+        let orderedQueueIDs = Publishers.CombineLatest3(
+            player.$shuffledQueue.map { $0.map(\.id) },
+            player.$autoMixQueue.map { $0.map(\.id) },
+            player.$queueOrder
+        ).map { $0.2 == .autoMix ? $0.1 : $0.0 }
+            .removeDuplicates().eraseToAnyPublisher()
+        let initialOrderedIDs = player.queueOrder == .listed
+            ? player.shuffledQueue.map(\.id) : player.activeQueue.map(\.id)
+        let initialListedOrder = player.queueOrder == .listed
         #endif
         snapshot = Snapshot(trackID: player.currentTrack?.id, isPlaying: player.isPlaying,
                             showNowPlaying: player.showNowPlaying,
                             currentIndex: player.currentIndex,
                             queueIDs: player.queue.map(\.id),
-                            shuffledQueueIDs: player.shuffledQueue.map(\.id),
-                            listedOrder: !player.shuffleEnabled)
+                            orderedQueueIDs: initialOrderedIDs,
+                            listedOrder: initialListedOrder)
         subscription = Publishers.CombineLatest3(
             Publishers.CombineLatest3(
                 player.$currentTrack.map { $0?.id }.removeDuplicates(),
@@ -61,11 +77,11 @@ private final class TrackRowPlaybackState: ObservableObject {
                 player.$currentIndex.removeDuplicates(),
                 player.$queue.map { $0.map(\.id) }.removeDuplicates(),
                 listedOrder.removeDuplicates()),
-            player.$shuffledQueue.map { $0.map(\.id) }.removeDuplicates()
+            orderedQueueIDs
         )
         .map { Snapshot(trackID: $0.0.0, isPlaying: $0.0.1, showNowPlaying: $0.0.2,
                         currentIndex: $0.1.0, queueIDs: $0.1.1,
-                        shuffledQueueIDs: $0.2, listedOrder: $0.1.2) }
+                        orderedQueueIDs: $0.2, listedOrder: $0.1.2) }
         .removeDuplicates()
         .sink { [weak self] in self?.snapshot = $0 }
     }
@@ -156,7 +172,7 @@ struct TrackRow: View {
         return TrackRowCurrentPlan.isCurrent(
             trackID: track.id, listIndex: listIndex, listTrackIDs: listTrackIDs,
             currentTrackID: snapshot.trackID, currentIndex: snapshot.currentIndex,
-            queueIDs: snapshot.queueIDs, shuffledQueueIDs: snapshot.shuffledQueueIDs,
+            queueIDs: snapshot.queueIDs, shuffledQueueIDs: snapshot.orderedQueueIDs,
             listedOrder: snapshot.listedOrder)
     }
     private var isHovering: Bool { hoveredTrackID == track.id }
@@ -845,7 +861,7 @@ struct TrackListView: View {
         if let horizontalLayout {
             LazyHGrid(rows: Array(repeating: GridItem(.fixed(horizontalLayout.rowHeight), spacing: rowSpacing),
                                  count: max(1, horizontalLayout.rows)), alignment: .top, spacing: Theme.Spacing.group) {
-                ForEach(tracks.indices.prefix(displayLimit ?? tracks.count), id: \.self) { index in
+                ForEach(identifiedRows(in: 0..<displayedCount), id: \.id) { index, _ in
                     row(at: index, listIDs: duplicateListIDs)
                         .frame(width: horizontalLayout.columnWidth)
                 }
@@ -856,7 +872,7 @@ struct TrackListView: View {
                 if columns > 1 {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: showsColumnSeparator ? MusicLibraryTrackLayout.dividedColumnSpacing : Theme.Spacing.component), count: columns),
                               alignment: .leading, spacing: rowSpacing) {
-                        rows(in: tracks.indices, listIDs: duplicateListIDs)
+                        rows(in: 0..<displayedCount, listIDs: duplicateListIDs)
                     }
                     .overlay {
                         if showsColumnSeparator {
@@ -870,7 +886,7 @@ struct TrackListView: View {
                         }
                     }
                 } else {
-                    LazyVStack(spacing: rowSpacing) { rows(in: tracks.indices, listIDs: duplicateListIDs) }
+                    LazyVStack(spacing: rowSpacing) { rows(in: 0..<displayedCount, listIDs: duplicateListIDs) }
                 }
             #if os(macOS)
             case .singleRow(let index):
@@ -890,18 +906,36 @@ struct TrackListView: View {
         return Set(ids).count == ids.count ? nil : ids
     }
 
+    /// Rows actually shown: the display limit clamped to the list
+    /// (a negative limit crashed `prefix`, an over-large one is
+    /// just the whole list).
+    private var displayedCount: Int {
+        min(tracks.count, max(0, displayLimit ?? tracks.count))
+    }
+
     private func rows(in range: Range<Int>, listIDs: [Int]?) -> some View {
-        // Duplicate songs need occurrence identity: keying rows by
-        // song id alone gave a playlist holding the same song
-        // twice two rows with one ForEach id, so SwiftUI reused
-        // one row's state for both and taps could land on the
-        // wrong copy. Unique lists keep the plain id.
+        ForEach(identifiedRows(in: range), id: \.id) { index, _ in
+            row(at: index, listIDs: listIDs)
+        }
+    }
+
+    /// Duplicate songs need occurrence identity: keying rows by
+    /// song id alone gave a playlist holding the same song twice
+    /// two rows with one ForEach id, so SwiftUI reused one row's
+    /// state for both and taps could land on the wrong copy.
+    /// Unique lists keep the plain id. The horizontal shelf keyed
+    /// by bare index instead, so its rows kept the previous
+    /// song's state whenever the shelf contents changed.
+    private func identifiedRows(in range: Range<Int>) -> [(index: Int, id: String)] {
+        let listIDs = duplicateListIDs
         var occurrences: [Int: Int] = [:]
         var identified: [(index: Int, id: String)] = []
         identified.reserveCapacity(range.count)
         for index in range {
-            if let rowID = rowIDs?[index] {
-                identified.append((index, rowID))
+            // A rowIDs array shorter than the tracks (the list grew
+            // under it) subscripted past its end and crashed.
+            if let rowIDs, rowIDs.indices.contains(index) {
+                identified.append((index, rowIDs[index]))
                 continue
             }
             let trackID = tracks[index].id
@@ -913,9 +947,7 @@ struct TrackListView: View {
             occurrences[trackID] = occurrence + 1
             identified.append((index, "\(trackID)#\(occurrence)"))
         }
-        return ForEach(identified, id: \.id) { index, _ in
-            row(at: index, listIDs: listIDs)
-        }
+        return identified
     }
 
     private func row(at index: Int, listIDs: [Int]?) -> some View {

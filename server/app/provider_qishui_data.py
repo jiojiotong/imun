@@ -305,6 +305,13 @@ def discover_playlists(body: dict[str, Any]) -> list[CatalogItem]:
             entity_playlist = as_dict(entity.get('playlist'))
             if entity_playlist and is_private_row(entity_playlist):
                 continue
+            # Privacy flags on the resource/entity wrapper
+            # itself were ignored: a private wrapper around a
+            # public-looking playlist leaked it onto the shelf
+            # (measured), the same fail-closed rule the nested
+            # row already got.
+            if is_private_row(resource) or is_private_row(entity):
+                continue
             # Shell entity.playlist must not shadow a full
             # resource.playlist beside it (same nesting variant
             # class as track_entity).
@@ -356,11 +363,17 @@ def track_entity(resource: dict[str, Any]) -> dict[str, Any]:
 def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
     raw = as_dict(raw)
     sid = _first_valid_id(raw, ('id', 'track_id'),
-                          '[A-Za-z0-9_-]{1,64}')
+                          '[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
     title = first_text(raw.get('name'), raw.get('title'))
     # A 100k-char or punctuation id is not a track the client can
     # resolve, favorite or queue (real luna ids are short numerics).
-    if not re.fullmatch('[A-Za-z0-9_-]{1,64}', sid) or not title:
+    # "-" / "-123" / "0" are placeholders, not identities: they
+    # passed the old pattern, collected into feeds, and catalog
+    # cleaning then dropped the zero id -- a short batch marked
+    # seen and served healthy (measured).
+    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', sid) \
+            or (sid.isdigit() and not sid.lstrip('0')) \
+            or not title:
         return None
     # Keep only named artists, in order: an unnamed first artist
     # left metadata.artist empty while artist_id pointed at that
@@ -433,7 +446,8 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
             # even rewrote it to "!!!!") and identity matching
             # keyed on an id no platform issued.
             'artist_id': _first_valid_id(
-                artists[0], ('id',), '[A-Za-z0-9_-]{1,64}')
+                artists[0], ('id',),
+                '[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
             if artists else '',
             # Joined credits like NetEase: without metadata.artists
             # the client fell back to metadata.artist (first singer
@@ -448,7 +462,8 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
                                 if isinstance(raw.get('album'), str)
                                 else ''),
             'album_id': _first_valid_id(
-                album, ('id', 'album_id'), '[A-Za-z0-9_-]{1,64}')}
+                album, ('id', 'album_id'),
+                '[A-Za-z0-9][A-Za-z0-9_-]{0,63}')}
     return CatalogItem(id=sid, provider='qishui', kind='song', title=title,
         subtitle=' / '.join(n for n in names if n),
         cover_url=_first_cover(album.get('url_cover'),
@@ -465,4 +480,6 @@ def qishui_song(raw: dict[str, Any]) -> CatalogItem | None:
         # read as a 213ms song and broke played_media/progress.
         duration_ms=first_positive(raw.get('duration_ms'),
                                    raw.get('duration')) or None,
-        metadata={k: v for k, v in meta.items() if v})
+        metadata={k: v for k, v in meta.items() if v and not (
+                k in ('artist_id', 'album_id')
+                and str(v).isdigit() and not str(v).lstrip('0'))})

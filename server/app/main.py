@@ -562,8 +562,12 @@ def _validation_detail(exc) -> str:
         elif kind == "extra_forbidden":
             # The field name is attacker-controlled: flatten
             # control characters and cap it before echoing.
-            field = re.sub(r"[\x00-\x1f\x7f]+", " ",
-                           loc[-1] if loc else "")[:64]
+            # Bidi/format characters too: U+202E in a field
+            # name reversed the echoed detail's rendering.
+            field = re.sub(
+                r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e"
+                r"\u2060-\u2064\ufeff]+", " ",
+                loc[-1] if loc else "")[:64]
             reasons.append(f"不认识的字段「{field}」")
         elif kind in ("int_parsing", "int_type", "int_from_float",
                       "float_parsing", "float_type", "bool_parsing",

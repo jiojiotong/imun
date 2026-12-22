@@ -273,18 +273,16 @@ def _summary(row: dict) -> CatalogItem | None:
                 or _id(nested.get("playlistId"))) and (
                 string(nested.get("name"))
                 or string(nested.get("title"))):
-            # Nested identity whole; only privacy flags ride
-            # from the wrapper (a private wrapper around a
-            # public-looking nested row must stay private).
-            # Every privacy spelling is_private_row reads must
-            # ride: is_public=false on the wrapper leaked.
-            row = {**nested, **{k: row[k] for k in
-                                 ("privacy", "is_private",
-                                  "isPrivate", "private",
-                                  "public", "is_public",
-                                  "isPublic", "visible",
-                                  "is_visible", "visibility")
-                                 if k in row}}
+            # Nested identity whole; privacy is fail-closed
+            # across BOTH layers. Riding the wrapper's flags
+            # over the nested row's (the old merge) let a
+            # public wrapper (privacy=0) overwrite a private
+            # nested playlist (privacy=1) and leak it onto the
+            # shelf (measured); a private wrapper around a
+            # public-looking nested row must stay private too.
+            if is_private_row(row) or is_private_row(nested):
+                return None
+            row = nested
     pid = _id(row.get("id")) or _id(row.get("playlistId"))
     title = string(row.get("name")) or string(row.get("title"))
     if not pid or not title or is_private_row(row):
@@ -419,9 +417,20 @@ class NeteaseCatalog(CatalogProvider):
             # Wrong-kind/provider/blank-title rows likewise.
             deduped = {}
             for row in rows:
-                if row.kind == "playlist" and row.id.strip() \
-                        and row.provider == self.name and row.title:
-                    deduped.setdefault(row.id, row)
+                # Normalized identity, like catalog cleaning:
+                # "0123" beside "123" (and a "0" placeholder)
+                # counted toward a full healthy shelf, then
+                # catalog deduped/dropped them and the short
+                # shelf pinned for the long TTL.
+                rid = row.id.strip()
+                if rid.isascii() and rid.isdigit():
+                    rid = rid.lstrip("0")
+                if row.kind == "playlist" and rid \
+                        and row.provider == self.name \
+                        and row.title.strip():
+                    deduped.setdefault(
+                        rid, row if rid == row.id else
+                        row.model_copy(update={"id": rid}))
             rows = list(deduped.values())[:limit]
             if rows:
                 # Short personalized page != healthy full shelf:

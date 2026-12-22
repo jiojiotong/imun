@@ -71,6 +71,11 @@ struct GlassTabBar: View {
     /// can still fire on release, and a drag that stayed inside
     /// the selected tab read as a reselect (pop-to-root).
     @State private var lastDragEnd: Date?
+    /// Selection when the pill was lifted: the drag live-switches
+    /// tabs as the finger crosses them, so a system-cancelled
+    /// drag (call, sheet) left the app on a tab the finger only
+    /// passed over. Cancellation reverts to this.
+    @State private var dragStartTab: IOSTab?
     /// Resets itself when the system cancels the drag (call,
     /// sheet, gesture arbitration), where `onEnded` never fires:
     /// without it the pill stayed parked at the finger position.
@@ -123,6 +128,7 @@ struct GlassTabBar: View {
                 // parked at the finger position on return.
                 isDragging = false
                 dragX = nil
+                dragStartTab = nil
             }
             .onChange(of: dragIsActive) { active in
                 guard !active else { return }
@@ -134,6 +140,8 @@ struct GlassTabBar: View {
                     guard !dragIsActive, isDragging else { return }
                     isDragging = false
                     dragX = nil
+                    if let dragStartTab { selection = dragStartTab }
+                    dragStartTab = nil
                 }
             }
         }
@@ -181,6 +189,7 @@ struct GlassTabBar: View {
                 // so a plain tap slides rather than teleporting to the finger.
                 guard abs(value.translation.width) > abs(value.translation.height), !items.isEmpty else { return }
                 if !isDragging && abs(value.translation.width) < 8 { return }
+                if !isDragging { dragStartTab = selection }
                 isDragging = true
                 dragX = value.location.x
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
@@ -194,9 +203,11 @@ struct GlassTabBar: View {
                 guard isDragging, !items.isEmpty else {
                     isDragging = false
                     dragX = nil
+                    dragStartTab = nil
                     return
                 }
                 lastDragEnd = Date()
+                dragStartTab = nil
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
                 withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
             }

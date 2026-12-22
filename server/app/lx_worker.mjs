@@ -1512,9 +1512,15 @@ globalThis.__lx_setup__ = (key, infoJson) => {
       async digest(algorithm, data) {
         const name = typeof algorithm === 'string'
           ? algorithm : algorithm && algorithm.name
+        const bytes = toBytes(data)
+        // Same cap as aes/rsa/buffer: an uncapped digest
+        // base64-copied the whole input through the bridge
+        // JSON, so one fat call OOM-killed the worker (and
+        // crash-looped it on every later resolve).
+        if (bytes.length > MAX_TEXT) throw new Error('Input too long')
         const result = hostCall('hash', JSON.stringify({
           algorithm: String(name || ''),
-          data: b64Encode(toBytes(data)),
+          data: b64Encode(bytes),
         }))
         return new Uint8Array(b64Decode(result)).buffer
       },

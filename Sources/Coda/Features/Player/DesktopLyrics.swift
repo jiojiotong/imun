@@ -86,6 +86,7 @@ private struct DesktopLyricsSurface: View {
     @AppStorage("desktopLyrics.xFactor") private var xFactor = 0.5
     @AppStorage("desktopLyrics.yFactor") private var yFactor = 0.9
     @State private var dragOffset: CGSize = .zero
+    @GestureState private var dragIsActive = false
 
     var body: some View {
         GeometryReader { geo in
@@ -105,6 +106,7 @@ private struct DesktopLyricsSurface: View {
                     // Global coordinate space: measuring the drag in the box's
                     // own (moving) space feedback-loops and flings it off screen.
                     DragGesture(coordinateSpace: .global)
+                        .updating($dragIsActive) { _, active, _ in active = true }
                         .onChanged { value in
                             // When centred, only vertical movement matters.
                             dragOffset = centered
@@ -128,6 +130,16 @@ private struct DesktopLyricsSurface: View {
                         }
                 )
         }
+        .onChange(of: dragIsActive) { active in
+            guard !active else { return }
+            // A normal release clears the offset in onEnded first;
+            // only a cancelled drag reaches here still displaced.
+            // Defer a turn so a fresh drag is not cleared by this.
+            DispatchQueue.main.async {
+                if !dragIsActive { dragOffset = .zero }
+            }
+        }
+        .onDisappear { dragOffset = .zero }
         .environmentObject(player)
         .environmentObject(settings)
     }

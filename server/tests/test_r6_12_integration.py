@@ -110,7 +110,7 @@ class ShelfDegradedConsistencyTest(unittest.IsolatedAsyncioTestCase):
         catalog = QishuiCatalog()
         with patch.object(
                 account_qishui, 'recommendations',
-                new=AsyncMock(return_value=[item(i) for i in range(30)])):
+                new=AsyncMock(return_value=[item(i) for i in range(1, 31)])):
             rows, degraded = await catalog.playlists_with_status(30)
         self.assertEqual(len(rows), 30)
         self.assertFalse(degraded)
@@ -128,7 +128,7 @@ class ShelfDegradedConsistencyTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(
                 account_netease, 'personalized_playlists',
                 new=AsyncMock(return_value=[
-                    item(i, 'netease') for i in range(30)])):
+                    item(i, 'netease') for i in range(1, 31)])):
             rows, degraded = await catalog.playlists_with_status(30)
         self.assertEqual(len(rows), 30)
         self.assertFalse(degraded)

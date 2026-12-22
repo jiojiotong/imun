@@ -186,9 +186,12 @@ struct QueuePanel: View {
                         if !player.upcomingTracks.isEmpty {
                             sectionLabel("即将播放")
                                 .padding(.top, Theme.Spacing.control)
-                            ForEach(Array(player.upcomingTracks.prefix(100).enumerated()),
-                                    id: \.offset) { index, track in
-                                QueueRow(track: track, isCurrent: false, upcomingIndex: index)
+                            ForEach(Array(player.upcomingTracks.prefix(100).enumerated())
+                                        .map { (index: $0.offset, track: $0.element,
+                                                key: "\($0.offset)-\($0.element.id)") },
+                                    id: \.key) { row in
+                                QueueRow(track: row.track, isCurrent: false,
+                                         upcomingIndex: row.index)
                             }
                             if player.upcomingTrackCount > 100 {
                                 // The panel caps rows; say so instead of

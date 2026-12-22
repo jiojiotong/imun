@@ -542,8 +542,16 @@ class QishuiAccount:
                                 or ord(c) < 32 or ord(c) == 127
                                 for c in value)):
                 continue
-            score = (2 if domain.endswith('qishui.com')
-                     else 1 if domain.endswith('douyin.com')
+            # Dot-boundary match: plain endswith scored
+            # evilqishui.com as qishui (2) and notdouyin.com
+            # as douyin (1), so a lookalike-domain cookie
+            # could win the same-name ranking over the real
+            # session depending on jar order (measured).
+            host = domain.lstrip('.')
+            score = (2 if host == 'qishui.com'
+                     or host.endswith('.qishui.com')
+                     else 1 if host == 'douyin.com'
+                     or host.endswith('.douyin.com')
                      else 0)
             if name not in ranked or score >= ranked[name][0]:
                 ranked[name] = (score, value)
@@ -1181,12 +1189,31 @@ class QishuiAccount:
         if not isinstance(profile, dict):
             raise ValueError('invalid profile')
         self.last_error_code = _business_code(profile, profile.get('data') if isinstance(profile.get('data'), dict) else {}) or None
-        info = profile.get('my_info') or profile.get('user') or profile
-        uid = info.get('id') if isinstance(info, dict) else None
-        if isinstance(uid, float) and uid.is_integer() \
-                and 0 < uid < 10 ** 20:
-            uid = int(uid)
-        uid_text = str(uid).strip() if type(uid) in (str, int) else ''
+        # First *valid* uid wins: a shell my_info (dict, no id)
+        # shadowed the id-bearing user beside it and failed a
+        # good login; the data-wrapped spelling counts too.
+        data = profile.get('data') \
+            if isinstance(profile.get('data'), dict) else {}
+        candidates = [profile.get('my_info'), profile.get('user'),
+                      data.get('my_info'), data.get('user'),
+                      profile, data]
+        info, uid_text = {}, ''
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            uid = candidate.get('id')
+            if isinstance(uid, float) and uid.is_integer() \
+                    and 0 < uid < 10 ** 20:
+                uid = int(uid)
+            text = str(uid).strip() \
+                if type(uid) in (str, int) else ''
+            if text.isascii() and text.isdigit() \
+                    and len(text) <= 20 and int(text) > 0:
+                info, uid_text = candidate, text.lstrip('0')
+                break
+        if not uid_text:
+            info = next((c for c in candidates
+                         if isinstance(c, dict)), {})
         # A non-numeric/negative/huge uid is not an account
         # identity to key feed/shelf state (and A->B detection)
         # on; only ''/'0'/'-1' were excluded before.
@@ -1451,7 +1478,13 @@ class QishuiAccount:
             log.warning("qishui discover/mix channel=%s status_code=%s",
                         channel, data.get('status_code'))
             return None
-        if not as_list(data.get('inner_block')):
+        blocks = data.get('inner_block')
+        if isinstance(blocks, dict):
+            # Dict-shaped inner_block is a real variant the
+            # parsers accept; judging it a shell here threw
+            # the account page away for the anonymous draw.
+            blocks = list(blocks.values())
+        if not as_list(blocks):
             # Shell page: not healthy (see playlist_detail).
             log.warning("qishui discover/mix channel=%s shell page",
                         channel)
