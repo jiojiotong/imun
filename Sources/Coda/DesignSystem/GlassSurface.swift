@@ -149,22 +149,17 @@ struct LegacyGlassSurface<S: Shape>: ViewModifier {
                 press.track(hovering: hovering && respondsToPress)
             }
             .onDisappear { press.track(hovering: false) }
-            #else
-            // tvOS: a zero-distance drag on the dock/panel glass
-            // tracks the remote's touch surface and fights focus
-            // swipes; the glass is decoration there, focus is the
-            // highlight.
+            #elseif os(iOS)
+            // tvOS: no press drag at all (DragGesture is unavailable
+            // there, and a touch-surface drag would fight focus
+            // swipes); the glass is decoration, focus is the highlight.
             .simultaneousGesture(pressTracking, including: pressGestureMask)
             #endif
     }
 
-    #if !os(macOS)
+    #if os(iOS)
     private var pressGestureMask: GestureMask {
-        #if os(tvOS)
-        return .none
-        #else
-        return respondsToPress ? .all : .subviews
-        #endif
+        respondsToPress ? .all : .subviews
     }
 
     private var pressTracking: some Gesture {

@@ -23,7 +23,7 @@ struct SongCommentsColumn: View {
                     column: geometry.frame(in: .global), keyboard: keyboardFrame, window: keyboardWindow
                 ))
         }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) {
             updateKeyboard($0)
         }
@@ -89,7 +89,7 @@ struct SongCommentsColumn: View {
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS)
     private func updateKeyboard(_ notification: Notification, hiding: Bool = false) {
         guard let window = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })

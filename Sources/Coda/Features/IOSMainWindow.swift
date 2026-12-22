@@ -183,17 +183,20 @@ private struct LegacyIPadKeyboardObserver: UIViewRepresentable {
             super.init(frame: frame)
             isUserInteractionEnabled = false
             accessibilityElementsHidden = true
+            #if os(iOS)
             for name in [UIResponder.keyboardWillChangeFrameNotification,
                          UIResponder.keyboardWillHideNotification] {
                 NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)),
                                                        name: name, object: nil)
             }
+            #endif
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         deinit { NotificationCenter.default.removeObserver(self) }
 
         @objc private func keyboardChanged(_ notification: Notification) {
+            #if os(iOS)
             if let root = window?.rootViewController { configureLegacyHostingSafeAreas(root) }
             if notification.name == UIResponder.keyboardWillHideNotification {
                 keyboardFrame = nil
@@ -202,6 +205,7 @@ private struct LegacyIPadKeyboardObserver: UIViewRepresentable {
             }
             publish(duration: notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
                     as? TimeInterval ?? 0.25)
+            #endif
         }
 
         override func layoutSubviews() {
@@ -389,7 +393,9 @@ private final class CoverZoomMotion: NSObject, UIGestureRecognizerDelegate {
         mask.layer.cornerCurve = .continuous
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.delegate = self
+        #if os(iOS)
         pan.maximumNumberOfTouches = 1
+        #endif
         pan.isEnabled = false
         surface.addGestureRecognizer(pan)
         self.pan = pan

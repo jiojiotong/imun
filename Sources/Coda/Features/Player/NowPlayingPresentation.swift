@@ -196,7 +196,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
                 }
                 #endif
-                #if os(iOS) || os(tvOS)
+                #if os(iOS)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     // Batch 4: the player is a modal cover, not a navigation
                     // push, so the system offers no left-edge swipe back.
@@ -238,6 +238,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 dragOffset: dragOffset,
                 safeAreaInsets: proxy.safeAreaInsets
             ))
+            #if os(iOS)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8, coordinateSpace: .global)
                     .onChanged { value in
@@ -273,6 +274,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     },
                 including: ownsDragDismiss ? .all : .none
             )
+            #endif
         }
         // Phone on iOS 18+: the drag above is the single owner of
         // swipe-down, so the system zoom recognizer must not also move

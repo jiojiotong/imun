@@ -1223,13 +1223,15 @@ struct ImunPersonalListDetail: View {
                     .foregroundStyle(.tertiary)
                 Text("歌单还是空的")
                     .font(.headline).foregroundStyle(.primary)
-                #if os(tvOS)
-                Text("在歌曲的更多操作中选择「添加到歌单」即可加入。")
-                #else
-                Text("长按歌曲选择「添加到歌单」即可加入。")
-                #endif
-                    .font(.subheadline).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                Group {
+                    #if os(tvOS)
+                    Text("在歌曲的更多操作中选择「添加到歌单」即可加入。")
+                    #else
+                    Text("长按歌曲选择「添加到歌单」即可加入。")
+                    #endif
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, Theme.Layout.contentInset)

@@ -88,7 +88,7 @@ struct AudioEffectsView: View {
                 // Each branch must be a complete ToolbarItem: splitting
                 // the opening brace across #if/#else is a parse error.
                 #if os(tvOS)
-                ToolbarItem(placement: .secondaryAction) {
+                ToolbarItem(placement: .automatic) {
                     Button("重置") { resetCurrentTab() }
                         .disabled(!canResetCurrentTab)
                 }

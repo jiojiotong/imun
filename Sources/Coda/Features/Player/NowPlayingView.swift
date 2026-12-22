@@ -214,7 +214,7 @@ struct NowPlayingView: View {
             }
             .frame(width: geo.size.width, height: pageHeight)
             .contentShape(Rectangle())
-            #if os(iOS) || os(tvOS)
+            #if os(iOS)
             .simultaneousGesture(upNextPageGesture(pageHeight: pageHeight),
                                  including: pageSwipeAllowed ? .all : .none)
             // Only where the page can follow the finger: on the
@@ -556,6 +556,7 @@ struct NowPlayingView: View {
     /// swipe, so the button under the touch-down cannot fire
     /// when the finger lifts. onEnded re-arms it for a flick
     /// whose samples coalesced past onChanged.
+    #if os(iOS)
     private func pageTapGuardGesture() -> some Gesture {
         DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
@@ -638,6 +639,7 @@ struct NowPlayingView: View {
                 }
             }
     }
+    #endif
 
     /// Reset only the in-flight drag. Pending queued swipes and
     /// a completing slide survive transient gate/scene flips;

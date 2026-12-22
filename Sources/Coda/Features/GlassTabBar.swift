@@ -123,7 +123,9 @@ struct GlassTabBar: View {
                 }
             }
             .contentShape(Rectangle())
+            #if !os(tvOS)
             .tvSimultaneousDrag(dragGesture(cellW: cellW, count: count))
+            #endif
             .onDisappear {
                 // A drag interrupted by navigation left the pill
                 // parked at the finger position on return.
@@ -183,6 +185,7 @@ struct GlassTabBar: View {
         return min(max(Int(x / cellW), 0), count - 1)
     }
 
+    #if !os(tvOS)
     private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .updating($dragIsActive) { _, active, _ in active = true }
@@ -214,6 +217,7 @@ struct GlassTabBar: View {
                 withAnimation(settle) { selection = tab; dragX = nil; isDragging = false }
             }
     }
+    #endif
 }
 
 /// Shared floating glass material for the tab capsule.
@@ -245,7 +249,9 @@ struct IOSMiniPlayerBar: View {
 
     var body: some View {
         playerBarSurface
+            #if !os(tvOS)
             .tvSimultaneousDrag(expandGesture)
+            #endif
     }
 
     @ViewBuilder
@@ -340,6 +346,7 @@ struct IOSMiniPlayerBar: View {
         return "\(title)，\(artist)"
     }
 
+    #if !os(tvOS)
     private var expandGesture: some Gesture {
         DragGesture(minimumDistance: 8)
             .onEnded { value in
@@ -359,6 +366,7 @@ struct IOSMiniPlayerBar: View {
                 showNowPlaying()
             }
     }
+    #endif
 
     private func showNowPlaying() {
         // The bar stays visible while idle; there is no player page to open yet.

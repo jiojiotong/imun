@@ -22,7 +22,7 @@ CODE_SIGN_STYLE = Automatic
 // ==========================================
 // Platform Configuration
 // ==========================================
-TVOS_DEPLOYMENT_TARGET = 16.0
+TVOS_DEPLOYMENT_TARGET = 17.0
 
 // (3 == Apple TV)
 TARGETED_DEVICE_FAMILY = 3
