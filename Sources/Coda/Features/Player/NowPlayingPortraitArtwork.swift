@@ -46,9 +46,20 @@ struct NowPlayingPortraitArtwork: View {
                     }
                 }
             if let image {
-                Image(platformImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
+                // A fill image reports a size larger than proposed in
+                // one dimension; left as a ZStack child it grew the
+                // stack past the card frame and the clip below (sized
+                // to the grown stack) let the cover run full-bleed
+                // with no side margins. Pin it inside a clear view
+                // that takes exactly the proposed card size and clip
+                // the overflow to that.
+                Color.clear
+                    .overlay {
+                        Image(platformImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    }
+                    .clipped()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

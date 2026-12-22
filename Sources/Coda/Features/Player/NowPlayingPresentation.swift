@@ -75,6 +75,43 @@ enum NowPlayingPresentationMetrics {
     }
 }
 
+/// Clip shape for the drag-follow surface. The layout rect is the safe
+/// area; the backdrop inside ignores the safe area and paints the
+/// physical screen. The clip therefore starts from that full-screen
+/// rect and applies the same centre scale + vertical offset the
+/// surface modifiers apply, so it never cuts the backdrop short at
+/// rest and still rounds/reveals correctly mid-drag.
+private struct DragSurfaceClipShape: Shape {
+    var cornerRadius: CGFloat
+    var scale: CGFloat
+    var dragOffset: CGFloat
+    var safeAreaInsets: EdgeInsets
+
+    func path(in rect: CGRect) -> Path {
+        let fullRect = CGRect(
+            x: rect.minX - safeAreaInsets.leading,
+            y: rect.minY - safeAreaInsets.top,
+            width: rect.width + safeAreaInsets.leading + safeAreaInsets.trailing,
+            height: rect.height + safeAreaInsets.top + safeAreaInsets.bottom
+        )
+        // scaleEffect scales about the layout rect's centre, then the
+        // offset shifts down; mirror that transform on the full rect.
+        let centre = CGPoint(
+            x: rect.midX + (fullRect.midX - rect.midX) * scale,
+            y: rect.midY + (fullRect.midY - rect.midY) * scale + dragOffset
+        )
+        let size = CGSize(width: fullRect.width * scale, height: fullRect.height * scale)
+        let clipRect = CGRect(
+            x: centre.x - size.width / 2,
+            y: centre.y - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .path(in: clipRect)
+    }
+}
+
 private struct NowPlayingExternalBackgroundKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -182,9 +219,19 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .scaleEffect(NowPlayingPresentationMetrics.dragScale(offset: dragOffset, height: proxy.size.height))
             .offset(y: dragOffset)
-            .clipShape(RoundedRectangle(
+            // Clip to the transformed full-screen rect, not the layout
+            // (safe-area) rect: a plain RoundedRectangle clip here cut
+            // the backdrop's ignoresSafeArea extension back to the safe
+            // area, leaving a white status-bar strip on top and the
+            // browsing page showing underneath at rest. At rest this
+            // shape is exactly the physical screen; while dragging it
+            // tracks the scaled/offset surface so the corners round
+            // and the page below is revealed around it.
+            .clipShape(DragSurfaceClipShape(
                 cornerRadius: NowPlayingPresentationMetrics.dragRadius(offset: dragOffset),
-                style: .continuous
+                scale: NowPlayingPresentationMetrics.dragScale(offset: dragOffset, height: proxy.size.height),
+                dragOffset: dragOffset,
+                safeAreaInsets: proxy.safeAreaInsets
             ))
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8, coordinateSpace: .global)
