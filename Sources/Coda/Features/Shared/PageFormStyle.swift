@@ -29,7 +29,7 @@ extension View {
 private struct PageFormRows: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         content.listRowBackground(Theme.Mono.surface(colorScheme))
         #else
         content
@@ -40,10 +40,12 @@ private struct PageFormRows: ViewModifier {
 private struct PageFormStyleModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         content
             .formStyle(.grouped)
+            #if !os(tvOS)
             .scrollContentBackground(.hidden)
+            #endif
             .background(Theme.Mono.background(colorScheme))
             .preference(key: AppPageBackgroundKey.self,
                         value: Theme.Mono.background(colorScheme))

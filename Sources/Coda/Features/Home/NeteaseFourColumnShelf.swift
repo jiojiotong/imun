@@ -35,6 +35,7 @@ struct CompactPlaylistShelf: View {
                                     }
                             }
                             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                             .frame(width: cardWidth)
                         }
                     }

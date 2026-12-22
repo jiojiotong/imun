@@ -244,6 +244,8 @@ struct FirstLaunchOnboarding: ViewModifier {
     private var declineHandler: (() -> Void)? {
         #if os(macOS)
         return { NSApplication.shared.terminate(nil) }
+        #elseif os(tvOS)
+        return { exit(0) }
         #else
         return {
             UIApplication.shared.perform(#selector(NSXPCConnection.suspend))

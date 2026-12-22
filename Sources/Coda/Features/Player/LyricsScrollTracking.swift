@@ -18,7 +18,7 @@ private struct LyricsScrollTracking: ViewModifier {
 
     func body(content: Content) -> some View {
         Group {
-            if #available(iOS 18, macOS 15, *) {
+            if #available(iOS 18, macOS 15, tvOS 18, *) {
                 content.onScrollPhaseChange { _, phase in
                     switch phase {
                     case .interacting, .decelerating:

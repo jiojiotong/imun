@@ -45,7 +45,7 @@ private struct DockedPlayerBar: View {
     private var trackSummary: some View {
         Button {
             guard player.hasCurrentTrack else { return }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             if #available(iOS 18.0, *) {
                 player.showNowPlaying = true
             } else {
@@ -204,7 +204,9 @@ struct PlayerIconButton: View {
         .buttonStyle(.pressable)
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
+        #if !os(tvOS)
         .onHover { isHovering = $0 }
+        #endif
         .animation(AppAnimation.quick, value: isHovering)
     }
 
@@ -287,7 +289,9 @@ private struct PlayerFavoriteButtonBody: View {
         .disabled(isUpdating || trackID == nil || (!ImunServerAPI.isConfigured && !account.provider.supportsFavoriteChanges))
         .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
         .accessibilityValue(liked ? "已喜欢" : "未喜欢")
+        #if !os(tvOS)
         .help(liked ? String(localized: "取消喜欢") : String(localized: "喜欢"))
+        #endif
     }
 }
 
@@ -355,11 +359,27 @@ struct VolumeControl: View {
             }
         }
         .popover(isPresented: $showPopover, arrowEdge: .top) {
+            #if os(tvOS)
+            // The vertical drag slider has no remote equivalent;
+            // step buttons adjust the same player volume.
+            TVStepControl(
+                value: Binding(get: { Double(player.volume) },
+                               set: { player.volume = Float($0) }),
+                range: 0...1,
+                step: 0.1,
+                accessibilityLabelText: String(localized: "音量"),
+                valueText: "\(Int((player.volume * 100).rounded()))%")
+            .frame(width: 320)
+            .padding(16)
+            #else
             VolumeSlider()
                 .padding(.vertical, 12)
                 .padding(.horizontal, 10)
+            #endif
         }
+        #if !os(tvOS)
         .help("音量")
+        #endif
     }
 
     private var volumeIcon: String {
@@ -389,7 +409,7 @@ struct VolumeSlider: View {
 
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Align the window-owned dock with the detail column without making the
 /// navigation hierarchy observe every split-view geometry update.
 struct IPadMainColumnPlayerBar: View {
@@ -487,7 +507,7 @@ struct PlayerTransportControls: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             if player.isFMMode {
                 PlayerTransportButton(
                     icon: "trash",
@@ -519,7 +539,7 @@ struct PlayerTransportControls: View {
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, action: player.next)
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             PlayerTransportButton(icon: player.loopMode.icon,
                                   label: player.loopMode.title, size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off || player.shuffleEnabled, disabled: player.isFMMode,
@@ -570,6 +590,7 @@ struct PlayerTransportButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
+        .tvFocusLift()
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
@@ -603,6 +624,7 @@ struct PlayerPlayPauseButton: View {
             .foregroundStyle(tint)
         }
         .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
+        .tvFocusLift()
         // The spinner must not hide that tapping still pauses:
         // loading replaces the pause glyph, not the action.
         .accessibilityLabel(isLoading

@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
     import UIKit
 #else
     import AppKit
@@ -74,7 +74,7 @@ final class SyncService: ObservableObject {
         self.playbackContext = playbackContext
         self.periodicRefreshSleep = periodicRefreshSleep
         enabled = defaults.bool(forKey: Keys.enabled)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
             deviceName = UIDevice.current.name
         #else
             deviceName = Host.current().localizedName ?? "Mac"

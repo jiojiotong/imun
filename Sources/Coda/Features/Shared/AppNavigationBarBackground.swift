@@ -60,9 +60,11 @@ private struct AppRootNavigationTitle: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .navigationTitle(title)
+            #if !os(tvOS)
             .navigationBarTitleDisplayMode(.large)
+            #endif
             #else
             .navigationTitle(compactWindowLayout ? "" : title)
             .toolbar {
@@ -89,7 +91,7 @@ private struct AppNavigationBarBackground: ViewModifier {
     #endif
     func body(content: Content) -> some View {
         titleTracking(content)
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled ? .visible : .hidden, for: .navigationBar)
             .modifier(PhoneNavigationGlass(backgroundColor: pageBackground))
@@ -126,7 +128,7 @@ private struct AppNavigationBarBackground: ViewModifier {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Decorate the system bar on older releases; UIKit still owns layout,
 /// titles, buttons, scroll-edge transitions and the back gesture.
 private struct PhoneNavigationGlass: ViewModifier {
@@ -206,8 +208,10 @@ private final class NavigationGlassController: UIViewController {
         scrollEdge.backgroundColor = pageBackground ?? .systemBackground
         scrollEdge.shadowColor = .clear
         bar.scrollEdgeAppearance = scrollEdge
+        #if os(iOS)
         bar.compactAppearance = appearance
         bar.compactScrollEdgeAppearance = scrollEdge
+        #endif
     }
 
     private func faceHighlight() -> UIImage {

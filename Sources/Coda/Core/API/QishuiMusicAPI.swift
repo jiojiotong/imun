@@ -1,7 +1,11 @@
 // Protocol reference: guowenye/qishui-api (MIT), e409c10; see ThirdPartyNotices/Qishui-API.md.
 import Foundation
 import Combine
+#if os(macOS)
+// WebKit only backs the macOS passport/verification flow below;
+// tvOS has no WebKit and iOS never references it.
 import WebKit
+#endif
 
 struct QishuiTrackReference: Codable, Hashable, Sendable {
     let trackID: String
@@ -68,7 +72,7 @@ enum QishuiError: LocalizedError {
 /// Ephemeral cookie storage belongs to this QR flow; account cookies are explicit.
 @MainActor
 final class QishuiMusicAPI: ObservableObject {
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     static let shared = QishuiMusicAPI()
     #else
     static let shared = QishuiMusicAPI(persistsSession: true)

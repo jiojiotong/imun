@@ -91,6 +91,7 @@ struct CollectionsView: View {
                                                   size: width, cornerRadius: 10)
                                 }
                                 .buttonStyle(.interactiveCard)
+                                .tvFocusLift()
                                 .accessibilityIdentifier("collectionAlbum-\(album.id)")
                             }
                         }
@@ -113,6 +114,7 @@ struct CollectionsView: View {
                                     }
                                 }
                                 .buttonStyle(.interactiveCard)
+                                .tvFocusLift()
                                 .accessibilityIdentifier("collectionArtist-\(artist.id)")
                             }
                         }
@@ -125,8 +127,10 @@ struct CollectionsView: View {
         .contentCrossfade(on: tab)
         .background(trackLayout.background)
         .musicLibraryNavigationTitle(String(localized: "我的收藏"), enabled: trackLayout.usesPanel)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .onAppear { validateTab() }
         .onChange(of: account.provider) { _ in validateTab() }
@@ -194,6 +198,7 @@ struct LibrarySectionView: View {
                                 PlaylistCoverCard(playlist: playlist, subtitle: "\(playlist.trackCount) 首",
                                                   size: width, cornerRadius: 10)
                             }.buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     case .albums:
                         CompactProfileCardShelf(items: account.likedAlbums) { album, width in
@@ -202,6 +207,7 @@ struct LibrarySectionView: View {
                                               title: album.name, subtitle: album.artistName,
                                               size: width, cornerRadius: 10)
                             }.buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     case .artists:
                         CompactProfileCardShelf(items: account.likedArtists) { artist, width in
@@ -217,6 +223,7 @@ struct LibrarySectionView: View {
                                         .frame(width: width, alignment: .leading)
                                 }
                             }.buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     }
                 }
@@ -226,8 +233,10 @@ struct LibrarySectionView: View {
         .loadingCrossfade(isLoading && isEmpty)
         .monoPageBackground()
         .navigationTitle(section == .createdPlaylists ? account.provider.playlistSectionTitle : section.title)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .panelRefresh(key: "library-section:\(section):\(account.authenticatedAccountID.map(String.init) ?? "guest")") {
             await refresh(force: $0)

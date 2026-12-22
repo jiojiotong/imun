@@ -80,9 +80,11 @@ struct ImunLibraryView: View {
         }
         .preference(key: AppPageBackgroundKey.self,
                     value: Theme.Mono.background(colorScheme))
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .navigationTitle("")
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .hidePhoneNavigationBar()
         #else
         .appRootNavigationTitle(String(localized: "我的"))
@@ -663,7 +665,9 @@ struct ImunPersonalLists: View {
                     }
                 }
             }
+            #if !os(tvOS)
             .scrollContentBackground(.hidden)
+            #endif
             .disabled(busy)
         }.padding().frame(minWidth: 280, minHeight: 300)
         .monoPageBackground()
@@ -1206,7 +1210,9 @@ struct ImunPersonalListDetail: View {
                             top: 7, leading: Theme.Layout.contentInset,
                             bottom: 7, trailing: Theme.Layout.contentInset))
                         .listRowBackground(Color.clear)
+                        #if !os(tvOS)
                         .listRowSeparatorTint(Theme.Mono.hairline(colorScheme))
+                        #endif
                 }
                 .onDelete { offsets in deleteSongs(at: offsets) }
                 .onMove { offsets, destination in
@@ -1215,8 +1221,12 @@ struct ImunPersonalListDetail: View {
                 }
             }
             .listStyle(.plain)
+            #if !os(tvOS)
             .scrollContentBackground(.hidden)
+            #endif
+            #if !os(tvOS)
             .environment(\.editMode, .constant(editing ? .active : .inactive))
+            #endif
         }
     }
 
@@ -1478,7 +1488,7 @@ struct ImunLikedSongsDetail: View {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 extension View {
     /// The library page carries its own header (gear + account
     /// row), so on phone the empty inline navigation bar was a
@@ -1487,7 +1497,9 @@ extension View {
     /// chrome is untouched.
     @ViewBuilder func hidePhoneNavigationBar() -> some View {
         if UIDevice.current.userInterfaceIdiom == .phone {
+            #if !os(tvOS)
             toolbar(.hidden, for: .navigationBar)
+            #endif
         } else {
             self
         }

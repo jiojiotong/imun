@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 import Network
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #endif
 
@@ -827,7 +827,12 @@ final class DownloadManager: ObservableObject {
             guard let i = index(token: token), catalog.jobs[i].accountScope == accountScope,
                   ![.complete, .paused, .cancelled, .failed, .unavailable].contains(catalog.jobs[i].status)
             else { return }
-            let safeReceived = max(0, received)
+            // A revised Content-Length can report received past
+            // the descriptor total; persisting that made the
+            // resume check (received > byteCount) discard valid
+            // resume data on the next attempt.
+            let knownTotal = max(expected, catalog.jobs[i].descriptor?.byteCount ?? catalog.jobs[i].expectedBytes)
+            let safeReceived = knownTotal > 0 ? min(max(0, received), knownTotal) : max(0, received)
             progress.values[catalog.jobs[i].id] = .init(received: safeReceived, expected: expected)
             catalog.jobs[i].receivedBytes = safeReceived
             if catalog.jobs[i].status == .waitingNetwork, network.permits(catalog.jobs[i]) {
@@ -1165,7 +1170,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func observeForeground() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in

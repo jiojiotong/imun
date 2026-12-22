@@ -556,6 +556,7 @@ private struct StandardHomeView: View {
                             }
                         }
                         .buttonStyle(.interactiveCard)
+                        .tvFocusLift()
                         .accessibilityIdentifier("homeFeatureCard-daily")
 
                         if account.provider.supports(.personalFM) {
@@ -574,6 +575,7 @@ private struct StandardHomeView: View {
                                 }
                             }
                             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                         if account.provider.supports(.intelligenceList) {
                             Button {
@@ -595,6 +597,7 @@ private struct StandardHomeView: View {
                                 }
                             }
                             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     }
                     ForEach(model.radarPlaylists.prefix(min(firstRowRadarCount, visibleCount))) { radar in
@@ -645,6 +648,7 @@ private struct StandardHomeView: View {
             }
         }
         .buttonStyle(.interactiveCard)
+        .tvFocusLift()
     }
 
     private func startHeartbeatMode() {
@@ -696,6 +700,7 @@ private struct StandardHomeView: View {
             }
         }
         .buttonStyle(.interactiveCard)
+        .tvFocusLift()
     }
 
     private func artistCard(_ artist: ArtistSummary) -> some View {
@@ -713,6 +718,7 @@ private struct StandardHomeView: View {
             .frame(width: 140)
         }
         .buttonStyle(.interactiveCard)
+        .tvFocusLift()
     }
 
     private func playPlaylist(_ id: Int) {

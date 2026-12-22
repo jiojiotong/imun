@@ -19,7 +19,9 @@ struct PlaylistInlineSearchField: UIViewRepresentable {
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.returnKeyType = .search
-        field.clearButtonMode = .whileEditing
+        // .whileEditing hid the clear button once editing ended,
+        // leaving an active filter with no visible way to clear it.
+        field.clearButtonMode = .always
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = context.coordinator
@@ -131,7 +133,7 @@ struct PlaylistSearchField: UIViewRepresentable {
 }
 #endif
 
-#if os(macOS)
+#if os(macOS) || os(tvOS)
 import SwiftUI
 
 struct PlaylistInlineSearchField: View {
@@ -141,14 +143,26 @@ struct PlaylistInlineSearchField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField(placeholder, text: $text)
-            .textFieldStyle(.plain)
-            .font(Theme.Typography.body)
-            .focused($focused)
-            .onChange(of: focused) { isFocused = $0 }
-            .onChange(of: isFocused) { focused = $0 }
-            .accessibilityLabel(placeholder)
-            .accessibilityHint("按歌名、歌手或专辑搜索")
+        HStack(spacing: Theme.Spacing.small) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(Theme.Typography.body)
+                .focused($focused)
+                .onChange(of: focused) { isFocused = $0 }
+                .onChange(of: isFocused) { focused = $0 }
+                .accessibilityLabel(placeholder)
+                .accessibilityHint("按歌名、歌手或专辑搜索")
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
     }
 }
 #endif

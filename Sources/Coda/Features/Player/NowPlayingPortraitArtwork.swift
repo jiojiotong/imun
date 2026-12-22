@@ -3,7 +3,7 @@
 // 09713edb847a0f0a3515a34f779cc630d4fe5985. See ThirdPartyNotices/MeloX.md.
 import SwiftUI
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Card framing for the portrait artwork page: the cover sits inset
 /// from the screen edges over the blurred backdrop instead of running
 /// full-bleed, with rounded corners and a hairline border. Only the

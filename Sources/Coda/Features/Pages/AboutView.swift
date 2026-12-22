@@ -7,16 +7,24 @@ struct AboutSections: View {
         Section {
             AboutHeader(info: info)
             LabeledContent { Text(info.version) } label: { Label("版本", systemImage: "number") }
+                #if !os(tvOS)
                 .textSelection(.enabled)
+                #endif
             // The build number was parsed but never shown, so a bug
             // report could not say which build it came from.
             LabeledContent { Text(info.build) } label: { Label("构建", systemImage: "hammer") }
+                #if !os(tvOS)
                 .textSelection(.enabled)
+                #endif
             LabeledContent { Text(info.developer) } label: { Label("开发者", systemImage: "person") }
+                #if !os(tvOS)
                 .textSelection(.enabled)
+                #endif
             if let commit = info.commit {
                 LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
+                    #if !os(tvOS)
                     .textSelection(.enabled)
+                    #endif
             }
             AboutUpdateRows()
             if let url = info.websiteURL {
@@ -41,7 +49,12 @@ private struct AboutUpdateRows: View {
     @ObservedObject private var updater = UpdaterManager.shared
     #endif
 
+    @ViewBuilder
     var body: some View {
+        #if os(tvOS)
+        // No sideload updater on tvOS; updates come from the App Store.
+        EmptyView()
+        #else
         Toggle(isOn: $settings.autoCheckUpdates) {
             Label("启动时自动检查更新", systemImage: "clock.arrow.circlepath")
         }
@@ -66,6 +79,7 @@ private struct AboutUpdateRows: View {
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.secondary)
         }
+        #endif
         #endif
     }
 }
@@ -110,7 +124,7 @@ private struct AppIconImage: View {
         #endif
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private static let primaryIcon: UIImage? = {
         for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
             guard let icons = Bundle.main.object(forInfoDictionaryKey: key) as? [String: Any],
@@ -196,8 +210,10 @@ struct OpenSourceLicensesView: View {
         .pageFormStyle()
         .nativeTabBarScrolling()
         .navigationTitle("开源许可与致谢")
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .sheet(item: $document) { LegalDocumentSheet(document: $0) }
     }
@@ -273,13 +289,17 @@ private struct LegalDocumentSheet: View {
                 Text(verbatim: document.text
                      ?? String(localized: "无法读取这份文档，请在 GitHub 仓库中查看。"))
                     .font(.system(.footnote, design: .monospaced))
+                    #if !os(tvOS)
                     .textSelection(.enabled)
+                    #endif
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
             }
             .navigationTitle(Text(verbatim: document.rawValue))
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
+            #if !os(tvOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

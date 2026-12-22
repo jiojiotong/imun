@@ -539,9 +539,11 @@ private struct SidebarRow<Icon: View>: View {
         }
         .buttonStyle(SidebarRowStyle(isSelected: isSelected, isHovered: isHovered, highlight: highlight, reduceMotion: reduceMotion))
         // Pointer hover on Mac and on iPad with a trackpad or mouse.
+        #if !os(tvOS)
         .onHover { hovering in
             withAnimation(reduceMotion ? nil : AppAnimation.quick) { isHovered = hovering }
         }
+        #endif
         .onDisappear { bounceTask?.cancel(); iconBounce = 1 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -563,6 +565,7 @@ private struct SidebarRowStyle: ButtonStyle {
     let isHovered: Bool
     let highlight: Namespace.ID
     let reduceMotion: Bool
+    @Environment(\.isFocused) private var isFocused
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -574,6 +577,10 @@ private struct SidebarRowStyle: ButtonStyle {
                         shape.fill(Color.primary.opacity(0.10))
                             .matchedGeometryEffect(id: "sidebarSelection", in: highlight)
                     }
+                    #if os(tvOS)
+                    // Remote focus reads stronger than selection.
+                    shape.fill(Color.primary.opacity(isFocused ? 0.16 : 0))
+                    #endif
                     shape.fill(Color.primary.opacity(configuration.isPressed ? 0.08 : isHovered && !isSelected ? 0.05 : 0))
                 }
             }
@@ -653,7 +660,7 @@ struct AccountDetailsView: View {
                 .id(profile.userId)
                 .accessibilityIdentifier("accountProfileScroll")
             } else {
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 ProfileDetailPage(usesArtworkBackdrop: true) {
                     PlaylistDetailHero(artworkURL: nil, title: String(localized: "账户"),
                                            subtitle: String(localized: "登录\(account.provider.name)"), avatarURL: nil,
@@ -804,7 +811,7 @@ struct AccountDetailsView: View {
     }
 
     private var usesVerticalRanking: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         rankingOnly || UIDevice.current.userInterfaceIdiom == .phone
         #else
         rankingOnly
@@ -812,7 +819,7 @@ struct AccountDetailsView: View {
     }
 
     private func accountModuleAction(_ destination: Destination) -> (() -> Void)? {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         guard UIDevice.current.userInterfaceIdiom == .pad, !rankingOnly else { return nil }
         return { openDestination(destination) }
         #else
@@ -1071,7 +1078,7 @@ private struct SwitcherRowButtonStyle: ButtonStyle {
 /// Keeps the account switcher a popover in compact widths (iPad Slide Over/Split View).
 private struct PopoverOnCompact: ViewModifier {
     func body(content: Content) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if #available(iOS 16.4, *) { content.presentationCompactAdaptation(.popover) } else { content }
         #else
         content

@@ -1,4 +1,4 @@
-#if os(iOS) || CODA_STREAMING_TESTS
+#if os(iOS) || os(tvOS) || CODA_STREAMING_TESTS
 //
 //  Created by Dimitrios Chatzieleftheriou on 01/06/2020.
 //  Copyright © 2020 Decimal. All rights reserved.
@@ -429,7 +429,7 @@ open class AudioPlayer {
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             // First actual playback activates the session (the
             // player service only sets the category at launch).
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -611,7 +611,7 @@ open class AudioPlayer {
         guard playerContext.internalState == .paused else { return }
         serializationQueue.sync {
             do {
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 // A suspended app may have lost its session while paused.
                 try AVAudioSession.sharedInstance().setActive(true)
                 #endif

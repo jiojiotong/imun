@@ -5,7 +5,7 @@ enum Theme {
     /// Monochrome ink accent: near-black on light, near-white on
     /// dark. Colour comes from artwork, not chrome.
     static let accent: Color = {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark
                 ? UIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
@@ -109,7 +109,7 @@ enum Theme {
     /// iOS follows Dynamic Type; desktop keeps a denser reading rhythm.
     /// Symbol sizes and lyric typography are intentionally separate roles.
     enum Typography {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         static let pageTitle: Font = .largeTitle.bold()
         static let sectionTitle: Font = .title2.weight(.semibold)
         static let detailTitle: Font = .title2.bold()
@@ -134,7 +134,7 @@ enum Theme {
 
     enum Layout {
         static var contentInset: CGFloat {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             UIDevice.current.userInterfaceIdiom == .phone ? Spacing.phonePage : Spacing.page
             #else
             Spacing.page
@@ -175,7 +175,7 @@ enum Theme {
         /// Extra breathing margin for scrollable content clearing chrome.
         static let scrollBreathingMargin: CGFloat = 8
 
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         /// Shared dimensions for the floating iPad playback surface.
         static let iPadPlayerBarHeight = playerBarHeight
         static let iPadPlayerBarHorizontalMargin = playerBarHorizontalMargin
@@ -237,7 +237,7 @@ extension View {
     /// `scrollClipDisabled` is iOS 17 / macOS 14; older systems clip normally.
     @ViewBuilder
     func compatScrollClipDisabled() -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) { scrollClipDisabled() } else { self }
+        if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) { scrollClipDisabled() } else { self }
     }
 
     /// Hides the toolbar background; `toolbarBackgroundVisibility` is
@@ -246,6 +246,14 @@ extension View {
     func compatHiddenToolbarBackground() -> some View {
         #if os(macOS)
         toolbarBackgroundVisibility(.hidden, for: .automatic)
+        #elseif os(tvOS)
+        // No navigation-bar toolbar placement to fall back to on
+        // tvOS before 18; leave the system background there.
+        if #available(tvOS 18.0, *) {
+            toolbarBackgroundVisibility(.hidden, for: .automatic)
+        } else {
+            self
+        }
         #else
         if #available(iOS 18.0, *) {
             toolbarBackgroundVisibility(.hidden, for: .automatic)
@@ -293,8 +301,8 @@ private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
         } else {
             content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         }
-        #elseif os(iOS)
-        if #available(iOS 26.0, *) {
+        #elseif os(iOS) || os(tvOS)
+        if #available(iOS 26.0, tvOS 26.0, *) {
             content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
             content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))

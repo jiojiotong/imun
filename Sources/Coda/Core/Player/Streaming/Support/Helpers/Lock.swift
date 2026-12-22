@@ -1,4 +1,4 @@
-#if os(iOS) || CODA_STREAMING_TESTS
+#if os(iOS) || os(tvOS) || CODA_STREAMING_TESTS
 //
 //  Created by Dimitrios Chatzieleftheriou on 27/10/2020.
 //  Copyright © 2020 Decimal. All rights reserved.
@@ -27,7 +27,7 @@ final class UnfairLock: Lock {
     var unfairLock: Lock
 
     init() {
-        if #available(iOS 16.0, *), #available(macOS 13.0, *) {
+        if #available(iOS 16.0, tvOS 16.0, *), #available(macOS 13.0, *) {
             unfairLock = OSStorageLock()
         } else {
             unfairLock = UnfairStorageLock()
@@ -63,7 +63,7 @@ final class UnfairLock: Lock {
     }
 }
 
-@available(iOS 16.0, *)
+@available(iOS 16.0, tvOS 16.0, *)
 @available(macOS 13, *)
 private class OSStorageLock: Lock {
     @usableFromInline

@@ -46,6 +46,39 @@ targets:
           DEVELOPMENT_TEAM: 9ZGVJ862WJ
         Release:
           DEVELOPMENT_TEAM: M2DXV97G43
+  CodaTV:
+    type: application
+    platform: tvOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: "../Sources/tvOS/CodaTVApp.swift"
+      - path: CodaTV/Assets.xcassets
+        buildPhase: resources
+      - path: ../ThirdPartyNotices
+        type: folder
+        buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
+      - path: ../COPYING
+        buildPhase: resources
+      - path: ../Sources/Coda/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    configFiles:
+      Debug: "../Sources/tvOS/Config/Debug.xcconfig"
+      Release: "../Sources/tvOS/Config/Release.xcconfig"
+    dependencies:
+      - package: Coda
+        product: CodaCore
+    settings:
+      base:
+        ENABLE_PREVIEWS: YES
+        # tvOS icons are a layered brandassets catalog, not an .appiconset.
+        # XcodeGen defaults this setting to "AppIcon" at target level, and
+        # target settings override xcconfig, so it must be pinned here (it
+        # is also set in Sources/tvOS/Config/Shared.xcconfig).
+        # CODE_SIGN_ENTITLEMENTS / INFOPLIST_FILE deliberately stay in that
+        # xcconfig, same as CodaIOS.
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
   CodaIOSCoreTests:
     type: bundle.unit-test
     platform: iOS
@@ -81,6 +114,14 @@ schemes:
       config: Debug
       targets:
         - CodaIOSUITests
+    archive:
+      config: Release
+  CodaTV:
+    build:
+      targets:
+        CodaTV: all
+    run:
+      config: Debug
     archive:
       config: Release
   CodaIOSCoreTests:

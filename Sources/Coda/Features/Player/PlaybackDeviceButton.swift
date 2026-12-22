@@ -1,18 +1,19 @@
 import AVKit
 import Combine
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import MediaPlayer
 #endif
 import SwiftUI
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// The device label follows the audio session's actual output, including AirPods
 /// and AirPlay. The picker covers the full label's tap area.
 struct CurrentPlaybackDeviceButton: View {
     var showsName = true
     var tint: Color = .white.opacity(0.85)
     @State private var deviceName = ""
-    @State private var deviceSymbol = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+    @State private var deviceSymbol = UIDevice.current.userInterfaceIdiom == .tv ? "appletv"
+            : UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
     #if targetEnvironment(simulator)
     @State private var showsSimulatorRouteNotice = false
     #endif
@@ -74,14 +75,16 @@ struct CurrentPlaybackDeviceButton: View {
         }.filter { !$0.isEmpty && seen.insert($0).inserted }
         deviceName = names.isEmpty ? UIDevice.current.model : names.joined(separator: "、")
         deviceSymbol = outputs.first.map(Self.symbol(for:))
-            ?? (UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
+            ?? (UIDevice.current.userInterfaceIdiom == .tv ? "appletv"
+            : UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
     }
 
     private static func symbol(for output: AVAudioSessionPortDescription) -> String {
         let name = output.portName.lowercased().filter { !$0.isWhitespace && $0 != "-" }
         switch output.portType {
         case .builtInSpeaker, .builtInReceiver:
-            return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+            return UIDevice.current.userInterfaceIdiom == .tv ? "appletv"
+            : UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
             if name.contains("airpodsmax") { return "airpodsmax" }
             if name.contains("airpodspro") { return "airpodspro" }

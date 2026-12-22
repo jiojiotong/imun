@@ -139,7 +139,7 @@ struct CardGrid<Content: View>: View {
     var fixedColumnWidth = true
     @ViewBuilder var content: () -> Content
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     private var isCompact: Bool { horizontalSizeClass == .compact }
     #else
@@ -173,6 +173,7 @@ struct ErrorStateView: View {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             VStack(spacing: Theme.Spacing.small) {
                 Text("加载失败").font(Theme.Typography.cardTitle)
                 Text(message)
@@ -204,6 +205,7 @@ struct HomeLoginPrompt: View {
             Image(systemName: expired ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
                 .font(.system(size: 32))
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             Text(expired ? String(localized: "\(account.provider.name)登录已失效") : String(localized: "登录\(account.provider.name)后查看"))
                 .font(Theme.Typography.cardTitle)
             Text(message)
@@ -232,6 +234,7 @@ struct EmptyStateView: View {
             Image(systemName: icon)
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
             VStack(spacing: Theme.Spacing.small) {
                 Text(title)
                     .font(Theme.Typography.cardTitle)

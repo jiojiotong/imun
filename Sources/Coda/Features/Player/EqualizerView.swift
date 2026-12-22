@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import SwiftUI
 import UIKit
 
@@ -200,6 +200,15 @@ struct EqualizerPanel: View {
                 Text(preampText)
                     .font(.subheadline.monospacedDigit())
             }
+            #if os(tvOS)
+            TVStepControl(
+                value: Binding(get: { Double(equalizer.configuration.preamp) },
+                               set: { equalizer.setPreamp(Float($0)) }),
+                range: Double(EqualizerConfiguration.preampRange.lowerBound)...Double(EqualizerConfiguration.preampRange.upperBound),
+                step: 1,
+                accessibilityLabelText: String(localized: "前置增益"),
+                valueText: preampText)
+            #else
             Slider(
                 value: Binding(get: { Double(equalizer.configuration.preamp) },
                                set: { equalizer.setPreamp(Float($0)) }),
@@ -207,6 +216,7 @@ struct EqualizerPanel: View {
                 step: 1)
                 .accessibilityLabel("前置增益")
                 .accessibilityValue(preampText)
+            #endif
             Text("提升低频或高频较多时，适当降低前置增益可避免破音。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -238,6 +248,11 @@ private struct EqualizerBandSlider: View {
                 .font(.system(size: 10, weight: .medium).monospacedDigit())
                 .foregroundStyle(isActive ? Color.primary : Color.secondary)
                 .frame(height: 14)
+            #if os(tvOS)
+            bandButton(systemImage: "chevron.up", label: "增大") {
+                gain = min(range.upperBound, gain + 1)
+            }
+            #endif
             GeometryReader { geometry in
                 let width = max(geometry.size.width, 1)
                 let height = max(geometry.size.height, 1)
@@ -277,14 +292,23 @@ private struct EqualizerBandSlider: View {
                         }
                 )
             }
+            #if os(tvOS)
+            .frame(height: 104)
+            bandButton(systemImage: "chevron.down", label: "减小") {
+                gain = max(range.lowerBound, gain - 1)
+            }
+            #else
             .frame(height: 160)
+            #endif
             Text(frequencyLabel)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
+        #if !os(tvOS)
         .accessibilityElement(children: .ignore)
+        #endif
         .accessibilityLabel(Text("\(frequencyLabel)赫兹"))
         .accessibilityValue(Text(gainText))
         .accessibilityAdjustableAction { direction in
@@ -298,6 +322,21 @@ private struct EqualizerBandSlider: View {
             }
         }
     }
+
+    #if os(tvOS)
+    private func bandButton(systemImage: String, label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 40, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .tvFocusLift()
+        .accessibilityLabel("\(frequencyLabel)赫兹\(label)")
+    }
+    #endif
 
     private var gainText: String {
         let value = Int(min(24, max(-24, gain.isFinite ? gain : 0)))
@@ -346,7 +385,9 @@ private struct EqualizerPresetNameSheet: View {
                 }
             }
             .navigationTitle(title)
+            #if !os(tvOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

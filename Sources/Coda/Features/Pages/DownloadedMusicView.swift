@@ -86,8 +86,10 @@ struct DownloadedMusicView: View {
         // show the previous list through a saved-collection page.
         .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(collection?.name ?? String(localized: "已下载"), enabled: trackLayout.usesPanel)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(trackLayout.usesPanel || collectionID != nil ? .inline : .large)
+        #endif
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
@@ -135,7 +137,9 @@ struct DownloadedMusicView: View {
             Button(allSelected ? String(localized: "取消全选") : String(localized: "全选")) {
                 selectedIDs = allSelected ? [] : ids
             }
+            #if !os(tvOS)
             .keyboardShortcut("a", modifiers: .command)
+            #endif
             .accessibilityIdentifier("select-all-downloads")
             Button("移除下载", role: .destructive) {
                 pendingRemoval = selectedIDs.intersection(ids)
@@ -424,7 +428,9 @@ private struct DownloadTaskRow: View {
         .padding(Theme.Spacing.control)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
             .fill(isHovering ? Color.primary.opacity(0.06) : .clear))
+        #if !os(tvOS)
         .onHover { isHovering = $0 }
+        #endif
         .accessibilityElement(children: .contain)
     }
 
@@ -582,7 +588,9 @@ struct DownloadCollectionButton: View {
         .buttonStyle(.pressable)
         .accessibilityLabel(title)
         .accessibilityIdentifier("collection-download-\(owner)")
+        #if !os(tvOS)
         .help(title)
+        #endif
         .disabled(isSubmitting || isRemoving || (!isActive && !canResume && (!enabled || tracks.isEmpty)))
         .alert(removalTitle, isPresented: $confirmRemoval) {
             Button("移除下载", role: .destructive) { removeDownloads() }

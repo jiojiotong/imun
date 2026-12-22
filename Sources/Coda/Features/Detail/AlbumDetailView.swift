@@ -74,7 +74,9 @@ struct AlbumDetailView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("重试")
+                        #if !os(tvOS)
                         .help("重试")
+                        #endif
                 }
             }
         }
@@ -135,6 +137,7 @@ struct AlbumDetailView: View {
                                                   subtitle: Formatters.date(fromMS: item.publishTime))
                                 }
                                 .buttonStyle(.interactiveCard)
+                                .tvFocusLift()
                             }
                         }
                     }
@@ -145,8 +148,10 @@ struct AlbumDetailView: View {
         .loadingCrossfade(album == nil && isLoading)
         .musicLibraryArtworkBackground(album?.picUrl)
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
     }
 
@@ -253,8 +258,10 @@ struct AlbumDetailView: View {
                     Text(album.description ?? "").padding(Theme.Spacing.phonePage)
                 }
                 .navigationTitle("专辑简介")
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
+                #if !os(tvOS)
                 .navigationBarTitleDisplayMode(.inline)
+                #endif
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {

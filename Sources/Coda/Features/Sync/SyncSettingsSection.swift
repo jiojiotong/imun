@@ -14,6 +14,13 @@ struct SyncSettingsSection: View {
 
     var body: some View {
         Section("iCloud") {
+            #if os(tvOS)
+            // Choosing the sync folder needs a file importer,
+            // which tvOS does not have.
+            Text("在 Apple TV 上无法选择同步文件夹，请在 iPhone、iPad 或 Mac 上开启同步。")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+            #else
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
                 Toggle("同步", isOn: Binding(
                     get: { sync.enabled },
@@ -58,6 +65,7 @@ struct SyncSettingsSection: View {
                 Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.danger)
             }
         }
+        #if !os(tvOS)
         .fileImporter(isPresented: $showDirectoryPicker, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let directory):
@@ -78,5 +86,7 @@ struct SyncSettingsSection: View {
                 }
             }
         }
+        #endif
+        #endif
     }
 }

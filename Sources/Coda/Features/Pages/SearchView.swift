@@ -317,7 +317,7 @@ struct SearchView: View {
     @State private var searchKeywords: [String] = []
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Environment(\.iPadChrome) private var iPadChrome
     #endif
 
@@ -341,8 +341,8 @@ struct SearchView: View {
         searchPage
         .onSubmit(of: .search) {
             model.setQuery(searchText)
-            #if os(iOS)
-            if UIDevice.current.userInterfaceIdiom == .pad, iPadChrome == .legacy {
+            #if os(iOS) || os(tvOS)
+            if UIDevice.current.isPadOrTV, iPadChrome == .legacy {
                 searchFocused = false
             }
             #endif
@@ -388,7 +388,7 @@ struct SearchView: View {
             // The field scrolls with the page instead of living in the tab bar.
             searchContent
         } else {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             searchContent
             #else
             VStack(spacing: 0) {
@@ -409,7 +409,7 @@ struct SearchView: View {
             TextField("搜索歌曲、歌手、专辑、歌单", text: $searchText)
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .submitLabel(.search)
                 .textInputAutocapitalization(.never)
                 #endif
@@ -458,8 +458,8 @@ struct SearchView: View {
     private var mixedResults: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                #if os(iOS)
-                if UIDevice.current.userInterfaceIdiom == .pad || phoneLayout.isEnabled {
+                #if os(iOS) || os(tvOS)
+                if UIDevice.current.isPadOrTV || phoneLayout.isEnabled {
                     inlineSearchField
                         .padding(.horizontal, phoneLayout.contentInset)
                         .pageHeaderTopPadding(8)

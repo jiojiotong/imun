@@ -118,6 +118,7 @@ struct ExploreCategoryView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .tvFocusLift()
                         .staggeredAppearance(index: index % 10, id: "explore-category-\(playlist.id)")
                     }
                 }

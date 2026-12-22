@@ -59,7 +59,7 @@ public enum Platform {
     }
 }
 
-#elseif os(iOS)
+#elseif os(iOS) || os(tvOS)
 import UIKit
 import SwiftUI
 
@@ -107,10 +107,19 @@ public enum Platform {
         UIAccessibility.isReduceMotionEnabled
     }
 
-    public static var pasteboardString: String? { UIPasteboard.general.string }
+    public static var pasteboardString: String? {
+        #if os(tvOS)
+        // tvOS has no pasteboard.
+        return nil
+        #else
+        return UIPasteboard.general.string
+        #endif
+    }
 
     public static func copyToPasteboard(string: String) {
+        #if !os(tvOS)
         UIPasteboard.general.string = string
+        #endif
     }
 
     public static var windowBackgroundColor: Color {
@@ -126,7 +135,7 @@ extension View {
     /// on the artwork (#97). No-op on OS versions without the modifier.
     @ViewBuilder
     func noFocusRing() -> some View {
-        if #available(macOS 14.0, iOS 17.0, *) {
+        if #available(macOS 14.0, iOS 17.0, tvOS 17.0, *) {
             focusEffectDisabled()
         } else {
             self

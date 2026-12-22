@@ -307,7 +307,7 @@ extension View {
             shape.fill(Color.clear)
                 .contentShape(shape)
                 .onTapGesture {}
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 // Before iOS 18 the root hosting view can return the page's
                 // nested hosting view from UIKit hit testing even where
                 // SwiftUI chrome sits on top, so a tap on a chrome Button also
@@ -321,7 +321,7 @@ extension View {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 private struct UIKitTouchBarrier: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView()

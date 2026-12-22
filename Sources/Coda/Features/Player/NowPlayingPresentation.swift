@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Shared geometry and interaction constants for the iPhone Now Playing
 /// presentation. Keeping these values together makes the relationship between
 /// the drag indicator and the track header explicit and regression-testable.
@@ -191,7 +191,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         .accessibilityLabel("下拉关闭播放页")
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
                 }
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     // Batch 4: the player is a modal cover, not a navigation
                     // push, so the system offers no left-edge swipe back.

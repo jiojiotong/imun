@@ -45,7 +45,7 @@ enum BodianError: LocalizedError, Equatable {
 
 @MainActor
 final class BodianMusicAPI {
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     static let shared = BodianMusicAPI(persistsSession: false)
     #else
     static let shared = BodianMusicAPI(persistsSession: true)

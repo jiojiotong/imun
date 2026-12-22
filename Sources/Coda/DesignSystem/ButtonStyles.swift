@@ -146,7 +146,7 @@ struct PlayerSymbolTransition: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
+        if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
             content
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.6)))
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: symbol)
@@ -167,7 +167,7 @@ struct PlayerSymbolBounce: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, macOS 14.0, *) {
+        if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
             content
                 .symbolEffect(.bounce, options: .speed(1.3), value: trigger)
                 .symbolEffectsRemoved(reduceMotion)

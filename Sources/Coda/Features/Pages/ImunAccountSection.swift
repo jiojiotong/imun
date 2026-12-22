@@ -88,7 +88,7 @@ struct ImunAccountSection: View {
                     .submitLabel(.next)
                     .focused($loginField, equals: .email)
                     .onSubmit { loginField = .password }
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     #endif
@@ -239,7 +239,7 @@ struct ImunAccountPanel: View {
     #if os(iOS)
     @State private var photoItem: PhotosPickerItem?
     @State private var showPhotoPicker = false
-    #else
+    #elseif os(macOS)
     @State private var showFileImporter = false
     #endif
 
@@ -276,7 +276,7 @@ struct ImunAccountPanel: View {
                 return
             }
             if decodedAvatar?.data == data { return }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             if let image = UIImage(data: data) {
                 decodedAvatar = (data, Image(uiImage: image))
             } else { decodedAvatar = nil }
@@ -318,6 +318,9 @@ struct ImunAccountPanel: View {
         }
         .confirmationDialog("头像", isPresented: $showAvatarMenu,
                             titleVisibility: .visible) {
+            // tvOS has neither PhotosUI nor a file importer; the
+            // avatar can still be reset to the default there.
+            #if !os(tvOS)
             Button("更换头像") {
                 #if os(iOS)
                 showPhotoPicker = true
@@ -325,6 +328,7 @@ struct ImunAccountPanel: View {
                 showFileImporter = true
                 #endif
             }
+            #endif
             if api.hasAvatar {
                 Button("恢复默认头像", role: .destructive) { removeAvatar() }
             }
@@ -350,7 +354,7 @@ struct ImunAccountPanel: View {
                 }
             }
         }
-        #else
+        #elseif os(macOS)
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.image]) { result in
             if case .failure = result {
@@ -451,7 +455,7 @@ struct ImunAccountPanel: View {
         if let decodedAvatar, decodedAvatar.data == api.avatarData {
             decodedAvatar.image.resizable().scaledToFill()
         } else {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             Image("ImunLogo").resizable().scaledToFill()
             #else
             Image(nsImage: NSApp.applicationIconImage)
@@ -518,7 +522,7 @@ struct ImunAccountPanel: View {
         // Thumbnail-decode + PNG encode + render ran on the main
         // actor: the busy spinner never got a frame and the whole
         // page froze for the decode of a large photo.
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let jpeg = await Task.detached(priority: .userInitiated) {
             Self.avatarJPEG(data)
         }.value
@@ -550,7 +554,7 @@ struct ImunAccountPanel: View {
         // Thumbnail-decode first: a 50MP original was fully
         // decoded (twice, with the renderer) for a 512px avatar.
         let data = boundedImageData(rawData) ?? rawData
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         guard let image = UIImage(data: data) else { return nil }
         let side: CGFloat = 512
         guard image.size.width > 0, image.size.height > 0 else { return nil }
@@ -664,7 +668,7 @@ struct ImunAccountPanel: View {
                     .submitLabel(.next)
                     .focused($loginField, equals: .email)
                     .onSubmit { loginField = .password }
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.emailAddress)
                     #endif

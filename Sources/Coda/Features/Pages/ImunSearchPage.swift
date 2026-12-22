@@ -35,7 +35,7 @@ struct ImunSearchPage: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("搜索歌曲、歌手或专辑名", text: $query)
                         .textFieldStyle(.plain).autocorrectionDisabled().submitLabel(.search)
-                        #if os(iOS)
+                        #if os(iOS) || os(tvOS)
                         .textInputAutocapitalization(.never)
                         #endif
                         .focused($focused)

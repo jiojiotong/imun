@@ -143,7 +143,9 @@ struct FMView: View {
             }
             .buttonStyle(.pressable)
             .accessibilityLabel("不喜欢，换一首")
+            #if !os(tvOS)
             .help("不喜欢，换一首")
+            #endif
 
             Button {
                 player.togglePlayPause()
@@ -177,7 +179,9 @@ struct FMView: View {
             }
             .buttonStyle(.pressable)
             .accessibilityLabel("下一首")
+            #if !os(tvOS)
             .help("下一首")
+            #endif
 
             if let track {
                 LikeButton(trackID: track.id, size: 16, side: 48)

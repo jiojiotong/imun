@@ -39,8 +39,11 @@ extension View {
             if hovering, MainActor.assumeIsolated({ ScrollActivity.isScrolling }) { return }
             action(hovering)
         }
-        #else
+        #elseif os(iOS)
         onHover(perform: action)
+        #else
+        // tvOS has no pointer hover.
+        self
         #endif
     }
 }

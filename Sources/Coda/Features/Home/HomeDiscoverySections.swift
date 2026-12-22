@@ -105,6 +105,7 @@ struct HomeDiscoverySections: View {
             }
         }
         .buttonStyle(.interactiveCard)
+        .tvFocusLift()
     }
 
     private func play(_ playlist: PlaylistSummary) async {

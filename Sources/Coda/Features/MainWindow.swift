@@ -7,7 +7,7 @@ struct MainWindow: View {
     @State private var destinationAfterPlayerDismissal: Destination?
 #endif
     @Environment(\.colorScheme) private var colorScheme
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Environment(\.nowPlayingTransitionNamespace) private var compactPlayerNamespace
     @Environment(\.iPadChrome) private var iPadChrome
     @Environment(\.legacyIPadSystemInsets) private var legacySystemInsets
@@ -94,13 +94,13 @@ struct MainWindow: View {
 
     var body: some View {
         Group {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             GeometryReader { viewport in
                 let size = viewportSize.resolved(viewport.size, active: scenePhase == .active)
                 windowContent
                     .environment(\.sceneScrollStore, scrollPositions)
                     .environment(\.horizontalSizeClass,
-                        UIDevice.current.userInterfaceIdiom == .pad ? (compactWindowLayout ? .compact : .regular) :
+                        UIDevice.current.isPadOrTV ? (compactWindowLayout ? .compact : .regular) :
                             (scenePhase == .active ? horizontalSizeClass : (activeSizeClass ?? horizontalSizeClass)))
                     .frame(width: size.width, height: size.height)
                     .onAppear {
@@ -151,17 +151,17 @@ struct MainWindow: View {
             .ignoresSafeArea(.container, edges: compactWindowLayout ? [] : .top)
             #endif
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .modifier(IPadSplitStyle())
         #endif
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .background {
             if iPadChrome == .native && !compactWindowLayout {
                 IPadMainColumnGeometryReader(geometry: mainColumnGeometry)
             }
         }
         #endif
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .backgroundPreferenceValue(AppPageBackgroundKey.self) { color in
             (color ?? Theme.LikedMusic.background(colorScheme))
                 .ignoresSafeArea(.container)
@@ -237,7 +237,7 @@ struct MainWindow: View {
             #endif
         }
         .sheet(isPresented: $showLogin) {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             ImunLoginSheet()
             #else
             LoginSheet()
@@ -276,7 +276,7 @@ struct MainWindow: View {
         if compactWindowLayout {
             compactInterface
         } else {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // Keep chrome outside navigation so pushes preserve its identity.
         // Each destination reserves its own sidebar and playback clearance.
         if iPadChrome == .legacy {
@@ -319,7 +319,7 @@ struct MainWindow: View {
     private var compactInterface: some View {
         GeometryReader { viewport in
             Group {
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 if iPadChrome == .legacy {
                     CompactChromeHost(chromeHeight: compactBottomChromeHeight,
                                       onPageBackgroundChange: { compactPageBackground = $0 }) {
@@ -336,7 +336,7 @@ struct MainWindow: View {
                 compactSwiftUIInterface(width: viewport.size.width)
                 #endif
             }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .padding(.bottom, iPadChrome == .legacy ? legacyKeyboardOverlap : 0)
             #endif
             .onAppear { mainColumnGeometry.update(.init(frame: CGRect(origin: .zero, size: viewport.size))) }
@@ -365,7 +365,7 @@ struct MainWindow: View {
             IOSMiniPlayerBar(presentation: .legacyOverlay)
                 .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .nowPlayingTransitionSource(in: compactPlayerNamespace)
                 #else
                 .modifier(NowPlayingZoomSourceReporter())
@@ -432,7 +432,7 @@ struct MainWindow: View {
     }
     #endif
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     /// The navigation stack owns the full canvas. Chrome is composed above it,
     /// while each destination reserves space for controls without splitting
     /// the underlying page background into separate columns.
@@ -485,7 +485,7 @@ struct MainWindow: View {
     }
     #endif
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private var splitInterface: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             sidebarColumn
@@ -513,9 +513,15 @@ struct MainWindow: View {
         })
         if #available(iOS 26.0, *), iPadChrome == .native {
             sidebar
+                #if !os(tvOS)
                 .navigationBarTitleDisplayMode(.inline)
+                #endif
+                #if !os(tvOS)
                 .toolbar(.hidden, for: .navigationBar)
+                #endif
+                #if !os(tvOS)
                 .toolbar(removing: .sidebarToggle)
+                #endif
         } else {
             sidebar.navigationSplitViewColumnWidth(min: 300, ideal: 332, max: 360)
         }
@@ -536,7 +542,7 @@ struct MainWindow: View {
             }
                 .desktopContentClearance()
                 .legacyIPadContentClearance(geometry: mainColumnGeometry)
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .environment(\.sceneScrollPage, .init(section: selection, path: []))
                 #endif
                 .playerContentInset()
@@ -547,7 +553,7 @@ struct MainWindow: View {
             guard !path.isEmpty else { return }
             path.removeLast()
         })
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .ignoresSafeArea(.keyboard, edges: iPadChrome == .legacy ? .bottom : [])
         .environment(\.sceneScrollPage, .init(section: selection, path: []))
         #endif
@@ -559,7 +565,7 @@ struct MainWindow: View {
                 selectSidebarItem(item)
             }
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .onChange(of: path) { destinations in
             if !destinations.isEmpty { sidebarSearchFocusRequested = false }
             dismissLegacyIPadKeyboard()
@@ -574,14 +580,14 @@ struct MainWindow: View {
         .onChange(of: selection) { next in
             if next != .search { sidebarSearchFocusRequested = false }
             // Only an explicit section change clears the detail history.
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             dismissLegacyIPadKeyboard()
             #endif
             path = []
         }
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private func dismissLegacyIPadKeyboard() {
         guard iPadChrome == .legacy else { return }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),

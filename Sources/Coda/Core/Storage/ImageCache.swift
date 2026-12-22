@@ -6,7 +6,7 @@ import SwiftUI
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     static let defaultMaximumDiskBytes: Int64 = 128_000_000
     #else
     static let defaultMaximumDiskBytes: Int64 = 256 * 1_024 * 1_024

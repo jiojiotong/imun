@@ -147,7 +147,7 @@ extension Array where Element == Destination {
 struct DestinationsModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     @EnvironmentObject private var account: AccountStore
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Environment(\.sceneScrollPage) private var scrollPage
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
     @Environment(\.iPadChrome) private var iPadChrome
@@ -157,7 +157,7 @@ struct DestinationsModifier: ViewModifier {
         content.navigationDestination(for: Destination.self) { destination in
             sizedDestinationView(for: destination)
                 .id(destination)
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .environment(\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
                                                     path: [destination]))
                 #endif
@@ -170,9 +170,11 @@ struct DestinationsModifier: ViewModifier {
     private func sizedDestinationView(for destination: Destination) -> some View {
         if compactWindowLayout {
             destinationView(for: destination)
+                #if !os(tvOS)
                 .navigationBarBackButtonHidden(false)
+                #endif
         } else {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if let mainColumnGeometry, iPadChrome == .legacy {
             destinationView(for: destination)
                 .iPadDestinationBackButton()
@@ -267,7 +269,7 @@ extension View {
 
     /// Legacy iPad's canvas owns the shared top edge beside the sidebar.
     func pageHeaderTopPadding(_ defaultPadding: CGFloat) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         modifier(PageHeaderTopPadding(defaultPadding: defaultPadding))
         #else
         // Desktop's shared column owns the first content edge.
@@ -276,7 +278,7 @@ extension View {
     }
 
     func legacyIPadContentClearance(geometry: MainColumnGeometry) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         modifier(LegacyIPadContentClearance(geometry: geometry))
         #else
         self
@@ -285,8 +287,8 @@ extension View {
 
     @ViewBuilder
     fileprivate func iPadDestinationBackButton() -> some View {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        #if os(iOS) || os(tvOS)
+        if UIDevice.current.isPadOrTV {
             safeAreaInset(edge: .top, alignment: .leading, spacing: 12) {
                 IPadDestinationBackButton()
                     .padding(.leading, 20)
@@ -308,8 +310,8 @@ extension View {
     /// the translucent dock can blur the content passing behind it.
     @ViewBuilder
     func playerContentInset() -> some View {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        #if os(iOS) || os(tvOS)
+        if UIDevice.current.isPadOrTV {
             modifier(IPadPlayerContentInset())
         } else {
             self
@@ -327,14 +329,14 @@ extension View {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 private struct PageHeaderTopPadding: ViewModifier {
     var phoneLayout = PhonePageLayout()
     let defaultPadding: CGFloat
     @Environment(\.iPadChrome) private var chrome
 
     func body(content: Content) -> some View {
-        content.padding(.top, UIDevice.current.userInterfaceIdiom == .pad && !phoneLayout.isEnabled && chrome == .legacy
+        content.padding(.top, UIDevice.current.isPadOrTV && !phoneLayout.isEnabled && chrome == .legacy
                         ? 0 : defaultPadding)
     }
 }
@@ -368,7 +370,7 @@ private struct LegacyIPadContentClearance: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad, chrome == .legacy, !compactWindowLayout {
+        if UIDevice.current.isPadOrTV, chrome == .legacy, !compactWindowLayout {
             content
                 .environment(\.musicLibraryContentWidth, geometry.layout.width)
                 // Explicit proposals avoid iPadOS 16 centering the search
@@ -437,8 +439,8 @@ struct PlayerClearanceSpacer: View {
         if compactWindowLayout {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else {
-        #if os(iOS)
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        #if os(iOS) || os(tvOS)
+        if UIDevice.current.isPadOrTV {
             Color.clear.frame(height: Theme.Layout.scrollBreathingMargin)
         } else if #available(iOS 26.0, *) {
             // On iOS 26+, the native TabView bottom accessory automatically

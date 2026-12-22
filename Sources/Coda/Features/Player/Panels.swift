@@ -320,7 +320,9 @@ private struct QueueRow: View {
                     }
                     .buttonStyle(.pressable)
                     .accessibilityLabel("移除")
+                    #if !os(tvOS)
                     .help("移除")
+                    #endif
                 } else {
                     Text(Formatters.duration(track.duration))
                         .font(Theme.Typography.caption.monospacedDigit())
@@ -333,7 +335,9 @@ private struct QueueRow: View {
         .padding(.vertical, Theme.Spacing.tight)
         .background(.primary.opacity(isHovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: Theme.Radius.standard))
         .contentShape(Rectangle())
+        #if !os(tvOS)
         .onHover { isHovering = $0 }
+        #endif
         .contextMenu {
             if !isCurrent {
                 Button(role: .destructive) {

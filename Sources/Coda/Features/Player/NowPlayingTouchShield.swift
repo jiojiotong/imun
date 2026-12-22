@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import SwiftUI
 
 /// A real UIKit hit target for inert player space. A transparent SwiftUI

@@ -29,7 +29,7 @@ final class NeteaseClient: @unchecked Sendable {
             return NeteaseClient(configuration: configuration)
         }
         #endif
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return NeteaseClient(configuration: .ephemeral, persistsCookies: false)
         #else
         return NeteaseClient()

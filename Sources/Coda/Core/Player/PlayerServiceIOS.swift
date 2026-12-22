@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import Combine
 import AVFoundation
 import Foundation
@@ -602,7 +602,9 @@ final class PlayerService: ObservableObject {
     private var endOfTrackClock: (seconds: TimeInterval, since: Date)?
     /// Keeps background playback alive long enough to resolve and start the
     /// next queue item after natural EOF on the lock screen.
+    #if os(iOS)
     private var autoAdvanceBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    #endif
     /// Set when a failure skips to the next song, so that skip keeps counting
     /// toward the stop after five in a row instead of resetting it.
     private var advancingAfterFailure = false
@@ -723,7 +725,7 @@ final class PlayerService: ObservableObject {
         // relaunch. A restored session overrides this in applyPlaybackSession.
         shuffleEnabled = UserDefaults.standard.bool(forKey: "player.shuffle")
 
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         do {
             // Category only: activating here interrupted whatever
             // else was playing the moment the app opened, before
@@ -883,7 +885,7 @@ final class PlayerService: ObservableObject {
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private var wasPlayingBeforeInterruption = false
     private var interruptionActive = false
 
@@ -2952,17 +2954,23 @@ final class PlayerService: ObservableObject {
     }
 
     private func beginAutoAdvanceBackgroundTask() {
+        #if os(iOS)
         guard autoAdvanceBackgroundTask == .invalid else { return }
         autoAdvanceBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Next track") { [weak self] in
             MainActor.assumeIsolated { self?.endAutoAdvanceBackgroundTask() }
         }
+        #endif
+        // tvOS has no background-task assertion; the app stays
+        // resident while audio plays, so the advance needs no hold.
     }
 
     private func endAutoAdvanceBackgroundTask() {
+        #if os(iOS)
         guard autoAdvanceBackgroundTask != .invalid else { return }
         let task = autoAdvanceBackgroundTask
         autoAdvanceBackgroundTask = .invalid
         UIApplication.shared.endBackgroundTask(task)
+        #endif
     }
 
     // MARK: - Source resolution
@@ -4885,7 +4893,7 @@ final class PlayerService: ObservableObject {
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import os
 private let zzLog = Logger(subsystem: "top.anyther.imun.zz", category: "seek")
 func zzTrace(_ m: String) { zzLog.notice("ZZ \(m, privacy: .public)") }

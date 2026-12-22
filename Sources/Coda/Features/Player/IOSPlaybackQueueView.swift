@@ -25,7 +25,9 @@ struct IOSInlinePlaybackQueueView: View {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
                     inlineRow(item.track, upcomingIndex: index)
                         .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
+                        #if !os(tvOS)
                         .listRowSeparator(.hidden)
+                        #endif
                         .listRowBackground(Color.clear)
                 }
                 .onMove { offsets, destination in
@@ -40,17 +42,25 @@ struct IOSInlinePlaybackQueueView: View {
                         .font(Theme.Typography.body)
                         .foregroundStyle(.white.opacity(0.55))
                         .frame(maxWidth: .infinity, minHeight: 140)
+                        #if !os(tvOS)
                         .listRowSeparator(.hidden)
+                        #endif
                         .listRowBackground(Color.clear)
                 }
                 PlaybackHandoffList()
+                    #if !os(tvOS)
                     .listRowSeparator(.hidden)
+                    #endif
                     .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
+            #if !os(tvOS)
             .scrollContentBackground(.hidden)
-            #if os(iOS)
+            #endif
+            #if os(iOS) || os(tvOS)
+            #if !os(tvOS)
             .environment(\.editMode, .constant(.active))
+            #endif
             #endif
             .mask {
                 LinearGradient(stops: [

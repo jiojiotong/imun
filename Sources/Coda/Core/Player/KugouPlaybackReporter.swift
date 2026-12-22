@@ -1,6 +1,6 @@
 import Foundation
 import os.log
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -226,7 +226,7 @@ final class KugouPlaybackReporter {
         let credentials = KugouMusicAuth.shared.exportedCredentials
         let api = KugouMusicAPI(playbackCredentials: credentials, playlistCredentials: credentials)
         let system = ProcessInfo.processInfo.operatingSystemVersion
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let screen = UIScreen.main
         let device = KugouPlaybackLogClient.Device(model: UIDevice.current.model, system: UIDevice.current.systemVersion,
             width: Int(screen.bounds.width * screen.scale), height: Int(screen.bounds.height * screen.scale))

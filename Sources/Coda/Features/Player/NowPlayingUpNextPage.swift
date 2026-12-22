@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import SwiftUI
 
 /// Full-screen preview of the song a swipe-up "next" would start. It mirrors

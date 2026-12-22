@@ -3,7 +3,7 @@
 // See ThirdPartyNotices/MeloX.md.
 import Foundation
 import os.log
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #endif
 

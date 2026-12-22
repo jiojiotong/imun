@@ -34,7 +34,7 @@ struct SkeletonView: View {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// One repeating animation per placeholder instead of a 30 Hz TimelineView:
 /// pages show dozens of skeletons while loading, and re-running each body
 /// every frame competed with scrolling.
@@ -378,7 +378,9 @@ struct PlayerSlider: View {
             )
             #endif
         }
+        #if !os(tvOS)
         .onHover { isHovering = $0 }
+        #endif
         .onChange(of: gestureIsActive) { active in
             guard !active else { return }
             DispatchQueue.main.async {

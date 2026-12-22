@@ -242,7 +242,9 @@ struct StatusDot: View {
         .frame(width: 8, height: 8)
         .animation(.easeInOut(duration: 0.25), value: color)
         .animation(.easeInOut(duration: 0.25), value: isChecking)
+        #if !os(tvOS)
         .help(help)
+        #endif
         .accessibilityElement()
         .accessibilityLabel(accessibilityLabel)
     }

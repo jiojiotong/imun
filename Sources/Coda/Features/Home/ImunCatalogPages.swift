@@ -216,6 +216,7 @@ struct ImunCardRow: View {
             }.frame(width: side)
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .accessibilityLabel("\(kindLabel(item))：\(item.title)")
         .accessibilityHint(favorites.contains(item) ? "已收藏，长按可取消收藏" : "长按可收藏到 imun")
         .contextMenu {
@@ -337,6 +338,7 @@ struct ImunSongRows: View {
                         }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel(isCurrent(item)
                     ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
                     : "\(item.title)，\(item.subtitle)")
@@ -498,7 +500,7 @@ struct ImunPlaylistView: View {
                         TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
                             .textFieldStyle(.plain).autocorrectionDisabled()
                             .submitLabel(.search)
-                            #if os(iOS)
+                            #if os(iOS) || os(tvOS)
                             .textInputAutocapitalization(.never)
                             #endif
                             .focused($filterFocused)
@@ -534,8 +536,10 @@ struct ImunPlaylistView: View {
         .scrollDismissesKeyboard(.interactively)
         .monoPageBackground()
         .navigationTitle(item.kind == "radio" ? "电台" : "歌单")
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .task(id: "\(request)|\(api.tokenRevision)") {
             let id = request
@@ -728,7 +732,7 @@ private struct ImunPublicModes: View {
     }
 
     private func icon(_ key: String) -> Image {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         ListeningModeIcons.image(for: key)
         #else
         Image(systemName: "music.note")
@@ -1153,7 +1157,7 @@ private final class ImunModeContinuation: ObservableObject {
     private func checkTail() {
         guard source != nil else { return }
         guard ownsQueue() else { stop(); return }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         guard refillTask == nil, let source, let scope,
               let queueSessionID else { return }
         let player = PlayerService.shared
@@ -1182,7 +1186,7 @@ private final class ImunModeContinuation: ObservableObject {
         #endif
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private func performRefill(_ source: FeedSource, scope: String,
                                queueSessionID: UUID, token: UUID) async {
         let player = PlayerService.shared

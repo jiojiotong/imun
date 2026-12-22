@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 enum IPadChrome {
     case native
     case legacy
@@ -95,6 +95,7 @@ private protocol LegacyKeyboardSafeAreaHosting {
 
 extension UIHostingController: LegacyKeyboardSafeAreaHosting {
     fileprivate func configureLegacySafeArea(ownsContainerInsets: Bool, preservesContainerInsets: Bool) {
+        #if os(iOS)
         if #available(iOS 16.4, *) {
             let excluded: SafeAreaRegions = ownsContainerInsets ? .all : .keyboard
             // The wide canvas owns its insets. Compact navigation restores
@@ -104,6 +105,7 @@ extension UIHostingController: LegacyKeyboardSafeAreaHosting {
                 : safeAreaRegions.subtracting(excluded)
             if safeAreaRegions != next { safeAreaRegions = next }
         }
+        #endif
     }
 }
 
@@ -307,7 +309,9 @@ private struct OverFullScreenCover<CoverContent: View>: UIViewControllerRepresen
             while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
             let hosting = UIHostingController(rootView: makeContent())
             hosting.modalPresentationStyle = .overFullScreen
+            #if os(iOS)
             hosting.modalPresentationCapturesStatusBarAppearance = true
+            #endif
             hosting.view.backgroundColor = .clear
             // Hidden until the motion takes over, so the first mounted frame
             // never shows the player at full size.
@@ -800,7 +804,9 @@ public struct IOSMainWindow: View {
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var toasts = ToastCenter.shared
+    #if os(iOS)
     @StateObject private var updater = IOSUpdater.shared
+    #endif
     @StateObject private var artworkStore = NowPlayingArtworkStore()
     @State private var pendingPlayerDestination: (() -> Void)?
     @Namespace private var nowPlayingTransition
@@ -847,16 +853,20 @@ public struct IOSMainWindow: View {
             .task {
                 await DownloadManager.shared.start()
                 await account.bootstrap()
+                #if os(iOS)
                 if settings.autoCheckUpdates {
                     IOSUpdater.shared.check(interactive: false)
                 }
+                #endif
             }
             .task(id: needsSharedArtwork) {
                 artworkStore.setArtworkNeeded(needsSharedArtwork)
             }
+            #if os(iOS)
             .sheet(isPresented: $updater.showSheet) {
                 IOSUpdaterSheet()
             }
+            #endif
             .sheet(isPresented: $showLogin) {
                 ImunLoginSheet()
             }
@@ -884,11 +894,21 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var presentationRoot: some View {
+        #if os(tvOS)
+        // No zoom transition or drag dismissal on tvOS: a plain
+        // full-screen cover, closed with the Menu button
+        // (onExitCommand in NowPlayingView).
+        appContent
+            .fullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
+                systemNowPlayingPresentation
+            }
+        #else
         if #available(iOS 18.0, *) {
             zoomNowPlayingRoot
         } else {
             coverNowPlayingRoot
         }
+        #endif
     }
 
     @available(iOS 18.0, *)
@@ -896,18 +916,20 @@ public struct IOSMainWindow: View {
         appContent
             .fullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
                 systemNowPlayingPresentation
+                    #if os(iOS)
                     .navigationTransition(
                         .zoom(
                             sourceID: NowPlayingTransitionID.surface,
                             in: nowPlayingTransition
                         )
                     )
+                    #endif
             }
     }
 
     @ViewBuilder
     private var systemNowPlayingPresentation: some View {
-        if #available(iOS 16.4, *) {
+        if #available(iOS 16.4, tvOS 16.4, *) {
             nowPlayingPresentation()
                 .presentationBackground(.clear)
         } else {
@@ -965,6 +987,11 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var appContent: some View {
+        #if os(tvOS)
+        // 1920pt wide: the regular sidebar layout, not the phone
+        // tab interface the .tv idiom would otherwise fall into.
+        MainWindow(path: $iPadPath)
+        #else
         if UIDevice.current.userInterfaceIdiom == .pad {
             if #available(iOS 26.0, *) {
                 NativeIPadRoot(path: $iPadPath)
@@ -983,6 +1010,7 @@ public struct IOSMainWindow: View {
                     }
                 }
         }
+        #endif
     }
 
     private func nowPlayingPresentation(
@@ -1005,7 +1033,7 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        #if compiler(>=6.2)
+        #if os(iOS) && compiler(>=6.2)
         if #available(iOS 26.0, *) {
             iOS26TabInterface
         } else {
@@ -1016,7 +1044,7 @@ public struct IOSMainWindow: View {
         #endif
     }
 
-    #if compiler(>=6.2)
+    #if os(iOS) && compiler(>=6.2)
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
@@ -1081,7 +1109,7 @@ public struct IOSMainWindow: View {
 
     private func openDestination(_ destination: Destination) {
         player.showNowPlaying = false
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        if UIDevice.current.isPadOrTV {
             iPadPath.appendIfNotCurrent(destination)
             return
         }
@@ -1143,7 +1171,7 @@ private struct NowPlayingLoginPresenter: ViewModifier {
 
 // MARK: - Mini player bar for iOS
 
-#if compiler(>=6.2)
+#if os(iOS) && compiler(>=6.2)
 @available(iOS 26.0, *)
 private struct MiniPlayerAccessoryModifier: ViewModifier {
     let transitionNamespace: Namespace.ID
@@ -1181,6 +1209,7 @@ private struct IOSMiniPlayerAccessory: View {
 extension View {
     @ViewBuilder
     func nowPlayingTransitionSource(in namespace: Namespace.ID?) -> some View {
+        #if os(iOS)
         if #available(iOS 18.0, *), let namespace {
             matchedTransitionSource(
                 id: NowPlayingTransitionID.surface,
@@ -1191,6 +1220,9 @@ extension View {
             // CoverZoomMotion), so it needs the mini player's frame.
             modifier(NowPlayingZoomSourceReporter(cornerRadius: Theme.Layout.iPadChromeCornerRadius))
         }
+        #else
+        modifier(NowPlayingZoomSourceReporter(cornerRadius: Theme.Layout.iPadChromeCornerRadius))
+        #endif
     }
 }
 

@@ -14,7 +14,7 @@ enum AudioEffectsTab: String, CaseIterable, Identifiable {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import AVFoundation
 import UIKit
 
@@ -81,9 +81,15 @@ struct AudioEffectsView: View {
             }
             .background(Theme.Mono.background(colorScheme).ignoresSafeArea())
             .navigationTitle(tab.title)
+            #if !os(tvOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
+                #if os(tvOS)
+                ToolbarItem(placement: .secondaryAction) {
+                #else
                 ToolbarItem(placement: .navigationBarLeading) {
+                #endif
                     Button("重置") { resetCurrentTab() }
                         .disabled(!canResetCurrentTab)
                 }
@@ -285,6 +291,16 @@ struct SoundEffectPanel: View {
                 Text(intensityText)
                     .font(.subheadline.monospacedDigit())
             }
+            #if os(tvOS)
+            TVStepControl(
+                value: Binding(get: { Double(soundEffects.configuration.intensity) },
+                               set: { soundEffects.setIntensity(Float($0)) }),
+                range: 0...1,
+                step: 0.05,
+                accessibilityLabelText: String(localized: "音效强度"),
+                valueText: intensityText)
+            .disabled(soundEffects.configuration.presetID == SoundEffectPreset.offID)
+            #else
             Slider(
                 value: Binding(get: { Double(soundEffects.configuration.intensity) },
                                set: { soundEffects.setIntensity(Float($0)) }),
@@ -293,6 +309,7 @@ struct SoundEffectPanel: View {
                 .disabled(soundEffects.configuration.presetID == SoundEffectPreset.offID)
                 .accessibilityLabel("音效强度")
                 .accessibilityValue(intensityText)
+            #endif
             Text("调节混响、延时与音色处理的整体强度，0% 等同于关闭。")
                 .font(.caption)
                 .foregroundStyle(.secondary)

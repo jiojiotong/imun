@@ -1,4 +1,4 @@
-#if os(iOS) || CODA_STREAMING_TESTS
+#if os(iOS) || os(tvOS) || CODA_STREAMING_TESTS
 // Kumone addition (MIT): observe original HTTP bytes before MP4 restructuring
 // or decoding, without issuing requests or changing the playback timeline.
 import Foundation

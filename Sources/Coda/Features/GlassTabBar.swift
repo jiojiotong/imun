@@ -29,7 +29,7 @@ struct PhonePageLayout: DynamicProperty {
     var contentInset: CGFloat { isEnabled ? Theme.Spacing.phonePage : Theme.Layout.contentInset }
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     var isEnabled: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         UIDevice.current.userInterfaceIdiom == .phone || compactWindowLayout
         #else
         compactWindowLayout
@@ -264,6 +264,7 @@ struct IOSMiniPlayerBar: View {
                 trackSummary
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .accessibilityLabel(nowPlayingAccessibilityLabel)
             .accessibilityHint("打开正在播放")
 
@@ -343,7 +344,7 @@ struct IOSMiniPlayerBar: View {
                 // Vertical-dominant only: a mostly-horizontal drag
                 // across the bar that drifts up used to expand.
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: value.translation.height,
                     predictedTranslation: value.predictedEndTranslation.height
@@ -360,7 +361,7 @@ struct IOSMiniPlayerBar: View {
     private func showNowPlaying() {
         // The bar stays visible while idle; there is no player page to open yet.
         guard player.hasCurrentTrack else { return }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if #available(iOS 18.0, *) {
             player.showNowPlaying = true
         } else {

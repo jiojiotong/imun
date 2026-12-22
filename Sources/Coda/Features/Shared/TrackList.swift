@@ -44,7 +44,7 @@ private final class TrackRowPlaybackState: ObservableObject {
 
     private init() {
         let player = PlayerService.shared
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let listedOrder = player.$shuffleEnabled.map { !$0 }.eraseToAnyPublisher()
         let orderedQueueIDs = player.$shuffledQueue
             .map { $0.map(\.id) }.removeDuplicates().eraseToAnyPublisher()
@@ -130,7 +130,7 @@ struct TrackRow: View {
     // Native cells retain this view graph when rebound to another song. Scope
     // transient state and asynchronous completions to the song they belong to.
     @State private var hoveredTrackID: Int?
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @State private var addToPlaylistTrack: Track?
     #endif
     @State private var reducingRecommendationIDs: Set<Int> = []
@@ -176,12 +176,13 @@ struct TrackRow: View {
             listedOrder: snapshot.listedOrder)
     }
     private var isHovering: Bool { hoveredTrackID == track.id }
+    @Environment(\.isFocused) private var isFocused
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }
     private var isOffline: Bool { downloadState.isOffline }
     private var isPlayable: Bool { playability == .playable || isOffline }
     private var needsNetwork: Bool { downloadState.needsNetwork }
     private var showsArtwork: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return true
         #else
         return style != .albumTrack
@@ -190,7 +191,7 @@ struct TrackRow: View {
 
     private var hidesLeadingIndex: Bool {
         if chartRank != nil { return true }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return !highlightsTopRanks
         #else
         return !highlightsTopRanks
@@ -271,7 +272,19 @@ struct TrackRow: View {
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: rowHeight)
         .opacity(isPlayable && !needsNetwork ? 1 : 0.45)
+        .background {
+            #if os(tvOS)
+            // Monochrome focus platter for the remote.
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(isFocused ? 0.12 : 0))
+            #endif
+        }
         .contentShape(Rectangle())
+        #if os(tvOS)
+        // The whole row is the focus stop; Select fires the tap
+        // gesture below and plays the track.
+        .focusable()
+        #endif
         .scrollAwareHover { hovering in
             // Scrolling moves many rows beneath the pointer. Avoid starting a
             // new implicit animation for every row crossed during a scroll.
@@ -287,7 +300,7 @@ struct TrackRow: View {
         }
         #endif
         .contextMenu { contextMenuItems }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .sheet(item: $addToPlaylistTrack) { selectedTrack in
             // In imun mode the personal lists live on the imun server;
             // the platform sheet would write to a provider account the
@@ -299,7 +312,7 @@ struct TrackRow: View {
         #endif
         .onChange(of: track.id) { _ in
             hoveredTrackID = nil
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             addToPlaylistTrack = nil
             #endif
         }
@@ -312,7 +325,11 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var artwork: some View {
-        #if os(iOS)
+        #if os(tvOS)
+        // The row itself is focusable and plays on Select; a
+        // second focus stop on the thumbnail would be redundant.
+        artworkImage
+        #elseif os(iOS)
         Button(action: playSelectedTrack) {
             artworkImage
         }
@@ -339,7 +356,7 @@ struct TrackRow: View {
         if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .compositingGroup()
                 #endif
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
@@ -352,7 +369,7 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var artistLinks: some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         Text(track.artistNames)
             .font(Theme.Typography.secondary)
             .foregroundStyle(.secondary)
@@ -1008,7 +1025,7 @@ struct TrackListView: View {
     }
 
     private var separatorLeadingInset: CGFloat {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize * UIFontMetrics(forTextStyle: .body).scaledValue(for: 1) + Theme.Spacing.control
         #else
         return 10 + 48 + 12
@@ -1055,7 +1072,7 @@ struct AddToPlaylistSheet: View {
 
     var body: some View {
         sheetContent
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             #endif
@@ -1063,8 +1080,8 @@ struct AddToPlaylistSheet: View {
 
     @ViewBuilder
     private var sheetContent: some View {
-        #if os(iOS)
-        if #available(iOS 16.4, *) {
+        #if os(iOS) || os(tvOS)
+        if #available(iOS 16.4, tvOS 16.4, *) {
             content.presentationBackground(Theme.barMaterial)
         } else {
             content.background(Theme.barMaterial)
@@ -1076,7 +1093,7 @@ struct AddToPlaylistSheet: View {
 
     private var content: some View {
         AddToPlaylistContent(track: track) { dismiss() }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             #else
             .frame(width: 440, height: 540)

@@ -58,7 +58,7 @@ struct ProfileDetailHeader<Details: View, Actions: View>: View {
     }
 
     var body: some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         phoneHeader
         #else
         if layout.isCompact {

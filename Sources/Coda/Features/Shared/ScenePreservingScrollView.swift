@@ -11,7 +11,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     #if os(macOS)
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
     #endif
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @StateObject private var position: SceneScrollPosition
     @Environment(\.sceneScrollStore) private var scrollStore
     @Environment(\.sceneScrollPage) private var scrollPage
@@ -19,7 +19,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     @Environment(\.mainColumnGeometry) private var mainColumnGeometry
 
     private var allowsChromeOverflow: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && !compactWindowLayout && iPadChrome == .legacy && mainColumnGeometry != nil
+        UIDevice.current.isPadOrTV && !compactWindowLayout && iPadChrome == .legacy && mainColumnGeometry != nil
     }
 
     /// iOS 16 drops a finger tap inside a nested horizontal scroll view when
@@ -42,7 +42,7 @@ struct ScenePreservingScrollView<Content: View>: View {
         self.showsIndicators = showsIndicators
         self.isPrimaryContent = isPrimaryContent
         self.content = content
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         _position = StateObject(wrappedValue: SceneScrollPosition(label: "\(file):\(line)"))
         #endif
     }
@@ -50,7 +50,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     var body: some View {
         ScrollView(axes, showsIndicators: showsIndicators) {
             content()
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
                 .background(SceneScrollProbe(position: position,
                     store: axes.contains(.vertical) ? scrollStore : nil, page: scrollPage,
                     isPrimaryContent: isPrimaryContent && axes == .vertical,
@@ -58,7 +58,7 @@ struct ScenePreservingScrollView<Content: View>: View {
                 .padding(.vertical, fingerTouchClearance)
                 #endif
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .padding(.vertical, -fingerTouchClearance)
         .modifier(IPadScrollOverflow(enabled: allowsChromeOverflow))
         #elseif os(macOS)
@@ -84,13 +84,13 @@ private struct DesktopScrollOverflow: ViewModifier {
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 private struct IPadScrollOverflow: ViewModifier {
     let enabled: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 17.0, *), enabled {
+        if #available(iOS 17.0, tvOS 17.0, *), enabled {
             content.scrollClipDisabled()
         } else {
             content
@@ -103,7 +103,7 @@ private struct IPadScrollOverflow: ViewModifier {
 extension View {
     @ViewBuilder
     func nativeTabBarScrolling() -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         background(SceneScrollProbe(position: nil, store: nil, page: nil,
                                     isPrimaryContent: true, searchesDescendants: true))
         #else
@@ -112,7 +112,7 @@ extension View {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Owned above NavigationSplitView. iPadOS 16 can replace the entire detail
 /// subtree during app-switcher adaptation, including its SwiftUI StateObjects.
 final class SceneScrollPositionStore: ObservableObject {

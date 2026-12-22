@@ -75,8 +75,10 @@ struct RecentsView: View {
         .loadingCrossfade(isLoading && records.isEmpty)
         .musicLibraryArtworkBackground(records.first?.song.album.picUrl)
         .musicLibraryNavigationTitle(String(localized: "最近播放"), enabled: trackLayout.usesPanel)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .panelRefresh(key: "recents") { await load(force: $0) }
         .safeAreaInset(edge: .top) {
@@ -110,6 +112,15 @@ struct RecentsView: View {
 struct CloudView: View {
     @EnvironmentObject private var account: AccountStore
     private var canChangeCloud: Bool { account.provider.supports(.cloudChanges) }
+    /// Uploading needs a file importer, which tvOS does not have;
+    /// deleting from the cloud still works there.
+    private var canUploadToCloud: Bool {
+        #if os(tvOS)
+        false
+        #else
+        canChangeCloud
+        #endif
+    }
     /// 云盘写操作绑定发起时的账号；账号切换后丢弃结果。
     private var cloudSession: String? {
         guard account.isLoggedIn else { return nil }
@@ -145,7 +156,7 @@ struct CloudView: View {
                 } else if trackLayout.usesPanel {
                     MusicLibraryHeader(title: String(localized: "音乐云盘"), icon: "icloud.fill",
                                        tracks: tracks, subtitle: sizeInfo, filter: $filter, sort: $sort,
-                                       upload: canChangeCloud ? { showsFileImporter = true } : nil, isUploading: isUploading) {
+                                       upload: canUploadToCloud ? { showsFileImporter = true } : nil, isUploading: isUploading) {
                         player.play(tracks: displayed, source: .cloud, context: .cloud)
                     }
                 } else {
@@ -156,7 +167,7 @@ struct CloudView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if canChangeCloud {
+                    if canUploadToCloud {
                     Button { showsFileImporter = true } label: {
                         Label(isUploading ? "正在上传…" : "上传", systemImage: "square.and.arrow.up")
                             .font(Theme.Typography.body.weight(.semibold))
@@ -191,7 +202,7 @@ struct CloudView: View {
                     ErrorStateView(message: error) { Task { await load() } }
                 } else if items.isEmpty {
                     EmptyStateView(icon: "icloud", title: "云盘还没有歌曲",
-                                   subtitle: canChangeCloud ? "点击上传，将本地音乐添加到云盘" : "在音乐平台客户端上传后，可在这里刷新查看")
+                                   subtitle: canUploadToCloud ? "点击上传，将本地音乐添加到云盘" : "在音乐平台客户端上传后，可在这里刷新查看")
                         .frame(minHeight: 300)
                 }
             }
@@ -222,9 +233,12 @@ struct CloudView: View {
         .loadingCrossfade(isLoading && items.isEmpty)
         .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(String(localized: "音乐云盘"), enabled: trackLayout.usesPanel)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        #endif
+        #if !os(tvOS)
         .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
@@ -235,6 +249,7 @@ struct CloudView: View {
                 if (error as NSError).code != NSUserCancelledError { operationError = error.localizedDescription }
             }
         }
+        #endif
         .alert("从云盘中删除？", isPresented: $showsDeleteConfirmation, presenting: pendingDeletion) { track in
             Button("删除", role: .destructive) { Task { await delete(track) } }
             Button("取消", role: .cancel) { pendingDeletion = nil }

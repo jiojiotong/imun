@@ -122,7 +122,7 @@ struct StorageSpaceSections: View {
     }
 
     private var busy: Bool { model.isLoading || model.isClearing }
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     /// Tag 0 is the automatic limit; the rest are megabytes.
     private var cacheLimitSelection: Binding<Int> {
         Binding(get: { settings.audioCacheAutomatic || settings.audioCacheSizeMB <= 0 ? 0 : settings.audioCacheSizeMB },
@@ -146,7 +146,8 @@ struct StorageSpaceSections: View {
         #if os(macOS)
         return "Mac"
         #else
-        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        return UIDevice.current.userInterfaceIdiom == .tv ? "Apple TV"
+            : UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         #endif
     }
     private func size(_ category: StorageCategory) -> String {

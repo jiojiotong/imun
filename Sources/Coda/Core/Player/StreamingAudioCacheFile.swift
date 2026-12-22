@@ -1,4 +1,4 @@
-#if os(iOS) || CODA_STREAMING_TESTS
+#if os(iOS) || os(tvOS) || CODA_STREAMING_TESTS
 import Foundation
 
 /// Receives only bytes already fetched for playback. Disk work stays off both

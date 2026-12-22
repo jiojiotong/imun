@@ -37,7 +37,7 @@ enum CodaPaths {
 
     static var storageRoots: [URL] {
         if isOfflineUITest { return [applicationSupport] }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // These are inside this app's sandbox, including preferences,
         // URLSession data and any update IPA saved to Files.
         return FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)

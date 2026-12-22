@@ -1,6 +1,6 @@
 import Combine
 import Foundation
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 #endif
 
@@ -27,15 +27,24 @@ final class MainWindowVisibility: ObservableObject {
     /// native window transitions so Dock snapshots match the restored surface.
     @Published private(set) var isOnScreen = true
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private var observers: [NSObjectProtocol] = []
 
     private init() {
         // Launched into the background (CarPlay, a remote command):
         // starting "visible" ran per-frame animations nobody saw
         // until the first resign/become-active pair.
-        if MainActor.assumeIsolated({ UIApplication.shared.applicationState }) != .active {
+        let launchState = MainActor.assumeIsolated { UIApplication.shared.applicationState }
+        if launchState != .active {
             isVisible = false
+        }
+        // Background launch (CarPlay / remote command) is not
+        // "on screen" either; only the resign-active snapshot
+        // path keeps isOnScreen true. Without this the page
+        // identity logic treated a never-shown window as shown
+        // until the first foreground cycle.
+        if launchState == .background {
+            isOnScreen = false
         }
         let center = NotificationCenter.default
         observers = [

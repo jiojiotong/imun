@@ -109,9 +109,11 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
                                    resumeData: error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data))
     }
 
+    #if !os(tvOS)
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         continuation.yield(.backgroundEventsFinished)
     }
+    #endif
 
     static func validToken(_ value: String) -> Bool {
         let parts = value.split(separator: ".")
@@ -133,9 +135,17 @@ final class BackgroundDownloadTransport: DownloadTransport {
         let stream = AsyncStream<DownloadTransportEvent>.makeStream()
         events = stream.stream
         delegate = DownloadSessionDelegate(inbox: inbox, continuation: stream.continuation)
+        #if os(tvOS)
+        // tvOS does not support background URLSession transfers;
+        // downloads run on a foreground session while the app lives.
+        let config = URLSessionConfiguration.default
+        #else
         let config = backgroundIdentifier.map(URLSessionConfiguration.background(withIdentifier:)) ?? .ephemeral
+        #endif
         config.waitsForConnectivity = true
+        #if !os(tvOS)
         config.isDiscretionary = false
+        #endif
         config.httpMaximumConnectionsPerHost = 2
         config.httpShouldSetCookies = false
         config.urlCache = nil

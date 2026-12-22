@@ -140,6 +140,17 @@ struct SleepTimerWheelSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+                #if os(tvOS)
+                // No DatePicker on tvOS: preset durations, one press each.
+                ForEach([15, 30, 45, 60, 90], id: \.self) { minutes in
+                    Button(String(localized: "\(minutes) 分钟")) {
+                        sleepTimer.schedule(afterMinutes: minutes)
+                        dismiss()
+                    }
+                    .frame(minWidth: 200, minHeight: 52)
+                    .disabled(!player.hasCurrentTrack)
+                }
+                #else
                 DatePicker("睡眠定时", selection: $selectedDate, displayedComponents: [.hourAndMinute])
                     .datePickerStyle(.wheel)
                     .labelsHidden()
@@ -151,6 +162,7 @@ struct SleepTimerWheelSheet: View {
                 .buttonStyle(.borderedProminent).tint(Theme.accentDeep)
                 .frame(minWidth: 120, minHeight: 44)
                 .disabled(totalMinutes == 0 || !player.hasCurrentTrack)
+                #endif
                 Button {
                     sleepTimer.scheduleAtEndOfCurrentTrack(trackID: player.currentTrack?.id)
                     dismiss()
@@ -168,7 +180,9 @@ struct SleepTimerWheelSheet: View {
             }
             .padding()
             .navigationTitle("睡眠定时")
+            #if !os(tvOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

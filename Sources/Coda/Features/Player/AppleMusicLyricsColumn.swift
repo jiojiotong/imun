@@ -23,7 +23,7 @@ extension EnvironmentValues {
     }
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 
 struct NowPlayingLyricsInterface {
@@ -65,11 +65,11 @@ struct AppleMusicLyricsColumn: View {
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Environment(\.nowPlayingLyricsInterface) private var lyricsInterface
     @Environment(\.nowPlayingLyricsInitialFocusPrepared) private var onInitialFocusPrepared
     #endif
-#if os(iOS)
+#if os(iOS) || os(tvOS)
     private var centeredLyrics: Bool {
         lyricsInterface != nil && UIDevice.current.userInterfaceIdiom == .phone
     }
@@ -99,7 +99,7 @@ struct AppleMusicLyricsColumn: View {
 
     var body: some View {
         GeometryReader { viewport in
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             let usesReferenceLyricsStyle = UIDevice.current.userInterfaceIdiom == .phone && viewport.size.width < 600
             #else
             let usesReferenceLyricsStyle = false
@@ -166,7 +166,7 @@ struct AppleMusicLyricsColumn: View {
                             )
                         }
                     }
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     .background {
                         // A background receives only unclaimed taps, which
                         // toggle the controls. Lyric buttons only seek.
@@ -201,7 +201,7 @@ struct AppleMusicLyricsColumn: View {
                 #endif
                 .onPreferenceChange(LyricsScrollOffset.self) { offset in
                     scrollGeometry.offset = offset
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     if let movement {
                         scrollGeometry.movingOffset = offset
                         if let offset, movement.hasArrived(at: offset) {
@@ -258,7 +258,7 @@ struct AppleMusicLyricsColumn: View {
                     // Wait for the scroll view to lay out before restoring position.
                     DispatchQueue.main.async {
                         follow(cursor.activeIndex, proxy: proxy, animated: false)
-                        #if os(iOS)
+                        #if os(iOS) || os(tvOS)
                         DispatchQueue.main.async { onInitialFocusPrepared?() }
                         #endif
                     }
@@ -315,7 +315,7 @@ struct AppleMusicLyricsColumn: View {
     }
 
     private func lyricsViewportMask(height: CGFloat) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let overlay = lyricsInterface.map { $0.isVisible ? $0.bottomOverlayHeight : 0 } ?? 0
         #else
         let overlay: CGFloat = 0
@@ -501,12 +501,12 @@ struct AppleMusicLyricsColumn: View {
 private final class LyricScrollGeometry: ObservableObject {
     var frames: [Int: CGRect] = [:]
     var offset: CGFloat?
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @Published var movingOffset: CGFloat?
     #endif
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 private struct LyricScrollMovement {
     private struct Row {
         let initialOffset: CGFloat
@@ -604,7 +604,7 @@ private struct LyricSeekFeedback {
     let revision: UInt
 }
 
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 /// Bridges normalized scroll-offset tracking to iOS 16. Observing the
 /// existing scroll view avoids an extra recognizer competing with lyric taps.
 private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
@@ -802,7 +802,7 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var annotationFont: Font {
         let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let size: CGFloat = centered ? 14 : UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
         #else
         // Match iOS Callout and Title 3 at the default text size.
@@ -812,7 +812,9 @@ private struct AppleMusicLyricRow: View, Equatable {
     }
 
     private var annotationColor: Color {
-        .white.opacity(isActive ? 0.76 : 0.25)
+        // Increased contrast raised the main line but left
+        // translation/romaji at 0.25 white, still unreadable.
+        .white.opacity(isActive ? 0.76 : (contrast == .increased ? 0.72 : 0.25))
     }
 
     @ViewBuilder

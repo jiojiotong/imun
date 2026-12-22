@@ -67,7 +67,7 @@ struct AddToPlaylistContent: View {
                 TextField("搜索歌单", text: $query)
                     .textFieldStyle(.plain)
                     .focused($isSearchFocused)
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     .submitLabel(.search)
                     #endif
                     .onSubmit { isSearchFocused = false }
@@ -100,7 +100,7 @@ struct AddToPlaylistContent: View {
                     }
                 }
             }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
@@ -145,7 +145,7 @@ struct AddToPlaylistContent: View {
                     .font(Theme.Typography.body.weight(.semibold))
                     .textFieldStyle(.plain)
                     .focused($isNameFocused)
-                    #if os(iOS)
+                    #if os(iOS) || os(tvOS)
                     .submitLabel(.done)
                     #endif
                     .onSubmit { save() }

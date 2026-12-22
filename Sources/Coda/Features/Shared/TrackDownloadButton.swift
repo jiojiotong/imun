@@ -54,7 +54,9 @@ struct TrackDownloadButton: View {
         .accessibilityLabel(title)
         .accessibilityHint(track.name)
         .accessibilityIdentifier("track-download-\(track.id)")
+        #if !os(tvOS)
         .help(title)
+        #endif
         .alert("要移除此下载吗？", isPresented: $confirmRemoval) {
             Button("移除下载", role: .destructive) { removeDownload() }
             Button("取消", role: .cancel) {}

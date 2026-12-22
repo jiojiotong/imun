@@ -66,7 +66,7 @@ struct PlaylistDetailView: View {
     @State private var playlistName = ""
     @Environment(\.dismiss) private var dismiss
     @State private var searchFocused = false
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @State private var showSearch = false
     #endif
 
@@ -110,7 +110,7 @@ struct PlaylistDetailView: View {
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
 
     private var supportsPlaylistSearch: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return true
         #else
         return false
@@ -118,7 +118,7 @@ struct PlaylistDetailView: View {
     }
 
     private var isSearchActive: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         return supportsPlaylistSearch && showSearch
         #else
         return false
@@ -216,8 +216,10 @@ struct PlaylistDetailView: View {
         .loadingCrossfade(model.isLoading)
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .scrollDismissesKeyboard(.interactively)
         #endif
     }
@@ -228,10 +230,14 @@ struct PlaylistDetailView: View {
             let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
             collectionHeader(detail)
 
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             if isSearchActive && !usesPhoneHeader {
                 HStack(spacing: Theme.Spacing.tight) {
+                    #if os(tvOS)
+                    PlaylistInlineSearchField(text: $model.filter, isFocused: $searchFocused)
+                    #else
                     PlaylistSearchField(text: $model.filter, isFocused: $searchFocused)
+                    #endif
                     Button("取消") {
                         model.filter = ""
                         searchFocused = false
@@ -416,13 +422,17 @@ struct PlaylistDetailView: View {
             NavigationStack {
                 ScenePreservingScrollView {
                     Text(detail.description ?? "")
+                        #if !os(tvOS)
                         .textSelection(.enabled)
+                        #endif
                         .padding(Theme.Spacing.page)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .navigationTitle("歌单简介")
-                #if os(iOS)
+                #if os(iOS) || os(tvOS)
+                #if !os(tvOS)
                 .navigationBarTitleDisplayMode(.inline)
+                #endif
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
@@ -430,7 +440,7 @@ struct PlaylistDetailView: View {
                     }
                 }
             }
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             .presentationDetents([.medium, .large])
             #endif
         }

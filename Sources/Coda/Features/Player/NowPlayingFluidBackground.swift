@@ -18,7 +18,7 @@ struct NowPlayingFluidBackground: View {
     @ObservedObject private var visibility = MainWindowVisibility.shared
 
     private var allowsAnimation: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // The native view suspends on didEnterBackground and resumes on
         // didBecomeActive itself. Inside the pre-iOS 18 cover, iPadOS 16 can
         // leave scenePhase at `.background` after the player is shown, which
@@ -490,7 +490,7 @@ final class FluidBackgroundNativeView: PlatformView {
         preparation?.cancel()
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     @objc private func suspendRendering() {
         link?.invalidate()
         link = nil
@@ -574,7 +574,7 @@ final class FluidBackgroundNativeView: PlatformView {
         // Reassigning drawableSize on every SwiftUI layout invalidates drawable
         // storage even when a slide changes only the position of the player.
         guard surface.drawableSize != size else { return }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // A new drawable stays black until its frame is presented. While the
         // window turns, keep the current frame stretched to the new bounds and
         // resize once the rotation ends.
@@ -585,7 +585,7 @@ final class FluidBackgroundNativeView: PlatformView {
     }
 
     private func updateLink() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // Also guard native callbacks (layout/artwork completion) while the
         // SwiftUI scene environment is still catching up with UIKit.
         guard UIApplication.shared.applicationState != .background else {
@@ -634,7 +634,7 @@ final class FluidBackgroundNativeView: PlatformView {
     }
 
     private func drawFrame() {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         guard UIApplication.shared.applicationState != .background else { return }
         #endif
         guard window != nil, let renderer, let surface, let current,

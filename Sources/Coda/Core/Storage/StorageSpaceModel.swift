@@ -49,7 +49,7 @@ final class StorageSpaceModel: ObservableObject {
         func at(_ kind: AppDataKind, _ base: URL, _ names: String...) -> [AppDataLocation] {
             names.map { AppDataLocation(kind: kind, url: base.appendingPathComponent($0)) }
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let temporary = [AppDataLocation(kind: .temporary, url: FileManager.default.temporaryDirectory)]
         #else
         let temporary: [AppDataLocation] = []
@@ -162,7 +162,7 @@ final class StorageSpaceModel: ObservableObject {
         return failed
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     /// Trim the song cache to the chosen limit, surfacing failure
     /// on the page instead of swallowing it in the view's task.
     func enforceAudioCacheLimit(_ limitMB: Int) async {
@@ -198,7 +198,7 @@ final class StorageSpaceModel: ObservableObject {
             }
         }
         var trimFailed = false
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         _ = TemporaryFileCleaner.purgeStale()
         // A failed trim used to be swallowed: the page kept
         // showing an over-limit image cache with no hint why

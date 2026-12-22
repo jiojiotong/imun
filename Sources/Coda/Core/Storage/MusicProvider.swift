@@ -17,7 +17,7 @@ enum MusicProvider: String, Codable, CaseIterable, Identifiable {
 
 /// Readable by networking code without depending on the UI's executor.
 final class MusicProviderContext: @unchecked Sendable {
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     // Never select a legacy platform account from a previous installation.
     static let shared = MusicProviderContext(provider: .netease)
     #else

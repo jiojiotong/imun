@@ -1,0 +1,51 @@
+// Shared.xcconfig (tvOS)
+// Mirrors Sources/iOS&iPadOS/Config/Shared.xcconfig where the setting is
+// platform-neutral; tvOS-specific values (deployment target, device family,
+// icon catalog name) differ. Keep MARKETING_VERSION in step with iOS.
+
+// ==========================================
+// Project Identity
+// ==========================================
+#include "../../../Config/AppIdentity.xcconfig"
+CODA_TVOS_CONFIG_DIR = $(SRCROOT)/../Sources/tvOS/Config
+PRODUCT_NAME = CodaTV
+PRODUCT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER)
+// PRODUCT_DISPLAY_NAME is not a real build setting; the Home Screen
+// name comes from CFBundleDisplayName.
+INFOPLIST_KEY_CFBundleDisplayName = $(CODA_APP_NAME)
+// CodaReleaseRepository and CodaDeveloperName are declared in Config/Info.plist.
+MARKETING_VERSION = 0.1.3
+CURRENT_PROJECT_VERSION = 1
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+
+// ==========================================
+// Platform Configuration
+// ==========================================
+TVOS_DEPLOYMENT_TARGET = 16.0
+
+// (3 == Apple TV)
+TARGETED_DEVICE_FAMILY = 3
+
+// ==========================================
+// Info PLIST
+// ==========================================
+GENERATE_INFOPLIST_FILE = YES
+// UILaunchScreen and UIBackgroundModes are declared explicitly in
+// Config/Info.plist (same reason as iOS: the INFOPLIST_KEY_ generation
+// setting produced a malformed nested UILaunchScreen, and UIBackgroundModes
+// has no INFOPLIST_KEY_ setting at all).
+INFOPLIST_FILE = $(CODA_TVOS_CONFIG_DIR)/Info.plist
+
+// ==========================================
+// Assets
+// ==========================================
+// tvOS app icons are a layered brandassets catalog, not an .appiconset.
+// XcodeGen defaults this to "AppIcon", so it is pinned here and again in
+// ios/project.yml target settings (target settings override xcconfig).
+ASSETCATALOG_COMPILER_APPICON_NAME = App Icon & Top Shelf Image
+
+// ==========================================
+// Entitlements
+// ==========================================
+CODE_SIGN_ENTITLEMENTS = $(CODA_TVOS_CONFIG_DIR)/CodaTV.entitlements

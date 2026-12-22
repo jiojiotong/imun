@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import SwiftUI
 
 /// iPadOS 16 can route touches to NavigationStack's UIKit content underneath

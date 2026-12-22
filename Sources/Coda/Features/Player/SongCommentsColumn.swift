@@ -23,7 +23,7 @@ struct SongCommentsColumn: View {
                     column: geometry.frame(in: .global), keyboard: keyboardFrame, window: keyboardWindow
                 ))
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) {
             updateKeyboard($0)
         }
@@ -85,7 +85,7 @@ struct SongCommentsColumn: View {
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     private func updateKeyboard(_ notification: Notification, hiding: Bool = false) {
         guard let window = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
@@ -158,7 +158,7 @@ struct SongCommentsColumn: View {
             }
             .padding(.vertical, Theme.Spacing.control)
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         .scrollDismissesKeyboard(.interactively)
         #endif
         .refreshable { await model.reload() }
@@ -201,7 +201,9 @@ struct SongCommentsColumn: View {
                 Text(comment.content)
                     .font(Theme.Typography.body)
                     .foregroundStyle(.white.opacity(0.9))
+                    #if !os(tvOS)
                     .textSelection(.enabled)
+                    #endif
                     .fixedSize(horizontal: false, vertical: true)
                 ForEach(Array(comment.beReplied.enumerated()), id: \.offset) { _, reply in
                     Text((reply.user.map { "@\($0.nickname)：" } ?? "")

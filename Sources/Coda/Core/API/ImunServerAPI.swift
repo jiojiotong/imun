@@ -503,7 +503,7 @@ final class ImunServerAPI: ObservableObject {
     static let shared = ImunServerAPI()
     // iOS has a single account authority. A missing URL must report a configuration
     // error when connecting, never expose a provider login instead.
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     nonisolated static let isConfigured = true
     #else
     nonisolated static let isConfigured = Bundle.main.object(forInfoDictionaryKey: "IMUN_SERVER_URL") != nil

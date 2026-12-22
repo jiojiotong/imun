@@ -1614,7 +1614,7 @@ final class PlaybackEngine: @unchecked Sendable {
 
     private func ensureEngineRunningLocked() {
         guard !engine.isRunning else { return }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if !sessionConfigured {
             sessionConfigured = true
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])

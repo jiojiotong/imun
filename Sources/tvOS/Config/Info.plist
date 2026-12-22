@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>IMUN_SERVER_URL</key>
+    <string>https://api.anyther.top/imun</string>
+    <!-- An empty UILaunchScreen opts the app into native full-screen
+         rendering. Declared explicitly here, same as iOS: the
+         INFOPLIST_KEY_UILaunchScreen_Generation build setting produced a
+         malformed, nested value that the OS does not recognise. -->
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
+    <!-- Custom keys cannot come from INFOPLIST_KEY_ build settings (Xcode
+         only maps keys it knows), so they are declared here and expanded
+         from Config/AppIdentity.xcconfig at build time. -->
+    <key>CodaReleaseRepository</key>
+    <string>$(CODA_REPOSITORY)</string>
+    <key>CodaDeveloperName</key>
+    <string>$(CODA_DEVELOPER_NAME)</string>
+    <!-- Deliberately absent vs iOS: UIFileSharingEnabled /
+         LSSupportsOpeningDocumentsInPlace (no Files app on tvOS) and the
+         CarPlay scene declaration (no CarPlay on tvOS). -->
+</dict>
+</plist>

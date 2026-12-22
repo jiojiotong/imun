@@ -87,6 +87,7 @@ struct ArtistDetailView: View {
                             ProfileDetailArtistCardBody(artist: sim)
                         }
                         .buttonStyle(.interactiveCard)
+                        .tvFocusLift()
                     }
                 }
             }
@@ -94,8 +95,10 @@ struct ArtistDetailView: View {
         }
         .loadingCrossfade(artist == nil && isLoading)
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .panelRefresh(key: "artist:\(artistID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") {
             await load(force: $0)
@@ -250,6 +253,7 @@ struct ArtistDetailView: View {
             )
         }
         .buttonStyle(.interactiveCard)
+        .tvFocusLift()
     }
 
     private func toggleFollow() {
@@ -322,6 +326,7 @@ struct ArtistSectionView: View {
                                 NavigationLink(value: Destination.artist(artist.id)) {
                                     ProfileDetailArtistCardBody(artist: artist)
                                 }.buttonStyle(.interactiveCard)
+                                .tvFocusLift()
                             }
                         } else {
                             ForEach(albums) { album in
@@ -329,6 +334,7 @@ struct ArtistSectionView: View {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
                                                   title: album.name, subtitle: album.publishYear)
                                 }.buttonStyle(.interactiveCard)
+                                .tvFocusLift()
                             }
                         }
                     }.padding(.horizontal, Theme.Layout.contentInset)
@@ -352,8 +358,10 @@ struct ArtistSectionView: View {
             }.padding(.top, Theme.Spacing.component)
         }
         .navigationTitle(section.title)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
+        #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         #endif
         .task { if !didLoad { await loadMore() } }
     }

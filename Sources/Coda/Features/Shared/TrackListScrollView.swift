@@ -213,7 +213,7 @@ struct MusicTrackPanel: View {
 
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         let rowHeight = compactRowHeight
         #else
         let rowHeight: CGFloat = 64
@@ -296,7 +296,7 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
     @ViewBuilder var actions: () -> Actions
 
     private var isNarrow: Bool {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if UIDevice.current.userInterfaceIdiom == .phone || sizeClass == .compact { return true }
         #endif
         return availableWidth < 700
