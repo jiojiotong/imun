@@ -73,7 +73,7 @@ struct ImunRecommendationSection: View {
                     }
                 }.padding(.horizontal, Theme.Layout.contentInset)
             }
-            if !items.isEmpty { ImunCardRow(items: items) }
+            if !items.isEmpty { ImunCardRow(items: items, rowCount: 2) }
             else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
         }
         .onChange(of: refreshID) { _ in
@@ -125,6 +125,10 @@ struct ImunRecommendationSection: View {
 @MainActor
 struct ImunCardRow: View {
     let items: [ImunCatalogItem]
+    /// 1 = single horizontal shelf (library); 2 = the recommend
+    /// page's double row: four across, two down, eight a screen,
+    /// scrolling sideways for the rest of the shelf.
+    var rowCount: Int = 1
     @State private var availableWidth: CGFloat = 0
     @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 38
     private let spacing: CGFloat = 10
@@ -138,51 +142,93 @@ struct ImunCardRow: View {
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
 
+    /// Double-row columns in reading order: each screenful of
+    /// eight lays out 1-4 on top, 5-8 below, so the columns are
+    /// (1,5) (2,6) (3,7) (4,8); a short final screenful keeps
+    /// its top row full and pads the missing bottom cells.
+    private var columns: [[ImunCatalogItem?]] {
+        var result: [[ImunCatalogItem?]] = []
+        var start = 0
+        while start < items.count {
+            let chunk = Array(items[start..<min(start + 8, items.count)])
+            let topCount = min(4, chunk.count)
+            for column in 0..<topCount {
+                let bottom = column + 4 < chunk.count ? chunk[column + 4] : nil
+                result.append([chunk[column], bottom])
+            }
+            start += 8
+        }
+        return result
+    }
+
+    private var cardHeight: CGFloat { side + titleHeight + 6 }
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: spacing) {
-                ForEach(items, id: \.key) { item in
-                    NavigationLink {
-                        if item.kind == "album" || item.kind == "artist" {
-                            // Album titles repeat across artists;
-                            // searching the bare title landed on
-                            // whichever same-named album ranked
-                            // first. The subtitle is the artist.
-                            ImunSearchPage(query: item.kind == "album"
-                                && !item.subtitle.isEmpty && item.subtitle != item.title
-                                ? "\(item.title) \(item.subtitle)" : item.title)
-                        } else { ImunPlaylistView(item: item) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            artwork(item)
-                            Text(item.title).font(.caption.weight(.medium))
-                                .lineLimit(2).multilineTextAlignment(.leading)
-                                .frame(width: side, alignment: .leading)
-                        }.frame(width: side)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(kindLabel(item))：\(item.title)")
-                    .accessibilityHint(favorites.contains(item) ? "已收藏，长按可取消收藏" : "长按可收藏到 imun")
-                    .contextMenu {
-                        Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
-                            guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
-                            Task {
-                                do { try await favorites.toggle(item) }
-                                catch is CancellationError { return }
-                                catch { ToastCenter.shared.show(error.localizedDescription) }
+            if rowCount > 1 {
+                LazyHStack(alignment: .top, spacing: spacing) {
+                    ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
+                        VStack(alignment: .leading, spacing: spacing) {
+                            ForEach(Array(column.enumerated()), id: \.offset) { _, item in
+                                if let item { card(item) }
+                                else {
+                                    Color.clear.frame(width: side, height: cardHeight)
+                                        .accessibilityHidden(true)
+                                }
                             }
                         }
-                        .disabled(favorites.isLoading)
                     }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            } else {
+                LazyHStack(alignment: .top, spacing: spacing) {
+                    ForEach(items, id: \.key) { item in card(item) }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         }
-        .frame(height: side + titleHeight + 6, alignment: .top)
+        .frame(height: cardHeight * CGFloat(rowCount)
+               + spacing * CGFloat(rowCount - 1), alignment: .top)
         .background(GeometryReader { geometry in
             Color.clear.onAppear { availableWidth = geometry.size.width }
                 .onChange(of: geometry.size.width) { availableWidth = $0 }
         })
+    }
+
+    private func card(_ item: ImunCatalogItem) -> some View {
+        NavigationLink {
+            if item.kind == "album" || item.kind == "artist" {
+                // Album titles repeat across artists;
+                // searching the bare title landed on
+                // whichever same-named album ranked
+                // first. The subtitle is the artist.
+                ImunSearchPage(query: item.kind == "album"
+                    && !item.subtitle.isEmpty && item.subtitle != item.title
+                    ? "\(item.title) \(item.subtitle)" : item.title)
+            } else { ImunPlaylistView(item: item) }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                artwork(item)
+                Text(item.title).font(.caption.weight(.medium))
+                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .frame(width: side, height: titleHeight,
+                           alignment: .topLeading)
+            }.frame(width: side)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(kindLabel(item))：\(item.title)")
+        .accessibilityHint(favorites.contains(item) ? "已收藏，长按可取消收藏" : "长按可收藏到 imun")
+        .contextMenu {
+            Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
+                guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+                Task {
+                    do { try await favorites.toggle(item) }
+                    catch is CancellationError { return }
+                    catch { ToastCenter.shared.show(error.localizedDescription) }
+                }
+            }
+            .disabled(favorites.isLoading)
+        }
     }
 
     private func kindLabel(_ item: ImunCatalogItem) -> String {
@@ -559,7 +605,15 @@ private struct ImunPublicModes: View {
     @State private var reload = UUID()
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var loadedScope: String?
-    @ScaledMetric(relativeTo: .subheadline) private var tileSize: CGFloat = 98
+    @ScaledMetric(relativeTo: .subheadline) private var maxTileSize: CGFloat = 98
+    @State private var availableWidth: CGFloat = 393
+    /// Four across, two down on a phone (eight modes a screen,
+    /// matching the double-row shelves below); capped at the old
+    /// tile size so iPad/Mac tiles do not balloon.
+    private var tileSize: CGFloat {
+        min(maxTileSize,
+            max(1, (availableWidth - 2 * Theme.Layout.contentInset - 30) / 4))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -582,18 +636,23 @@ private struct ImunPublicModes: View {
                 }.padding(.horizontal, Theme.Layout.contentInset)
             }
             else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 10) {
-                        ForEach(modes) { mode in
-                            ListeningModeTile(title: mode.title, icon: icon(mode.id),
-                                              isSelected: modePlayer.activeModeID == mode.id,
-                                              isPending: modePlayer.pendingModeID == mode.id) {
-                                modePlayer.play(mode)
-                            }
-                                .frame(width: tileSize, height: tileSize)
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(tileSize), spacing: 10), count: 4),
+                          alignment: .leading, spacing: 10) {
+                    ForEach(modes) { mode in
+                        ListeningModeTile(title: mode.title, icon: icon(mode.id),
+                                          isSelected: modePlayer.activeModeID == mode.id,
+                                          isPending: modePlayer.pendingModeID == mode.id) {
+                            modePlayer.play(mode)
                         }
-                    }.padding(.horizontal, Theme.Layout.contentInset)
+                            .frame(width: tileSize, height: tileSize)
+                    }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(GeometryReader { geometry in
+                    Color.clear.onAppear { availableWidth = geometry.size.width }
+                        .onChange(of: geometry.size.width) { availableWidth = $0 }
+                })
             }
         }
         .onChange(of: refreshID) { _ in
