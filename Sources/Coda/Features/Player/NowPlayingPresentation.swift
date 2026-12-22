@@ -107,11 +107,18 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         dismiss(onDismissed: completion)
                     })
 
-                // Phone: no drag indicator bar over the artwork (user
-                // preference); the cover still dismisses by drag. iPad
-                // keeps its handle.
-                if showsDismissIndicator, isPad {
-                    indicator
+                // Phone: hide only the indicator bar's visuals. Keep its
+                // invisible hit area and gestures, otherwise removing the
+                // view also removes the top swipe-down-to-dismiss target.
+                // iPad keeps its visible handle.
+                if showsDismissIndicator {
+                    Group {
+                        if isPad {
+                            indicator
+                        } else {
+                            Color.clear
+                        }
+                    }
                         .frame(width: isPad ? proxy.size.width : NowPlayingPresentationMetrics.indicatorHitWidth,
                                height: isPad || proxy.size.height > proxy.size.width ? 44 : NowPlayingPresentationMetrics.indicatorHitHeight,
                                alignment: .top)
@@ -120,6 +127,17 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         .simultaneousGesture(
                             TapGesture().onEnded { dismiss() },
                             including: handleTapDismisses ? .all : .none
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                                .onEnded { value in
+                                    guard NowPlayingPresentationMetrics.shouldDismiss(
+                                        translation: value.translation.height,
+                                        predictedTranslation: value.predictedEndTranslation.height
+                                    ) else { return }
+                                    dismiss()
+                                },
+                            including: isPad ? .none : .all
                         )
                         .accessibilityLabel("下拉关闭播放页")
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
