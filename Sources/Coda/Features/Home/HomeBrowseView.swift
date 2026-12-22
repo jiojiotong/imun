@@ -25,13 +25,14 @@ struct HomeBrowseView: View {
     var body: some View {
         ScenePreservingScrollView {
             VStack(spacing: Theme.Spacing.section) {
-                CardGrid {
+                CardGrid(minWidth: TVLayout.cardSize) {
                     switch kind {
                     case .albums:
                         ForEach(albums) { album in
                             NavigationLink(value: Destination.album(album.id)) {
                                 CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                              title: album.name, subtitle: album.artistName) {
+                                              title: album.name, subtitle: album.artistName,
+                                              size: TVLayout.cardSize) {
                                     Task {
                                         if let detail = try? await NeteaseAPI.album(id: album.id) {
                                             player.play(tracks: detail.songs, source: .album(album.id),
@@ -41,6 +42,7 @@ struct HomeBrowseView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .tvFocusLift()
                         }
                     case .artists:
                         ForEach(artists) { artist in
@@ -56,10 +58,12 @@ struct HomeBrowseView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .tvFocusLift()
                         }
                     }
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .tvFocusSection()
+                .padding(.horizontal, TVLayout.contentInset)
 
                 if isLoading {
                     ProgressView().frame(minHeight: 44)
@@ -67,13 +71,14 @@ struct HomeBrowseView: View {
                     ErrorStateView(message: error) { Task { await loadMore() } }
                 } else if hasMore {
                     Button("加载更多") { Task { await loadMore() } }
+                        .tvFocusLift()
                         .frame(minHeight: 44)
                 } else if albums.isEmpty && artists.isEmpty {
                     Text("暂无内容").foregroundStyle(.secondary)
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, Theme.Layout.contentInset)
+            .padding(.top, TVLayout.contentInset)
         }
         .monoPageBackground()
         .navigationTitle(kind.title)

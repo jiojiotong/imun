@@ -61,8 +61,14 @@ struct PlaylistSearchBar: View {
         .padding(.horizontal, Theme.Spacing.component)
         // A UIKit text field can accept extra vertical space from the
         // scroll header. Give the capsule a concrete control height.
-        .frame(height: controlHeight)
+        .frame(height: TVLayout.isTV ? 64 : controlHeight)
         .compatGlass(interactive: true, in: Capsule())
+        .overlay {
+            // tvOS focus ring: the plain field inside has no platter.
+            if TVLayout.isTV && isFocused {
+                Capsule().strokeBorder(Color.primary.opacity(0.55), lineWidth: 3)
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("playlistSearchBar")
     }
@@ -240,7 +246,7 @@ private struct IPadDetailHeader<Actions: View>: View {
 }
 
 private enum PlaylistActionMetrics {
-    static let height = Theme.Layout.detailActionHeight
+    static var height: CGFloat { TVLayout.isTV ? 64 : Theme.Layout.detailActionHeight }
 }
 
 /// Three-button action row with playlist subscription.
@@ -263,9 +269,10 @@ struct PlaylistPrimaryActions<More: View>: View {
     @ViewBuilder var more: () -> More
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.tvPageFocusNamespace) private var pageFocusNamespace
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
+        HStack(alignment: .bottom, spacing: TVLayout.isTV ? 20 : Theme.Spacing.control) {
             if showsSaveButton {
                 Button(action: onToggleSaved) {
                     Group {
@@ -282,6 +289,7 @@ struct PlaylistPrimaryActions<More: View>: View {
                         // Make the entire visible control tappable, including empty icon space.
                         .contentShape(Circle())
                 }
+                .tvFocusLift()
                 .disabled(!canSave || isSaving)
                 .opacity(!canSave || isSaving ? 0.45 : 1)
                 .accessibilityLabel(saveAccessibilityLabel
@@ -298,6 +306,8 @@ struct PlaylistPrimaryActions<More: View>: View {
                     }
                 }
                     .font(Theme.Typography.cardTitle)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .frame(minWidth: 116, maxWidth: .infinity)
                     .frame(height: PlaylistActionMetrics.height)
                     // Warm mono ink on warm paper, like the
@@ -306,10 +316,14 @@ struct PlaylistPrimaryActions<More: View>: View {
                     .foregroundStyle(Theme.Mono.background(colorScheme))
                     .background(Color.primary, in: Capsule())
             }
+            .tvFocusLift()
+            // Entering a pushed detail page lands on Play, not search.
+            .tvDefaultFocus(in: pageFocusNamespace)
             .disabled(!canPlay)
             .opacity(canPlay ? 1 : 0.35)
 
             more()
+                .tvFocusLift()
                 #if os(macOS)
                 .menuStyle(.button)
                 .menuIndicator(.hidden)
@@ -318,7 +332,8 @@ struct PlaylistPrimaryActions<More: View>: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
-        .frame(maxWidth: 328)
+        .tvFocusSection()
+        .frame(maxWidth: TVLayout.isTV ? 520 : 328)
         .padding(.horizontal, horizontalPadding ?? (usesWideDetailHeader ? 0 : phoneLayout.contentInset))
     }
 }

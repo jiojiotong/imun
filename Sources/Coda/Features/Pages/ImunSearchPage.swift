@@ -53,16 +53,32 @@ struct ImunSearchPage: View {
                         Button { query = ""; focused = true } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                                 .frame(width: 44, height: 44).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+                        }.buttonStyle(.plain).tvFocusLift().accessibilityLabel("清除搜索")
                     }
                 }
                 .padding(.leading, 16).padding(.trailing, query.isEmpty ? 16 : 4)
                 .frame(minHeight: 48)
                 .background(Theme.Mono.fill(colorScheme),
                             in: RoundedRectangle(cornerRadius: 12))
+                .tvFocusStroke(focused)
                 .padding(.horizontal, Theme.Layout.contentInset).padding(.top, 8)
-                Text("网易云 · 汽水音乐")
-                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Layout.contentInset)
+                HStack(spacing: 12) {
+                    Text("网易云 · 汽水音乐")
+                        .font(.caption).foregroundStyle(.secondary)
+                    #if os(tvOS)
+                    // No pull-to-refresh on tvOS; give the shelves
+                    // an explicit refresh stop instead.
+                    if keyword.isEmpty {
+                        Button { recommendationRefreshID = UUID() } label: {
+                            Label("刷新推荐", systemImage: "arrow.clockwise")
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .font(.caption).buttonStyle(.plain).tvFocusLift()
+                    }
+                    #endif
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
                 if keyword.isEmpty {
                     ImunRecommendationSection(provider: "qishui", refreshID: recommendationRefreshID).padding(.top, 12)
                     ImunRecommendationSection(provider: "netease", refreshID: recommendationRefreshID).padding(.top, 16)
@@ -112,9 +128,17 @@ struct ImunSearchPage: View {
                 PlayerClearanceSpacer()
             }
         }
+        #if !os(tvOS)
         .scrollDismissesKeyboard(.interactively)
+        #endif
         .monoPageBackground()
+        #if os(tvOS)
+        // Land on the search field (Select opens the keyboard);
+        // down moves into the shelves/results.
+        .defaultFocus($focused, true)
+        #endif
         .appRootNavigationTitle(String(localized: "探索"))
+        #if !os(tvOS)
         .refreshable {
             if keyword.isEmpty {
                 // The recommendation shelves are the page content
@@ -125,6 +149,7 @@ struct ImunSearchPage: View {
                 await load(reset: true, force: true)
             }
         }
+        #endif
         .task(id: focusRequested) {
             // onChange never fires for a request already true when
             // this page is created (sidebar sets it before the

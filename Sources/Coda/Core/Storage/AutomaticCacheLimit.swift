@@ -22,7 +22,7 @@ enum AutomaticCacheLimit {
 
     static func freeBytes() -> Int64 {
         guard let volume = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return 0 }
+            .urls(for: .cachesDirectory, in: .userDomainMask).first else { return 0 }
         let values = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         // A reported 0 for important usage is "unknown" on some
         // volumes, not a full disk: falling through to the plain

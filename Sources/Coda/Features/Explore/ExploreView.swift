@@ -199,14 +199,16 @@ struct ToplistGrid: View {
 
     var body: some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 300, maximum: 420), spacing: Theme.Spacing.group)],
+            columns: [GridItem(.adaptive(minimum: TVLayout.isTV ? 380 : 300,
+                                         maximum: TVLayout.isTV ? 460 : 420),
+                               spacing: TVLayout.isTV ? 24 : Theme.Spacing.group)],
             alignment: .leading, spacing: Theme.Spacing.section
         ) {
             ForEach(toplists) { toplist in
                 NavigationLink(value: Destination.playlist(toplist.id)) {
                     HStack(spacing: Theme.Spacing.component) {
                         CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(256))
-                            .frame(width: 110, height: 110)
+                            .frame(width: TVLayout.isTV ? 140 : 110, height: TVLayout.isTV ? 140 : 110)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                             Text(toplist.name)
@@ -236,6 +238,7 @@ struct ToplistGrid: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel(toplist.name)
             }
         }
@@ -268,20 +271,22 @@ struct ToplistsView: View {
                             Text(errorMessage).font(.subheadline)
                                 .foregroundStyle(.secondary)
                             Button("重试") { Task { await load(force: true) } }
+                                .tvFocusLift()
                                 .frame(minHeight: 44)
                             Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, Theme.Layout.contentInset)
+                        .padding(.horizontal, TVLayout.contentInset)
                     }
                     ToplistGrid(toplists: toplists)
-                        .padding(Theme.Layout.contentInset)
+                        .tvFocusSection()
+                        .padding(TVLayout.contentInset)
                 }
                 PlayerClearanceSpacer()
             }
         }
         .monoPageBackground()
         .navigationTitle("排行榜")
-        .refreshable { await load(force: true) }
+        .tvRefreshable { await load(force: true) }
         .task { await load() }
     }
 

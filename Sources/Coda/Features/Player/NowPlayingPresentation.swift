@@ -171,6 +171,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 // invisible hit area and gestures, otherwise removing the
                 // view also removes the top swipe-down-to-dismiss target.
                 // iPad keeps its visible handle.
+                // tvOS: no drag handle, no tap-to-dismiss strip;
+                // Menu (onExitCommand in the player) is back, and an
+                // invisible strip at the top only traps Select.
+                #if !os(tvOS)
                 if showsDismissIndicator {
                     Group {
                         if isPad {
@@ -191,6 +195,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                         .accessibilityLabel("下拉关闭播放页")
                         .accessibilityAction(named: Text("关闭播放页")) { dismiss() }
                 }
+                #endif
                 #if os(iOS) || os(tvOS)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     // Batch 4: the player is a modal cover, not a navigation

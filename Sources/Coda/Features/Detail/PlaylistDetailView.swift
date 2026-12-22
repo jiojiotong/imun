@@ -220,7 +220,7 @@ struct PlaylistDetailView: View {
         #if !os(tvOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .scrollDismissesKeyboard(.interactively)
+        .tvScrollDismissesKeyboard()
         #endif
     }
 
@@ -244,10 +244,11 @@ struct PlaylistDetailView: View {
                         withAnimation(AppAnimation.standard) { showSearch = false }
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .padding(.trailing, Theme.Spacing.small)
                 }
                 .frame(height: 52)
-                .padding(.horizontal, isCompact ? 8 : Theme.Layout.contentInset - 8)
+                .padding(.horizontal, isCompact ? 8 : TVLayout.contentInset - 8)
                 .padding(.top, Theme.Spacing.small)
                 .transition(.opacity)
             }
@@ -265,11 +266,12 @@ struct PlaylistDetailView: View {
                     if !isSearchActive {
                         Spacer()
                         Button("清空搜索") { model.filter = "" }
+                            .tvFocusLift()
                     }
                 }
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
 
                 if filteredTracks.isEmpty && !model.isLoading && !model.isLoadingMore && model.errorMessage == nil {
                     EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
@@ -289,6 +291,7 @@ struct PlaylistDetailView: View {
                     recommendationContext: recommendationContext,
                     onRecommendationReduced: { model.replaceRecommendation($0, with: $1) }
                 )
+                .tvFocusSection()
             }
 
             playlistStatus(detail)
@@ -326,12 +329,12 @@ struct PlaylistDetailView: View {
             Text("已载入 \(model.tracks.count)/\(detail.trackCount) 首")
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
         }
 
         if !model.tracks.isEmpty {
             PanelRefreshFailure(message: model.errorMessage) { Task { await loadPlaylist() } }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
         }
     }
 

@@ -9,20 +9,24 @@ struct CompactPlaylistShelf: View {
     var subtitle: (PlaylistSummary) -> String? = { _ in nil }
     let onPlay: (PlaylistSummary) -> Void
 
-    private let spacing: CGFloat = 10
+    private var spacing: CGFloat { TVLayout.isTV ? 24 : 10 }
     /// Title allowance under the cover; scales with Dynamic Type
     /// instead of clipping two caption lines at large sizes.
-    @ScaledMetric(relativeTo: .caption) private var titleAllowance: CGFloat = 58
+    @ScaledMetric(relativeTo: .caption) private var titleAllowance: CGFloat = TVLayout.isTV ? 84 : 58
 
     var body: some View {
         GeometryReader { proxy in
-            let inset = Theme.Layout.contentInset
+            let inset = TVLayout.contentInset
             let available = max(1, proxy.size.width - inset * 2)
-            let cardWidth = max(1, (available - spacing * 3) / 4)
+            // Four across on phone/iPad; on TV the same formula made
+            // 327pt cards, so cap at the shared TV card size and let
+            // the shelf scroll with a peek of the next card.
+            let cardWidth = min(TVLayout.cardSize,
+                                max(1, (available - spacing * 3) / 4))
             HorizontalPagingScrollView(
                 itemCount: playlists.count,
                 resetKey: playlists.first.map { AnyHashable($0.id) } ?? AnyHashable(0),
-                pageSize: 12, spacing: spacing, loading: loading) { visibleCount in
+                pageSize: 12, horizontalInset: inset, spacing: spacing, loading: loading) { visibleCount in
                     LazyHStack(alignment: .top, spacing: spacing) {
                         ForEach(playlists.prefix(visibleCount)) { playlist in
                             NavigationLink(value: Destination.playlist(playlist.id)) {
@@ -42,6 +46,7 @@ struct CompactPlaylistShelf: View {
                 } placeholder: {
                     HorizontalCardLoadingColumn(rows: 1, width: cardWidth, cornerRadius: 10)
                 }
+                .tvFocusSection()
                 .compatScrollClipDisabled()
                 .frame(height: cardWidth + titleAllowance)
         }

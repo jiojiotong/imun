@@ -16,13 +16,14 @@ struct HomeDiscoverySections: View {
                 SectionHeader(title: LocalizedStringKey(slot.title), action: {
                     openDestination(.homeRecommendation(.discovery(slot)))
                 })
+                    .tvFocusLift()
                     .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                     .padding(.bottom, HomeLayout.headerSpacing)
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.horizontal, TVLayout.contentInset)
 
                 if !account.isLoggedIn, slot.requiresLogin(on: account.provider) {
                     HomeLoginPrompt(message: String(localized: "「\(slot.title)」为个性化内容，需登录后查看"))
-                        .padding(.horizontal, Theme.Layout.contentInset)
+                        .padding(.horizontal, TVLayout.contentInset)
                 } else if model.loadingSlots.contains(slot) {
                     if slot == .radios {
                         ProgressView()
@@ -48,6 +49,7 @@ struct HomeDiscoverySections: View {
                         Button("重试") {
                             Task { await model.load(loggedIn: account.isLoggedIn, force: true) }
                         }
+                        .tvFocusLift()
                         .frame(minHeight: 44)
                     }
                     .font(Theme.Typography.secondary)
@@ -76,10 +78,11 @@ struct HomeDiscoverySections: View {
                 .fill(Color.primary.opacity(0.08))
                 .frame(height: 0.5)
                 .padding(.bottom, Theme.Spacing.control)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             MusicTrackPanel(tracks: songs, scrollsHorizontally: true,
-                            horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: Theme.Layout.homeSongColumnWidth,
+                            horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: TVLayout.songColumnWidth,
                             showsHorizontalPanel: false, showsRowSeparators: false)
+                .tvFocusSection()
         case .playlists(let playlists):
             if slot == .radios {
                 CompactPlaylistShelf(playlists: playlists,

@@ -16,10 +16,18 @@ struct SyncSettingsSection: View {
         Section("iCloud") {
             #if os(tvOS)
             // Choosing the sync folder needs a file importer,
-            // which tvOS does not have.
-            Text("在 Apple TV 上无法选择同步文件夹，请在 iPhone、iPad 或 Mac 上开启同步。")
-                .font(Theme.Typography.caption)
-                .foregroundStyle(.secondary)
+            // which tvOS does not have. Still surface the current
+            // state and any error instead of hiding both.
+            VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                Text(sync.enabled && sync.connected
+                     ? "同步已开启，接续播放可用。"
+                     : "在 Apple TV 上无法选择同步文件夹，请在 iPhone、iPad 或 Mac 上开启同步。")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                if let error = errorMessage {
+                    Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.danger)
+                }
+            }
             #else
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
                 Toggle("同步", isOn: Binding(

@@ -17,11 +17,11 @@ struct ImunHomePage: View {
                 ImunRecommendationSection(provider: "radio", refreshID: refreshID)
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
+            .padding(.top, TVLayout.isTV ? 24 : 12)
         }
         .monoPageBackground()
         .appRootNavigationTitle(String(localized: "推荐"))
-        .refreshable {
+        .tvRefreshable {
             refreshID = UUID()
             // Sections load independently; keep the spinner up
             // briefly so the gesture reads as accepted.
@@ -59,9 +59,9 @@ struct ImunRecommendationSection: View {
                 else {
                     Button { forceRefresh = true; request = UUID() } label: {
                         Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("刷新\(label)")
+                    }.buttonStyle(.plain).tvFocusLift().accessibilityLabel("刷新\(label)")
                 }
-            }.padding(.horizontal, Theme.Layout.contentInset)
+            }.padding(.horizontal, TVLayout.contentInset)
             if let error {
                 HStack(spacing: 12) {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
@@ -69,9 +69,10 @@ struct ImunRecommendationSection: View {
                         Button { forceRefresh = true; request = UUID() } label: {
                             Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                         }
+                        .tvFocusLift()
                         .font(.subheadline)
                     }
-                }.padding(.horizontal, Theme.Layout.contentInset)
+                }.padding(.horizontal, TVLayout.contentInset)
             }
             if !items.isEmpty { ImunCardRow(items: items, rowCount: 2) }
             else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
@@ -130,13 +131,13 @@ struct ImunCardRow: View {
     /// scrolling sideways for the rest of the shelf.
     var rowCount: Int = 1
     @State private var availableWidth: CGFloat = 0
-    @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = 38
-    private let spacing: CGFloat = 10
+    @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = TVLayout.isTV ? 54 : 38
+    private var spacing: CGFloat { TVLayout.isTV ? 24 : 10 }
     /// Four across on a phone; capped at the shared card size so
     /// iPad/Mac shelves do not balloon to quarter-window covers.
     private var side: CGFloat {
-        min(Theme.Layout.cardSize,
-            max(1, (availableWidth - 2 * Theme.Layout.contentInset - 3 * spacing) / 4))
+        min(TVLayout.cardSize,
+            max(1, (availableWidth - 2 * TVLayout.contentInset - 3 * spacing) / 4))
     }
     @ObservedObject private var favorites = ImunFavoritesStore.shared
     @Environment(\.openLogin) private var openLogin
@@ -179,14 +180,17 @@ struct ImunCardRow: View {
                         }
                     }
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             } else {
                 LazyHStack(alignment: .top, spacing: spacing) {
                     ForEach(items, id: \.key) { item in card(item) }
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             }
         }
+        // Left/right moves card to card and scrolls the shelf;
+        // up/down leaves to the neighbouring section.
+        .tvFocusSection()
         .frame(height: cardHeight * CGFloat(rowCount)
                + spacing * CGFloat(rowCount - 1), alignment: .top)
         .background(GeometryReader { geometry in
@@ -209,7 +213,7 @@ struct ImunCardRow: View {
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 artwork(item)
-                Text(item.title).font(.caption.weight(.medium))
+                Text(item.title).font(TVLayout.isTV ? .headline : .caption.weight(.medium))
                     .lineLimit(2).multilineTextAlignment(.leading)
                     .frame(width: side, height: titleHeight,
                            alignment: .topLeading)
@@ -289,7 +293,7 @@ struct ImunSaveButton: View {
                 }
             }.frame(width: 44, height: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(saving || favorites.isLoading)
+        .buttonStyle(.plain).tvFocusLift().disabled(saving || favorites.isLoading)
         .opacity(favorites.isLoading ? 0.45 : 1)
         .accessibilityLabel(saved ? "取消收藏\(item.title)" : "收藏\(item.title)到 imun")
     }
@@ -343,30 +347,48 @@ struct ImunSongRows: View {
                     ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
                     : "\(item.title)，\(item.subtitle)")
                 ImunSaveButton(item: item)
-            }
-            .contextMenu {
-                Button("播放") { play(item) }
-                Button("添加到歌单…") {
-                    guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
-                    guard let track = item.track() else {
-                        ToastCenter.shared.show("这首歌暂时无法添加到歌单")
-                        return
-                    }
-                    // The picker resolves the song through the catalog
-                    // registry; a row that was never played is not in it
-                    // yet, so register it the way playback would.
-                    PlatformMusicAPI.shared.restore(track)
-                    addToPlaylistTrack = track
+                #if os(tvOS)
+                Menu {
+                    rowMenuItems(item)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                if let album = item.related("album") { saveRelated(album, label: "专辑") }
-                if let artist = item.related("artist") { saveRelated(artist, label: "歌手") }
+                .buttonStyle(.plain)
+                .tvFocusLift()
+                .accessibilityLabel("更多操作：\(item.title)")
+                #endif
             }
-            .padding(.leading, Theme.Layout.contentInset)
-            .padding(.trailing, 10).padding(.vertical, 7)
+            .contextMenu { rowMenuItems(item) }
+            .tvFocusSection()
+            .padding(.leading, TVLayout.contentInset)
+            .padding(.trailing, TVLayout.isTV ? 24 : 10)
+            .padding(.vertical, TVLayout.isTV ? 10 : 7)
         }
         .sheet(item: $addToPlaylistTrack) { track in
             ImunPersonalLists(track: track)
         }
+    }
+
+    @ViewBuilder
+    private func rowMenuItems(_ item: ImunCatalogItem) -> some View {
+        Button("播放") { play(item) }
+        Button("添加到歌单…") {
+            guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+            guard let track = item.track() else {
+                ToastCenter.shared.show("这首歌暂时无法添加到歌单")
+                return
+            }
+            // The picker resolves the song through the catalog
+            // registry; a row that was never played is not in it
+            // yet, so register it the way playback would.
+            PlatformMusicAPI.shared.restore(track)
+            addToPlaylistTrack = track
+        }
+        if let album = item.related("album") { saveRelated(album, label: "专辑") }
+        if let artist = item.related("artist") { saveRelated(artist, label: "歌手") }
     }
 
     private func play(_ item: ImunCatalogItem) {
@@ -401,12 +423,83 @@ struct ImunPlaylistView: View {
     @State private var forceRefresh = false
     @State private var filter = ""
     @FocusState private var filterFocused: Bool
+    @Namespace private var pageFocusNamespace
     @ObservedObject private var api = ImunServerAPI.shared
     @Environment(\.colorScheme) private var colorScheme
     @State private var loadedScope: String?
     private var filterTerm: String {
         filter.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    /// Play / shuffle / refresh. The shared mono row's pressable
+    /// buttons have no tvOS focus platter, so the TV gets the same
+    /// three capsules with focus lift, a focus section, and Play as
+    /// the page's preferred default focus.
+    @ViewBuilder
+    private func playlistActions(_ visibleQueue: ImunSongQueue) -> some View {
+        #if os(tvOS)
+        HStack(spacing: 16) {
+            Button { playQueue(visibleQueue) } label: {
+                Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
+                    .font(.headline)
+                    .foregroundStyle(Theme.Mono.background(colorScheme))
+                    .frame(maxWidth: .infinity, minHeight: 64)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .tvFocusLift()
+            .tvDefaultFocus(in: pageFocusNamespace)
+            .disabled(visibleQueue.songs.isEmpty)
+            .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
+            Button {
+                playQueue(ImunSongQueue(visibleQueue.songs.shuffled()))
+            } label: {
+                Label("随机播放", systemImage: "shuffle")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, minHeight: 64)
+                    .background(Theme.Mono.fill(colorScheme), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .tvFocusLift()
+            .disabled(visibleQueue.songs.isEmpty)
+            .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
+            Button { forceRefresh = true; request = UUID() } label: {
+                Group {
+                    if loading { ProgressView() }
+                    else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(width: 64, height: 64)
+                .background(Theme.Mono.fill(colorScheme), in: Circle())
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .tvFocusLift()
+            .disabled(loading)
+            .accessibilityLabel(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单")
+        }
+        .frame(maxWidth: 760, alignment: .leading)
+        .tvFocusSection()
+        #else
+        MonoPlaylistActions(
+            playTitle: filterTerm.isEmpty ? "播放全部" : "播放筛选结果",
+            playEnabled: !visibleQueue.songs.isEmpty,
+            onPlay: { playQueue(visibleQueue) },
+            onShuffle: {
+                playQueue(ImunSongQueue(visibleQueue.songs.shuffled()))
+            },
+            refreshLabel: item.kind == "radio" ? "刷新电台曲目" : "刷新歌单",
+            isRefreshing: loading,
+            onRefresh: { forceRefresh = true; request = UUID() }
+        )
+        #endif
+    }
+
     /// A radio detail is one feed batch (the server draws a
     /// fresh page per request), not a finite playlist: playing
     /// it as a plain queue stranded the listener at the batch
@@ -444,37 +537,38 @@ struct ImunPlaylistView: View {
         let visibleQueue = visible
         return ScrollView {
             LazyVStack(spacing: 0) {
-                HStack(spacing: 14) {
+                HStack(spacing: TVLayout.isTV ? 28 : 14) {
                     CachedAsyncImage(url: item.coverURL.resizedImageURL(320))
-                        .frame(width: 92, height: 92).clipShape(RoundedRectangle(cornerRadius: 12))
+                        .frame(width: TVLayout.isTV ? 160 : 92, height: TVLayout.isTV ? 160 : 92)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(item.title).font(.headline).lineLimit(3)
+                        Text(item.title).font(TVLayout.isTV ? .title2.bold() : .headline).lineLimit(3)
                         Text(item.platformName).font(.subheadline).foregroundStyle(.secondary)
                         if !loading && error == nil {
                             Text("当前可读 \(queue.songs.count) 首").font(.caption).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     ImunSaveButton(item: item)
-                }.padding(Theme.Layout.contentInset)
+                }.padding(TVLayout.contentInset)
                 if queue.songs.isEmpty && loading { ProgressView().padding() }
                 else if queue.songs.isEmpty, let error {
                     Text(error).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
-                        .frame(minHeight: 44).disabled(loading)
+                        .tvFocusLift().frame(minHeight: 44).disabled(loading)
                 } else if queue.songs.isEmpty {
                     Text("当前暂无可读取的公开曲目，仍可收藏歌单。")
                         .font(.subheadline).foregroundStyle(.secondary).padding()
                     Button("重新加载") { forceRefresh = true; request = UUID() }
-                        .frame(minHeight: 44).disabled(loading)
+                        .tvFocusLift().frame(minHeight: 44).disabled(loading)
                 } else {
                     if let error {
                         HStack(spacing: 12) {
                             Text(error).font(.subheadline).foregroundStyle(.secondary)
                             if !loading {
                                 Button("重试") { forceRefresh = true; request = UUID() }
-                                    .font(.subheadline).frame(minHeight: 44)
+                                    .tvFocusLift().font(.subheadline).frame(minHeight: 44)
                             }
-                        }.padding(.horizontal, Theme.Layout.contentInset)
+                        }.padding(.horizontal, TVLayout.contentInset)
                     }
                     // With a filter active the buttons act on the
                     // rows on screen, not the whole playlist
@@ -483,18 +577,8 @@ struct ImunPlaylistView: View {
                     // loaded playlist needs a refresh entry too,
                     // or songs added on the platform stay
                     // invisible until every cache layer expires.
-                    MonoPlaylistActions(
-                        playTitle: filterTerm.isEmpty ? "播放全部" : "播放筛选结果",
-                        playEnabled: !visibleQueue.songs.isEmpty,
-                        onPlay: { playQueue(visibleQueue) },
-                        onShuffle: {
-                            playQueue(ImunSongQueue(visibleQueue.songs.shuffled()))
-                        },
-                        refreshLabel: item.kind == "radio" ? "刷新电台曲目" : "刷新歌单",
-                        isRefreshing: loading,
-                        onRefresh: { forceRefresh = true; request = UUID() }
-                    )
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    playlistActions(visibleQueue)
+                    .padding(.horizontal, TVLayout.contentInset)
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
@@ -511,16 +595,24 @@ struct ImunPlaylistView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
                                     .frame(width: 44, height: 44).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel("清除筛选")
+                            }.buttonStyle(.plain).tvFocusLift().accessibilityLabel("清除筛选")
                         }
                     }
                     .padding(.leading, 16).padding(.trailing, filter.isEmpty ? 16 : 4)
-                    .frame(minHeight: 48)
+                    .frame(minHeight: TVLayout.isTV ? 64 : 48)
                     .background(Theme.Mono.fill(colorScheme),
                                 in: RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .overlay {
+                        // The plain text field has no focus platter of
+                        // its own on tvOS; ring it while focused.
+                        if TVLayout.isTV && filterFocused {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(Color.primary.opacity(0.55), lineWidth: 3)
+                        }
+                    }
+                    .padding(.horizontal, TVLayout.contentInset)
                     .padding(.top, 12)
-                    .padding(.bottom, Theme.Layout.contentInset)
+                    .padding(.bottom, TVLayout.contentInset)
                     if visibleQueue.songs.isEmpty {
                         Text("没有匹配「\(filter)」的歌曲")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -533,7 +625,8 @@ struct ImunPlaylistView: View {
                 PlayerClearanceSpacer()
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .tvScrollDismissesKeyboard()
+        .tvFocusScope(pageFocusNamespace)
         .monoPageBackground()
         .navigationTitle(item.kind == "radio" ? "电台" : "歌单")
         #if os(iOS) || os(tvOS)
@@ -609,14 +702,14 @@ private struct ImunPublicModes: View {
     @State private var reload = UUID()
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var loadedScope: String?
-    @ScaledMetric(relativeTo: .subheadline) private var maxTileSize: CGFloat = 98
+    @ScaledMetric(relativeTo: .subheadline) private var maxTileSize: CGFloat = TVLayout.modeTileSize
     @State private var availableWidth: CGFloat = 393
     /// Four across, two down on a phone (eight modes a screen,
     /// matching the double-row shelves below); capped at the old
     /// tile size so iPad/Mac tiles do not balloon.
     private var tileSize: CGFloat {
         min(maxTileSize,
-            max(1, (availableWidth - 2 * Theme.Layout.contentInset - 30) / 4))
+            max(1, (availableWidth - 2 * TVLayout.contentInset - 30) / 4))
     }
     /// Double-row columns in reading order, same as the shelves:
     /// each screenful of eight lays out 1-4 on top, 5-8 below,
@@ -645,24 +738,24 @@ private struct ImunPublicModes: View {
                     forceRefresh = true; reload = UUID()
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             }
             if failed && modes.isEmpty {
                 Button("模式加载失败，点此重试") { loaded = false; forceRefresh = true; reload = UUID() }
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.horizontal, TVLayout.contentInset)
             } else if !loaded && modes.isEmpty { ProgressView().frame(maxWidth: .infinity) }
             else if modes.isEmpty {
                 HStack(spacing: 12) {
                     Text("暂无可用模式").font(.subheadline).foregroundStyle(.secondary)
                     Button("重试") { loaded = false; forceRefresh = true; reload = UUID() }
                         .font(.subheadline)
-                }.padding(.horizontal, Theme.Layout.contentInset)
+                }.padding(.horizontal, TVLayout.contentInset)
             }
             else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 10) {
+                    LazyHStack(alignment: .top, spacing: TVLayout.isTV ? 24 : 10) {
                         ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
-                            VStack(spacing: 10) {
+                            VStack(spacing: TVLayout.isTV ? 24 : 10) {
                                 ForEach(Array(column.enumerated()), id: \.offset) { _, mode in
                                     if let mode {
                                         ListeningModeTile(title: mode.title, icon: icon(mode.id),
@@ -679,9 +772,11 @@ private struct ImunPublicModes: View {
                             }
                         }
                     }
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.horizontal, TVLayout.contentInset)
                 }
-                .frame(height: modes.count > 4 ? tileSize * 2 + 10 : tileSize,
+                .tvFocusSection()
+                .frame(height: modes.count > 4
+                       ? tileSize * 2 + (TVLayout.isTV ? 24 : 10) : tileSize,
                        alignment: .top)
                 .background(GeometryReader { geometry in
                     Color.clear.onAppear { availableWidth = geometry.size.width }

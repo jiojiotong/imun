@@ -183,14 +183,15 @@ struct HomeSongRecommendationLists: View {
             SectionHeader(title: LocalizedStringKey(title), action: {
                 openDestination(.homeRecommendation(destination))
             })
+                .tvFocusLift()
                 .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                 .padding(.bottom, HomeLayout.headerSpacing)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
                 .frame(height: 0.5)
                 .padding(.bottom, Theme.Spacing.control)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.horizontal, TVLayout.contentInset)
             if model.isLoading || !model.hasCompletedLoad {
                 MusicLibraryLoadingView(rowsPerColumn: 3, scrollsHorizontally: true,
                                         showsHorizontalPanel: false,
@@ -198,12 +199,13 @@ struct HomeSongRecommendationLists: View {
                                         fixedColumnWidth: Theme.Layout.homeSongColumnWidth)
             } else if !tracks.isEmpty {
                 MusicTrackPanel(tracks: tracks, scrollsHorizontally: true,
-                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: Theme.Layout.homeSongColumnWidth, showsHorizontalPanel: false,
+                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: TVLayout.songColumnWidth, showsHorizontalPanel: false,
                                 showsRowSeparators: false)
+                    .tvFocusSection()
             } else {
                 recommendationContents(tracks: tracks, error: error, emptyText: emptyText, needsLogin: needsLogin)
                     .padding(Theme.Spacing.component)
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.horizontal, TVLayout.contentInset)
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -221,6 +223,7 @@ struct HomeSongRecommendationLists: View {
                         .multilineTextAlignment(.center)
                     if error != nil {
                         Button("重试") { Task { await model.load(context: context, currentTrack: player.currentTrack) } }
+                            .tvFocusLift()
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 216)

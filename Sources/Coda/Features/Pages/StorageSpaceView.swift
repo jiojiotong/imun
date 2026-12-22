@@ -55,6 +55,7 @@ struct StorageSpaceSections: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityIdentifier("storageManageDownloads")
 
                 ForEach(StorageItem.visible, id: \.self) { item in
@@ -113,6 +114,12 @@ struct StorageSpaceSections: View {
                         Text("其他账号的下载占用 \(format(other))。")
                     }
                     Text("可删除的项目会在需要时重新获取或生成；最近 10 分钟内写入的歌曲与临时文件会暂时保留。账号资料在退出登录后删除，下载索引随已下载歌曲一同删除。")
+                    #if os(tvOS)
+                    // tvOS only gives apps purgeable Caches storage:
+                    // downloads and caches are not a permanent
+                    // offline library there.
+                    Text("Apple TV 上应用只能使用系统可回收的缓存空间，下载与缓存可能被系统清除，请勿当作永久离线曲库。")
+                    #endif
                 }
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.secondary)
@@ -201,6 +208,7 @@ struct StorageSpaceSections: View {
                 } else {
                     Button("删除", role: .destructive) { pendingDeletion = item }
                         .buttonStyle(.borderless)
+                        .tvFocusLift()
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                         .disabled(busy || size == 0)

@@ -50,6 +50,17 @@ struct DownloadedMusicView: View {
                     }
                 } else { header(tracks: displayed) }
 
+                #if os(tvOS)
+                // tvOS downloads run in the foreground session and
+                // land in purgeable Caches storage (see
+                // BackgroundDownloadTransport): say so instead of
+                // promising a permanent offline library.
+                Text("Apple TV 上下载需保持应用在前台，文件存放在系统可回收的缓存空间，可能被系统清除。")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                #endif
+
                 if !downloads.isReady, downloads.errorMessage == nil {
                     MusicLibraryLoadingView()
                 } else if let error = downloads.errorMessage, displayed.isEmpty {
@@ -151,6 +162,7 @@ struct DownloadedMusicView: View {
         }
         .font(Theme.Typography.body.weight(.medium))
         .buttonStyle(.borderless)
+        .tvFocusLift()
         .disabled(isRemoving)
         .padding(.horizontal, Theme.Layout.contentInset)
         .pageHeaderTopPadding(Theme.Spacing.control)
@@ -217,6 +229,7 @@ struct DownloadedMusicView: View {
             }
         } label: { MusicLibraryMoreLabel() }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .accessibilityLabel("更多操作")
     }
 
@@ -234,6 +247,7 @@ struct DownloadedMusicView: View {
                 .background(Theme.accentGradient, in: Capsule())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .disabled(tracks.isEmpty)
     }
 }
@@ -254,6 +268,13 @@ struct DownloadTasksView: View {
                 tasksHeader
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .pageHeaderTopPadding(Theme.Spacing.control)
+
+                #if os(tvOS)
+                Text("Apple TV 不支持后台下载：离开应用后下载会暂停，回到应用后继续。")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                #endif
 
                 if downloads.pendingJobs.isEmpty {
                     EmptyStateView(icon: "arrow.down.circle", title: "暂无下载任务")
@@ -366,6 +387,7 @@ struct DownloadTasksView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .disabled(!enabled)
     }
 }
@@ -420,7 +442,7 @@ private struct DownloadTaskRow: View {
                 }.font(Theme.Typography.caption).foregroundStyle(.secondary)
                 if waitsForWiFi {
                     Button("使用当前网络下载") { Task { await manager.resume(job.id, allowsMetered: true) } }
-                        .font(Theme.Typography.caption).buttonStyle(.plain).foregroundStyle(Theme.accent)
+                        .font(Theme.Typography.caption).buttonStyle(.plain).tvFocusLift().foregroundStyle(Theme.accent)
                         .frame(minHeight: 44).contentShape(Rectangle())
                 }
             }
@@ -444,6 +466,7 @@ private struct DownloadTaskRow: View {
                 #endif
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .foregroundStyle(.secondary)
         .accessibilityLabel(title)
     }
@@ -564,11 +587,37 @@ struct DownloadCollectionButton: View {
         if account.provider.supportsDownloads, !supportedTracks.isEmpty { downloadBody }
     }
 
+    /// Whether auxiliaryActions currently has anything to show
+    /// outside a menu presentation (mirrors its conditions).
+    private var hasAuxiliaryActions: Bool {
+        collectionJobs.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }
+            || canResume || isActive || !downloadedIDs.isEmpty
+    }
+
     @ViewBuilder private var downloadBody: some View {
+        #if os(tvOS)
+        if !menuPresentation && hasAuxiliaryActions {
+            // Pause/stop/remove were long-press-only; give them an
+            // explicit Menu stop beside the download button.
+            HStack(spacing: 8) {
+                actionButton
+                Menu { auxiliaryActions } label: { TVMoreActionsLabel() }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    .accessibilityLabel("更多下载操作")
+            }
+        } else {
+            Group {
+                actionButton
+                if menuPresentation { auxiliaryActions }
+            }
+        }
+        #else
         Group {
             actionButton
             if menuPresentation { auxiliaryActions }
         }
+        #endif
     }
 
     private var actionButton: some View {
@@ -586,6 +635,7 @@ struct DownloadCollectionButton: View {
             }
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .accessibilityLabel(title)
         .accessibilityIdentifier("collection-download-\(owner)")
         #if !os(tvOS)
@@ -602,9 +652,11 @@ struct DownloadCollectionButton: View {
             confirmRemoval = false
             pendingRemoval = []
         }
+        #if !os(tvOS)
         .contextMenu {
             if !menuPresentation { auxiliaryActions }
         }
+        #endif
     }
 
     @ViewBuilder

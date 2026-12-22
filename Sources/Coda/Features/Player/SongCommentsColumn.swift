@@ -71,7 +71,11 @@ struct SongCommentsColumn: View {
                     Text("最新").tag(SongCommentSort.latest)
                 }
                 .pickerStyle(.segmented)
+                #if os(tvOS)
+                .frame(width: 260)
+                #else
                 .frame(width: 164)
+                #endif
                 .disabled(model.isSubmitting)
             }
 
@@ -158,10 +162,12 @@ struct SongCommentsColumn: View {
             }
             .padding(.vertical, Theme.Spacing.control)
         }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
-        #endif
+        // Pull-to-refresh is a touch gesture; on tvOS the sort
+        // picker / reload buttons are the remote path.
         .refreshable { await model.reload() }
+        #endif
     }
 
     private func commentRow(_ comment: SongComment) -> some View {
@@ -194,6 +200,7 @@ struct SongCommentsColumn: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .disabled(model.busyCommentIDs.contains(comment.id))
                     .accessibilityLabel(comment.liked ? "取消点赞" : "点赞评论")
                     .disabled(account.provider != .netease)
@@ -214,19 +221,35 @@ struct SongCommentsColumn: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
-                Button("回复") {
-                    if requiresLogin() { return }
-                    model.replyingTo = comment
-                    isComposing = true
+                HStack(spacing: Theme.Spacing.component) {
+                    Button("回复") {
+                        if requiresLogin() { return }
+                        model.replyingTo = comment
+                        isComposing = true
+                    }
+                    .disabled(account.provider != .netease)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    #if os(tvOS)
+                    // Delete lived only in the long-press menu;
+                    // the remote needs an explicit stop.
+                    if account.authenticatedAccountID == comment.user.userId {
+                        Button("删除评论", role: .destructive) { deleting = comment }
+                            .font(.system(size: 12, weight: .medium))
+                            .buttonStyle(.plain)
+                            .tvFocusLift()
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    #endif
                 }
-                .disabled(account.provider != .netease)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.5))
-                .buttonStyle(.plain)
-                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
             }
         }
+        #if !os(tvOS)
         .contextMenu {
             Button("回复") {
                 if requiresLogin() { return }
@@ -238,6 +261,7 @@ struct SongCommentsColumn: View {
                 Button("删除评论", role: .destructive) { deleting = comment }
             }
         }
+        #endif
     }
 
     @ViewBuilder
@@ -250,6 +274,7 @@ struct SongCommentsColumn: View {
                     .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
         } else {
             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
                 if let reply = model.replyingTo {
@@ -291,6 +316,7 @@ struct SongCommentsColumn: View {
                         .background(.white.opacity(0.15), in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .disabled(model.isSubmitting || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel(model.replyingTo == nil ? "发送评论" : "发送回复")
                 }

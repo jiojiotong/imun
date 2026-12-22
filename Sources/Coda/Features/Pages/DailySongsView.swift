@@ -71,10 +71,8 @@ struct DailySongsView: View {
         .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
         .musicLibraryNavigationTitle(pageTitle,
                                      enabled: trackLayout.usesPanel)
-        #if os(iOS) || os(tvOS)
-        #if !os(tvOS)
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        #endif
         .scrollDismissesKeyboard(.interactively)
         #endif
         .panelRefresh(key: "daily") { await load(force: $0, afresh: $0) }
@@ -124,6 +122,7 @@ struct DailySongsView: View {
                                              enabled: !tracks.isEmpty && !isLoading,
                                              menuPresentation: true)
                 } label: { PlaylistMoreLabel() }
+                .tvFocusLift()
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("dailyMoreActions")
             }

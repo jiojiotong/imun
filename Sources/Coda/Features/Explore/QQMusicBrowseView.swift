@@ -33,17 +33,19 @@ struct QQMusicBrowseView: View {
                 if !versions.isEmpty {
                     Text("其他版本").font(.headline)
                     MusicTrackPanel(tracks: versions, scrollsHorizontally: false)
+                        .tvFocusSection()
                 }
                 if !tracks.isEmpty {
                     if case .songRelated = kind { Text("相似歌曲").font(.headline) }
                     MusicTrackPanel(tracks: tracks, scrollsHorizontally: false)
+                        .tvFocusSection()
                 }
                 if !playlists.isEmpty {
                     if case .songRelated = kind { Text("相关歌单").font(.headline) }
-                    CardGrid {
+                    CardGrid(minWidth: TVLayout.cardSize) {
                         ForEach(playlists) { item in
                             Button { openDestination(.playlist(item.id)) } label: {
-                                CoverCardBody(coverURL: item.coverURL.flatMap(URL.init(string:)), title: item.name, subtitle: nil)
+                                CoverCardBody(coverURL: item.coverURL.flatMap(URL.init(string:)), title: item.name, subtitle: nil, size: TVLayout.cardSize)
                             }
                             .buttonStyle(.interactiveCard)
                             .tvFocusLift()
@@ -59,7 +61,7 @@ struct QQMusicBrowseView: View {
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.horizontal, TVLayout.contentInset)
             .pageHeaderTopPadding(Theme.Spacing.component)
         }
         .monoPageBackground()

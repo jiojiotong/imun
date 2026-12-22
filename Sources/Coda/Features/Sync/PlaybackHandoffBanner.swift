@@ -58,6 +58,7 @@ struct PlaybackHandoffBanner: View {
                         }
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .disabled(sync.resumingDeviceID == record.id)
 
                 Button {
@@ -72,6 +73,7 @@ struct PlaybackHandoffBanner: View {
                         .background(Color.primary.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel("关闭")
             }
             .padding(.horizontal, Theme.Spacing.control)

@@ -40,6 +40,7 @@ struct ArtistDetailView: View {
                     SectionHeader(title: "热门单曲", action: {
                     openDestination(.artistSection(artistID, .songs))
                 })
+                        .tvFocusLift()
                         .padding(.horizontal, layout.contentInset)
                 }
             } else if isLoading {
@@ -62,24 +63,29 @@ struct ArtistDetailView: View {
                 SectionHeader(title: "专辑", action: {
                     openDestination(.artistSection(artistID, .albums))
                 })
+                    .tvFocusLift()
                     .padding(.horizontal, layout.contentInset)
                 ProfileDetailCoverShelf(itemCount: albums.count, resetKey: artistID, loading: albumLoading) { visibleCount in
                     ForEach(albums.prefix(visibleCount)) { album in albumCard(album) }
                 }
+                .tvFocusSection()
             }
             if !epsAndSingles.isEmpty {
                 SectionHeader(title: "EP 与单曲", action: {
                     openDestination(.artistSection(artistID, .singles))
                 })
+                    .tvFocusLift()
                     .padding(.horizontal, layout.contentInset)
                 ProfileDetailCoverShelf(itemCount: epsAndSingles.count, resetKey: artistID, loading: albumLoading) { visibleCount in
                     ForEach(epsAndSingles.prefix(visibleCount)) { album in albumCard(album) }
                 }
+                .tvFocusSection()
             }
             if !similar.isEmpty {
                 SectionHeader(title: "相似歌手", action: {
                     openDestination(.artistSection(artistID, .similar))
                 })
+                    .tvFocusLift()
                     .padding(.horizontal, layout.contentInset)
                 ProfileDetailCoverShelf(itemCount: similar.count, resetKey: similar.first?.id) { visibleCount in
                     ForEach(similar.prefix(visibleCount)) { sim in
@@ -90,6 +96,7 @@ struct ArtistDetailView: View {
                         .tvFocusLift()
                     }
                 }
+                .tvFocusSection()
             }
             PlayerClearanceSpacer()
         }
@@ -120,6 +127,7 @@ struct ArtistDetailView: View {
         MusicTrackPanel(tracks: hotSongs, scrollsHorizontally: true,
                                   showsHorizontalPanel: !usesPhoneHeader, source: .artist(artistID),
                                   context: artist.map { .artist(id: artistID, name: $0.name) })
+            .tvFocusSection()
     }
 
     private func load(force: Bool = true) async {
@@ -249,7 +257,8 @@ struct ArtistDetailView: View {
             CoverCardBody(
                 coverURL: album.picUrl?.resizedImageURL(384),
                 title: album.name,
-                subtitle: album.publishYear
+                subtitle: album.publishYear,
+                size: TVLayout.cardSize
             )
         }
         .buttonStyle(.interactiveCard)
@@ -319,8 +328,9 @@ struct ArtistSectionView: View {
                 if section == .songs {
                     MusicTrackPanel(tracks: songs, source: .artist(artistID),
                                     context: artistName.map { .artist(id: artistID, name: $0) })
+                        .tvFocusSection()
                 } else {
-                    CardGrid {
+                    CardGrid(minWidth: TVLayout.cardSize) {
                         if section == .similar {
                             ForEach(artists) { artist in
                                 NavigationLink(value: Destination.artist(artist.id)) {
@@ -332,12 +342,15 @@ struct ArtistSectionView: View {
                             ForEach(albums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.publishYear)
+                                                  title: album.name, subtitle: album.publishYear,
+                                                  size: TVLayout.cardSize)
                                 }.buttonStyle(.interactiveCard)
                                 .tvFocusLift()
                             }
                         }
-                    }.padding(.horizontal, Theme.Layout.contentInset)
+                    }
+                    .tvFocusSection()
+                    .padding(.horizontal, TVLayout.contentInset)
                 }
                 if isLoading {
                     if section == .songs {
@@ -349,6 +362,7 @@ struct ArtistSectionView: View {
                     ErrorStateView(message: error) { Task { await loadMore() } }
                 } else if hasMore {
                     Button("加载更多") { Task { await loadMore() } }
+                        .tvFocusLift()
                         .frame(maxWidth: .infinity, minHeight: 44)
                 } else if songs.isEmpty && albums.isEmpty && artists.isEmpty {
                     Text("暂无内容").foregroundStyle(.secondary)

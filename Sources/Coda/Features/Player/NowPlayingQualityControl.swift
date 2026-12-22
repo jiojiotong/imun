@@ -117,7 +117,11 @@ struct NowPlayingQualityControl: View {
                 Text(title)
                     .lineLimit(1)
             }
+            #if os(tvOS)
+            .font(.system(size: 15, weight: .medium))
+            #else
             .font(.system(size: 10.5, weight: .medium))
+            #endif
             .foregroundStyle(.white.opacity(0.70))
             .padding(.horizontal, 7)
             .frame(height: 21)
@@ -129,6 +133,7 @@ struct NowPlayingQualityControl: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .disabled(title.isEmpty || player.currentTrack == nil || player.isSwitchingAudioQuality)
         .accessibilityLabel("当前音质")
         .accessibilityValue(title)

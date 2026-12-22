@@ -22,21 +22,8 @@ struct IOSInlinePlaybackQueueView: View {
             .padding(.horizontal, flushPanelEdges ? 0 : Theme.Spacing.small)
 
             List {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                    inlineRow(item.track, upcomingIndex: index)
-                        .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
-                        #if !os(tvOS)
-                        .listRowSeparator(.hidden)
-                        #endif
-                        .listRowBackground(Color.clear)
-                }
-                .onMove { offsets, destination in
-                    if player.moveUpcoming(from: offsets, to: destination, matching: rows.map { $0.track.id }) {
-                        rows.move(fromOffsets: offsets, toOffset: destination)
-                    } else {
-                        reconcile(player.upcomingTracks)
-                    }
-                }
+                queueRows
+
                 if rows.isEmpty {
                     Text(player.currentTrack == nil ? "播放队列是空的" : "没有待播歌曲")
                         .font(Theme.Typography.body)
@@ -79,6 +66,33 @@ struct IOSInlinePlaybackQueueView: View {
         .onChange(of: player.upcomingTracks) { reconcile($0) }
     }
 
+    @ViewBuilder
+    private var queueRows: some View {
+        #if os(tvOS)
+        // No drag-reorder on tvOS (touch-surface drag fights focus);
+        // each row's explicit menu moves/removes it instead.
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+            inlineRow(item.track, upcomingIndex: index)
+                .listRowInsets(EdgeInsets(top: 10, leading: flushPanelEdges ? 0 : 8, bottom: 10, trailing: flushPanelEdges ? 0 : 8))
+                .listRowBackground(Color.clear)
+        }
+        #else
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+            inlineRow(item.track, upcomingIndex: index)
+                .listRowInsets(EdgeInsets(top: 7, leading: flushPanelEdges ? 0 : 8, bottom: 7, trailing: flushPanelEdges ? 0 : 8))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+        }
+        .onMove { offsets, destination in
+            if player.moveUpcoming(from: offsets, to: destination, matching: rows.map { $0.track.id }) {
+                rows.move(fromOffsets: offsets, toOffset: destination)
+            } else {
+                reconcile(player.upcomingTracks)
+            }
+        }
+        #endif
+    }
+
     /// Keep a distinct identity per occurrence, including duplicate songs,
     /// so native drag reordering moves the same row throughout the gesture.
     private func reconcile(_ tracks: [Track]) {
@@ -95,12 +109,17 @@ struct IOSInlinePlaybackQueueView: View {
     }
 
     private func inlineRow(_ track: Track, upcomingIndex: Int) -> some View {
+        HStack(spacing: Theme.Spacing.small) {
         Button {
             player.jumpToUpcoming(at: upcomingIndex, matching: track.id)
         } label: {
             HStack(spacing: Theme.Spacing.control) {
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(144), animated: false)
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(192), animated: false)
+                    #if os(tvOS)
+                    .frame(width: 64, height: 64)
+                    #else
                     .frame(width: 48, height: 48)
+                    #endif
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                     Text(track.name)
@@ -116,12 +135,39 @@ struct IOSInlinePlaybackQueueView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
+        #if os(tvOS)
+        // Explicit menu instead of long-press context menu.
+        Menu {
+            if upcomingIndex > 0 {
+                Button("上移") { moveRow(at: upcomingIndex, to: upcomingIndex - 1) }
+            }
+            if upcomingIndex + 1 < rows.count {
+                Button("下移") { moveRow(at: upcomingIndex, to: upcomingIndex + 2) }
+            }
+            Button(role: .destructive) {
+                player.removeUpcoming(at: upcomingIndex, matching: track.id)
+            } label: {
+                Label("从待播清单移除", systemImage: "minus.circle")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 20, weight: .semibold))
+                .frame(width: 52, height: 52)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .tvFocusLift()
+        .accessibilityLabel("更多操作：\(track.name)")
+        #else
         .contextMenu {
             Button(role: .destructive) {
                 player.removeUpcoming(at: upcomingIndex, matching: track.id)
             } label: {
                 Label("从待播清单移除", systemImage: "minus.circle")
             }
+        }
+        #endif
         }
         .accessibilityActions {
             if upcomingIndex > 0 {

@@ -108,10 +108,24 @@ struct EqualizerPanel: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(equalizer.allPresets) { preset in
+                        HStack(spacing: 4) {
                         presetChip(title: preset.name,
                                    selected: equalizer.selectedPresetID == preset.id) {
                             equalizer.select(preset)
                         }
+                        #if os(tvOS)
+                        // Explicit menu instead of long-press.
+                        Menu {
+                            presetActions(preset)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .tvFocusLift()
+                        .accessibilityLabel("预设操作：\(preset.name)")
+                        #else
                         .contextMenu {
                             if equalizer.isCustomPreset(preset) {
                                 Button("用当前曲线覆盖") {
@@ -123,6 +137,8 @@ struct EqualizerPanel: View {
                                     .disabled(!equalizer.canSaveCustomPreset)
                             }
                             Button("删除", role: .destructive) { deleteTarget = preset }
+                        }
+                        #endif
                         }
                     }
                     if equalizer.selectedPresetID == EqualizerSettings.customPresetID {
@@ -142,6 +158,20 @@ struct EqualizerPanel: View {
         .background(cardBackground)
     }
 
+    @ViewBuilder
+    private func presetActions(_ preset: EqualizerPreset) -> some View {
+        if equalizer.isCustomPreset(preset) {
+            Button("用当前曲线覆盖") {
+                equalizer.overwriteCustomPreset(id: preset.id)
+            }
+            Button("重命名") { renameTarget = preset }
+        } else {
+            Button("以此为基础保存") { saveBasePreset = preset; showsSavePreset = true }
+                .disabled(!equalizer.canSaveCustomPreset)
+        }
+        Button("删除", role: .destructive) { deleteTarget = preset }
+    }
+
     private func presetChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
@@ -154,6 +184,7 @@ struct EqualizerPanel: View {
                 .foregroundStyle(selected ? Color.white : Color.primary)
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -176,7 +207,12 @@ struct EqualizerPanel: View {
                         .frame(maxWidth: .infinity)
                 }
             }
+            #if os(tvOS)
+            // Chevron steppers add two rows the iPad height clipped.
+            .frame(height: 240)
+            #else
             .frame(height: 200)
+            #endif
             .opacity(equalizer.configuration.enabled ? 1 : 0.55)
         }
         .padding(.vertical, 14)
@@ -281,6 +317,9 @@ private struct EqualizerBandSlider: View {
                 }
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
+                #if !os(tvOS)
+                // tvOS adjusts with the chevron steppers; a remote
+                // touch-surface drag here fought focus movement.
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
@@ -291,6 +330,7 @@ private struct EqualizerBandSlider: View {
                             if next != gain { gain = next }
                         }
                 )
+                #endif
             }
             #if os(tvOS)
             .frame(height: 104)
@@ -328,8 +368,8 @@ private struct EqualizerBandSlider: View {
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 40, height: 28)
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 52, height: 36)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

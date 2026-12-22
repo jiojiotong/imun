@@ -174,10 +174,20 @@ struct SoundEffectPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
 
+    #if os(tvOS)
+    // Full-screen sheet on a TV: two columns made each card
+    // ~800pt wide. Three columns keep cards scannable by focus.
+    private let columns = [
+        GridItem(.flexible(), spacing: 20),
+        GridItem(.flexible(), spacing: 20),
+        GridItem(.flexible(), spacing: 20)
+    ]
+    #else
     private let columns = [
         GridItem(.flexible(), spacing: 12),
         GridItem(.flexible(), spacing: 12)
     ]
+    #endif
 
     var body: some View {
         ScrollView {
@@ -277,6 +287,7 @@ struct SoundEffectPanel: View {
                 .stroke(selected ? Theme.accent : Color.clear, lineWidth: 1.5))
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityLabel("\(preset.name)，\(preset.subtitle)")
     }

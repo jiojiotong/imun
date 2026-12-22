@@ -39,6 +39,7 @@ private struct ExploreCategoryShelf: View {
             SectionHeader(title: LocalizedStringKey(category), action: {
                 openDestination(.exploreCategory(category))
             })
+                .tvFocusLift()
                 .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                 .padding(.horizontal, phoneLayout.contentInset)
 
@@ -46,6 +47,7 @@ private struct ExploreCategoryShelf: View {
                 HStack(spacing: Theme.Spacing.control) {
                     Text(error).foregroundStyle(.secondary).lineLimit(2)
                     Button("重试") { Task { await model.refresh(force: true) } }
+                        .tvFocusLift()
                         .frame(minHeight: 44)
                 }
                 .font(Theme.Typography.secondary)
@@ -110,10 +112,10 @@ struct ExploreCategoryView: View {
                     }
                     .padding(.horizontal, phoneLayout.contentInset)
                 }
-                CardGrid {
+                CardGrid(minWidth: TVLayout.cardSize) {
                     ForEach(Array(model.playlists.enumerated()), id: \.element.id) { index, playlist in
                         NavigationLink(value: Destination.playlist(playlist.id)) {
-                            PlaylistCoverCard(playlist: playlist) {
+                            PlaylistCoverCard(playlist: playlist, size: TVLayout.cardSize) {
                                 Task { await ExplorePlayback.play(playlist) }
                             }
                         }
@@ -122,6 +124,7 @@ struct ExploreCategoryView: View {
                         .staggeredAppearance(index: index % 10, id: "explore-category-\(playlist.id)")
                     }
                 }
+                .tvFocusSection()
                 .padding(.horizontal, phoneLayout.contentInset)
                 .pageHeaderTopPadding(8)
 
@@ -143,7 +146,7 @@ struct ExploreCategoryView: View {
         }
         .monoPageBackground()
         .navigationTitle(LocalizedStringKey(category))
-        .refreshable { await model.refresh(force: true) }
+        .tvRefreshable { await model.refresh(force: true) }
         .task {
             if model.selectedCategory != category {
                 model.select(category)

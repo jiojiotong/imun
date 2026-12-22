@@ -147,7 +147,7 @@ struct SleepTimerWheelSheet: View {
                         sleepTimer.schedule(afterMinutes: minutes)
                         dismiss()
                     }
-                    .frame(minWidth: 200, minHeight: 52)
+                    .frame(minWidth: 320, minHeight: 64)
                     .disabled(!player.hasCurrentTrack)
                 }
                 #else

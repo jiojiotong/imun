@@ -4,7 +4,13 @@ import Foundation
 enum CodaDirectories {
     /// `~/Library/Application Support/<bundle identifier>/<sub>`, created on first use.
     static func applicationSupport(_ sub: String? = nil) -> URL {
-        directory(for: .applicationSupportDirectory, sub: sub)
+        // tvOS: Application Support is not writable/persistent;
+        // Caches is the only home (reclaimable by the system).
+        #if os(tvOS)
+        return directory(for: .cachesDirectory, sub: sub.map { "support/" + $0 } ?? "support")
+        #else
+        return directory(for: .applicationSupportDirectory, sub: sub)
+        #endif
     }
 
     /// `~/Library/Caches/<bundle identifier>/<sub>`, created on first use.

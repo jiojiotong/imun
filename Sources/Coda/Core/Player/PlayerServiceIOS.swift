@@ -4884,8 +4884,13 @@ final class PlayerService: ObservableObject {
     }
 
     private static var stateFileURL: URL {
+        #if os(tvOS)
+        let support = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("imun/support", isDirectory: true)
+        #else
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("imun", isDirectory: true)
+        #endif
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         if ImunServerAPI.isConfigured { return support.appendingPathComponent("imun-player-v2.json") }
         return support.appendingPathComponent("player-state.json")

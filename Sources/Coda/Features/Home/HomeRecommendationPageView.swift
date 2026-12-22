@@ -62,17 +62,20 @@ struct HomeRecommendationPageView: View {
                     switch content {
                     case .songs(let songs):
                         MusicTrackPanel(tracks: songs, showsHorizontalPanel: false)
+                            .tvFocusSection()
                     case .playlists(let playlists):
-                        CardGrid {
+                        CardGrid(minWidth: TVLayout.cardSize) {
                             ForEach(playlists) { playlist in
                                 NavigationLink(value: Destination.playlist(playlist.id)) {
                                     PlaylistCoverCard(playlist: playlist, subtitle: page == .discovery(.radios)
-                                        ? playlist.copywriter ?? playlist.creator?.nickname : nil)
+                                        ? playlist.copywriter ?? playlist.creator?.nickname : nil,
+                                                      size: TVLayout.cardSize)
                                 }
                                 .buttonStyle(.plain)
                                 .tvFocusLift()
                             }
                         }
+                        .tvFocusSection()
                     }
                 } else if isLoading {
                     MusicLibraryLoadingView()
@@ -87,8 +90,8 @@ struct HomeRecommendationPageView: View {
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.top, Theme.Layout.contentInset)
+            .padding(.horizontal, TVLayout.contentInset)
+            .padding(.top, TVLayout.contentInset)
         }
         .monoPageBackground()
         .navigationTitle(title)

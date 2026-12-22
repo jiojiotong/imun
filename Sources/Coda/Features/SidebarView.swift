@@ -16,8 +16,9 @@ struct SidebarView: View {
     #if os(macOS)
     @ObservedObject private var accountManager = MusicAccountManager.shared
     #endif
-    @ScaledMetric(relativeTo: .headline) private var identityTextSize: CGFloat = 14
-    @ScaledMetric(relativeTo: .title2) private var sectionTextSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .headline) private var identityTextSize: CGFloat = TVLayout.isTV ? 18 : 14
+    @ScaledMetric(relativeTo: .title2) private var sectionTextSize: CGFloat = TVLayout.isTV ? 26 : 20
+    @Namespace private var sidebarFocusNamespace
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
     @State private var showAccountSwitcher = false
@@ -157,6 +158,7 @@ struct SidebarView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(maxHeight: .infinity)
+        .tvFocusScope(sidebarFocusNamespace)
         .tint(Theme.accent)
 #if os(macOS)
         // Unlike .hidden, .never also applies when a mouse is connected.
@@ -388,6 +390,7 @@ struct SidebarView: View {
             if !reduceMotion { gearTurns += 1 }
         } label: { settingsIcon }
         .buttonStyle(SidebarSettingsButtonStyle())
+        .tvFocusLift()
         .tint(Theme.accent)
         .accessibilityLabel("设置")
         .accessibilityIdentifier("sidebarSettingsButton")
@@ -395,7 +398,7 @@ struct SidebarView: View {
 
     private var settingsIcon: some View {
         Image(systemName: "gearshape")
-            .font(.system(size: 16))
+            .font(.system(size: TVLayout.isTV ? 22 : 16))
             // Half a turn lands the symmetric gear back on its resting outline.
             .rotationEffect(.degrees(gearTurns * 180))
             .animation(.spring(response: 0.55, dampingFraction: 0.8), value: gearTurns)
@@ -411,7 +414,8 @@ struct SidebarView: View {
     }
 
     private func row(_ item: SidebarItem, title: LocalizedStringKey, icon: String) -> some View {
-        SidebarRow(title: Text(title), iconSize: 22, isSelected: selection == item, highlight: selectionHighlight) {
+        SidebarRow(title: Text(title), iconSize: TVLayout.isTV ? 26 : 22, isSelected: selection == item,
+                   highlight: selectionHighlight, defaultFocusNamespace: sidebarFocusNamespace) {
             selection = item
             if item == .search { onSearchSelected() }
         } icon: {
@@ -424,7 +428,8 @@ struct SidebarView: View {
 
     private func playlistRow(_ playlist: PlaylistSummary) -> some View {
         let iconSize: CGFloat = 24
-        return SidebarRow(title: Text(playlist.name), iconSize: iconSize, isSelected: selection == .playlist(playlist.id), highlight: selectionHighlight) {
+        return SidebarRow(title: Text(playlist.name), iconSize: iconSize, isSelected: selection == .playlist(playlist.id),
+                          highlight: selectionHighlight, defaultFocusNamespace: sidebarFocusNamespace) {
             selection = .playlist(playlist.id)
         } icon: {
             PlaylistArtwork(playlist: playlist, pixelSize: 64, animated: false)
@@ -507,10 +512,11 @@ private struct SidebarRow<Icon: View>: View {
     let iconSize: CGFloat
     let isSelected: Bool
     let highlight: Namespace.ID
+    var defaultFocusNamespace: Namespace.ID? = nil
     let action: () -> Void
     @ViewBuilder var icon: () -> Icon
 
-    @ScaledMetric(relativeTo: .body) private var textSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .body) private var textSize: CGFloat = TVLayout.isTV ? 21 : 16
     @ScaledMetric(relativeTo: .body) private var iconScale: CGFloat = 1
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
@@ -533,8 +539,9 @@ private struct SidebarRow<Icon: View>: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, SidebarLayout.rowPadding)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: SidebarLayout.hitSize, alignment: .leading)
+            .padding(.vertical, TVLayout.isTV ? 12 : 8)
+            .frame(maxWidth: .infinity,
+                   minHeight: TVLayout.isTV ? 56 : SidebarLayout.hitSize, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(SidebarRowStyle(isSelected: isSelected, isHovered: isHovered, highlight: highlight, reduceMotion: reduceMotion))
@@ -545,6 +552,8 @@ private struct SidebarRow<Icon: View>: View {
         }
         #endif
         .onDisappear { bounceTask?.cancel(); iconBounce = 1 }
+        // Launch and re-entry land on the selected section, not the gear.
+        .tvDefaultFocus(isSelected, in: defaultFocusNamespace)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 

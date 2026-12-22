@@ -42,11 +42,17 @@ struct NowPlayingControlsTouchObserver: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            #if os(tvOS)
+            // No touch tracking on tvOS; focus movement is not a
+            // control touch and must not drive auto-hide timers.
+            return
+            #else
             detach()
             if let window {
                 window.addGestureRecognizer(observer)
                 observedWindow = window
             }
+            #endif
         }
 
         func detach() {

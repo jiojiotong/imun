@@ -137,7 +137,9 @@ struct NowPlayingView: View {
     /// The full-page swipe-up pager is only active on the phone artwork page:
     /// lyrics and queue panels scroll, and other layouts have no next page.
     private func allowsUpNextPageSwipe(size: CGSize) -> Bool {
-        #if os(iOS) || os(tvOS)
+        // tvOS: no touch surface swipe pager; next/previous are the
+        // focusable transport buttons and Menu is back.
+        #if os(iOS)
         UIDevice.current.userInterfaceIdiom == .phone
             && usesPortraitLayout(size: size)
             && portraitShowsArtwork
@@ -285,12 +287,15 @@ struct NowPlayingView: View {
         }
         #endif
         #if os(tvOS)
-        // Siri Remote: Menu closes the player, Play/Pause toggles
-        // playback from anywhere on the page. Track skipping and
-        // seeking are focusable transport/scrubber buttons, so
+        // Siri Remote: Menu backs out one layer at a time (audio
+        // sheet state, playlist/comments/queue panel, then the
+        // player itself). System sheets/menus/popovers presented
+        // from child views consume Menu themselves and never reach
+        // this handler. Play/Pause toggles playback from anywhere
+        // on the page; skipping/seeking are focusable buttons, so
         // directional presses keep moving focus.
         .onExitCommand {
-            close()
+            handleRemoteBack()
         }
         .onPlayPauseCommand {
             player.togglePlayPause()
@@ -316,6 +321,20 @@ struct NowPlayingView: View {
         player.showNowPlaying = false
         #endif
     }
+
+    #if os(tvOS)
+    private func handleRemoteBack() {
+        if showsAudioEffects {
+            showsAudioEffects = false
+        } else if playlistTrack != nil {
+            playlistTrack = nil
+        } else if iPadPanel != .lyrics {
+            iPadPanel = .lyrics
+        } else {
+            close()
+        }
+    }
+    #endif
 
     private func openTrackDestination(_ destination: Destination) {
         #if os(iOS) || os(tvOS)
@@ -1117,7 +1136,7 @@ struct NowPlayingView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
-            .noFocusRing()
+            .playerArtworkFocus()
             .accessibilityLabel("打开专辑：\(album.name)")
             .accessibilityIdentifier(expanded ? "portraitLargeArtwork" : "portraitSmallArtwork")
         } else {
@@ -1149,7 +1168,7 @@ struct NowPlayingView: View {
                                                    style: .continuous))
             }
             .buttonStyle(.plain)
-            .noFocusRing()
+            .playerArtworkFocus()
             .accessibilityLabel("打开专辑：\(album.name)")
             .accessibilityIdentifier("portraitLargeArtwork")
         } else {
@@ -1186,6 +1205,7 @@ struct NowPlayingView: View {
         return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
+        #if !os(tvOS)
         .background {
             Color.clear.contentShape(Rectangle()).onTapGesture {}
         }
@@ -1194,6 +1214,7 @@ struct NowPlayingView: View {
                 portraitControlsInteractionActive = active
             }
         }
+        #endif
         .onChange(of: portraitControlsInteractionActive) { _ in
             // Cancel the pending hide on touch-down; start a fresh idle interval
             // on release (including gesture cancellation), even after a long hold.
@@ -1447,7 +1468,9 @@ struct NowPlayingView: View {
             // artwork, buttons and lyric lines keep their own taps.
             Color.clear
                 .contentShape(Rectangle())
+                #if !os(tvOS)
                 .onTapGesture { togglePortraitControlsFromTap() }
+                #endif
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
         }
@@ -1546,7 +1569,11 @@ struct NowPlayingView: View {
                 lyricsAnnotationButtonContents
             }
         }
+        #if os(tvOS)
+        .frame(height: 56)
+        #else
         .frame(height: 44)
+        #endif
         .accessibilityIdentifier("splitLyricsAnnotationControls")
     }
 
@@ -1619,11 +1646,19 @@ struct NowPlayingView: View {
                         .frame(width: 28, height: 20)
                 } else {
                     Image(systemName: icon)
+                        #if os(tvOS)
+                        .font(.system(size: 26, weight: .medium))
+                        #else
                         .font(.system(size: 20, weight: .medium))
+                        #endif
                 }
             }
                 .foregroundStyle(.white.opacity(selected ? 1 : 0.65))
+                #if os(tvOS)
+                .frame(width: 56, height: 56)
+                #else
                 .frame(width: 44, height: 44)
+                #endif
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(.white.opacity(selected ? 0.16 : 0))
@@ -1632,6 +1667,7 @@ struct NowPlayingView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.2), value: selected)
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -1640,7 +1676,16 @@ struct NowPlayingView: View {
     private func playbackControlColumn(plan: NowPlayingSplitColumnPlan, columnWidth: CGFloat,
                                        onAddToPlaylist: (() -> Void)? = nil) -> some View {
         let controlsWidth = plan.controlsWidth
+        #if os(tvOS)
+        let trackHeight: CGFloat = 9
+        // 10-foot UI: iPad metadata/glyph sizes read small across a room.
+        let metadataBoost: CGFloat = 1.3
+        let glyphScale = max(plan.scale, 1.6)
+        #else
         let trackHeight = 7 * min(1.1, plan.scale)
+        let metadataBoost: CGFloat = 1
+        let glyphScale = plan.scale
+        #endif
         return VStack(spacing: 0) {
             Color.clear.frame(height: plan.topPadding)
             artworkView(size: plan.coverSize)
@@ -1651,7 +1696,8 @@ struct NowPlayingView: View {
                                        largeMetadata: true, movesMoreToDeviceRow: true,
                                        showsMoreBesideFavorite: true,
                                        metadataScale: plan.scale * iPadMetadataHeight
-                                           / NowPlayingSplitColumnPlan.baseMetadataHeight,
+                                           / NowPlayingSplitColumnPlan.baseMetadataHeight
+                                           * metadataBoost,
                                        onAddToPlaylist: onAddToPlaylist)
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
@@ -1659,7 +1705,8 @@ struct NowPlayingView: View {
                                    trackHeight: trackHeight)
                     .padding(.bottom, plan.progressGap)
                 PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
-                                        maxGlyphScale: plan.scale)
+                                        maxGlyphScale: glyphScale,
+                                        prefersDefaultFocus: true)
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: controlsWidth)
@@ -1670,7 +1717,7 @@ struct NowPlayingView: View {
                 Spacer(minLength: 0)
                 playbackPanelButtons()
             }
-            .frame(width: controlsWidth, height: 44)
+            .frame(width: controlsWidth, height: plan.footerHeight)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("splitPlayerLeftFooter")
         }
@@ -1739,7 +1786,7 @@ struct NowPlayingView: View {
                     artworkSurface(size: size, cornerRadius: cornerRadius)
                 }
                 .buttonStyle(.plain)
-                .noFocusRing()
+                .playerArtworkFocus()
                 .accessibilityLabel("打开专辑：\(album.name)")
             } else {
                 artworkSurface(size: size, cornerRadius: cornerRadius)
@@ -2091,6 +2138,7 @@ private struct NowPlayingTrackInfoRow: View {
                             artistCapsuleLabel(artist.name)
                         }
                         .buttonStyle(.plain)
+                        .tvFocusLift()
                         .accessibilityLabel("打开歌手：\(artist.name)")
                     } else {
                         artistCapsuleLabel(artist.name)
@@ -2135,6 +2183,7 @@ private struct NowPlayingTrackInfoRow: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .accessibilityAddTraits((playlistPanelSelected || addToPlaylistTrack != nil) ? .isSelected : [])
         .accessibilityLabel("添加到歌单")
         .accessibilityIdentifier("iPadAddToPlaylistButton")
@@ -2216,7 +2265,12 @@ struct NowPlayingTrackMoreMenu: View {
         .tint(.white)
         .preferredColorScheme(.dark)
         .buttonStyle(.pressable)
+        .tvFocusLift()
+        #if os(tvOS)
+        .frame(width: max(buttonWidth, 56), height: 56)
+        #else
         .frame(width: buttonWidth, height: 44)
+        #endif
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier(accessibilityID)
@@ -2535,7 +2589,11 @@ struct NowPlayingScrubber: View {
         .overlay(alignment: .bottom) {
             if showsQualityControl {
                 NowPlayingQualityControl()
+                    #if os(tvOS)
+                    .frame(width: 180, height: 36)
+                    #else
                     .frame(width: 148, height: 24)
+                    #endif
                     .contentShape(Rectangle())
             }
         }
@@ -2629,7 +2687,11 @@ struct NowPlayingScrubber: View {
                 Text(Formatters.duration(duration))
             }
         }
+        #if os(tvOS)
+        .font(.system(size: 17, weight: .medium).monospacedDigit())
+        #else
         .font(Theme.Typography.caption.monospacedDigit())
+        #endif
         .foregroundStyle(tint.opacity(0.55))
     }
 
@@ -2643,9 +2705,9 @@ struct NowPlayingScrubber: View {
             player.seek(to: min(max(0, player.livePlaybackTime + delta), duration))
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 26, weight: .semibold))
                 .foregroundStyle(tint)
-                .frame(width: 44, height: 36)
+                .frame(width: 56, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

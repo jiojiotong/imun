@@ -150,11 +150,23 @@ struct LegacyGlassSurface<S: Shape>: ViewModifier {
             }
             .onDisappear { press.track(hovering: false) }
             #else
-            .simultaneousGesture(pressTracking, including: respondsToPress ? .all : .subviews)
+            // tvOS: a zero-distance drag on the dock/panel glass
+            // tracks the remote's touch surface and fights focus
+            // swipes; the glass is decoration there, focus is the
+            // highlight.
+            .simultaneousGesture(pressTracking, including: pressGestureMask)
             #endif
     }
 
     #if !os(macOS)
+    private var pressGestureMask: GestureMask {
+        #if os(tvOS)
+        return .none
+        #else
+        return respondsToPress ? .all : .subviews
+        #endif
+    }
+
     private var pressTracking: some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
@@ -306,8 +318,13 @@ extension View {
         background {
             shape.fill(Color.clear)
                 .contentShape(shape)
+                // tvOS has no tap pass-through to block, and an empty
+                // tap gesture on the dock/panel background can claim
+                // the remote's Select press. Keep the shape only.
+                #if !os(tvOS)
                 .onTapGesture {}
-                #if os(iOS) || os(tvOS)
+                #endif
+                #if os(iOS)
                 // Before iOS 18 the root hosting view can return the page's
                 // nested hosting view from UIKit hit testing even where
                 // SwiftUI chrome sits on top, so a tap on a chrome Button also

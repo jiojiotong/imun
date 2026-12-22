@@ -9,6 +9,7 @@ struct HomeCoverShelf<Item: Identifiable, Card: View>: View {
 
     var body: some View {
         HorizontalPagingScrollView(itemCount: items.count, resetKey: items.first?.id,
+                                   horizontalInset: TVLayout.contentInset,
                                    loading: loading) { visibleCount in
             LazyHStack(alignment: .top, spacing: Theme.Spacing.component) {
                 ForEach(0..<((visibleCount + 1) / 2), id: \.self) { column in
@@ -21,6 +22,7 @@ struct HomeCoverShelf<Item: Identifiable, Card: View>: View {
         } placeholder: {
             HorizontalCardLoadingColumn(rows: 2, width: cardWidth, cornerRadius: HomeLayout.coverCornerRadius)
         }
+        .tvFocusSection()
         .compatScrollClipDisabled()
     }
 }

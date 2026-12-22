@@ -1,4 +1,6 @@
-#if os(iOS) || os(tvOS)
+// Touch-pan observer: iOS only. On tvOS the remote drives focus and
+// Menu dismisses search; a pan recognizer must not compete with it.
+#if os(iOS)
 import SwiftUI
 import UIKit
 

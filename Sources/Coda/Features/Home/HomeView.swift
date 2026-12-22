@@ -6,7 +6,7 @@ enum HomeLayout {
     static let headerSpacing = Theme.Spacing.component
     static let headerHeight: CGFloat = 44
     /// Every home cover shelf matches the radar cards in the first row, on all platforms.
-    static let coverSize: CGFloat = Theme.Layout.cardSize
+    static var coverSize: CGFloat { TVLayout.cardSize }
     /// Covers share the radar cards' continuous corner radius.
     static let coverCornerRadius: CGFloat = Theme.Radius.cover
 }
@@ -408,6 +408,7 @@ private struct StandardHomeView: View {
             } else if !model.newAlbums.isEmpty {
                 VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
                     SectionHeader(title: "新碟上架", action: { openDestination(.newAlbums) })
+                        .tvFocusLift()
                         .frame(minHeight: HomeLayout.headerHeight)
                         .padding(.horizontal, phoneLayout.contentInset)
                     HomeCoverShelf(items: albumPages.items,
@@ -425,6 +426,7 @@ private struct StandardHomeView: View {
             } else if !model.topArtists.isEmpty {
                 VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
                     SectionHeader(title: "推荐歌手", action: { openDestination(.recommendedArtists) })
+                        .tvFocusLift()
                         .frame(minHeight: HomeLayout.headerHeight)
                         .padding(.horizontal, phoneLayout.contentInset)
                     ProfileDetailCoverShelf(itemCount: model.topArtists.count,
@@ -433,6 +435,7 @@ private struct StandardHomeView: View {
                             artistCard(artist)
                         }
                     }
+                    .tvFocusSection()
                     .compatScrollClipDisabled()
                 }
             }
@@ -497,9 +500,10 @@ private struct StandardHomeView: View {
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 MusicTrackPanel(tracks: dailySongs.value, scrollsHorizontally: true,
-                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: Theme.Layout.homeSongColumnWidth,
+                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: TVLayout.songColumnWidth,
                                 showsHorizontalPanel: false, source: .daily, context: .daily,
                                 showsRowSeparators: false)
+                    .tvFocusSection()
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -511,13 +515,13 @@ private struct StandardHomeView: View {
 
     /// Compact card width: 178 off phone; on phone fit 4 across with a ~20pt peek of the 5th.
     private var featureCardSize: CGFloat {
-        guard phoneLayout.isEnabled else { return 178 }
+        guard phoneLayout.isEnabled else { return TVLayout.isTV ? 248 : 178 }
         guard viewportWidth > 0 else { return 76 }
-        return min(76, (viewportWidth - Theme.Layout.contentInset - 4 * Theme.Spacing.component - 20) / 4)
+        return min(76, (viewportWidth - TVLayout.contentInset - 4 * Theme.Spacing.component - 20) / 4)
     }
 
     private var coverCardSize: CGFloat {
-        phoneLayout.isEnabled ? featureCardSize : HomeLayout.coverSize
+        phoneLayout.isEnabled ? featureCardSize : TVLayout.cardSize
     }
     // MARK: - Feature cards
 
@@ -529,7 +533,8 @@ private struct StandardHomeView: View {
         let showsSecondRow = account.provider == .netease || model.radarPlaylists.count > firstRowRadarCount
 
         return HorizontalPagingScrollView(itemCount: model.radarPlaylists.count,
-                                          resetKey: model.radarPlaylists.first?.id) { visibleCount in
+                                          resetKey: model.radarPlaylists.first?.id,
+                                          horizontalInset: phoneLayout.contentInset) { visibleCount in
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
                 HStack(spacing: Theme.Spacing.component) {
                     if account.isLoggedIn {
@@ -619,6 +624,7 @@ private struct StandardHomeView: View {
             EmptyView()
         }
         .frame(height: showsSecondRow ? featureCardSize * 2 + 16 : featureCardSize)
+        .tvFocusSection()
         .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("homeFeatureCards")
@@ -961,6 +967,7 @@ struct HomeToplistsSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .accessibilityHint("查看全部排行榜")
             .padding(.horizontal, contentInset)
 
@@ -1004,6 +1011,7 @@ struct HomeToplistsSection: View {
                         EmptyView()
                     }
                 }
+                .tvFocusSection()
                 .frame(height: model.toplists.isEmpty ? 0 : toplistHeight)
             }
         }
@@ -1070,6 +1078,7 @@ private struct HomeToplistPreview: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .padding(.bottom, Theme.Spacing.small)
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
@@ -1092,7 +1101,7 @@ private struct HomeToplistPreview: View, Equatable {
             } else if failed {
                 VStack(spacing: Theme.Spacing.control) {
                     Text("榜单歌曲加载失败").foregroundStyle(.secondary)
-                    Button("重试", action: onRetry).frame(minHeight: 44)
+                    Button("重试", action: onRetry).tvFocusLift().frame(minHeight: 44)
                 }
                 .frame(maxWidth: .infinity, minHeight: contentMinHeight)
             } else if tracks != nil {

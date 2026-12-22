@@ -16,7 +16,11 @@ struct LyricsPanel: View {
             Divider().opacity(0.3)
             content
         }
+        #if os(tvOS)
+        .frame(width: 520)
+        #else
         .frame(width: 320)
+        #endif
         .frame(maxHeight: .infinity)
         .blocksTouchPassThrough(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
@@ -25,6 +29,12 @@ struct LyricsPanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+        #if os(tvOS)
+        // Menu closes the panel before leaving the page;
+        // Play/Pause works while focus is inside it.
+        .onExitCommand { player.activePanel = nil }
+        .onPlayPauseCommand { player.togglePlayPause() }
+        #endif
     }
 
     private var header: some View {
@@ -51,6 +61,7 @@ struct LyricsPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
+            .tvFocusLift()
             .accessibilityLabel("关闭歌词面板")
         }
         .padding(.horizontal, Theme.Spacing.component)
@@ -161,6 +172,7 @@ struct LyricsPanel: View {
             .blur(radius: isActive || isUserScrolling ? 0 : 0.3)
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)
         .animation(.easeOut(duration: 0.25), value: isUserScrolling)
     }
@@ -217,7 +229,11 @@ struct QueuePanel: View {
                 }
             }
         }
+        #if os(tvOS)
+        .frame(width: 560)
+        #else
         .frame(width: 340)
+        #endif
         .frame(maxHeight: .infinity)
         .background(.regularMaterial)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
@@ -225,6 +241,10 @@ struct QueuePanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+        #if os(tvOS)
+        .onExitCommand { player.activePanel = nil }
+        .onPlayPauseCommand { player.togglePlayPause() }
+        #endif
     }
 
     private var header: some View {
@@ -247,6 +267,7 @@ struct QueuePanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
+            .tvFocusLift()
             .accessibilityLabel("关闭播放队列")
         }
         .padding(.horizontal, Theme.Spacing.component)
@@ -269,6 +290,16 @@ private struct QueueRow: View {
 
     @EnvironmentObject private var player: PlayerService
     @State private var isHovering = false
+
+    /// Hover reveals remove on pointer platforms; tvOS has no
+    /// hover, so the explicit stop is always present there.
+    private var showsRemoveButton: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return isHovering
+        #endif
+    }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.small) {
@@ -296,6 +327,7 @@ private struct QueueRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .disabled(isCurrent)
             .accessibilityLabel(isCurrent ? "正在播放：\(track.name)，\(track.artistNames)" : "\(track.name)，\(track.artistNames)")
             .accessibilityHint(isCurrent ? "" : "跳到这首歌")
@@ -307,7 +339,7 @@ private struct QueueRow: View {
             ZStack {
                 if isCurrent {
                     PlayingIndicator(animating: player.isPlaying)
-                } else if isHovering {
+                } else if showsRemoveButton {
                     Button {
                         if let upcomingIndex { player.removeUpcoming(at: upcomingIndex, matching: track.id) }
                         else { player.removeFromUpcoming(track) }
@@ -319,6 +351,7 @@ private struct QueueRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.pressable)
+                    .tvFocusLift()
                     .accessibilityLabel("移除")
                     #if !os(tvOS)
                     .help("移除")
@@ -337,7 +370,6 @@ private struct QueueRow: View {
         .contentShape(Rectangle())
         #if !os(tvOS)
         .onHover { isHovering = $0 }
-        #endif
         .contextMenu {
             if !isCurrent {
                 Button(role: .destructive) {
@@ -348,5 +380,6 @@ private struct QueueRow: View {
                 }
             }
         }
+        #endif
     }
 }

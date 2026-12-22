@@ -59,6 +59,7 @@ struct AddToPlaylistContent: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PlaylistCreationButtonStyle())
+                .tvFocusLift()
                 .accessibilityLabel("关闭添加歌单")
             }
 
@@ -77,6 +78,7 @@ struct AddToPlaylistContent: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
+                    .tvFocusLift()
                     .accessibilityLabel("清除搜索")
                 }
             }
@@ -100,7 +102,7 @@ struct AddToPlaylistContent: View {
                     }
                 }
             }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
@@ -137,6 +139,7 @@ struct AddToPlaylistContent: View {
                         playerFill: Theme.accent.opacity(0.13),
                         shape: RoundedRectangle(cornerRadius: 10), interactive: true))
             }
+            .tvFocusLift()
             .accessibilityLabel("新建歌单")
             if showsCreate {
                 TextField("歌单名称", text: $newName)
@@ -161,12 +164,14 @@ struct AddToPlaylistContent: View {
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
+                .tvFocusLift()
                 .accessibilityLabel("取消新建歌单")
                 Button { save() } label: {
                     actionIcon("PlaylistConfirm", size: 24)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
+                .tvFocusLift()
                 .accessibilityLabel("创建并收藏")
                 .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } else {
@@ -179,6 +184,7 @@ struct AddToPlaylistContent: View {
                         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                         .contentShape(Rectangle())
                 }
+                .tvFocusLift()
             }
         }
         .foregroundStyle(Theme.accent)
@@ -236,6 +242,7 @@ struct AddToPlaylistContent: View {
             .padding(.vertical, Theme.Spacing.control)
             .contentShape(Rectangle())
         }
+        .tvFocusLift()
         .accessibilityValue(contains ? "已包含这首歌" : "未收藏")
     }
 

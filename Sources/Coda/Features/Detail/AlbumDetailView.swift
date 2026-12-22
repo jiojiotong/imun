@@ -113,6 +113,7 @@ struct AlbumDetailView: View {
                         Text("试试其他歌名、歌手或专辑")
                             .font(Theme.Typography.secondary).foregroundStyle(.secondary)
                         Button("清空搜索") { filter = "" }
+                            .tvFocusLift()
                             .frame(minHeight: 44)
                     }
                     .frame(maxWidth: .infinity, minHeight: 180)
@@ -122,11 +123,12 @@ struct AlbumDetailView: View {
                                     showsHorizontalPanel: !usesPlaylistStyle,
                                     source: .album(albumID),
                                               context: album.map { .album(id: albumID, name: $0.name) })
+                        .tvFocusSection()
                 }
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     if !otherAlbums.isEmpty {
                         SectionHeader(title: "该歌手的其他专辑")
-                            .padding(.horizontal, Theme.Layout.contentInset)
+                            .padding(.horizontal, TVLayout.contentInset)
                             .padding(.top, Theme.Spacing.control)
 
                         ProfileDetailCoverShelf(itemCount: otherAlbums.count, resetKey: albumID, loading: otherAlbumLoading) { visibleCount in
@@ -134,12 +136,14 @@ struct AlbumDetailView: View {
                                 NavigationLink(value: Destination.album(item.id)) {
                                     CoverCardBody(coverURL: item.picUrl?.resizedImageURL(384),
                                                   title: item.name,
-                                                  subtitle: Formatters.date(fromMS: item.publishTime))
+                                                  subtitle: Formatters.date(fromMS: item.publishTime),
+                                                  size: TVLayout.cardSize)
                                 }
                                 .buttonStyle(.interactiveCard)
                                 .tvFocusLift()
                             }
                         }
+                        .tvFocusSection()
                     }
                     PlayerClearanceSpacer()
                 }

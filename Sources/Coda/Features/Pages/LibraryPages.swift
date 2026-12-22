@@ -45,6 +45,7 @@ struct RecentsView: View {
                             .background(Theme.accentGradient, in: Capsule())
                     }
                     .buttonStyle(.pressable)
+                    .tvFocusLift()
                     .disabled(records.isEmpty)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -189,6 +190,7 @@ struct CloudView: View {
                             .background(Theme.accentGradient, in: Capsule())
                     }
                     .buttonStyle(.pressable)
+                    .tvFocusLift()
                     .disabled(items.isEmpty)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)

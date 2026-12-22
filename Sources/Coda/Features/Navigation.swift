@@ -18,7 +18,20 @@ private struct OpenDestinationKey: EnvironmentKey {
     static let defaultValue: (Destination) -> Void = { _ in }
 }
 
+private struct TVPageFocusNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
 extension EnvironmentValues {
+    /// Scope of the pushed page on tvOS, set by `DestinationsModifier`.
+    /// A page's primary action marks itself the preferred default focus
+    /// in this scope, so entering a detail page lands on Play instead of
+    /// the search field at the top. Nil on root pages and other platforms.
+    var tvPageFocusNamespace: Namespace.ID? {
+        get { self[TVPageFocusNamespaceKey.self] }
+        set { self[TVPageFocusNamespaceKey.self] = newValue }
+    }
+
     var popDestination: (() -> Void)? {
         get { self[PopDestinationKey.self] }
         set { self[PopDestinationKey.self] = newValue }
@@ -85,6 +98,35 @@ private struct MainColumnPlayerBar: View {
 
 #endif
 
+/// Large-screen metrics for the tvOS route (1920x1080, always
+/// landscape, viewed across the room). The system safe area already
+/// keeps the root inside the overscan-safe region; these widen the
+/// in-page margins, sidebar and cards beyond the iPad sizes they
+/// otherwise inherit. Every value falls back to the shared token on
+/// iOS/macOS, so those layouts are unchanged.
+enum TVLayout {
+    static var isTV: Bool {
+        #if os(tvOS)
+        true
+        #else
+        false
+        #endif
+    }
+    /// Page horizontal margin inside the safe area.
+    static var contentInset: CGFloat { isTV ? 48 : Theme.Layout.contentInset }
+    /// Extra clearance from the safe-area edges for floating chrome
+    /// (sidebar / player bar), on top of the system overscan inset.
+    static var chromeInset: CGFloat { isTV ? 24 : SidebarLayout.outerInset }
+    static var sidebarWidth: CGFloat { isTV ? 400 : Theme.Layout.sidebarWidth }
+    /// Cover card edge in shelves and grids: about five across the
+    /// content column with a peek of the next card.
+    static var cardSize: CGFloat { isTV ? 260 : Theme.Layout.cardSize }
+    /// Listening-mode tile edge in the double-row mode shelf.
+    static var modeTileSize: CGFloat { isTV ? 160 : 98 }
+    /// Home song-shelf column: wider rows, fewer columns across.
+    static var songColumnWidth: CGFloat { isTV ? 440 : Theme.Layout.homeSongColumnWidth }
+}
+
 enum SidebarItem: Hashable {
     case downloaded
     case home
@@ -143,6 +185,17 @@ extension Array where Element == Destination {
     }
 }
 
+private struct TVPageFocusScope<Content: View>: View {
+    @Namespace private var namespace
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .tvFocusScope(namespace)
+            .environment(\.tvPageFocusNamespace, namespace)
+    }
+}
+
 /// Registers all shared navigation destinations on a stack.
 struct DestinationsModifier: ViewModifier {
     @Environment(\.compactWindowLayout) private var compactWindowLayout
@@ -155,7 +208,14 @@ struct DestinationsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content.navigationDestination(for: Destination.self) { destination in
-            sizedDestinationView(for: destination)
+            // tvOS: one focus scope per pushed page (own namespace per
+            // destination, so stacked pages never share a default).
+            // The page's primary action is the preferred default focus
+            // inside it (see PlaylistPrimaryActions); Menu pops one
+            // level at a time through the stack itself.
+            TVPageFocusScope {
+                sizedDestinationView(for: destination)
+            }
                 .id(destination)
                 #if os(iOS) || os(tvOS)
                 .environment(\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
@@ -287,7 +347,12 @@ extension View {
 
     @ViewBuilder
     fileprivate func iPadDestinationBackButton() -> some View {
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
+        // No floating back button on tvOS: Menu pops the stack one
+        // level at a time, and a focusable chevron at the top-leading
+        // corner only steals the page's initial focus.
+        self
+        #elseif os(iOS)
         if UIDevice.current.isPadOrTV {
             safeAreaInset(edge: .top, alignment: .leading, spacing: 12) {
                 IPadDestinationBackButton()
@@ -326,6 +391,66 @@ extension View {
     func appDestinations() -> some View {
         appNavigationBarBackground()
             .modifier(DestinationsModifier())
+    }
+
+    /// tvOS focus section: directional movement prefers candidates
+    /// inside the section and remembers the last focused element when
+    /// focus re-enters, so sidebar, shelves and the player bar do not
+    /// trap or lose the remote. No-op on iOS/macOS.
+    @ViewBuilder
+    func tvFocusSection() -> some View {
+        #if os(tvOS)
+        focusSection()
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func tvFocusScope(_ namespace: Namespace.ID) -> some View {
+        #if os(tvOS)
+        focusScope(namespace)
+        #else
+        self
+        #endif
+    }
+
+    /// Preferred landing spot when focus first enters `namespace`.
+    /// `preferred` toggles in place (sidebar selection) without
+    /// changing view identity.
+    @ViewBuilder
+    func tvDefaultFocus(_ preferred: Bool = true, in namespace: Namespace.ID?) -> some View {
+        #if os(tvOS)
+        if let namespace {
+            prefersDefaultFocus(preferred, in: namespace)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+
+    /// Pull-to-refresh is a touch drag; on tvOS it fights the focus
+    /// engine at the top row. Sections keep their refresh buttons.
+    @ViewBuilder
+    func tvRefreshable(action: @escaping @Sendable () async -> Void) -> some View {
+        #if os(tvOS)
+        self
+        #else
+        refreshable(action: action)
+        #endif
+    }
+
+    /// Interactive keyboard dismissal follows a finger drag; the
+    /// remote dismisses the keyboard with Menu instead.
+    @ViewBuilder
+    func tvScrollDismissesKeyboard() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        scrollDismissesKeyboard(.interactively)
+        #endif
     }
 }
 

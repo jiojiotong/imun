@@ -351,6 +351,9 @@ struct SearchView: View {
             model.setQuery(newValue)
         }
         .monoPageBackground()
+        #if os(tvOS)
+        .defaultFocus($searchFocused, true)
+        #endif
         .appRootNavigationTitle(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? String(localized: "探索")
                                 : String(localized: "搜索：\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))"))
@@ -425,6 +428,7 @@ struct SearchView: View {
                         .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel("清除搜索")
             }
         }
@@ -432,6 +436,7 @@ struct SearchView: View {
         .padding(.trailing, searchText.isEmpty ? 16 : 4)
         .frame(minHeight: 48)
         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .tvFocusStroke(searchFocused)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("iPadSearchBar")
         .task(id: focusRequested) {
@@ -689,6 +694,7 @@ struct SearchView: View {
                 .frame(width: 140)
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
         }
     }
 
@@ -702,6 +708,7 @@ struct SearchView: View {
                 )
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
         }
     }
 
@@ -711,6 +718,7 @@ struct SearchView: View {
                 PlaylistCoverCard(playlist: playlist)
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
         }
     }
 }

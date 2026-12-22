@@ -20,6 +20,10 @@ private struct DockedPlayerBar: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
 
+    #if os(tvOS)
+    @Namespace private var dockFocus
+    #endif
+
     var body: some View {
         GeometryReader { proxy in
             let showsProgress = proxy.size.width >= Theme.Layout.playerBarProgressMinimumWidth
@@ -36,10 +40,40 @@ private struct DockedPlayerBar: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
-            .frame(width: proxy.size.width, height: Theme.Layout.playerBarHeight)
+            .frame(width: proxy.size.width, height: dockHeight)
         }
-        .frame(height: Theme.Layout.playerBarHeight)
+        .frame(height: dockHeight)
         .accessibilityElement(children: .contain)
+        #if os(tvOS)
+        // Remote: Play/Pause works while focus is in the dock, and
+        // Menu first closes a side panel opened from the dock menu
+        // instead of leaving the page. The dock is its own focus
+        // section whose default stop is the play button, so moving
+        // down into it never lands on the artwork/title stop.
+        .focusSection()
+        .focusScope(dockFocus)
+        .onPlayPauseCommand { player.togglePlayPause() }
+        .onExitCommand {
+            if player.activePanel != nil { player.activePanel = nil }
+        }
+        #endif
+    }
+
+    private var dockHeight: CGFloat {
+        #if os(tvOS)
+        // 10-foot dock: 64pt with 44pt stops is iPad-sized.
+        return 80
+        #else
+        return Theme.Layout.playerBarHeight
+        #endif
+    }
+
+    private var dockButtonSide: CGFloat {
+        #if os(tvOS)
+        return 56
+        #else
+        return 44
+        #endif
     }
 
     private var trackSummary: some View {
@@ -56,17 +90,27 @@ private struct DockedPlayerBar: View {
             #endif
         } label: {
             HStack(spacing: Theme.Spacing.control) {
-                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                    .modifier(PlayerArtworkFrame(size: 40, style: .dock))
+                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(256))
+                    .modifier(PlayerArtworkFrame(size: {
+                        #if os(tvOS)
+                        return CGFloat(56)
+                        #else
+                        return CGFloat(40)
+                        #endif
+                    }(), style: .dock))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(player.currentTrack?.name ?? String(localized: "未在播放"))
                         .font(Theme.Typography.trackTitle)
+                        #if !os(tvOS)
                         .frame(height: 18)
+                        #endif
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(player.currentTrack?.artistNames ?? "imun")
                         .font(Theme.Typography.secondary)
+                        #if !os(tvOS)
                         .frame(height: 16)
+                        #endif
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -76,6 +120,7 @@ private struct DockedPlayerBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .disabled(!player.hasCurrentTrack)
         .accessibilityHint(player.hasCurrentTrack ? "打开完整播放器" : "暂无正在播放的歌曲")
         .accessibilityIdentifier("iPadOpenNowPlaying")
@@ -84,15 +129,18 @@ private struct DockedPlayerBar: View {
     private func controls(showsPanelControls: Bool) -> some View {
         HStack(spacing: 0) {
             favoriteButton
-            PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 24,
-                                  width: 44, tint: .primary, height: 44,
+            PlayerTransportButton(icon: "backward.fill", label: "上一首", size: dockGlyphSize,
+                                  width: dockButtonSide, tint: .primary, height: dockButtonSide,
                                   disabled: player.isFMMode, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
-                                  size: 26, width: 44, tint: .primary, height: 44,
+                                  size: dockPlayGlyphSize, width: dockButtonSide, tint: .primary, height: dockButtonSide,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")
-            PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 24,
-                                  width: 44, tint: .primary, height: 44, action: player.next)
+                #if os(tvOS)
+                .prefersDefaultFocus(true, in: dockFocus)
+                #endif
+            PlayerTransportButton(icon: "forward.fill", label: "下一首", size: dockGlyphSize,
+                                  width: dockButtonSide, tint: .primary, height: dockButtonSide, action: player.next)
             CurrentPlaybackDeviceButton(showsName: false, tint: .primary)
             #if os(macOS)
             VolumeControl(controlWidth: 44)
@@ -118,7 +166,8 @@ private struct DockedPlayerBar: View {
             if let track = player.currentTrack {
                 NowPlayingTrackMoreMenu(track: track, tint: .primary,
                                         accessibilityID: "iPadDockMoreMenu", showsLyricsAdjustment: false,
-                                        showsPlaybackControls: true, showsPlaybackPanels: !showsPanelControls)
+                                        showsPlaybackControls: true, showsPlaybackPanels: !showsPanelControls,
+                                        buttonWidth: dockButtonSide)
             } else {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 22, weight: .medium))
@@ -130,8 +179,28 @@ private struct DockedPlayerBar: View {
         .opacity(player.hasCurrentTrack ? 1 : 0.4)
     }
 
+    private var dockGlyphSize: CGFloat {
+        #if os(tvOS)
+        return 30
+        #else
+        return 24
+        #endif
+    }
+
+    private var dockPlayGlyphSize: CGFloat {
+        #if os(tvOS)
+        return 34
+        #else
+        return 26
+        #endif
+    }
+
     private var favoriteButton: some View {
-        PlayerFavoriteButton(trackID: player.currentTrack?.id, size: 22, side: 44)
+        #if os(tvOS)
+        PlayerFavoriteButton(trackID: player.currentTrack?.id, size: 28, side: dockButtonSide)
+        #else
+        PlayerFavoriteButton(trackID: player.currentTrack?.id, size: 22, side: dockButtonSide)
+        #endif
     }
 }
 
@@ -202,6 +271,7 @@ struct PlayerIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         #if !os(tvOS)
@@ -286,6 +356,7 @@ private struct PlayerFavoriteButtonBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .tvFocusLift()
         .disabled(isUpdating || trackID == nil || (!ImunServerAPI.isConfigured && !account.provider.supportsFavoriteChanges))
         .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
         .accessibilityValue(liked ? "已喜欢" : "未喜欢")
@@ -466,6 +537,10 @@ struct PlayerTransportControls: View {
     var height: CGFloat = 64
     /// The split player lets glyphs grow with its cover.
     var maxGlyphScale: CGFloat = 1
+    /// Full player only: the remote's first stop is Play/Pause,
+    /// not the artwork or a lyric line.
+    var prefersDefaultFocus = false
+    @FocusState private var playButtonFocused: Bool
 
     private var glyphScale: CGFloat { min(max(0.5, maxGlyphScale), max(0.5, width / 280)) }
 
@@ -537,6 +612,9 @@ struct PlayerTransportControls: View {
                                   size: 40 * glyphScale, width: width / 5, height: height,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")
+                #if os(tvOS)
+                .focused($playButtonFocused)
+                #endif
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, action: player.next)
             #if os(iOS) || os(tvOS)
@@ -551,6 +629,13 @@ struct PlayerTransportControls: View {
                                   isToggle: true, action: player.cycleRepeatMode)
             #endif
         }
+        #if os(tvOS)
+        .onAppear {
+            // Only the full player opts in; the dock must not steal
+            // focus from browsing when it appears at launch.
+            if prefersDefaultFocus { playButtonFocused = true }
+        }
+        #endif
     }
 }
 

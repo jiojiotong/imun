@@ -52,6 +52,7 @@ struct PlaybackHandoffList: View {
                                     }
                             }
                             .buttonStyle(.plain)
+                            .tvFocusLift()
                             .disabled(sync.resumingDeviceID == record.id)
                         }
                         .padding(.horizontal, Theme.Spacing.control)

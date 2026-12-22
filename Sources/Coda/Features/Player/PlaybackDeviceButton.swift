@@ -22,19 +22,31 @@ struct CurrentPlaybackDeviceButton: View {
         HStack(spacing: 8) {
             Image(systemName: deviceSymbol)
                 .frame(width: 24)
+                #if os(tvOS)
+                .font(.system(size: 24, weight: .medium))
+                #else
                 .font(.system(size: 19, weight: .medium))
+                #endif
                 // Balance visible gaps beside the wider transport glyphs.
                 .offset(x: showsName ? 0 : 4)
             if showsName {
                 Text(deviceName)
+                    #if os(tvOS)
+                    .font(.system(size: 17, weight: .medium))
+                    #else
                     .font(.system(size: 13, weight: .medium))
+                    #endif
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
         }
         .foregroundStyle(tint)
         .padding(.horizontal, showsName ? 8 : 0)
+        #if os(tvOS)
+        .frame(minWidth: 56, maxWidth: showsName ? nil : 56, minHeight: 56)
+        #else
         .frame(minWidth: 44, maxWidth: showsName ? nil : 44, minHeight: 44)
+        #endif
         .accessibilityHidden(true)
         .overlay {
             #if targetEnvironment(simulator)
@@ -46,6 +58,7 @@ struct CurrentPlaybackDeviceButton: View {
                 Color.clear.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .accessibilityLabel("隔空播放，当前设备：\(deviceName)")
             .accessibilityIdentifier("iPadAirPlayButton")
             .alert("播放设备", isPresented: $showsSimulatorRouteNotice) {
@@ -135,6 +148,23 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        #if os(tvOS)
+        // The overlay button is transparent; without this the
+        // remote's focus stop here was invisible.
+        override func didUpdateFocus(in context: UIFocusUpdateContext,
+                                     with coordinator: UIFocusAnimationCoordinator) {
+            super.didUpdateFocus(in: context, with: coordinator)
+            let focused = context.nextFocusedView === button
+            coordinator.addCoordinatedAnimations {
+                self.button.backgroundColor = focused
+                    ? UIColor.white.withAlphaComponent(0.22) : .clear
+                self.button.layer.cornerRadius = 12
+                self.transform = focused
+                    ? CGAffineTransform(scaleX: 1.06, y: 1.06) : .identity
+            }
+        }
+        #endif
 
         override func layoutSubviews() {
             super.layoutSubviews()

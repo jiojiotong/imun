@@ -28,6 +28,7 @@ struct NowPlayingTrackDestinationLinks: View {
                             .padding(.vertical, 3)
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .accessibilityLabel("打开歌手：\(artist.name)")
                 }
             }

@@ -37,11 +37,11 @@ struct ListeningModeTile: View {
                                     .foregroundStyle(iconTint)
                             }
                         }
-                        .frame(width: 28, height: 28)
+                        .frame(width: TVLayout.isTV ? 44 : 28, height: TVLayout.isTV ? 44 : 28)
                         .accessibilityHidden(true)
 
                         Text(title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(TVLayout.isTV ? .headline : .subheadline.weight(.semibold))
                             .foregroundStyle(isSelected ? selectedForeground : Color.primary)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -80,12 +80,14 @@ struct ListeningModeTile: View {
 
 /// Adaptive grid sizing shared by both providers' mode tiles.
 struct ListeningModeGrid<Content: View>: View {
-    @ScaledMetric(relativeTo: .subheadline) private var minimumTileSize: CGFloat = 88
+    @ScaledMetric(relativeTo: .subheadline) private var minimumTileSize: CGFloat = TVLayout.isTV ? 180 : 88
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumTileSize), spacing: Theme.Spacing.control)],
-                  spacing: Theme.Spacing.control, content: content)
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimumTileSize),
+                                     spacing: TVLayout.isTV ? 24 : Theme.Spacing.control)],
+                  spacing: TVLayout.isTV ? 24 : Theme.Spacing.control, content: content)
+            .tvFocusSection()
     }
 }
 

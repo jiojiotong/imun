@@ -45,6 +45,7 @@ struct DisclaimerView: View {
     var onDecline: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var showsDeclineNotice = false
+    @FocusState private var agreeFocused: Bool
 
     private var isGate: Bool { onAgree != nil }
 
@@ -75,10 +76,14 @@ struct DisclaimerView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .accessibilityElement(children: .combine)
+                        // tvOS: each clause is a focus stop so the
+                        // remote can scroll the terms into view.
+                        .tvFocusableText()
                     }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .tvContentWidth(1050)
             }
 
             Divider()
@@ -90,6 +95,11 @@ struct DisclaimerView: View {
         .frame(minWidth: 480, minHeight: 600)
         #endif
         .interactiveDismissDisabled(isGate)
+        #if os(tvOS)
+        // Land on 同意并继续; up walks the clauses. The gate is
+        // intentionally not Menu-dismissible.
+        .defaultFocus($agreeFocused, true)
+        #endif
         .alert("需要同意免责声明", isPresented: $showsDeclineNotice) {
             Button("返回阅读", role: .cancel) {}
         } message: {
@@ -109,10 +119,12 @@ struct DisclaimerView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accentDeep)
+                .focused($agreeFocused)
                 Button("不同意") {
                     if let onDecline { onDecline() } else { showsDeclineNotice = true }
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             }

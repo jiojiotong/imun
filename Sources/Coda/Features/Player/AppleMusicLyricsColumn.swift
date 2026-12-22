@@ -94,7 +94,12 @@ struct AppleMusicLyricsColumn: View {
 
     private func primaryFontSize(width: CGFloat, referenceStyle: Bool = false) -> CGFloat {
         if referenceStyle { return 20 }
+        #if os(tvOS)
+        // 10-foot lyrics: iPad sizes read small across a room.
+        return min(58, max(44, 44 + (width - 600) * 0.04))
+        #else
         return min(48, max(36, 36 + (width - 600) * 0.035))
+        #endif
     }
 
     var body: some View {
@@ -166,10 +171,12 @@ struct AppleMusicLyricsColumn: View {
                             )
                         }
                     }
-                    #if os(iOS) || os(tvOS)
+                    #if os(iOS)
                     .background {
                         // A background receives only unclaimed taps, which
                         // toggle the controls. Lyric buttons only seek.
+                        // tvOS has no tap-to-toggle: controls are always
+                        // reachable by focus, lyric rows seek on Select.
                         Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture { lyricsInterface?.onInteraction() }
@@ -775,6 +782,17 @@ private struct AppleMusicLyricRow: View, Equatable {
     @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.lyricsCentered) private var centered: Bool
+    @Environment(\.isFocused) private var isFocused
+
+    /// tvOS: the focused line must read as focused even when it is
+    /// far from the playing line (dimmed + blurred by distance).
+    private var remoteFocused: Bool {
+        #if os(tvOS)
+        return isFocused
+        #else
+        return false
+        #endif
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.line == rhs.line && lhs.isActive == rhs.isActive
@@ -787,14 +805,14 @@ private struct AppleMusicLyricRow: View, Equatable {
     private nonisolated var visualDistance: Int { min(max(distance, -6), 6) }
 
     private var opacity: Double {
-        if isActive || isSeekTarget { return 1 }
+        if isActive || isSeekTarget || remoteFocused { return 1 }
         if centered { return 0.4 }
         if isBrowsing || contrast == .increased { return 0.72 }
         return distance < 0 ? 0.30 : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
     }
 
     private var blur: CGFloat {
-        if centered { return 0 }
+        if centered || remoteFocused { return 0 }
         guard !isActive, !isSeekTarget, !isBrowsing, contrast != .increased,
               !blurGate.suppressed else { return 0 }
         return min(3.5, CGFloat(abs(distance)) * 0.65)
@@ -874,12 +892,21 @@ private struct LyricPressButtonStyle: ButtonStyle {
     let isSeekTarget: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @Environment(\.isFocused) private var isFocused
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let remoteFocused: Bool = {
+            #if os(tvOS)
+            return isFocused
+            #else
+            return false
+            #endif
+        }()
+        return configuration.label
             .background {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.white.opacity(configuration.isPressed || isSeekTarget ? 0.12 : 0))
+                    .fill(.white.opacity(configuration.isPressed || isSeekTarget ? 0.12
+                                         : (remoteFocused ? 0.18 : 0)))
                     // Flush columns have no horizontal gutter: expanding the
                     // background there cuts its rounded corners off at the viewport.
                     .padding(.horizontal, flushPanelEdges ? 0 : -8)

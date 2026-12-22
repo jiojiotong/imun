@@ -53,14 +53,25 @@ struct NowPlayingSplitColumnPlan: Equatable {
     // Base sizes at scale 1, measured from Apple Music's iPad player.
     static let referenceCover: CGFloat = 420
     static let minimumScale: CGFloat = 0.9
+    #if os(tvOS)
+    // Let controls/metadata grow past the iPad cap on a TV; the
+    // solver trades a little cover size for readable controls.
+    static let maximumScale: CGFloat = 1.45
+    #else
     static let maximumScale: CGFloat = 1.2
+    #endif
     static let baseMetadataHeight: CGFloat = 56
     static let baseProgressHeight: CGFloat = 52
     static let baseTransportHeight: CGFloat = 64
     static let baseArtworkGap: CGFloat = 32
     static let baseMetadataGap: CGFloat = 12
     static let baseProgressGap: CGFloat = 12
+    #if os(tvOS)
+    // 10-foot footer: panel/device buttons are 56pt focus stops.
+    static let footerHeight: CGFloat = 56
+    #else
     static let footerHeight: CGFloat = 44
+    #endif
     static let minimumFooterGap: CGFloat = 16
     /// Leftover height kept before the margins start shrinking to grow the cover.
     static let comfortableSurplus: CGFloat = 40

@@ -84,6 +84,7 @@ struct OnboardingView: View {
                             Button("稍后再说", action: onFinish)
                         }
                         .pageFormStyle()
+                        .tvContentWidth(900)
                         #endif
 
                     }

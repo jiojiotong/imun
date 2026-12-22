@@ -145,6 +145,21 @@ private struct AboutLinkRow: View {
     let url: URL
 
     var body: some View {
+        #if os(tvOS)
+        // tvOS has no browser to open the link in; show the
+        // address as plain text instead of a dead focus stop.
+        HStack(spacing: 12) {
+            Label(title, systemImage: systemImage)
+            Spacer(minLength: 8)
+            if let detail {
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        #else
         Link(destination: url) {
             HStack(spacing: 12) {
                 Label(title, systemImage: systemImage)
@@ -164,6 +179,7 @@ private struct AboutLinkRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint(Text(url.absoluteString))
+        #endif
     }
 }
 
@@ -248,12 +264,16 @@ private struct ProjectRow: View {
     let entry: ThirdPartyNoticeEntry
 
     var body: some View {
+        #if os(tvOS)
+        content(showsArrow: false)
+        #else
         if let url = entry.url {
             Link(destination: url) { content(showsArrow: true) }
                 .buttonStyle(.plain)
         } else {
             content(showsArrow: false)
         }
+        #endif
     }
 
     private func content(showsArrow: Bool) -> some View {
@@ -281,19 +301,42 @@ private struct LegalDocumentSheet: View {
     let document: BundledLegalDocument
     @Environment(\.dismiss) private var dismiss
 
+    #if os(tvOS)
+    private var paragraphs: [String] {
+        let text = document.text
+            ?? String(localized: "无法读取这份文档，请在 GitHub 仓库中查看。")
+        return text.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+    #endif
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 // A bundled file that exists but cannot be read as
                 // UTF-8 used to open as a blank sheet.
+                #if os(tvOS)
+                // One huge Text has no focus stop, so the remote
+                // could never scroll it; walk paragraph by paragraph.
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                        Text(verbatim: paragraph)
+                            .font(.system(.footnote, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .tvFocusableText()
+                    }
+                }
+                .padding()
+                .tvContentWidth(1050)
+                #else
                 Text(verbatim: document.text
                      ?? String(localized: "无法读取这份文档，请在 GitHub 仓库中查看。"))
                     .font(.system(.footnote, design: .monospaced))
-                    #if !os(tvOS)
                     .textSelection(.enabled)
-                    #endif
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
+                #endif
             }
             .navigationTitle(Text(verbatim: document.rawValue))
             #if os(iOS) || os(tvOS)

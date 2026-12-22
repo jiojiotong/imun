@@ -92,6 +92,15 @@ struct MusicLibraryLoadingView: View {
 
     var phoneLayout = PhonePageLayout()
     private var isCompact: Bool { phoneLayout.isEnabled }
+    /// Match TrackRow's tvOS row height so the skeleton does not
+    /// jump when the real rows land.
+    private var effectiveRowHeight: CGFloat {
+        #if os(tvOS)
+        88
+        #else
+        rowHeight
+        #endif
+    }
 
     var body: some View {
         Group {
@@ -111,7 +120,7 @@ struct MusicLibraryLoadingView: View {
     }
 
     private var songRow: some View {
-        MusicLibraryLoadingRow(rowHeight: rowHeight)
+        MusicLibraryLoadingRow(rowHeight: effectiveRowHeight)
     }
 
     // Match MusicTrackPanel's horizontal shelf, including the phone's next-column peek.
@@ -125,7 +134,7 @@ struct MusicLibraryLoadingView: View {
             let columnWidth = fixedColumnWidth.map { max(1, min($0, available - (isCompact ? 20 : 0))) } ?? fittedWidth
             let visibleColumns = fixedColumnWidth.map { max(1, Int(ceil(available / ($0 + 24)))) } ?? columns
             ScenePreservingScrollView(.horizontal, showsIndicators: false) {
-                LazyHGrid(rows: Array(repeating: GridItem(.fixed(rowHeight), spacing: 1), count: rowsPerColumn), spacing: Theme.Spacing.group) {
+                LazyHGrid(rows: Array(repeating: GridItem(.fixed(effectiveRowHeight), spacing: 1), count: rowsPerColumn), spacing: Theme.Spacing.group) {
                     ForEach(0..<(rowsPerColumn * (visibleColumns + 1)), id: \.self) { _ in
                         songRow.frame(width: columnWidth)
                     }
@@ -134,7 +143,7 @@ struct MusicLibraryLoadingView: View {
             }
             .padding(.vertical, panelInset)
         }
-        .frame(height: CGFloat(rowsPerColumn) * rowHeight + CGFloat(max(0, rowsPerColumn - 1)) + 2 * panelInset)
+        .frame(height: CGFloat(rowsPerColumn) * effectiveRowHeight + CGFloat(max(0, rowsPerColumn - 1)) + 2 * panelInset)
     }
 }
 
@@ -213,7 +222,11 @@ struct MusicTrackPanel: View {
 
     private var horizontalShelf: some View {
         let rows = min(max(1, horizontalRowLimit), tracks.count)
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
+        // Must match TrackRow's tvOS row height or the fixed grid
+        // clips each row.
+        let rowHeight: CGFloat = 88
+        #elseif os(iOS)
         let rowHeight = compactRowHeight
         #else
         let rowHeight: CGFloat = 64
@@ -453,6 +466,7 @@ struct MusicLibraryHeaderLayout<Eyebrow: View, Metadata: View, Actions: View>: V
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .popover(isPresented: $showDescription, arrowEdge: .bottom) {
                 ScenePreservingScrollView {
                     Text(description)
@@ -608,6 +622,7 @@ struct MusicLibraryHeader: View {
             saveAccessibilityIdentifier: "cloud-upload", horizontalPadding: horizontalPadding
         ) {
             Menu { moreActions } label: { PlaylistMoreLabel() }
+                .tvFocusLift()
                 .accessibilityLabel("更多操作")
         }
     }

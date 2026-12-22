@@ -41,7 +41,7 @@ struct NeteaseRecommendationShelf: View {
                 SectionHeader(title: "网易云推荐歌单")
                     .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
                     .padding(.bottom, HomeLayout.headerSpacing)
-                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.horizontal, TVLayout.contentInset)
                 CompactPlaylistShelf(playlists: model.playlists,
                                      subtitle: { _ in "网易云" }) { playlist in
                     Task { await play(playlist) }

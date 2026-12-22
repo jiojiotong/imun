@@ -89,7 +89,9 @@ struct ImunLibraryView: View {
         #else
         .appRootNavigationTitle(String(localized: "我的"))
         #endif
+        #if !os(tvOS)
         .refreshable { await refreshAll() }
+        #endif
         .task(id: api.tokenRevision) {
             // Never show the previous account's playlists, even
             // while the new account's list is still loading.
@@ -254,6 +256,7 @@ struct ImunLibraryView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .accessibilityLabel("设置")
         .padding(.trailing, Theme.Layout.contentInset - 11)
         .offset(y: -8)
@@ -292,6 +295,7 @@ struct ImunLibraryView: View {
                     }
                     .font(.subheadline).foregroundStyle(.secondary)
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                 }
             }
             if !songs.isEmpty {
@@ -314,6 +318,7 @@ struct ImunLibraryView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .accessibilityLabel("查看喜欢的歌")
                     Button { queue.play() } label: {
                         Image(systemName: "play.fill")
@@ -325,6 +330,7 @@ struct ImunLibraryView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .accessibilityLabel("播放喜欢的歌")
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -351,6 +357,7 @@ struct ImunLibraryView: View {
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
                 .buttonStyle(.plain)
+                .tvFocusLift()
             }
             if let listsError, personalLists.isEmpty {
                 notice(listsError) {
@@ -372,7 +379,11 @@ struct ImunLibraryView: View {
             } else if !listsLoaded && personalLists.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 72)
             } else if personalLists.isEmpty {
+                #if os(tvOS)
+                notice("还没有歌单。点「管理」创建，或在歌曲的更多操作中添加到歌单。") { EmptyView() }
+                #else
                 notice("还没有歌单。点「管理」创建，或长按歌曲添加到歌单。") { EmptyView() }
+                #endif
             } else {
                 ForEach(personalLists) { list in
                     personalListRow(list)
@@ -400,6 +411,7 @@ struct ImunLibraryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             Button {
                 renameTitle = list.title
                 renamingList = list
@@ -411,6 +423,7 @@ struct ImunLibraryView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .disabled(renameBusy)
             .accessibilityLabel("重命名歌单\(list.title)")
             Button { playPersonalList(list) } label: {
@@ -429,11 +442,13 @@ struct ImunLibraryView: View {
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .disabled(playingListIDs.contains(list.id))
             .accessibilityLabel("播放歌单\(list.title)")
         }
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.vertical, 7)
+        #if !os(tvOS)
         .contextMenu {
             Button("重命名") {
                 renameTitle = list.title
@@ -443,6 +458,7 @@ struct ImunLibraryView: View {
             Button("播放全部") { playPersonalList(list) }
                 .disabled(playingListIDs.contains(list.id))
         }
+        #endif
     }
 
     private func playPersonalList(_ list: ImunPersonalList) {
@@ -605,7 +621,7 @@ struct ImunPersonalLists: View {
                     Image(systemName: "arrow.clockwise")
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).disabled(isLoadingLists)
+                .buttonStyle(.plain).tvFocusLift().disabled(isLoadingLists)
                 .accessibilityLabel("刷新歌单列表")
                 Button("关闭") { dismiss() }
             }
@@ -640,36 +656,44 @@ struct ImunPersonalLists: View {
             }
             List {
                 ForEach(lists) { list in
-                    Button {
-                        // Browsing opens the songs (play / remove /
-                        // reorder); adding keeps the one-tap add.
-                        if track == nil { detailList = list } else { perform(list) }
-                    } label: {
-                        Label(list.title, systemImage: track == nil ? "music.note.list" : "plus")
-                    }
-                    .contextMenu {
-                        if track == nil {
-                            Button("播放全部") { perform(list) }
+                    HStack(spacing: 8) {
+                        Button {
+                            // Browsing opens the songs (play / remove /
+                            // reorder); adding keeps the one-tap add.
+                            if track == nil { detailList = list } else { perform(list) }
+                        } label: {
+                            Label(list.title, systemImage: track == nil ? "music.note.list" : "plus")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
-                        Button("重命名") {
-                            renameTitle = list.title
-                            renamingList = list
-                        }
-                        Button("删除歌单", role: .destructive) { pendingDelete = list }
+                        #if os(tvOS)
+                        // Explicit focus stop for the actions that
+                        // long-press/swipe reach on touch platforms.
+                        Menu { listActions(list) } label: { TVMoreActionsLabel() }
+                            .buttonStyle(.plain)
+                            .tvFocusLift()
+                            .accessibilityLabel("更多操作：\(list.title)")
+                        #endif
                     }
+                    #if !os(tvOS)
+                    .contextMenu { listActions(list) }
+                    #endif
                     .listRowBackground(Theme.Mono.surface(colorScheme))
                 }
+                #if !os(tvOS)
                 .onDelete { offsets in
                     if let offset = offsets.first, lists.indices.contains(offset) {
                         pendingDelete = lists[offset]
                     }
                 }
+                #endif
             }
             #if !os(tvOS)
             .scrollContentBackground(.hidden)
             #endif
             .disabled(busy)
         }.padding().frame(minWidth: 280, minHeight: 300)
+        .tvContentWidth(1000)
         .monoPageBackground()
         // Presented as a sheet from the library and the player; toasts
         // raised here must render above the sheet, not on the root.
@@ -714,6 +738,18 @@ struct ImunPersonalLists: View {
             await listTask?.value
         }
         .onDisappear { listTask?.cancel() }
+    }
+
+    @ViewBuilder
+    private func listActions(_ list: ImunPersonalList) -> some View {
+        if track == nil {
+            Button("播放全部") { perform(list) }
+        }
+        Button("重命名") {
+            renameTitle = list.title
+            renamingList = list
+        }
+        Button("删除歌单", role: .destructive) { pendingDelete = list }
     }
 
     private func loadLists() {
@@ -1066,6 +1102,7 @@ struct ImunPersonalListDetail: View {
             content
         }
         .frame(minWidth: 300, minHeight: 360)
+        .tvContentWidth(1100)
         .monoPageBackground()
         .modifier(ToastOverlay())
         .alert("重命名歌单", isPresented: $showRename) {
@@ -1091,12 +1128,15 @@ struct ImunPersonalListDetail: View {
     private var topBar: some View {
         HStack(spacing: 16) {
             Spacer()
+            #if !os(tvOS)
             Button(editing ? "完成" : "编辑") { editing.toggle() }
                 .font(.subheadline).foregroundStyle(.secondary)
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 // Deleting the last song while editing used to
                 // disable 完成 and trap the sheet in edit mode.
                 .disabled(songs.isEmpty && !editing)
+            #endif
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
@@ -1109,6 +1149,7 @@ struct ImunPersonalListDetail: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -1133,6 +1174,7 @@ struct ImunPersonalListDetail: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .disabled(renameBusy)
                 .accessibilityLabel("重命名歌单")
                 if loaded {
@@ -1181,7 +1223,11 @@ struct ImunPersonalListDetail: View {
                     .foregroundStyle(.tertiary)
                 Text("歌单还是空的")
                     .font(.headline).foregroundStyle(.primary)
+                #if os(tvOS)
+                Text("在歌曲的更多操作中选择「添加到歌单」即可加入。")
+                #else
                 Text("长按歌曲选择「添加到歌单」即可加入。")
+                #endif
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -1214,11 +1260,15 @@ struct ImunPersonalListDetail: View {
                         .listRowSeparatorTint(Theme.Mono.hairline(colorScheme))
                         #endif
                 }
+                #if !os(tvOS)
+                // Swipe-delete and drag-reorder are touch gestures;
+                // tvOS removes via the row's more-actions Menu.
                 .onDelete { offsets in deleteSongs(at: offsets) }
                 .onMove { offsets, destination in
                     songs.move(fromOffsets: offsets, toOffset: destination)
                     saveOrder()
                 }
+                #endif
             }
             .listStyle(.plain)
             #if !os(tvOS)
@@ -1231,10 +1281,15 @@ struct ImunPersonalListDetail: View {
     }
 
     private func songRow(_ song: ImunCatalogItem) -> some View {
+        HStack(spacing: 8) {
         Button { ImunSongQueue(songs).play(song) } label: {
             HStack(spacing: 10) {
                 CachedAsyncImage(url: song.coverURL.resizedImageURL(128))
+                    #if os(tvOS)
+                    .frame(width: 60, height: 60)
+                    #else
                     .frame(width: 46, height: 46)
+                    #endif
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 5) {
                     Text(song.title).font(.body.weight(.medium))
@@ -1262,9 +1317,26 @@ struct ImunPersonalListDetail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .accessibilityLabel(isCurrent(song)
             ? "正在播放：\(song.title)，\(song.subtitle)"
             : "\(song.title)，\(song.subtitle)")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #if os(tvOS)
+        Menu {
+            Button("播放") { ImunSongQueue(songs).play(song) }
+            Button("从歌单移除", role: .destructive) {
+                if let index = songs.firstIndex(where: { $0.key == song.key }) {
+                    deleteSongs(at: IndexSet(integer: index))
+                }
+            }
+        } label: { TVMoreActionsLabel() }
+            .buttonStyle(.plain)
+            .tvFocusLift()
+            .accessibilityLabel("更多操作：\(song.title)")
+        #endif
+        }
+        #if !os(tvOS)
         .contextMenu {
             Button("播放") { ImunSongQueue(songs).play(song) }
             Button("从歌单移除", role: .destructive) {
@@ -1273,6 +1345,7 @@ struct ImunPersonalListDetail: View {
                 }
             }
         }
+        #endif
     }
 
     private func isCurrent(_ song: ImunCatalogItem) -> Bool {
@@ -1478,6 +1551,7 @@ struct ImunLikedSongsDetail: View {
             }
         }
         .frame(minWidth: 300, minHeight: 360)
+        .tvContentWidth(1100)
         .monoPageBackground()
         .modifier(ToastOverlay())
         .task {

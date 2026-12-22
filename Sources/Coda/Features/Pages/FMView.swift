@@ -10,6 +10,7 @@ struct FMView: View {
 
     var phoneLayout = PhonePageLayout()
     private var isPhone: Bool { phoneLayout.isEnabled }
+    @FocusState private var primaryFocused: Bool
 
     var body: some View {
         ZStack {
@@ -22,6 +23,10 @@ struct FMView: View {
         }
         .navigationTitle("漫游")
         .compatHiddenToolbarBackground()
+        #if os(tvOS)
+        // Land on 开始漫游 / 播放, not on trash.
+        .defaultFocus($primaryFocused, true)
+        #endif
     }
 
     private var track: Track? {
@@ -120,6 +125,8 @@ struct FMView: View {
                             .shadow(color: .black.opacity(0.25), radius: 10, y: 3)
                     }
                     .buttonStyle(.pressable)
+                    .tvFocusLift()
+                    .focused($primaryFocused)
                 }
 
                 Spacer(minLength: 12)
@@ -142,6 +149,7 @@ struct FMView: View {
                     .background(.primary.opacity(0.06), in: Circle())
             }
             .buttonStyle(.pressable)
+            .tvFocusLift()
             .accessibilityLabel("不喜欢，换一首")
             #if !os(tvOS)
             .help("不喜欢，换一首")
@@ -166,6 +174,8 @@ struct FMView: View {
                 }
             }
             .buttonStyle(.pressable)
+            .tvFocusLift()
+            .focused($primaryFocused)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button {
@@ -178,6 +188,7 @@ struct FMView: View {
                     .background(.primary.opacity(0.06), in: Circle())
             }
             .buttonStyle(.pressable)
+            .tvFocusLift()
             .accessibilityLabel("下一首")
             #if !os(tvOS)
             .help("下一首")

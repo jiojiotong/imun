@@ -87,6 +87,9 @@ struct SettingsView: View {
             .pageFormRows()
         }
         .pageFormStyle()
+        // TV: cap the form so labels and toggles stay in one
+        // reading column instead of spanning the whole panel.
+        .tvContentWidth(1150)
         // Sheet-hosted settings must not inherit a chromatic tint:
         // toggles and pickers stay ink like the rest of the chrome.
         .tint(Theme.accent)

@@ -201,6 +201,63 @@ struct TrackRow: View {
     private var isCompact: Bool { true }
 
     var body: some View {
+        Group {
+            #if os(tvOS)
+            // The row is a real Button so Select plays reliably and
+            // the focus engine has one stop per row; the actions
+            // that iOS/macOS reach by long-press/right-click live
+            // in an explicit Menu stop to the right instead of a
+            // context menu nested inside the focusable row (which
+            // trapped focus between the row and its inner buttons).
+            HStack(spacing: Theme.Spacing.small) {
+                Button(action: playSelectedTrack) { rowContent }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    .accessibilityLabel("播放：\(track.name)，\(track.artistNames)")
+                Menu { contextMenuItems } label: { TVMoreActionsLabel() }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    .accessibilityLabel("更多操作：\(track.name)")
+            }
+            .padding(.trailing, Theme.Spacing.small)
+            #else
+            rowContent
+                .scrollAwareHover { hovering in
+                    // Scrolling moves many rows beneath the pointer. Avoid starting a
+                    // new implicit animation for every row crossed during a scroll.
+                    hoveredTrackID = hovering ? track.id : nil
+                }
+                #if os(macOS)
+                .onTapGesture(count: 2) {
+                    playSelectedTrack()
+                }
+                #else
+                .onTapGesture {
+                    playSelectedTrack()
+                }
+                #endif
+                .contextMenu { contextMenuItems }
+            #endif
+        }
+        #if os(iOS) || os(tvOS)
+        .sheet(item: $addToPlaylistTrack) { selectedTrack in
+            // In imun mode the personal lists live on the imun server;
+            // the platform sheet would write to a provider account the
+            // user may not even have signed into (NowPlaying already
+            // branches the same way).
+            if ImunServerAPI.isConfigured { ImunPersonalLists(track: selectedTrack) }
+            else { AddToPlaylistSheet(track: selectedTrack) }
+        }
+        #endif
+        .onChange(of: track.id) { _ in
+            hoveredTrackID = nil
+            #if os(iOS) || os(tvOS)
+            addToPlaylistTrack = nil
+            #endif
+        }
+    }
+
+    private var rowContent: some View {
         HStack(spacing: Theme.Spacing.control) {
             if !hidesLeadingIndex {
                 leadingIndicator
@@ -280,42 +337,6 @@ struct TrackRow: View {
             #endif
         }
         .contentShape(Rectangle())
-        #if os(tvOS)
-        // The whole row is the focus stop; Select fires the tap
-        // gesture below and plays the track.
-        .focusable()
-        #endif
-        .scrollAwareHover { hovering in
-            // Scrolling moves many rows beneath the pointer. Avoid starting a
-            // new implicit animation for every row crossed during a scroll.
-            hoveredTrackID = hovering ? track.id : nil
-        }
-        #if os(macOS)
-        .onTapGesture(count: 2) {
-            playSelectedTrack()
-        }
-        #else
-        .onTapGesture {
-            playSelectedTrack()
-        }
-        #endif
-        .contextMenu { contextMenuItems }
-        #if os(iOS) || os(tvOS)
-        .sheet(item: $addToPlaylistTrack) { selectedTrack in
-            // In imun mode the personal lists live on the imun server;
-            // the platform sheet would write to a provider account the
-            // user may not even have signed into (NowPlaying already
-            // branches the same way).
-            if ImunServerAPI.isConfigured { ImunPersonalLists(track: selectedTrack) }
-            else { AddToPlaylistSheet(track: selectedTrack) }
-        }
-        #endif
-        .onChange(of: track.id) { _ in
-            hoveredTrackID = nil
-            #if os(iOS) || os(tvOS)
-            addToPlaylistTrack = nil
-            #endif
-        }
     }
 
     private func playSelectedTrack() {
@@ -351,11 +372,22 @@ struct TrackRow: View {
         #endif
     }
 
+    /// tvOS text styles are far larger than iOS at the same role,
+    /// so the 64pt row / 48pt artwork that fits a phone clips the
+    /// title+artist pair on TV. Rows grow there only.
+    private var tvArtworkSize: CGFloat {
+        #if os(tvOS)
+        64
+        #else
+        compactArtworkSize
+        #endif
+    }
+
     @ViewBuilder
     private var artworkImage: some View {
         if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
-                .frame(width: compactArtworkSize, height: compactArtworkSize)
+                .frame(width: tvArtworkSize, height: tvArtworkSize)
                 #if os(iOS) || os(tvOS)
                 .compositingGroup()
                 #endif
@@ -404,12 +436,16 @@ struct TrackRow: View {
     }
 
     private var rowHeight: CGFloat {
+        #if os(tvOS)
+        return 88
+        #else
         if isCompact { return compactRowHeight }
         if style == .likedMusic { return 64 }
         if style == .albumTrack {
             return isCompact ? compactAlbumRowHeight : style.desktopRowHeight
         }
         return isCompact ? compactRowHeight : style.desktopRowHeight
+        #endif
     }
 
     @ViewBuilder
@@ -455,6 +491,19 @@ struct TrackRow: View {
                 // Keep download confirmation and in-flight button state bound
                 // to their original song without replacing the whole row.
                 .id(track.id)
+            #elseif os(tvOS)
+            // The download button is invisible until hover/focus on
+            // touch platforms; on tvOS that made it an invisible
+            // focus stop inside the row. Download actions live in
+            // the row's more-actions Menu; keep only a static
+            // downloaded marker here.
+            if isOffline {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .accessibilityLabel("已下载")
+            }
             #else
             TrackDownloadButton(track: track, isVisible: false)
             #endif
@@ -623,6 +672,8 @@ struct TrackRow: View {
                 openDestination(.artist(artist.id))
             }
         }
+        #if !os(tvOS)
+        // No pasteboard/share sheet worth opening on tvOS.
         Divider()
         if let shareURL = track.musicShareURL {
             Button("复制链接") {
@@ -635,6 +686,7 @@ struct TrackRow: View {
                 Text("分享")
             }
         }
+        #endif
     }
 }
 
@@ -1006,6 +1058,7 @@ struct TrackListView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel(Text("\(track.name), \(track.artistNames)"))
                 .accessibilityValue(selected ? Text("已选择") : Text("未选择"))
                 .accessibilityIdentifier("select-download-\(track.id)")
@@ -1072,7 +1125,9 @@ struct AddToPlaylistSheet: View {
 
     var body: some View {
         sheetContent
-            #if os(iOS) || os(tvOS)
+            #if os(iOS)
+            // Detents/drag indicator are touch affordances; the
+            // tvOS sheet is full-screen and Menu dismisses it.
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             #endif

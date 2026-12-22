@@ -13,7 +13,85 @@ extension View {
         self
         #endif
     }
+
+    /// Long read-only text (disclaimer clauses, license documents)
+    /// has no focusable content, so a tvOS ScrollView holding only
+    /// text can never be scrolled with the remote. Making each
+    /// block a focus stop lets up/down walk the text and scrolls
+    /// it into view; the platter shows which block is focused.
+    /// No-op on iOS/macOS, where touch/wheel scroll the text.
+    @ViewBuilder
+    func tvFocusableText() -> some View {
+        #if os(tvOS)
+        modifier(TVFocusableText())
+        #else
+        self
+        #endif
+    }
+
+    /// Cap and centre reading/form content on the TV: a settings
+    /// Form or login field stretched across 1920pt puts the toggle
+    /// a room away from its label and wastes the overscan-safe
+    /// area. Shelves and song lists stay full width. No-op off
+    /// tvOS, where the window already bounds the content.
+    @ViewBuilder
+    func tvContentWidth(_ maxWidth: CGFloat) -> some View {
+        #if os(tvOS)
+        frame(maxWidth: maxWidth)
+            .frame(maxWidth: .infinity)
+        #else
+        self
+        #endif
+    }
+
+    /// Visible focus ring for custom-background text fields, whose
+    /// plain style draws no tvOS focus platter of its own. Driven
+    /// by the field's FocusState; no-op off tvOS.
+    @ViewBuilder
+    func tvFocusStroke(_ isFocused: Bool, cornerRadius: CGFloat = 12) -> some View {
+        #if os(tvOS)
+        overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(isFocused ? 0.55 : 0),
+                              lineWidth: 2)
+        }
+        #else
+        self
+        #endif
+    }
 }
+
+#if os(tvOS)
+private struct TVFocusableText: ViewModifier {
+    @Environment(\.isFocused) private var isFocused
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(isFocused ? 0.10 : 0))
+            }
+            .focusable()
+    }
+}
+
+/// Ellipsis label for the explicit "more actions" Menu that
+/// replaces long-press context menus on tvOS: the remote has no
+/// discoverable long-press affordance in a list, so row actions
+/// get a real focus stop to the right of the row.
+struct TVMoreActionsLabel: View {
+    var body: some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 48, height: 48)
+            .background(Circle().fill(Color.primary.opacity(0.08)))
+            .contentShape(Circle())
+    }
+}
+#endif
 
 #if os(tvOS)
 /// Slider replacement for tvOS, which has no `Slider`: a focusable

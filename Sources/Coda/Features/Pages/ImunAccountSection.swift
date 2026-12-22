@@ -112,6 +112,7 @@ struct ImunAccountSection: View {
                     error = nil
                 }
                 .buttonStyle(.borderless)
+                .tvFocusLift()
                 .disabled(busy)
             }
         } header: {
@@ -183,6 +184,7 @@ struct ImunLoginSheet: View {
             Form { ImunAccountSection() }
                 .pageFormRows()
                 .pageFormStyle()
+                .tvContentWidth(900)
                 .navigationTitle("登录 imun")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
@@ -394,7 +396,12 @@ struct ImunAccountPanel: View {
                     }
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
+            #if os(tvOS)
+            .disabled(!api.isLoggedIn || avatarBusy || !api.hasAvatar)
+            #else
             .disabled(!api.isLoggedIn || avatarBusy)
+            #endif
             .accessibilityLabel(api.isLoggedIn ? "更换头像" : "头像")
             VStack(alignment: .leading, spacing: 5) {
                 if let email = api.email {
@@ -410,6 +417,7 @@ struct ImunAccountPanel: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .tvFocusLift()
                         .disabled(renameBusy)
                         .accessibilityLabel("修改名字")
                         syncButton
@@ -445,6 +453,7 @@ struct ImunAccountPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .tvFocusLift()
         .disabled(isSyncing)
         .accessibilityLabel(isSyncing ? "正在同步收藏" : "同步收藏")
     }
@@ -628,17 +637,20 @@ struct ImunAccountPanel: View {
                 Button("修改密码") { showChangePassword = true }
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .contentShape(Rectangle())
+                    .tvFocusLift()
                     .disabled(changingPassword)
                 Rectangle().fill(Theme.Mono.hairline(colorScheme))
                     .frame(width: 0.5, height: 20)
                 Button("退出登录") { confirmLogout = true }
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .contentShape(Rectangle())
+                    .tvFocusLift()
                     .disabled(changingPassword || renameBusy || avatarBusy)
             }
             .font(.subheadline)
             .foregroundStyle(.primary)
             .buttonStyle(.plain)
+            .tvFocusLift()
             .padding(.vertical, 2)
             Rectangle().fill(Theme.Mono.hairline(colorScheme)).frame(height: 0.5)
         }
@@ -648,7 +660,7 @@ struct ImunAccountPanel: View {
     private var loginForm: some View {
         VStack(spacing: Theme.Spacing.control) {
             if registering {
-                field {
+                field(isFocused: loginField == .name) {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
                         .onChange(of: displayName) { value in
@@ -661,7 +673,7 @@ struct ImunAccountPanel: View {
                         .onSubmit { loginField = .email }
                 }
             }
-            field {
+            field(isFocused: loginField == .email) {
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
                     .autocorrectionDisabled()
@@ -673,7 +685,7 @@ struct ImunAccountPanel: View {
                     .keyboardType(.emailAddress)
                     #endif
             }
-            field {
+            field(isFocused: loginField == .password) {
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
                     .submitLabel(.go)
@@ -709,6 +721,7 @@ struct ImunAccountPanel: View {
                 .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
             }
             .buttonStyle(.plain)
+            .tvFocusLift()
             .disabled(!canSubmit)
             .opacity(canSubmit ? 1 : 0.45)
             Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
@@ -720,17 +733,23 @@ struct ImunAccountPanel: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             .buttonStyle(.plain)
+            .tvFocusLift()
             .disabled(busy)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
+        // TV: a centred sign-in column, not fields spanning the panel.
+        .tvContentWidth(760)
     }
 
-    private func field<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func field<Content: View>(isFocused: Bool,
+                                      @ViewBuilder content: () -> Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
         return content()
             .padding(.horizontal, Theme.Spacing.component)
             .frame(minHeight: 52)
             .background { tileBackground(shape) }
+            // Plain fields draw no tvOS focus platter; ring the tile.
+            .tvFocusStroke(isFocused, cornerRadius: Theme.Radius.panel)
     }
 
     /// Warm quiet fill matching the mode tiles.

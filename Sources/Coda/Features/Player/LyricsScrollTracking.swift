@@ -35,6 +35,12 @@ private struct LyricsScrollTracking: ViewModifier {
                     }
                 }
             } else {
+                #if os(tvOS)
+                // No drag fallback on tvOS: focus-driven scrolling
+                // must not be read as a touch browse (and a remote
+                // touch-surface swipe is focus movement, not drag).
+                content
+                #else
                 content.simultaneousGesture(
                     DragGesture().onChanged { _ in
                         isUserScrolling = true
@@ -46,6 +52,7 @@ private struct LyricsScrollTracking: ViewModifier {
                         scheduleResume()
                     }
                 )
+                #endif
             }
         }
         .onPreferenceChange(LyricsScrollOffset.self) { _ in

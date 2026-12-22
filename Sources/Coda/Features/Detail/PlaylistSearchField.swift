@@ -156,10 +156,11 @@ struct PlaylistInlineSearchField: View {
                 Button { text = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: TVLayout.isTV ? 44 : 28, height: TVLayout.isTV ? 44 : 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .accessibilityLabel("清除搜索")
             }
         }

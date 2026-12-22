@@ -285,6 +285,7 @@ struct MainWindow: View {
             ZStack(alignment: .bottom) {
                 splitInterface
                 IPadMainColumnPlayerBar(geometry: mainColumnGeometry)
+                    .tvFocusSection()
             }
         }
         #else
@@ -346,6 +347,7 @@ struct MainWindow: View {
 
     private func compactNavigation(width: CGFloat) -> some View {
         detailStack
+            .tvFocusSection()
             .environment(\.musicLibraryContentWidth, width)
             .safeAreaInset(edge: .bottom, spacing: Theme.Layout.FloatingChrome.extraPadding) {
                 Color.clear.frame(height: compactBottomChromeHeight)
@@ -371,6 +373,7 @@ struct MainWindow: View {
                 .modifier(NowPlayingZoomSourceReporter())
                 #endif
             GlassTabBar(items: IOSTab.barItems, selection: compactTab, onReselect: { _ in path = [] })
+            .tvFocusSection()
             .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
             .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
         }
@@ -438,14 +441,20 @@ struct MainWindow: View {
     /// the underlying page background into separate columns.
     private var legacyFloatingInterface: some View {
         GeometryReader { viewport in
-            let sidebarWidth = min(Theme.Layout.sidebarWidth, max(180, viewport.size.width * 0.32))
-            let leadingClearance = sidebarWidth + 20
+            let sidebarWidth = min(TVLayout.sidebarWidth, max(180, viewport.size.width * 0.32))
+            let leadingClearance = sidebarWidth + (TVLayout.isTV ? 32 : 20)
             let layout = MainColumnGeometry.Layout(frame: CGRect(
                 x: leadingClearance, y: 0,
                 width: max(0, viewport.size.width - leadingClearance),
                 height: viewport.size.height))
             ZStack(alignment: .leading) {
+                // tvOS focus sections: left from the content's first
+                // column reaches the sidebar, right from the sidebar
+                // returns to the content's remembered element, and
+                // down reaches the player bar without either overlay
+                // trapping the remote.
                 detailStack
+                    .tvFocusSection()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     // The full-screen canvas includes system indicator areas;
                     // shelves still cannot draw outside the window.
@@ -463,15 +472,18 @@ struct MainWindow: View {
                     path = []
                     sidebarSearchFocusRequested = true
                 })
+                    .tvFocusSection()
                     .frame(width: sidebarWidth)
                     .modifier(IPadFloatingSurface())
-                    .padding(.top, legacySystemInsets.top + SidebarLayout.outerInset)
-                    .padding(.bottom, legacySystemInsets.bottom + legacyKeyboardOverlap + SidebarLayout.outerInset)
-                    .padding(.leading, SidebarLayout.outerInset)
+                    .padding(.top, legacySystemInsets.top + TVLayout.chromeInset)
+                    .padding(.bottom, legacySystemInsets.bottom + legacyKeyboardOverlap + TVLayout.chromeInset)
+                    .padding(.leading, TVLayout.chromeInset)
             }
             .overlay(alignment: .bottom) {
                 IPadMainColumnPlayerBar(geometry: mainColumnGeometry)
-                    .padding(.bottom, legacySystemInsets.bottom + legacyKeyboardOverlap)
+                    .tvFocusSection()
+                    .padding(.bottom, legacySystemInsets.bottom + legacyKeyboardOverlap
+                             + (TVLayout.isTV ? 16 : 0))
             }
             .background(Theme.Mono.background(colorScheme).ignoresSafeArea())
             .onAppear { mainColumnGeometry.update(layout) }
@@ -489,9 +501,11 @@ struct MainWindow: View {
     private var splitInterface: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             sidebarColumn
+                .tvFocusSection()
         } detail: {
             IPadDetailColumnContent(geometry: mainColumnGeometry) {
                 detailStack
+                    .tvFocusSection()
             }
             .overlay {
                 if settings.showMainWindowAmbientBackground {
@@ -523,7 +537,8 @@ struct MainWindow: View {
                 .toolbar(removing: .sidebarToggle)
                 #endif
         } else {
-            sidebar.navigationSplitViewColumnWidth(min: 300, ideal: 332, max: 360)
+            sidebar.navigationSplitViewColumnWidth(min: 300, ideal: TVLayout.sidebarWidth,
+                                                   max: TVLayout.isTV ? 440 : 360)
         }
     }
     #endif

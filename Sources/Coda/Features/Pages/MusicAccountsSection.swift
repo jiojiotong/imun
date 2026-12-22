@@ -117,6 +117,12 @@ struct MusicAccountsSection: View {
             .accessibilityLabel("移除\(item.nickname)")
         }
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        #if os(tvOS)
+        // Remote: the card itself is the focus stop; Select fires
+        // the tap gesture below (switch account / browse as guest).
+        .focusable()
+        .tvFocusLift()
+        #endif
         .onTapGesture {
             guard !isCurrent else { return }
             Task { await perform { try await manager.select(item) } }
@@ -172,6 +178,12 @@ struct MusicAccountsSection: View {
             .strokeBorder(isCurrent ? Theme.accent.opacity(0.6) : Color.secondary.opacity(0.2),
                           style: StrokeStyle(lineWidth: 1, dash: isCurrent ? [] : [5, 4])))
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        #if os(tvOS)
+        // Remote: the card itself is the focus stop; Select fires
+        // the tap gesture below (switch account / browse as guest).
+        .focusable()
+        .tvFocusLift()
+        #endif
         .onTapGesture {
             guard !isCurrent else { return }
             Task { await perform { try await manager.browseAsGuest(provider) } }

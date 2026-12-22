@@ -26,7 +26,7 @@ extension EnvironmentValues {
 
 /// The phone presentation is shared by iPhone and every compact app window.
 struct PhonePageLayout: DynamicProperty {
-    var contentInset: CGFloat { isEnabled ? Theme.Spacing.phonePage : Theme.Layout.contentInset }
+    var contentInset: CGFloat { isEnabled ? Theme.Spacing.phonePage : TVLayout.contentInset }
     @Environment(\.compactWindowLayout) private var compactWindowLayout
     var isEnabled: Bool {
         #if os(iOS) || os(tvOS)
@@ -114,6 +114,7 @@ struct GlassTabBar: View {
                         itemLabel(item)
                     }
                     .buttonStyle(.plain)
+                    .tvFocusLift()
                     .accessibilityLabel(item.title)
                     .accessibilityValue(selection == item.tab ? "已选中" : "")
                     .accessibilityAddTraits(selection == item.tab ? .isSelected : [])
@@ -122,7 +123,7 @@ struct GlassTabBar: View {
                 }
             }
             .contentShape(Rectangle())
-            .simultaneousGesture(dragGesture(cellW: cellW, count: count))
+            .tvSimultaneousDrag(dragGesture(cellW: cellW, count: count))
             .onDisappear {
                 // A drag interrupted by navigation left the pill
                 // parked at the finger position on return.
@@ -145,6 +146,7 @@ struct GlassTabBar: View {
                 }
             }
         }
+        .tvFocusSection()
         .frame(height: contentHeight)
         .padding(innerInset)
         .blocksTouchPassThrough(in: Capsule())
@@ -243,7 +245,7 @@ struct IOSMiniPlayerBar: View {
 
     var body: some View {
         playerBarSurface
-            .simultaneousGesture(expandGesture)
+            .tvSimultaneousDrag(expandGesture)
     }
 
     @ViewBuilder
@@ -371,6 +373,20 @@ struct IOSMiniPlayerBar: View {
         }
         #else
         withAnimation(AppAnimation.smooth) { player.showNowPlaying = true }
+        #endif
+    }
+}
+
+extension View {
+    /// Touch-drag gestures (tab pill slide, mini-player swipe-up) are
+    /// disabled on tvOS: the remote's touch surface drives focus, and
+    /// a competing drag recognizer steals directional swipes.
+    @ViewBuilder
+    func tvSimultaneousDrag<G: Gesture>(_ gesture: G) -> some View {
+        #if os(tvOS)
+        self
+        #else
+        simultaneousGesture(gesture)
         #endif
     }
 }

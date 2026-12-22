@@ -356,6 +356,12 @@ struct PlayerSlider: View {
                     }
                 )
             }
+            #elseif os(tvOS)
+            // No drag on tvOS: a Siri Remote touch-surface swipe is a
+            // drag here, and it fought focus movement / sought by
+            // accident. Seeking is the focusable ±10s buttons that
+            // flank the rail; the rail itself is display-only and
+            // never a focus stop, so left/right pass straight over it.
             #else
             .gesture(
                 DragGesture(minimumDistance: 0)

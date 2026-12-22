@@ -7,8 +7,17 @@ enum CodaPaths {
             return URL(fileURLWithPath: path, isDirectory: true)
         }
         #endif
+        // tvOS has no persistent Application Support: only Caches
+        // (system-reclaimable) and tmp are writable, so every store
+        // that asks for application support lands in Caches there
+        // and must tolerate the system purging it.
+        #if os(tvOS)
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(CodaIdentity.namespace + "/support", isDirectory: true)
+        #else
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(CodaIdentity.namespace, isDirectory: true)
+        #endif
     }
 
     static var imageCache: URL {

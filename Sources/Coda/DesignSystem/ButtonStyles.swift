@@ -198,17 +198,45 @@ struct PlayerTransportButtonStyle: ButtonStyle {
     var diameter: CGFloat = 44
     var tint: Color = .primary
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isFocused) private var isFocused
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.9 : 1)
+        // tvOS focus must be visible on its own: the remote has no
+        // pointer, and hoverEffect lift alone is easy to miss on a
+        // bare glyph over artwork. iOS/macOS keep the press-only look.
+        let focused: Bool = {
+            #if os(tvOS)
+            return isFocused
+            #else
+            return false
+            #endif
+        }()
+        return configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.9
+                         : (focused && !reduceMotion ? 1.12 : 1))
             .background {
                 Circle()
-                    .fill(tint.opacity(configuration.isPressed ? 0.1 : 0))
+                    .fill(tint.opacity(configuration.isPressed ? 0.1 : (focused ? 0.22 : 0)))
                     .frame(width: diameter, height: diameter)
                     .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
             }
             .animation(reduceMotion ? nil : .easeOut(duration: configuration.isPressed ? 0.1 : 0.24),
                        value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
+    }
+}
+
+extension View {
+    /// Album-artwork button focus: iOS/macOS suppress the stray focus
+    /// ring on the cover, but on tvOS that left the remote's focus
+    /// invisible on the largest stop on the player page. tvOS gets
+    /// the system lift instead.
+    @ViewBuilder
+    func playerArtworkFocus() -> some View {
+        #if os(tvOS)
+        hoverEffect(.lift)
+        #else
+        noFocusRing()
+        #endif
     }
 }
