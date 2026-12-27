@@ -38,7 +38,14 @@ function restoreUI(){
      path:typeof item.path==='string'?item.path:item.url,
      sha:typeof item.sha==='string'?item.sha:'',
      existing_version:typeof item.existing_version==='string'?item.existing_version:'',
-     warning:typeof item.warning==='string'?item.warning:''}));
+     warning:typeof item.warning==='string'?item.warning:'',
+     // A persisted "false" string is truthy: the row read
+     // 已导入/更新 with no way to import it.
+     imported:item.imported===true,update:item.update===true,
+     latest:item.latest===true,direct:item.direct===true,
+     ambiguous:item.ambiguous===true,
+     existing_enabled:typeof item.existing_enabled==='boolean'?item.existing_enabled:null,
+     version_downgrade:item.version_downgrade===true}));
   // Persisted logs/runs are untrusted shapes (older build,
   // hand-edited storage): a non-string status/message or a
   // NaN count used to render "undefined"/"NaN%" into the
@@ -138,6 +145,7 @@ async function api(path,body,signal){
  const abortMs=path==='backup'?120000
   :path==='audio-sources/probe-request'?45000
   :path==='audio-sources/repo-list'?50000
+  :path==='audio-sources/check-updates'?600000
   :path.startsWith('song-cache')?120000
   :path.startsWith('providers/')?30000
   :30000;
@@ -168,10 +176,11 @@ function showLogin(initialized,clearUI=false){
   try{sessionStorage.removeItem(UI_KEY)}catch(e){}}
  // A plain reload while signed out keeps the saved tab/repo state so it
  // is still there after signing back in; logout/expiry clears it.
+ pendingModals=[];
  if($('modal').open)$('modal').close();
  $('content').replaceChildren();$('starting').hidden=$('shell').hidden=true;$('auth').hidden=false;$('login').reset();
  $('codeLabel').hidden=$('confirmLabel').hidden=initialized;$('code').required=$('confirm').required=!initialized;
- $('password').maxLength=128; $('password').minLength=initialized?6:10; $('password').placeholder=initialized?'请输入管理员密码':'10 到 128 位';
+ $('password').maxLength=initialized?256:128; $('password').minLength=initialized?1:10; $('password').placeholder=initialized?'请输入管理员密码':'10 到 128 位';
  $('password').autocomplete=initialized?'current-password':'new-password';
  $('authTitle').textContent=initialized?'管理员登录':'设置管理员密码';
  $('pwLabel').textContent=initialized?'管理员密码':'新密码';
@@ -190,17 +199,25 @@ $('login').onsubmit=async e=>{
 };
 $('logout').onclick=async()=>{try{await api('logout',{});showLogin(true,true)}catch(err){notify(err.message)}};
 async function enter(){$('auth').hidden=$('starting').hidden=true;$('shell').hidden=false;await refresh()}
-let confirmAction,modalBusy=false,pendingModal=null;
-function modal(title,description,action,fields='',label='确认'){
+let confirmAction,modalBusy=false,pendingModals=[],modalHooks=null;
+function modal(title,description,action,fields='',label='确认',hooks=null){
  // An async completion (force-import prompt) landing while
  // another dialog is open used to throw InvalidStateError
  // from showModal and lose the prompt entirely; queue it.
- if($('modal').open){pendingModal=[title,description,action,fields,label];return}
+ // The queue is a list: a third prompt used to overwrite
+ // the second. hooks.onOpen runs once the dialog is
+ // actually shown (callers filling fields must not touch
+ // the previous dialog's), hooks.onClose on close.
+ if($('modal').open){pendingModals.push([title,description,action,fields,label,hooks]);return false}
  $('opTitle').textContent=title;$('opDescription').textContent=description;$('fields').innerHTML=fields;
- $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;$('modal').showModal();
+ $('opError').textContent='';$('confirmOp').textContent=label;confirmAction=action;modalHooks=hooks;$('modal').showModal();
+ if(hooks?.onOpen)hooks.onOpen();
+ return true;
 }
 $('modal').onclose=()=>{$('fields').replaceChildren();$('modal').classList.remove('wide');confirmAction=null;
- if(pendingModal){const next=pendingModal;pendingModal=null;modal(...next)}};
+ const hooks=modalHooks;modalHooks=null;
+ if(hooks?.onClose)hooks.onClose();
+ if(pendingModals.length)modal(...pendingModals.shift())};
 // Esc during an in-flight operation used to close the dialog
 // and clear the form while the action still applied -- the
 // admin believed it was cancelled. Refuse to close until it
@@ -214,7 +231,7 @@ $('operation').onsubmit=async e=>{
  try{const done=await confirmAction();$('modal').close();notify(typeof done==='string'&&done?done:'操作已完成');await refresh()}
  catch(err){$('opError').textContent=err.message}finally{modalBusy=false;$('confirmOp').disabled=$('cancel').disabled=false}
 };
-const passwordField=(id,text,min=10,current=false)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="128" placeholder="${current?'请输入原密码':'至少 10 位'}"></label>`;
+const passwordField=(id,text,min=10,current=false,max=128)=>`<label>${text}<input type="password" autocomplete="${current?'current-password':'new-password'}" id="${id}" required minlength="${min}" maxlength="${max}" placeholder="${current?'请输入原密码':'至少 10 位'}"></label>`;
 const pair=min=>passwordField('newPass','新密码',min)+passwordField('repeat','确认新密码',min);
 function checkedPassword(){if($('newPass').value!==$('repeat').value)throw Error('两次密码不一致');return $('newPass').value}
 function savePatch(changes,label='设置已保存'){
@@ -233,9 +250,9 @@ function home(d){
  <article class="panel"><div class="between"><h2>近 7 天请求量</h2>${chip('运行中')}</div><p>只统计 App 接口（/v1），不含管理后台与探活请求；失败含未登录 401 与上游错误，构成见今日请求下方与设置页异常接口</p><div class="chart">${bars}</div><small>服务启动于 ${stamp(d.started)}</small></article>`;
 }
 function users(){const {items,page,total}=state.people;return `<article class="panel">
- <form id="filter"><input type="search" maxlength="120" value="${esc(state.query)}" placeholder="按邮箱查找用户" aria-label="查找用户"><button>搜索</button></form>
+ <form id="filter"><input type="search" maxlength="120" value="${esc(state.query)}" placeholder="按邮箱或名字查找用户" aria-label="查找用户"><button>搜索</button></form>
  <small>共 ${fmt(total)} 个用户</small>
- ${items.map(u=>`<div class="row user"><div><b>${esc(u.email)}</b> ${u.active?chip('正常'):chip('已禁用','warn')}<small>#${u.id} · 注册于 ${stamp(u.since)} · ${fmt(u.favorites)} 项收藏</small></div><div class="actions">${button('reset','重置密码','',u.id)}${button('toggle',u.active?'禁用':'启用',u.active?'danger':'',u.id)}</div></div>`).join('') || `<div class="empty">${icon('users')}${state.query?'没有匹配的用户':'还没有注册用户'}</div>`}
+ ${items.map(u=>`<div class="row user"><div><b>${esc(u.display_name||u.email)}</b> ${u.active?chip('正常'):chip('已禁用','warn')}<small>${u.display_name?esc(u.email)+' · ':''}#${u.id} · 注册于 ${u.since?stamp(u.since):'未知'} · ${fmt(u.favorites)} 项收藏</small></div><div class="actions">${button('reset','重置密码','',u.id)}${button('toggle',u.active?'禁用':'启用',u.active?'danger':'',u.id)}</div></div>`).join('') || `<div class="empty">${icon('users')}${state.query?'没有匹配的用户':'还没有注册用户'}</div>`}
  <div class="between pager"><button data-action="prev" ${page<=1?'disabled':''}>上一页</button><small>${page} / ${Math.max(1,Math.ceil(total/20))}</small><button data-action="next" ${page*20>=total?'disabled':''}>下一页</button></div></article>`}
 // Settings sections are fold cards: collapsed by default, the whole
 // title row toggles, open state survives reload via sessionStorage.
@@ -401,7 +418,7 @@ $('content').onclick=async e=>{
   document.querySelectorAll('.pager button').forEach(b=>b.disabled=true);state.page=next;await refresh()}
  if(action==='toggle'&&user)modal(user.active?'禁用用户':'启用用户',user.email+(user.active?' 将立即退出登录，收藏数据会保留。':' 可以重新登录。'),async()=>{await api(`users/${id}/state`,{active:!user.active,expected_active:user.active});return (user.active?'已禁用用户 ':'已启用用户 ')+user.email});
  if(action==='reset'&&user)modal('重置用户密码',user.email+' 的旧密码和已登录会话会失效。请通过私密渠道交付新密码。',async()=>{await api(`users/${id}/password`,{password:checkedPassword(),expected_password_version:user.password_version});return '已重置 '+user.email+' 的密码'},pair(10),'重置密码');
- if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',6,true)+pair(10),'保存');
+ if(action==='password')modal('修改管理员密码','其他管理设备会退出登录。',async()=>{await api('password',{current:$('original').value,password:checkedPassword()});return '管理员密码已修改'},passwordField('original','原密码',1,true,256)+pair(10),'保存');
  if(action.startsWith('src-'))sourceAction(action,id,el);
  if(action==='cache')modal('清空目录缓存','下次打开歌单会重新请求数据，个人收藏不会变化。',async()=>{await api('cache',{});return '目录缓存已清空'});
  if(action==='backup')modal('备份数据库','将立即创建服务器本地备份。超过 10 份时会轮换最早的备份。',async()=>{await api('backup',{});return '数据库备份已创建'});
@@ -795,12 +812,15 @@ function repoItemDone(item){
   ||(item.sha&&s.git_blob_sha===item.sha)
   ||(item.version&&s.version===item.version
      &&((s.source_url||'').includes('/'+item.name+'/')
+        ||(s.source_url||'').includes('/'+encodeURIComponent(item.name)+'/')
         ||s.name.toLowerCase()===item.name.toLowerCase()
         // Separator boundary, like the server preview: item
         // "fish" must not read as imported because "fish_music"
-        // at the same version is in the library.
+        // at the same version is in the library. Index into
+        // the lowercased name: lowercasing can change length
+        // (İ), so the raw-name index read the wrong character.
         ||(s.name.toLowerCase().startsWith(item.name.toLowerCase())
-           &&'_-. '.includes(s.name[item.name.length]||'')))));
+           &&'_-. '.includes(s.name.toLowerCase()[item.name.toLowerCase().length]||'')))));
 }
 function probeClock(at){
  return new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
@@ -868,10 +888,11 @@ function ownedProbeBarView(){
   <div class="src-progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><span data-css="width:${pct}%"></span></div></div>
   <button type="button" data-action="src-probe-owned" ${run.stop?'disabled':''}>${run.stop?'正在停止…':'停止探活'}</button></div>`;
  }
- const summary=run?`上次探活：正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`
-  :total?`共 ${fmt(total)} 个音源`:'';
- return `<div class="src-probe-bar"><small>${summary}</small>
- <button type="button" data-action="src-probe-owned" class="primary" ${total?'':'disabled'}>一键探活</button></div>`;
+ const summary=state.sourceUpdateSummary||(run?`上次探活：正常 ${fmt(run.ok)} · 失败 ${fmt(run.failed)} · 未检测 ${fmt(run.skipped)}${run.stopped?'（已停止）':''}`
+  :total?`共 ${fmt(total)} 个音源 · 每 6 小时自动检查更新`:'');
+ return `<div class="src-probe-bar"><small>${esc(summary)}</small>
+ <span><button type="button" data-action="src-check-updates" ${total&&!state.sourceUpdateRun?'':'disabled'}>${state.sourceUpdateRun?'检查中…':'立即检查更新'}</button>
+ <button type="button" data-action="src-probe-owned" class="primary" ${total?'':'disabled'}>一键探活</button></span></div>`;
 }
 function updateOwnedProbeBar(){
  const bar=$('ownedProbeBar');if(bar)bar.innerHTML=ownedProbeBarView();
@@ -914,6 +935,10 @@ function sourceItemView(s){
  // probe runs, other rows' 重新探活 is disabled too — the batch owns
  // probing until it stops.
  const reprobeDisabled=probing||!!state.ownedProbeRun?.running;
+ // Edit/toggle/delete on a queued (not yet probing) row
+ // raced the batch: delete 404'd its probe, edit changed
+ // the script under the verdict being collected.
+ const batchDisabled=reprobeDisabled;
  const meta=[versionLabel(s.version),sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
   .filter(Boolean).join(' · ');
  return `<div class="src-item src-owned${s.enabled?'':' is-off'}" data-source-id="${s.id}">
@@ -923,7 +948,7 @@ function sourceItemView(s){
    <small class="src-meta" title="${esc(s.source_url||'')}">${esc(meta)}</small>
    ${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}
   </div>
-  <div class="src-actions">${button('src-reprobe',probing?'探活中…':'重新探活','',s.id,reprobeDisabled)}${button('src-edit','编辑','',s.id,probing)}${button('src-toggle',s.enabled?'停用':'启用','',s.id,probing)}${button('src-delete','删除','danger',s.id,probing)}</div>
+  <div class="src-actions">${button('src-reprobe',probing?'探活中…':'重新探活','',s.id,reprobeDisabled)}${button('src-edit','编辑','',s.id,batchDisabled)}${button('src-toggle',s.enabled?'停用':'启用','',s.id,batchDisabled)}${button('src-delete','删除','danger',s.id,batchDisabled)}</div>
  </div>`;
 }
 function sourcesView(){
@@ -1136,10 +1161,13 @@ async function importRepoItem(item,index,el){
    return;
   }
   const label=log.status==='skipped'?'未检测':'检测失败';
+  // The button stays disabled while the prompt is open:
+  // re-enabling it at once let a second click queue a
+  // duplicate force-import behind the first.
   modal('探活'+(log.status==='skipped'?'未完成':'未通过'),
    label+'：'+log.message+'。音源尚未入库；探活可能受区域或临时网络影响，确认无误可仍要导入。',
-   ()=>confirmRepoImport(item,index,state.repoEnabled,log,true),'',item.update?'仍要更新':'仍要导入');
-  if(el.isConnected){el.disabled=false;el.textContent=item.update?'更新':'导入'}
+   ()=>confirmRepoImport(item,index,state.repoEnabled,log,true),'',item.update?'仍要更新':'仍要导入',
+   {onClose:()=>{if(el.isConnected){el.disabled=false;el.textContent=item.update?'更新':'导入'}}});
  }catch(err){
   notify(err.message);
   updateRepoRow(index);
@@ -1297,6 +1325,31 @@ async function sourceAction(action,id,el){
   await probeAllOwnedSources();
   return;
  }
+ if(action==='src-check-updates'){
+  if(state.sourceUpdateRun)return;
+  state.sourceUpdateRun=true;state.sourceUpdateSummary='正在检查音源更新…';
+  updateOwnedProbeBar();
+  try{
+   const r=await api('audio-sources/check-updates',{});
+   if(r.running){state.sourceUpdateSummary='已有一轮更新检查在进行中';}
+   else{
+    const updated=r.results.filter(x=>x.status==='updated');
+    const failed=r.results.filter(x=>x.status==='failed');
+    const unchanged=r.results.filter(x=>x.status==='unchanged');
+    state.sourceUpdateSummary=`更新检查完成：已更新 ${fmt(updated.length)} · 无更新 ${fmt(unchanged.length)} · 失败保留旧版 ${fmt(failed.length)}`
+     +(updated.length?'；'+updated.map(x=>`「${x.name}」${x.message}`).join('；'):'')
+     +(failed.length?'；'+failed.map(x=>`「${x.name}」${x.message}`).join('；'):'');
+   }
+   notify(state.sourceUpdateSummary);
+  }catch(err){
+   state.sourceUpdateSummary='更新检查失败：'+err.message;
+   notify(state.sourceUpdateSummary);
+  }finally{
+   state.sourceUpdateRun=false;
+   await refresh();
+  }
+  return;
+ }
  if(action==='src-repo-import'){
   const index=Number(id),item=(state.repoItems||[])[index];
   if(!item||el.disabled)return;
@@ -1323,9 +1376,12 @@ async function sourceAction(action,id,el){
      <label>脚本内容<textarea id="srcScript" required rows="14" spellcheck="false"></textarea></label>
      <label class="row"><div>启用此音源</div><input type="checkbox" id="srcEnabled"></label>
      <div class="actions"><button type="button" id="srcEditTest">测试（静态校验）</button></div>
-     <p class="src-result" id="srcEditResult" aria-live="polite"></p>`,'保存');
+     <p class="src-result" id="srcEditResult" aria-live="polite"></p>`,'保存',{onOpen:()=>{
   $('modal').classList.add('wide');
   // Script/name go in via value properties, never innerHTML.
+  // In onOpen: when another dialog was open this modal was
+  // queued, and filling fields immediately wrote into (or
+  // crashed on) the previous dialog's elements.
   $('srcName').value=source.name;$('srcScript').value=source.script;$('srcEnabled').checked=source.enabled;
   $('srcEditTest').onclick=async e=>{
    if(!$('srcScript').value.trim()){$('srcEditResult').textContent='请先粘贴脚本内容，再点测试。';notify('脚本为空，请先粘贴脚本内容');return}
@@ -1336,6 +1392,7 @@ async function sourceAction(action,id,el){
    }catch(err){$('srcEditResult').textContent='校验未通过 · '+err.message}
    finally{e.target.disabled=false}
   };
+  }});
  }
 }
 

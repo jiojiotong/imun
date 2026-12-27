@@ -1546,6 +1546,15 @@ def probe_audio_source_media(value: AudioSourceProbeMedia):
     return audio_sources.probe_media(value.url, value.duration_ms)
 
 
+@router.post('/audio-sources/check-updates')
+async def check_audio_source_updates(value: EmptyBody):
+    # Manual round of the 6h auto-update check: re-fetch every
+    # enabled source with a stored source_url, store only a
+    # changed script that passes validation + server-side probe.
+    from . import source_updates
+    return await source_updates.check_all()
+
+
 @router.post('/audio-sources/test')
 def test_audio_source(value: AudioSourceTest):
     # Static validation only; the script is never executed on the server.

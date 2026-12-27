@@ -1975,6 +1975,267 @@ class QishuiAccount:
         page = await self.radio_feed_page_full(payload)
         return page[0] if page is not None else None
 
+    async def signed_pc_post(self, path, payload):
+        """One signed+cookie POST to /luna/pc/<path>; unwrapped body
+        dict or None. Same shape as signed_feed_page_full (full PC
+        query, X-SS-STUB, helios/medusa), for non-feed endpoints."""
+        if not self._logged_in:
+            return None
+        owner = getattr(self, '_account_id', None)
+        if not self.context:
+            await self._open()
+        jar_header = await self._cookie_header()
+        if not jar_header:
+            return None
+        params = [
+            ('aid', '386088'), ('app_name', 'luna_pc'), ('region', 'cn'),
+            ('geo_region', 'cn'), ('os_region', 'cn'), ('sim_region', ''),
+            ('device_id', self.device_id), ('cdid', ''), ('iid', self.install_id),
+            ('version_name', '3.7.0'), ('version_code', '30070000'),
+            ('channel', 'official'), ('build_mode', 'master'),
+            ('network_carrier', ''), ('ac', 'wifi'), ('tz_name', 'Asia/Shanghai'),
+            ('resolution', ''), ('device_platform', 'windows'),
+            ('device_type', 'Windows'), ('os_version', 'Windows 11'),
+            ('fp', self.device_id),
+        ]
+        params.sort()
+        url = ORIGIN + '/luna/pc/' + path + '?' + urlencode(params, quote_via=quote)
+        body = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                          separators=(',', ':'))
+        headers = {
+            'User-Agent': 'LunaPC/3.7.0(452316191)',
+            'x-luna-background-type': 'foreground',
+            'x-luna-is-background-req': '0', 'x-luna-is-local-user': '1',
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-SS-STUB': hashlib.md5(body.encode()).hexdigest().upper(),
+            'Cookie': jar_header,
+        }
+        try:
+            signed = await self._sign(url, headers, method='POST', body=body)
+        except Exception:
+            log.warning("qishui pc %s signer unavailable", path)
+            return None
+        for key, name in (('_ms_token', 'msToken'), ('_a_bogus', 'a_bogus')):
+            value = signed.pop(key, None)
+            if value:
+                url += f"&{name}={quote(value, safe='')}"
+        headers.update(signed)
+        try:
+            client = self._shared_client("_feed_client", timeout=12,
+                                         trust_env=False)
+            r = await client.post(url, content=body.encode(), headers=headers)
+        except Exception:
+            log.warning("qishui pc %s upstream unavailable", path)
+            return None
+        if getattr(self, '_account_id', None) != owner or not self._logged_in:
+            log.warning('qishui pc %s discarded: account changed', path)
+            return None
+        if r.status_code != 200 or not r.content or len(r.content) > 64 * 1024 * 1024:
+            log.warning("qishui pc %s upstream http=%s len=%s",
+                        path, r.status_code, len(r.content))
+            limiter = _limiter_error(r.status_code,
+                                     getattr(r, 'headers', {}) or {})
+            if limiter is not None:
+                raise limiter
+            return None
+        try:
+            data = unwrap(r.json())
+        except Exception:
+            log.warning("qishui pc %s unparseable body", path, exc_info=True)
+            return None
+        if status_failed(data):
+            log.warning("qishui pc %s upstream status_code=%s",
+                        path, data.get('status_code'))
+            return None
+        await self._absorb_response_cookies(r, owner)
+        return data
+
+    async def track_streams(self, track_id):
+        """Full-length playback streams for one track via the logged-in
+        account (POST /luna/pc/track_v2, Swift signedPCPost shape).
+        Returns [{url, bitrate, quality, format, size, duration_ms,
+        encrypted}] or None. Preview/restricted ranges are excluded;
+        encrypted (spade) streams are flagged, not decrypted here."""
+        data = await self.signed_pc_post('track_v2', {
+            'track_id': str(track_id), 'media_type': 'track',
+            'queue_type': 'favorite_track_playlist', 'scene_name': 'library',
+        })
+        if not data:
+            log.info('qishui track_v2 empty track=%s', track_id)
+            return None
+        streams = parse_track_streams(data)
+        if not streams:
+            # video_model sometimes arrives as an opaque string; the
+            # Swift client then follows track_player.url_player_info
+            # (GetPlayInfo) and parses PlayInfoList instead.
+            player = data.get('track_player') or {}
+            info_url = player.get('url_player_info') if isinstance(
+                player, dict) else None
+            if isinstance(info_url, str) and info_url.startswith('https://'):
+                host = info_url.split('/')[2].split(':')[0].lower()
+                if any(host == h or host.endswith('.' + h)
+                       for h in _MEDIA_HOSTS):
+                    try:
+                        client = self._shared_client(
+                            "_feed_client", timeout=12, trust_env=False)
+                        r = await client.get(info_url, headers={
+                            'User-Agent': 'Mozilla/5.0'})
+                        body = r.json() if r.status_code == 200 else {}
+                        result = body.get('Result') or body.get('result') or {}
+                        info = result.get('Data') or result.get('data') or {}
+                        streams = parse_track_streams({
+                            'track': data.get('track'),
+                            'track_player': {'video_model':
+                                             info.get('PlayInfoList')
+                                             or info.get('play_info_list')
+                                             or []}})
+                        log.info('qishui track_v2 player_info http=%s '
+                                 'streams=%d', r.status_code, len(streams))
+                    except Exception:
+                        log.warning('qishui track_v2 player_info failed',
+                                    exc_info=True)
+        log.info('qishui track_v2 track=%s keys=%s streams=%d '
+                 'encrypted=%d bitrates=%s', track_id,
+                 sorted(data.keys())[:12], len(streams),
+                 sum(1 for x in streams if x['encrypted']),
+                 [x['bitrate'] for x in streams])
+        return streams
+
+
+_MEDIA_HOSTS = ("douyin.com", "qishui.com", "douyinvod.com", "bytedance.com",
+                "bytedance.net", "bytecdn.cn", "bytecdntp.com", "snssdk.com",
+                "byted.org", "bytevcloud.com")
+
+
+def _num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_track_streams(data):
+    """Stream candidates from a track_v2 body (port of the Swift
+    client's playbackResources): full-duration only, preview ranges
+    excluded, spade-encrypted entries flagged via `encrypted`."""
+    if not isinstance(data, dict):
+        return []
+    seo = data.get('seo_track') if isinstance(data.get('seo_track'), dict) else {}
+    track = {}
+    for cand in (data.get('track'), data.get('track_info'), seo.get('track')):
+        if isinstance(cand, dict) and cand:
+            track = cand
+            break
+    player = data.get('track_player') or seo.get('track_player') or {}
+    if not isinstance(player, dict):
+        player = {}
+    full_ms = int(_num(track.get('duration')))
+    if full_ms <= 0:
+        return []
+    expiry = _num(player.get('expire_at'))
+    if expiry > 0 and expiry <= time.time():
+        return []
+    model = player.get('video_model')
+    for _ in range(3):
+        if not isinstance(model, str):
+            break
+        try:
+            model = json.loads(model)
+        except ValueError:
+            break
+    rng = track.get('playable_range') if isinstance(
+        track.get('playable_range'), dict) else {}
+    playable = _num(rng.get('duration'))
+    restricted = _num(rng.get('start')) != 0 or (
+        0 < playable < full_ms - 1000)
+    out = []
+
+    def collect(node, duration_ms, auth, depth):
+        if depth > 12:
+            return
+        if isinstance(node, list):
+            for entry in node:
+                collect(entry, duration_ms, auth, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        meta = node.get('video_meta') if isinstance(
+            node.get('video_meta'), dict) else {}
+        enc = {}
+        for key in ('encrypt_info', 'EncryptInfo', 'encryptInfo'):
+            if isinstance(node.get(key), dict):
+                enc = node[key]
+                break
+        own = auth
+        for key in ('play_auth', 'PlayAuth', 'spade_a'):
+            if isinstance(node.get(key), str) and node[key]:
+                own = node[key]
+                break
+        else:
+            for key in ('spade_a', 'SpadeA', 'spadeA', 'PlayAuth', 'play_auth'):
+                if isinstance(enc.get(key), str) and enc[key]:
+                    own = enc[key]
+                    break
+        dur = _num(node.get('video_duration') or node.get('duration')
+                   or node.get('Duration') or meta.get('duration'))
+        ms = (dur if dur > 1000 else dur * 1000) if dur > 0 else duration_ms
+        url = ''
+        for key in ('main_url', 'main_play_url', 'MainPlayUrl', 'MainUrl',
+                    'url', 'backup_url', 'backup_play_url', 'BackupPlayUrl',
+                    'BackupUrl', 'backup_url_1'):
+            value = node.get(key)
+            if isinstance(value, str) and value.startswith('https://'):
+                host = value.split('/')[2].split(':')[0].lower()
+                if any(host == h or host.endswith('.' + h)
+                       for h in _MEDIA_HOSTS):
+                    url = value
+                    break
+        if url and not restricted and ms >= full_ms - 1000:
+            rate = 0
+            for key in ('bitrate', 'Bitrate', 'BitRate'):
+                rate = int(_num(node.get(key)))
+                if rate:
+                    break
+            if not rate:
+                rate = int(_num(meta.get('bitrate')
+                                or meta.get('real_bitrate')))
+            if 0 < rate < 10000:  # kbps spelling
+                rate *= 1000
+            quality = ''
+            for src in (node, meta):
+                for key in ('quality', 'Quality', 'definition', 'gear_des_key'):
+                    if isinstance(src.get(key), str) and src[key]:
+                        quality = src[key]
+                        break
+                if quality:
+                    break
+            fmt = ''
+            for src in (node, meta):
+                for key in ('codec_type', 'format', 'Format', 'vtype'):
+                    if isinstance(src.get(key), str) and src[key]:
+                        fmt = src[key].lower()
+                        break
+                if fmt:
+                    break
+            out.append({
+                'url': url, 'bitrate': rate or None, 'quality': quality,
+                'format': fmt,
+                'size': int(_num(node.get('size') or node.get('Size')
+                                 or node.get('file_size') or meta.get('size'))),
+                'duration_ms': full_ms, 'encrypted': bool(own),
+            })
+        for child in node.values():
+            collect(child, ms, own, depth + 1)
+
+    collect(model, 0, '', 0)
+    # Same URL can appear via main+backup spellings; keep the richest.
+    best = {}
+    for item in out:
+        prev = best.get(item['url'])
+        if prev is None or (item['bitrate'] or 0) > (prev['bitrate'] or 0):
+            best[item['url']] = item
+    return sorted(best.values(), key=lambda x: x['bitrate'] or 0, reverse=True)
+
 # Module-level async facade preserves the legacy account(port, action) call style.
 _default: QishuiAccount | None = None
 last_stage = 'initialize'
@@ -2348,3 +2609,9 @@ async def playlist_detail(remote_id, cursor='', count=50):
     if not account:
         return None
     return await account.playlist_detail(remote_id, cursor, count)
+
+async def track_streams(track_id):
+    """Logged-in full-length streams for one qishui track; None when
+    not logged in or upstream fails."""
+    account = await _ensure_account()
+    return await account.track_streams(track_id) if account else None

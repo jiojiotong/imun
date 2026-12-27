@@ -33,6 +33,7 @@ from .lx_runtime import pool as lx_pool
 from .resolve import router as resolve_routes, warm_sources
 from . import song_cache
 from .song_cache import router as song_cache_routes
+from .own_source import router as own_source_routes
 from .db import (AudioSource, Base, Favorite, Playlist,
                  PlaylistIdempotency, PlaylistSong, SessionLocal,
                  User, db_session, engine, init_db)
@@ -181,12 +182,21 @@ async def lifespan(app: FastAPI):
     sync = asyncio.get_running_loop().run_in_executor(
         None, song_cache.sync_missing_to_nas)
     sync.add_done_callback(_startup_done('song cache NAS sync'))
+    # Audio-source auto-update: re-fetch enabled sources with a
+    # stored source_url every 6h (first round after warm-up);
+    # only a changed script that passes validation + probe is
+    # stored, failures keep the working script.
+    from . import source_updates
+    source_update = asyncio.create_task(source_updates.update_loop())
+    source_update.add_done_callback(
+        _startup_done('source update loop'))
     try:
         yield
     finally:
         worker.cancel()
         warm.cancel()
         account_warm.cancel()
+        source_update.cancel()
         # The NAS catch-up future was never cancelled or awaited:
         # stuck in a CIFS listdir/stat, its executor thread held
         # interpreter exit until docker escalated to SIGKILL.
@@ -201,6 +211,8 @@ async def lifespan(app: FastAPI):
             await warm
         with suppress(asyncio.CancelledError):
             await account_warm
+        with suppress(asyncio.CancelledError):
+            await source_update
         try:
             await asyncio.wait_for(asyncio.shield(sync), timeout=5)
         except (TimeoutError, asyncio.CancelledError):
@@ -389,6 +401,7 @@ app.include_router(auth_routes)
 app.include_router(admin_routes)
 app.include_router(resolve_routes)
 app.include_router(song_cache_routes)
+app.include_router(own_source_routes)
 
 @app.middleware('http')
 async def controls(request, call_next):

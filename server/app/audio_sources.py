@@ -324,6 +324,53 @@ def fetch_script_url(url):
     return canonical, fetch_direct_script(canonical)
 
 
+def fetch_update_script(url):
+    """(canonical_url, script) for re-fetching a STORED source_url.
+
+    Auto-update only ever re-reads an address the admin already
+    stored on a source row, so one narrow exception to the
+    https-only direct-link rule is safe here: an http address
+    whose exact host:port is on _PANEL_PORT_ALLOWLIST (the Hei
+    Music panel, which serves its frequently-updated script
+    only over http on :5000). The public-IP SSRF check still
+    applies, redirects must stay on that same host:port, and
+    every other http / non-standard-port address is refused
+    exactly as before -- this is not a general relaxation.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ScriptError("导入地址无效")
+    value = url.strip()
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise ScriptError("脚本直链无效")
+    if parts.scheme == "https":
+        return fetch_script_url(value)
+    if (parts.scheme != "http" or not parts.hostname
+            or parts.username or parts.password or parts.fragment
+            or (parts.hostname, port) not in _PANEL_PORT_ALLOWLIST):
+        raise ScriptError("脚本直链只允许 https 地址")
+    canonical = validate_public_url(value)
+    result = fetch_public(
+        canonical,
+        headers={"Accept": "application/javascript, text/plain, */*",
+                 "User-Agent": "imun-server audio-source update"},
+        max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT)
+    final = urlsplit(result["url"])
+    if (final.hostname, final.port) != (parts.hostname, port):
+        raise ScriptError("脚本直链重定向到其他地址，已拒绝")
+    code = result["status"]
+    if result["truncated"] and code == 200:
+        raise ScriptError("脚本超过 5 MB")
+    if code != 200:
+        raise ScriptError(f"下载音源失败（HTTP {code}）", status=502)
+    try:
+        return canonical, result["body"].decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ScriptError("脚本不是有效的 UTF-8 文本")
+
+
 # --- Repository browsing: fill in the repo address, pick a source to import ---
 # Any public GitHub repository the admin names. The listing comes from the
 # GitHub API (repo info for the default branch, then git trees); importing a
@@ -1227,7 +1274,19 @@ def _probe_http_client(timeout=None):
                             # pool; 32 keepalive evicted warm
                             # connections between a probe and the
                             # download segments that followed it.
-                            max_keepalive_connections=48)))
+                            max_keepalive_connections=48,
+                            # httpx's default keepalive_expiry is
+                            # 5s: between songs every lx.request
+                            # and probe re-paid TCP+TLS (measured
+                            # 2026-12-27: first probe to the
+                            # Qishui CDN 2.48s, reuse 0.26s; the
+                            # Molan backend handshake alone is
+                            # ~0.35s of its 1.2-1.9s answer).
+                            # 120s covers a song's prefetch batch
+                            # and the next tap; stale connections
+                            # surface as ordinary network errors
+                            # the race already handles.
+                            keepalive_expiry=120)))
     return _shared_probe_client
 
 

@@ -398,16 +398,22 @@ BACKGROUND_IDENTITY_CONCURRENCY = 4  # prefetch identity searches running
                                 # put at most 2 first-wave calls on
                                 # one searcher; foreground searches
                                 # bypass this cap
-IDENTITY_PHASE_DELAY = 0.3   # carried race gets a head start over searching;
-                            # qs carried sources almost never win in
-                            # production, so 0.7s was pure added latency
-                            # on every cold qs song. A qs-ONLY carried
-                            # race now skips the delay entirely (see
-                            # identity_phase): the search is the only
-                            # realistic path to a pick, and holding it
-                            # 0.3s behind a race that almost never wins
-                            # added that 0.3s to every cold qs resolve
-                            # (search 1.3-1.5s + pick race after it)
+IDENTITY_PHASE_DELAY = 0.3   # carried race gets a head start over searching.
+                            # Owner decision 2026-12-27: qs direct
+                            # (the catalog itself is Qishui, no
+                            # cross-platform identity match needed)
+                            # races FIRST, ahead of identity search
+                            # and alternate platforms -- including a
+                            # qs-only carried race and background
+                            # prefetch. The known cost is accepted:
+                            # the qs sources cap at 320k in practice
+                            # (Molan claims flac24bit, delivers
+                            # 320k), so a qs win can pre-empt a
+                            # genuine flac from another platform;
+                            # the upgrade race still hunts the
+                            # higher tier afterwards. qs failing or
+                            # timing out only costs this 0.3s before
+                            # the identity phase starts.
 SEARCHER_HEDGE_SECONDS = 1.8  # per platform only the healthiest searcher
                             # launches first; the second launches on its
                             # error/busy, on an answer with no exact hit,
@@ -3752,6 +3758,41 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
             candidate.delay = launch + (
                 0.0 if id(candidate) in first_wave_ids
                 else WAVE_DELAY if wave_delay is None else wave_delay)
+            if candidate.platform == "qs":
+                # qs direct races first (owner decision
+                # 2026-12-27): no second-wave demotion delay.
+                # But not every tier at once: measured
+                # 2026-12-27, one qs musicUrl call is one
+                # backend request (Molan qishui2.php answers
+                # in 1.2-1.9s whatever the tier, flac24bit
+                # slowest at 2.3-2.9s and proven fake), so
+                # launching all four tiers quadruples the
+                # load on that one backend and each tier
+                # then probes the same CDN host in parallel.
+                # The real tiers (flac, 320k) launch at once;
+                # 128k/flac24bit wait 1.2s -- release_delayed
+                # wakes them early if the real tiers all fail,
+                # and a confirmed qs win ends the race before
+                # they ever fire. Explicit quality and the
+                # upgrade hunt keep their desired tier at 0.
+                if upgrade_delays or candidate.token in (
+                        ("flac", "320k") if req.quality == "auto"
+                        else (req.quality, "320k")):
+                    candidate.delay = 0.0
+                else:
+                    candidate.delay = 1.2
+    # A qs source declaring ONLY a delayed tier (Feichangdao
+    # qs is 128k-only) must not sit out the delay: it is that
+    # source's whole qs offer.
+    qs_by_source = {}
+    for bucket in buckets.values():
+        for candidate in bucket:
+            if candidate.platform == "qs":
+                qs_by_source.setdefault(
+                    candidate.source["id"], []).append(candidate)
+    for group in qs_by_source.values():
+        if all(c.delay > 0 for c in group):
+            min(group, key=lambda c: c.rank).delay = 0.0
     return buckets
 
 
@@ -4453,6 +4494,16 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             now = time.monotonic()
             if live:
                 best_rank = min(item[0] for item in live)
+                if not prefer_tier_over_confirmed and any(
+                        item[3][0].platform == "qs"
+                        for item in live):
+                    # qs confirmed wins outright (owner decision
+                    # 2026-12-27): no tier grace/exposure floor
+                    # holding it for a claimed higher tier --
+                    # in the carried race that higher tier is
+                    # usually Molan's own fake flac. Upgrade
+                    # (prefer_tier_over_confirmed) still waits.
+                    break
                 if not any(c.rank < best_rank for c in pending.values()):
                     break
                 if grace_since is None:
@@ -6140,7 +6191,9 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         return hits, "answered"
 
     want_title = _normalized(_title_core_raw(req.title))
-    platform_pref = {p: i for i, p in enumerate(["tx", "kg", "kw", "wy", "mg", "qs"])}
+    # qs first (owner decision 2026-12-27): the catalog is Qishui
+    # itself, so a qs hit needs no cross-platform identity match.
+    platform_pref = {p: i for i, p in enumerate(["qs", "tx", "kg", "kw", "wy", "mg"])}
     # Prefer the platform whose musicUrl sources are healthiest right
     # now (production: kw wins while tx was preferred on paper, so a
     # tx pick raced dead sources first); static order breaks ties.
@@ -8208,18 +8261,20 @@ async def _resolve_track_inner(req, user_id, background=False,
         # race a head start: identity-search calls on the same
         # workers contend with the playback race, and most carried
         # races confirm inside the delay, so the search never fires.
-        # No delay when there is nothing carried to race (qs tracks)
-        # or the identity pick is already cached (no search cost).
-        # A qs-ONLY carried race gets no head start either: qs
-        # carried sources almost never win in production, so the
-        # delay never saved the search -- it only pushed the
-        # 1.3-1.5s kw search (and the pick race after it) 0.3s
-        # later on every cold qs song. Any other carried platform
-        # in the mix keeps the head start.
-        if carried_buckets and not background \
-                and set(carried) != {"qs"} \
-                and _identity_cache_peek(
-                    req, search_platforms) is None:
+        # qs direct races FIRST (owner decision 2026-12-27): a
+        # qs carried race gets the head start too -- foreground
+        # and background prefetch, and even when the identity
+        # pick is already cached (a cached pick's race starting
+        # at once was exactly how a cross-platform flac beat the
+        # qs 320k). Non-qs carried keeps the old rule (cached
+        # pick = no search cost = no delay). Upgrade is exempt:
+        # it exists to hunt the tier qs cannot deliver. qs
+        # failing only costs this 0.3s before identity starts.
+        if carried_buckets and not upgrade \
+                and ("qs" in carried
+                     or (not background
+                         and _identity_cache_peek(
+                             req, search_platforms) is None)):
             await asyncio.sleep(IDENTITY_PHASE_DELAY)
             if time.monotonic() >= budget_end:
                 return None
@@ -8448,7 +8503,15 @@ async def _resolve_track_inner(req, user_id, background=False,
                            key=lambda o: (o[0].rank, o[3]))
                 if not pending \
                         or not _below_desired(req, best[0].token) \
-                        or (phase_grace is None and not upgrade):
+                        or (phase_grace is None and not upgrade) \
+                        or (not upgrade
+                            and best[0].platform == "qs"):
+                    # qs confirmed wins outright (owner decision
+                    # 2026-12-27): no cross-phase higher-tier
+                    # grace holding playback/prefetch for a
+                    # cross-platform flac. Upgrade still waits
+                    # the sibling out -- hunting that tier is
+                    # its whole job.
                     break
                 if phase_grace is not None:
                     if fallback_deadline is None:

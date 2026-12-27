@@ -14,12 +14,12 @@ each reproduced at production constants before the fix:
   the 0.3s grace is judging, and a second-wave higher tier
   used to sleep through the whole grace).
 
-- A qs-only carried race held the identity search behind
-  IDENTITY_PHASE_DELAY (0.3s) even though qs carried sources
-  almost never win in production: the delay never saved the
-  search, it only pushed the 1.3-1.5s kw search and the pick
-  race 0.3s later on every cold qs song (2.12s -> 1.82s in
-  the probe). Any other carried platform keeps the head start.
+- Owner decision 2026-12-27 reversed the qs exception: qs
+  direct races FIRST (the catalog is Qishui itself), so a
+  qs-only carried race gets the IDENTITY_PHASE_DELAY head
+  start over the identity search like any other carried
+  platform, accepting that a qs 320k win can pre-empt a
+  cross-platform flac.
 """
 import asyncio
 import os
@@ -185,6 +185,91 @@ class EarlyLaunchTests(StateMixin):
         self.assertEqual(called, ["flac"])
 
 
+class QsFirstTests(StateMixin):
+    """qs direct races first (owner decision 2026-12-27)."""
+
+    def test_qs_real_tiers_launch_at_zero_delay(self):
+        # One qs call = one backend request (Molan measured
+        # 1.2-1.9s per tier, flac24bit slowest and fake), so
+        # only the real tiers fire at once; 128k/flac24bit
+        # wait for release_delayed / the 1.2s mark.
+        sources = [{"id": 1, "name": "molan", "script_hash": "h1",
+                    "capabilities": {"qs": {
+                        "actions": ["musicUrl"],
+                        "qualitys": ["128k", "320k", "flac",
+                                     "flac24bit"]}}}]
+        caps = {1: sources[0]["capabilities"]}
+        buckets = R._build_buckets(
+            req(platform="qs", platform_id="q1"), sources, caps,
+            {"qs": "q1"})
+        delays = {c.token: c.delay
+                  for bucket in buckets.values() for c in bucket}
+        self.assertEqual(delays, {"flac": 0.0, "320k": 0.0,
+                                  "128k": 1.2, "flac24bit": 1.2})
+
+    def test_qs_128k_only_source_not_delayed(self):
+        sources = [{"id": 1, "name": "feichangdao",
+                    "script_hash": "h1",
+                    "capabilities": {"qs": {
+                        "actions": ["musicUrl"],
+                        "qualitys": ["128k"]}}}]
+        caps = {1: sources[0]["capabilities"]}
+        buckets = R._build_buckets(
+            req(platform="qs", platform_id="q1"), sources, caps,
+            {"qs": "q1"})
+        delays = [c.delay for bucket in buckets.values()
+                  for c in bucket]
+        self.assertEqual(delays, [0.0])
+
+    def test_probe_client_keepalive_covers_song_gap(self):
+        # httpx default keepalive_expiry is 5s; measured first
+        # probe to the Qishui CDN 2.48s vs 0.26s on reuse.
+        from app import audio_sources
+        captured = {}
+        real = audio_sources._pinned_transport
+
+        def factory(**kwargs):
+            captured.update(kwargs)
+            return real(**kwargs)
+
+        saved = audio_sources._shared_probe_client
+        audio_sources._shared_probe_client = None
+        try:
+            with patch.object(audio_sources, "_pinned_transport",
+                              factory):
+                audio_sources._probe_http_client()
+            self.assertGreaterEqual(
+                captured["limits"].keepalive_expiry, 120)
+        finally:
+            client = audio_sources._shared_probe_client
+            audio_sources._shared_probe_client = saved
+            if client is not None and client is not saved:
+                client.close()
+
+    def test_qs_confirmed_does_not_wait_higher_tier(self):
+        # qs 320k live at ~0.15s; a cross-platform flac would
+        # land at 0.5s, inside the background grace/exposure.
+        # qs wins outright now, race ends at the qs win.
+        async def run():
+            t0 = time.monotonic()
+            buckets = {
+                0: [cand(2, "flac", 0, 0.0, platform="kw")],
+                2: [cand(1, "320k", 2, 0.0, platform="qs")]}
+            behaviour = lambda i, t: (  # noqa: E731
+                (0.1, "https://cdn.example/x.mp3") if t == "320k"
+                else (0.45, "https://cdn.example/x.flac"))
+            with patch.object(R.pool, "call",
+                              fake_pool(behaviour)), \
+                    patch.object(R, "_probe", ok_probe):
+                outcome = await R._race_buckets(
+                    buckets, req(), t0 + 9, [], background=True)
+            return outcome, time.monotonic() - t0
+        outcome, elapsed = asyncio.run(run())
+        self.assertEqual(outcome[0].platform, "qs")
+        self.assertEqual(outcome[0].token, "320k")
+        self.assertLess(elapsed, 0.4, elapsed)
+
+
 class QsPhaseDelayTests(StateMixin):
     def resolve_qs_or_wy(self, carried_platform):
         sources = [{"id": 1, "name": "s1", "script_hash": "h1",
@@ -235,10 +320,13 @@ class QsPhaseDelayTests(StateMixin):
             return status, starts["search"] - t0
         return asyncio.run(run())
 
-    def test_qs_only_carried_search_starts_at_once(self):
+    def test_qs_only_carried_gets_head_start(self):
+        # qs direct first (2026-12-27): identity search waits
+        # out the head start behind the qs carried race.
         status, search_start = self.resolve_qs_or_wy("qs")
         self.assertEqual(status, 200)
-        self.assertLess(search_start, 0.2, search_start)
+        self.assertGreaterEqual(
+            search_start, R.IDENTITY_PHASE_DELAY - 0.05)
 
     def test_wy_carried_keeps_head_start(self):
         status, search_start = self.resolve_qs_or_wy("wy")
