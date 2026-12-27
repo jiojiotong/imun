@@ -899,6 +899,16 @@ def _resolve_host(host):
     return list(addresses)
 
 
+# Exact host:port pairs a known source's own panel listens on a
+# non-standard port (Hei Music聚合源 fetches its runtime config from
+# its panel at :5000 and fails closed without it; every music
+# endpoint it then calls is standard-port). This is deliberately
+# NOT a general non-standard-port allowance: scripts still cannot
+# reach arbitrary ports, and the public-IP check below still
+# applies to these hosts.
+_PANEL_PORT_ALLOWLIST = {("154.217.245.200", 5000)}
+
+
 def validate_public_url(url):
     """http/https public addresses only; every resolved IP must be global."""
     if not isinstance(url, str):
@@ -914,7 +924,9 @@ def validate_public_url(url):
         raise ScriptError("地址无效")
     if (parts.scheme not in ("http", "https") or not parts.hostname
             or parts.username or parts.password
-            or port not in (None, 80, 443)):
+            or (port not in (None, 80, 443)
+                and (parts.hostname, port)
+                not in _PANEL_PORT_ALLOWLIST)):
         raise ScriptError("只允许访问公网 http/https 地址")
     host = parts.hostname
     try:
