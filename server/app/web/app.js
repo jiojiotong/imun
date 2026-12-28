@@ -357,6 +357,7 @@ async function refresh(){
     if(state.scrollPlatform){state.scrollPlatform=false;saveUI();
      $('platformAccounts')?.scrollIntoView({behavior:'smooth',block:'start'})}}
    $('updated').textContent='更新于 '+stamp(Date.now()/1000);
+   if(tab==='sources')resumeSourceUpdatePoll();
  }catch(err){if(n===state.task){$('updated').textContent='暂时无法更新';if(tab==='users'){
     state.people={items:[],page:1,total:0};state.page=1;
     $('content').innerHTML=users();document.querySelector('#content .empty').textContent=err.message;
@@ -803,16 +804,15 @@ function mountAccounts(){
 function repoItemDone(item){
  if(item.imported)return true;
  // A direct link is done only when the exact script is stored; a
- // same-name older version must stay actionable as 更新.
- if(item.direct)return (state.sources||[]).some(s=>s.source_url===item.url
-  &&(!item.sha||s.git_blob_sha===item.sha)
-  ||(item.sha&&s.git_blob_sha===item.sha));
- return (state.sources||[]).some(s=>s.source_url===item.url
-  ||(item.sha&&s.git_blob_sha===item.sha)
+ // same-name older version must stay actionable as 更新. The
+ // list no longer carries source_url (panel keys, dig round 8):
+ // exact-script sha and name+version are the local signals,
+ // the server preview's imported flag is the URL signal.
+ if(item.direct)return !!(item.sha&&(state.sources||[]).some(
+  s=>s.git_blob_sha===item.sha));
+ return (state.sources||[]).some(s=>(item.sha&&s.git_blob_sha===item.sha)
   ||(item.version&&s.version===item.version
-     &&((s.source_url||'').includes('/'+item.name+'/')
-        ||(s.source_url||'').includes('/'+encodeURIComponent(item.name)+'/')
-        ||s.name.toLowerCase()===item.name.toLowerCase()
+     &&(s.name.toLowerCase()===item.name.toLowerCase()
         // Separator boundary, like the server preview: item
         // "fish" must not read as imported because "fish_music"
         // at the same version is in the library. Index into
@@ -918,13 +918,19 @@ function repoListView(){
  ${latest.length?`<h3 class="src-group">最新版 <span>${fmt(latest.length)}</span></h3><div class="src-list">${latest.map(([item,index])=>repoItemView(item,index)).join('')}</div>`:''}
  ${older.length?`<details class="repo-older" ${state.repoOlderOpen?'open':''}><summary>历史版本 <span>${fmt(older.length)}</span></summary><div class="src-list">${older.map(([item,index])=>repoItemView(item,index)).join('')}</div></details>`:''}`;
 }
-function sourceOrigin(url){
- if(!url)return '手动添加';
+function sourceOrigin(source){
+ // Host/panel label only (dig round 8): the list row carries
+ // source_origin from the server; a raw URL (detail/write
+ // responses) is reduced to host[:port] here. Path and query
+ // can carry a panel key and never render.
+ if(source&&typeof source==='object')
+  return source.source_origin||(source.has_source_url?'直链':'手动添加');
+ if(!source)return '手动添加';
  try{
-  const u=new URL(url);
-  const parts=u.pathname.split('/').filter(Boolean);
-  return (u.hostname==='raw.githubusercontent.com'?'GitHub':u.hostname)+' · '+parts.slice(-2).join('/');
- }catch(e){return url}
+  const u=new URL(source);
+  if(u.hostname==='raw.githubusercontent.com')return 'GitHub';
+  return u.port?u.hostname+':'+u.port:u.hostname;
+ }catch(e){return '直链'}
 }
 function sourceItemView(s){
  const log=state.sourceProbeLogs[s.id];
@@ -938,7 +944,7 @@ function sourceItemView(s){
  // raced the batch: delete 404'd its probe, edit changed
  // the script under the verdict being collected.
  const batchDisabled=reprobeDisabled;
- const meta=[versionLabel(s.version),sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
+ const meta=[versionLabel(s.version),sourceOrigin(s),'更新于 '+stamp(s.updated_at)]
   .filter(Boolean).join(' · ');
  // Last auto-update verdict (admin-only field): status, failure
  // streak, next due and reason, so a source silently sitting in
@@ -1299,6 +1305,53 @@ async function probeAllOwnedSources(){
  notify(`已导入音源探活${summary.stopped?'已停止':'完成'}：正常 ${summary.ok} · 失败 ${summary.failed} · 未检测 ${summary.skipped}，能力标签已更新`);
  await refresh();
 }
+function sourceUpdateProgressText(r){
+ const done=fmt(r.done||0),total=fmt(r.total||0);
+ return `正在检查音源更新… ${done}/${total}`
+  +(r.current?` · 当前「${r.current}」`:'');
+}
+async function pollSourceUpdates(r){
+ // Poll the background round to settlement, showing
+ // done/total/current and the incremental ledger (dig
+ // round 8). Cap matches the server's round-stale bound;
+ // a still-running round resumes on the next refresh.
+ for(let i=0;r.running&&i<900;i++){
+  state.sourceUpdateSummary=sourceUpdateProgressText(r);
+  updateOwnedProbeBar();
+  await new Promise(resolve=>setTimeout(resolve,2000));
+  r=await api('audio-sources/check-updates/status');
+ }
+ if(r.results_stale||(r.running&&r.round_kind==='timer'))
+  state.sourceUpdateSummary='定时更新检查正在后台进行中，稍后刷新查看各音源状态';
+ else if(r.error&&!r.results?.length)state.sourceUpdateSummary=r.error;
+ else if(r.running)
+  state.sourceUpdateSummary='更新检查仍在后台进行中，稍后刷新查看';
+ else{
+  const updated=r.results.filter(x=>x.status==='updated');
+  const failed=r.results.filter(x=>x.status==='failed');
+  const unchanged=r.results.filter(x=>x.status==='unchanged');
+  const skipped=r.results.filter(x=>x.status==='skipped');
+  state.sourceUpdateSummary=`更新检查完成：已更新 ${fmt(updated.length)} · 无更新 ${fmt(unchanged.length)} · 失败保留旧版 ${fmt(failed.length)} · 跳过 ${fmt(skipped.length)}`
+   +(updated.length?'；'+updated.map(x=>`「${x.name}」${x.message}`).join('；'):'')
+   +(failed.length?'；'+failed.map(x=>`「${x.name}」${x.message}`).join('；'):'');
+ }
+ notify(state.sourceUpdateSummary);
+}
+async function resumeSourceUpdatePoll(){
+ // Page reload / tab return during a round: pick the
+ // polling back up instead of showing a dead button
+ // state until the next manual click (dig round 8).
+ if(state.sourceUpdateRun)return;
+ let r;
+ try{r=await api('audio-sources/check-updates/status')}
+ catch(e){return}
+ if(!r.running)return;
+ state.sourceUpdateRun=true;
+ updateOwnedProbeBar();
+ try{await pollSourceUpdates(r)}
+ catch(err){state.sourceUpdateSummary='更新检查失败：'+err.message}
+ finally{state.sourceUpdateRun=false;await refresh()}
+}
 async function sourceAction(action,id,el){
  if(action==='src-mode'){
   if(state.importMode===id)return;
@@ -1341,39 +1394,11 @@ async function sourceAction(action,id,el){
   state.sourceUpdateRun=true;state.sourceUpdateSummary='正在检查音源更新…';
   updateOwnedProbeBar();
   try{
-   let r=await api('audio-sources/check-updates',{});
-   // started=false: another round (usually the timer) already
-   // holds the lock. Its results are not ours to summarise --
-   // the status used to hand back the previous manual round's
-   // ledger and the console reported that old账 as this round.
-   if(r.started===false){
-    state.sourceUpdateSummary=r.round_kind==='timer'
-     ?'定时更新检查正在后台进行中，稍后刷新查看各音源状态'
-     :'已有一轮更新检查在进行中，稍后刷新查看';
-    notify(state.sourceUpdateSummary);
-    return;
-   }
-   // Async round: poll status until it settles instead of
-   // holding one request for the whole serial check.
-   for(let i=0;r.running&&i<300;i++){
-    await new Promise(resolve=>setTimeout(resolve,2000));
-    r=await api('audio-sources/check-updates/status');
-    if(r.running)state.sourceUpdateSummary='正在检查音源更新…（后台进行中）';
-    updateOwnedProbeBar();
-   }
-   if(r.results_stale||r.round_kind==='timer'){state.sourceUpdateSummary='定时更新检查正在后台进行中，稍后刷新查看各音源状态';}
-   else if(r.error&&!r.results?.length){state.sourceUpdateSummary=r.error;}
-   else if(r.running){state.sourceUpdateSummary='更新检查仍在后台进行中，稍后刷新查看';}
-   else{
-    const updated=r.results.filter(x=>x.status==='updated');
-    const failed=r.results.filter(x=>x.status==='failed');
-    const unchanged=r.results.filter(x=>x.status==='unchanged');
-    const skipped=r.results.filter(x=>x.status==='skipped');
-    state.sourceUpdateSummary=`更新检查完成：已更新 ${fmt(updated.length)} · 无更新 ${fmt(unchanged.length)} · 失败保留旧版 ${fmt(failed.length)} · 跳过 ${fmt(skipped.length)}`
-     +(updated.length?'；'+updated.map(x=>`「${x.name}」${x.message}`).join('；'):'')
-     +(failed.length?'；'+failed.map(x=>`「${x.name}」${x.message}`).join('；'):'');
-   }
-   notify(state.sourceUpdateSummary);
+   const r=await api('audio-sources/check-updates',{});
+   // started=false: another round already holds the lock.
+   // Poll its progress anyway (results stay the server's
+   // to summarise: a timer round's ledger is not ours).
+   await pollSourceUpdates(r);
   }catch(err){
    state.sourceUpdateSummary='更新检查失败：'+err.message;
    notify(state.sourceUpdateSummary);
@@ -1401,9 +1426,16 @@ async function sourceAction(action,id,el){
    async()=>{await api(`audio-sources/${id}/delete`,{expected_updated_at:source.updated_at});return `已删除音源「${source.name}」`},'','删除');
  }
  if(action==='src-edit'){
+  // The list row is lightweight (no script); fetch the
+  // detail row on demand (dig round 8).
+  el.disabled=true;
+  let detail;
+  try{detail=await api(`audio-sources/${id}`)}
+  catch(err){notify(err.message);if(el.isConnected)el.disabled=false;return}
+  if(el.isConnected)el.disabled=false;
   modal('编辑音源','保存后，启用的音源将在 App 下次同步时更新。',async()=>{
    if(!$('srcScript').value.trim())throw Error('脚本为空，请粘贴脚本内容');
-   const saved=await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked,expected_updated_at:source.updated_at});
+   const saved=await api(`audio-sources/${id}`,{name:$('srcName').value.trim(),script:$('srcScript').value,enabled:$('srcEnabled').checked,expected_updated_at:detail.updated_at});
    return `已保存音源「${saved.name||source.name}」`;
   },`<label>名称<input id="srcName" maxlength="200" placeholder="可空，默认取脚本头部 @name"></label>
      <label>脚本内容<textarea id="srcScript" required rows="14" spellcheck="false"></textarea></label>
@@ -1415,7 +1447,7 @@ async function sourceAction(action,id,el){
   // In onOpen: when another dialog was open this modal was
   // queued, and filling fields immediately wrote into (or
   // crashed on) the previous dialog's elements.
-  $('srcName').value=source.name;$('srcScript').value=source.script;$('srcEnabled').checked=source.enabled;
+  $('srcName').value=detail.name;$('srcScript').value=detail.script||'';$('srcEnabled').checked=detail.enabled;
   $('srcEditTest').onclick=async e=>{
    if(!$('srcScript').value.trim()){$('srcEditResult').textContent='请先粘贴脚本内容，再点测试。';notify('脚本为空，请先粘贴脚本内容');return}
    e.target.disabled=true;$('srcEditResult').textContent='正在校验…';

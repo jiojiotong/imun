@@ -1,4 +1,5 @@
 from datetime import datetime
+import ipaddress as _ipaddress
 import json
 import re as _re
 import logging
@@ -63,6 +64,49 @@ def clean_url(value: str) -> str:
                 r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?",
                 label) for label in labels):
             return ""
+    # Private/loopback cover hosts (dig round 7): a stored
+    # cover pointing at 127.0.0.1 / 192.168.x / localhost /
+    # *.local is never a CDN cover -- it is a client payload
+    # aiming the phone (or a server-side fetcher) at the LAN.
+    # Numeric spellings (2130706433, 0x7f000001, 0177.0.0.1)
+    # decode inet_aton-style before judging.
+    bare_host = host_name.strip("[]").lower().removesuffix(".")
+    if bare_host == "localhost" \
+            or bare_host.endswith((".localhost", ".local",
+                                   ".internal", ".home.arpa")):
+        return ""
+    address = None
+    try:
+        address = _ipaddress.ip_address(bare_host)
+    except ValueError:
+        parts = bare_host.split(".")
+        if 1 <= len(parts) <= 4 and all(
+                _re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", part)
+                for part in parts):
+            try:
+                values = [int(part, 0) if part.lower().startswith(
+                    "0x") else int(part, 8)
+                    if len(part) > 1 and part.startswith("0")
+                    else int(part) for part in parts]
+                if len(values) == 1:
+                    packed = values[0]
+                    if 0 <= packed <= 0xFFFFFFFF:
+                        address = _ipaddress.IPv4Address(packed)
+                elif all(0 <= value <= 255
+                         for value in values[:-1]) \
+                        and 0 <= values[-1] < 256 ** (
+                            5 - len(values)):
+                    packed = values[-1]
+                    for index, value in enumerate(values[:-1]):
+                        packed += value << (24 - 8 * index)
+                    address = _ipaddress.IPv4Address(packed)
+            except ValueError:
+                address = None
+    if address is not None and (
+            address.is_private or address.is_loopback
+            or address.is_link_local or address.is_multicast
+            or address.is_reserved or address.is_unspecified):
+        return ""
     if host_port.group(2) and not 1 <= int(host_port.group(2)) <= 65535:
         return ""
     if url.startswith("http://"):

@@ -87,6 +87,7 @@ def exercise():
     song = {'title': '缓存歌', 'artists': ['甲'], 'duration_ms': 20000,
             'platform': 'wy', 'platform_id': 'song1'}
     with TestClient(app, base_url='https://testserver') as client:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         with SessionLocal() as db:
             db.add(AudioSource(
                 name='cache-src', script=SCRIPT, version='1', enabled=True,
@@ -608,7 +609,8 @@ def exercise():
         assert response.json()['quality'] == '320k', response.text
         wait_for(lambda: list(local.glob('wy_song320_flac_*.flac')),
                  '320k upgrade race downloads flac', timeout=20)
-        attempt = resolve_module._upgrade_attempts.get(digest320)
+        attempt = resolve_module._upgrade_attempts.get(
+            resolve_module._upgrade_digest(req320))
         assert attempt is not None and attempt[1] == \
             resolve_module.UPGRADE_RETRY_SECONDS_320K, attempt
         response = client.post('/v1/me/resolve', json=song320,

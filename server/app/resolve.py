@@ -933,6 +933,20 @@ _tier_latency = {}         # (source_id, script_hash, platform,
                                # waited median 4.55s)
 _prefetch_satisfied = {}   # no-duration digest|quality -> monotonic
                                # expiry of the last 200 prefetch
+_prefetch_satisfied_file = {}  # same key -> monotonic expiry, for
+_prefetch_satisfied_desired = {}  # same key -> expiry, desired-tier
+                               # file hit: satisfied with no spell
+                               # and no warm address (dig round 8:
+                               # an auto flac24bit file hit noted
+                               # nothing, so every rewarm batch
+                               # re-paid the multi-digest lookup
+                               # plus the NAS better-pick stat)
+                               # 200s served from the file cache
+                               # (no warm address to re-check): a
+                               # 320k-only song's file hit never
+                               # satisfied the address check, so
+                               # every rewarm batch re-queued it
+                               # (dig round 7)
 _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
                                # written from unwrap fetch threads
 _identity_cache = {}
@@ -2417,6 +2431,10 @@ _MAINTENANCE_RE = re.compile(
     re.I)
 MAINTENANCE_MIN_BENCH_SECONDS = 3600
 MAINTENANCE_MAX_BENCH_SECONDS = 24 * 3600
+# An explicit end already in the past (the panel is late, or
+# the message is stale): probe again soon instead of benching
+# a full hour past the announced recovery (dig round 7).
+MAINTENANCE_PAST_PROBE_SECONDS = 600
 
 
 def _maintenance_bench_seconds(text, now_wall=None):
@@ -2511,7 +2529,46 @@ def _maintenance_bench_seconds(text, now_wall=None):
                         target += timedelta(days=1)
                 seconds = target.timestamp() - now_wall
                 if seconds <= 0:
-                    seconds = MAINTENANCE_MIN_BENCH_SECONDS
+                    # Explicit date+clock already past: the
+                    # announced end came and went, so this is
+                    # a short re-probe, not a fresh 1h bench.
+                    seconds = MAINTENANCE_PAST_PROBE_SECONDS
+            except ValueError:
+                seconds = None
+    if seconds is None:
+        # Date with no clock ("预计12月30日恢复"): bench to the
+        # end of that date (capped 24h below) instead of the 1h
+        # floor re-knocking hourly through the announced spell;
+        # a date already past is the short re-probe.
+        date_match = re.search(
+            r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text) \
+            or re.search(r"(\d{1,2})月(\d{1,2})日", text)
+        if date_match:
+            now_wall = time.time() if now_wall is None \
+                else now_wall
+            tz = timezone(timedelta(hours=8))
+            now_local = datetime.fromtimestamp(now_wall, tz)
+            try:
+                if len(date_match.groups()) == 3:
+                    target = datetime(
+                        int(date_match.group(1)),
+                        int(date_match.group(2)),
+                        int(date_match.group(3)), tzinfo=tz)
+                else:
+                    target = datetime(
+                        now_local.year,
+                        int(date_match.group(1)),
+                        int(date_match.group(2)), tzinfo=tz)
+                    if target.date() < now_local.date():
+                        rolled = target.replace(
+                            year=now_local.year + 1)
+                        if rolled - now_local <= timedelta(days=7):
+                            target = rolled
+                if target.date() < now_local.date():
+                    seconds = MAINTENANCE_PAST_PROBE_SECONDS
+                else:
+                    seconds = (target + timedelta(days=1)
+                               ).timestamp() - now_wall
             except ValueError:
                 seconds = None
     if seconds is None:
@@ -2576,22 +2633,39 @@ def _maintenance_benched(source):
     return until > time.monotonic()
 
 
-def _grace_cut_benched(source, platform):
+def _grace_cut_benched(source, platform, token=None):
+    """Benched for this tier (token=None: any tier, for legacy
+    callers/tests). Streaks are per claimed tier (dig round 7):
+    a source whose flac candidate is cut race after race but
+    whose 320k delivers fast used to clear the whole streak
+    with every low delivery and never bench, while the bench
+    it did earn also blocked its working low tier."""
     _load_bench()
     if not source or source.get("id") is None:
         return False
+    now = time.monotonic()
     with _dead_lock:
-        until = _grace_cut_until.get(
-            (source["id"], source.get("script_hash"), platform), 0)
-    return until > time.monotonic()
+        for key, until in _grace_cut_until.items():
+            if until <= now or key[0] != source["id"] \
+                    or key[1] != source.get("script_hash") \
+                    or key[2] != platform:
+                continue
+            # key[3] is the tier; None is a pre-round-7 legacy
+            # row whose tier is unknown, applying to all.
+            if token is None or len(key) < 4 \
+                    or key[3] is None or key[3] == token:
+                return True
+    return False
 
 
 def _note_grace_cut(candidate):
-    """One fair-exposure grace cut for this source+platform.
+    """One fair-exposure grace cut for this source+platform+tier.
 
-    Counted once per race by the caller. At the threshold the
-    source+platform benches on the ladder; a delivery (live or
-    unconfirmed) clears the streak via _clear_grace_cut."""
+    Counted once per race by the caller. At the threshold that
+    tier benches on the ladder; a delivery (live or
+    unconfirmed) at that tier or above clears the streak via
+    _clear_grace_cut -- a low-tier delivery proves nothing
+    about the flac candidate that keeps arriving late."""
     source = candidate.source
     if not source or source.get("id") is None \
             or candidate.undeclared or candidate.delivered:
@@ -2602,7 +2676,7 @@ def _note_grace_cut(candidate):
     _load_bench()
     now = time.monotonic()
     key = (source["id"], source.get("script_hash"),
-           candidate.platform)
+           candidate.platform, candidate.token)
     with _dead_lock:
         streak, last = _grace_cut_streak.get(key, (0, 0.0))
         streak = streak + 1 \
@@ -2618,18 +2692,35 @@ def _note_grace_cut(candidate):
     _schedule_bench_flush()
     if bench:
         log.info("grace-cut bench source=%s platform=%s "
-                 "streak=%d for %ds", source.get("name"),
-                 candidate.platform, streak, bench)
+                 "quality=%s streak=%d for %ds",
+                 source.get("name"), candidate.platform,
+                 candidate.token, streak, bench)
 
 
-def _clear_grace_cut(source, platform):
+def _clear_grace_cut(source, platform, token=None):
+    """A delivery clears its own tier's streak and below (the
+    same bytes prove those tiers arrive in time); it proves
+    nothing about a higher tier's late arrivals, so a 320k
+    delivery no longer clears a flac streak (dig round 7).
+    token=None clears every tier (legacy callers)."""
     if not source or source.get("id") is None:
         return
-    key = (source["id"], source.get("script_hash"), platform)
+    rank = TOKEN_ORDER.index(token) if token in TOKEN_ORDER \
+        else None
+    changed = False
     with _dead_lock:
-        changed = _grace_cut_streak.pop(key, None) is not None
-        changed = _grace_cut_until.pop(key, None) is not None \
-            or changed
+        for table in (_grace_cut_streak, _grace_cut_until):
+            for key in list(table):
+                if key[0] != source["id"] \
+                        or key[1] != source.get("script_hash") \
+                        or key[2] != platform:
+                    continue
+                tier = key[3] if len(key) > 3 else None
+                if rank is None or tier is None and rank >= 2 \
+                        or tier in TOKEN_ORDER \
+                        and TOKEN_ORDER.index(tier) <= rank:
+                    table.pop(key, None)
+                    changed = True
     if changed:
         _schedule_bench_flush()
 
@@ -2794,27 +2885,30 @@ def _load_bench():
     # returning early mid-merge read "not benched" for a
     # searcher the file was about to restore.
     global _bench_mtime_checked_at
-    if _bench_loaded:
-        # Deploy-overlap reload: another process sharing the
-        # cache volume flushed newer benches after our load.
-        # Stat at most every 5s (this runs on hot paths); a
-        # changed mtime re-merges the file so neither side's
-        # verdicts are lost to the other's snapshot.
-        now = time.monotonic()
-        if now - _bench_mtime_checked_at < 5.0:
-            return
-        _bench_mtime_checked_at = now
-        try:
-            mtime = _bench_path().stat().st_mtime
-        except OSError:
-            return
-        if _bench_file_mtime is not None \
-                and mtime <= _bench_file_mtime:
-            return
-        with _bench_lock:
-            _load_bench_locked(reload=True)
-        return
+    # Whole check under the lock (dig round 8): the mtime
+    # throttle/read used to race _flush_bench's own replace +
+    # mtime stamp, so our own write self-triggered a reload
+    # merge, and two loaders could both merge the same file.
     with _bench_lock:
+        if _bench_loaded:
+            # Deploy-overlap reload: another process sharing
+            # the cache volume flushed newer benches after
+            # our load. Stat at most every 5s (this runs on
+            # hot paths); a changed mtime re-merges the file
+            # so neither side's verdicts are lost.
+            now = time.monotonic()
+            if now - _bench_mtime_checked_at < 5.0:
+                return
+            _bench_mtime_checked_at = now
+            try:
+                mtime = _bench_path().stat().st_mtime
+            except OSError:
+                return
+            if _bench_file_mtime is not None \
+                    and mtime <= _bench_file_mtime:
+                return
+            _load_bench_locked(reload=True)
+            return
         _load_bench_locked()
 
 
@@ -3010,9 +3104,15 @@ def _load_bench_locked(reload=False):
                 _maintenance_until.get((key[0], key[1]), 0), exp)
         restored += 1
     for row in (data.get("grace_cut") or [])[-512:]:
-        key = key_of(row, 6)
+        # Width 7 carries the tier (dig round 7); width 6 is a
+        # legacy tier-less row, restored with tier None.
+        key = key_of(row, 7) or key_of(row, 6)
         if key is None:
             continue
+        tier = row[6] if len(row) == 7 else None
+        if tier is not None and tier not in TOKEN_ORDER:
+            continue
+        key = key + (tier,)
         exp, streak = until(row[3]), streak_of(row[4])
         last = mono(row[5])
         with _dead_lock:
@@ -3026,6 +3126,28 @@ def _load_bench_locked(reload=False):
                     and streak > _grace_cut_streak.get(
                         key, (0, 0))[0]:
                 _grace_cut_streak[key] = (streak, last)
+    for row in (data.get("upgrade") or [])[-1024:]:
+        # [no-duration digest, wall expiry, spell seconds]:
+        # proven-absent / inconclusive spells survive a restart
+        # instead of every 320k-only song re-racing on the
+        # first rewarm batch after a deploy (dig round 7).
+        if not isinstance(row, list) or len(row) != 3 \
+                or not isinstance(row[0], str) or not row[0]:
+            continue
+        exp = until(row[1])
+        spell = row[2]
+        if exp is None or not isinstance(spell, (int, float)) \
+                or isinstance(spell, bool) \
+                or not 0 < spell <= 7 * 86400:
+            continue
+        current = _upgrade_attempts.get(row[0])
+        current_until = (current[0] + current[1]
+                         if isinstance(current, tuple)
+                         else 0.0)
+        if exp > current_until:
+            _upgrade_attempts[row[0]] = (exp - float(spell),
+                                         float(spell))
+            restored += 1
     for row in (data.get("tier_latency") or [])[-512:]:
         key = key_of(row, 5)
         if key is None or row[3] not in TOKEN_ORDER \
@@ -3235,17 +3357,31 @@ def _bench_snapshot():
         if exp > now_mono:
             streak, last = grace_streaks.get(key, (0, 0.0))
             grace_rows[key] = [key[0], key[1], key[2], wall(exp),
-                               streak, wall(last)]
+                               streak, wall(last),
+                               key[3] if len(key) > 3 else None]
     for key, (streak, last) in grace_streaks.items():
         if key in grace_rows or not streak:
             continue
         if now_mono - last > GRACE_CUT_STREAK_MEMORY_SECONDS:
             continue
         grace_rows[key] = [key[0], key[1], key[2], 0.0,
-                           streak, wall(last)]
+                           streak, wall(last),
+                           key[3] if len(key) > 3 else None]
     payload["grace_cut"] = sorted(
         grace_rows.values(),
         key=lambda row: (row[3], row[5]), reverse=True)[:512]
+    upgrade_rows = []
+    for digest, value in list(_upgrade_attempts.items()):
+        attempt, spell = value if isinstance(value, tuple) \
+            else (value, UPGRADE_RETRY_SECONDS)
+        if isinstance(attempt, (int, float)) \
+                and isinstance(spell, (int, float)) \
+                and attempt + spell > now_mono:
+            upgrade_rows.append(
+                [digest, wall(attempt + spell), spell])
+    payload["upgrade"] = sorted(
+        upgrade_rows, key=lambda row: row[1],
+        reverse=True)[:1024]
     payload["tier_latency"] = [
         [key[0], key[1], key[2], key[3],
          list(samples[-TIER_LATENCY_SAMPLES:])]
@@ -3325,11 +3461,15 @@ def _flush_bench():
         tmp = path.with_name(
             f"{path.name}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, path)
-        try:
-            _bench_file_mtime = path.stat().st_mtime
-        except OSError:
-            pass
+        # Replace + mtime stamp under the load lock: a loader
+        # interleaving between them saw a newer mtime than
+        # the recorded one and re-merged our own snapshot.
+        with _bench_lock:
+            os.replace(tmp, path)
+            try:
+                _bench_file_mtime = path.stat().st_mtime
+            except OSError:
+                pass
     except OSError as exc:
         failed = True
         _warn_persist("bench-flush",
@@ -4282,8 +4422,16 @@ def _cancel_background(tasks):
 
 
 def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
-                   wave_delay=None, tier_delays=None):
-    """rank -> candidates (source x platform x quality), health-ordered."""
+                   wave_delay=None, tier_delays=None, skipped=None):
+    """rank -> candidates (source x platform x quality), health-ordered.
+
+    skipped, when a list is passed, collects one non-verdict
+    row per bench-skipped candidate (maintenance / dead
+    endpoint / grace-cut bench): those sources were never
+    asked, so an upgrade race landing low beside their
+    definitive-failing peers has not proven the higher tier
+    absent (dig round 8). Fake-tier skips are proven verdicts
+    and are not collected."""
     buckets = {}
     for source in sources:
         caps = capabilities.get(source["id"]) or {}
@@ -4305,6 +4453,16 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                     f"maintenance-bench-skip:{source['id']}",
                     "maintenance bench skip source=%s",
                     source.get("name"))
+                if skipped is not None:
+                    for token in tokens:
+                        skipped.append({
+                            "source_name": source.get("name") or "",
+                            "source_id": source.get("id"),
+                            "platform": platform,
+                            "quality": token,
+                            "result": "fail",
+                            "reason": "音源维护中",
+                            "duration_ms": 0})
                 continue
             if _dead_endpoint_benched(source, platform):
                 # Proven NXDOMAIN host: asking again only pays a
@@ -4320,14 +4478,37 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                     f"dead-bench-skip:{source['id']}:{platform}",
                     "dead endpoint bench skip source=%s platform=%s",
                     source.get("name"), platform)
-                continue
-            if _grace_cut_benched(source, platform):
-                _warn_throttled(
-                    f"grace-cut-bench-skip:{source['id']}:{platform}",
-                    "grace-cut bench skip source=%s platform=%s",
-                    source.get("name"), platform)
+                if skipped is not None:
+                    for token in tokens:
+                        skipped.append({
+                            "source_name": source.get("name") or "",
+                            "source_id": source.get("id"),
+                            "platform": platform,
+                            "quality": token,
+                            "result": "fail",
+                            "reason": "地址域名不存在",
+                            "duration_ms": 0})
                 continue
             for token in tokens:
+                if _grace_cut_benched(source, platform, token):
+                    # Per-tier bench: the late tier sits out,
+                    # the tiers that deliver in time still race.
+                    _warn_throttled(
+                        f"grace-cut-bench-skip:{source['id']}:"
+                        f"{platform}:{token}",
+                        "grace-cut bench skip source=%s "
+                        "platform=%s quality=%s",
+                        source.get("name"), platform, token)
+                    if skipped is not None:
+                        skipped.append({
+                            "source_name": source.get("name") or "",
+                            "source_id": source.get("id"),
+                            "platform": platform,
+                            "quality": token,
+                            "result": "fail",
+                            "reason": "高档等待超时",
+                            "duration_ms": 0})
+                    continue
                 if _fake_tier_benched(source, platform, token):
                     # Proven fake at this tier on distinct
                     # songs: asking again only re-delivers
@@ -4747,7 +4928,13 @@ def _stamp_probe_facts(candidate, verdict, url):
             suffix = urlsplit(url).path.rsplit(".", 1)[-1].lower()
         except ValueError:
             suffix = ""
-        if suffix in song_cache.PLAYABLE_EXTS:
+        # A lossless URL suffix is not container evidence (dig
+        # round 7): a fake-flac source names its MP3 bytes
+        # .flac, and stamping that ext let the unconfirmed
+        # demotion below treat the claim as proven. Lossy
+        # suffixes still stamp (they only ever demote).
+        if suffix in song_cache.PLAYABLE_EXTS \
+                and suffix not in _LOSSLESS_EXTS:
             ext = suffix
     if ext:
         candidate.ext = ext
@@ -4797,7 +4984,13 @@ def _demote_to_actual(candidate, verdict, req):
 
 _LOSSLESS_EXTS = frozenset(
     ("flac", "wav", "wave", "aiff", "aif", "ape", "wv", "alac"))
-_UNPLAYABLE_SUFFIXES = (".ogg", ".opus", ".ogv", ".webm")
+# Containers AVPlayer cannot play: an address ending in one
+# is dead on the phone however good the tier claim (ape/wma
+# used to slip through and land as poison cache files).
+_UNPLAYABLE_SUFFIXES = (".ogg", ".opus", ".ogv", ".webm",
+                        ".ape", ".wma", ".wv", ".tta", ".tak",
+                        ".dsf", ".dff", ".mka", ".ra", ".amr",
+                        ".mid", ".midi")
 
 
 def _unplayable_suffix(url):
@@ -4814,23 +5007,16 @@ def _demote_unconfirmed(candidate, req, url=""):
     海阔天空 claimed flac, the address was ogg, probe timed
     out, and the unreachable fallback won AS flac with empty
     size/ext -- cached and reported lossless, no upgrade
-    scheduled). Without container evidence (a lossless ext
-    from the probe, or a .flac/.wav URL suffix) a claimed
-    flac/flac24bit competes and reports as 320k; the address
-    still serves, the confirm re-probe can still prove it,
-    and the upgrade spell stays honest. Returns True when
+    scheduled). Without container evidence -- a lossless ext
+    the probe itself measured; a .flac URL suffix is the
+    source's own claim and proves nothing (dig round 7) -- a
+    claimed flac/flac24bit competes and reports as 320k; the
+    address still serves, the confirm re-probe can still prove
+    it, and the upgrade spell stays honest. Returns True when
     demoted."""
     if candidate.token not in ("flac", "flac24bit"):
         return False
     if candidate.ext in _LOSSLESS_EXTS:
-        return False
-    try:
-        suffix = urlsplit(url).path.rsplit(".", 1)[-1].lower() \
-            if url else ""
-    except ValueError:
-        suffix = ""
-    if suffix in _LOSSLESS_EXTS:
-        candidate.ext = candidate.ext or suffix
         return False
     log.info("unconfirmed quality demoted title=%s claimed=%s "
              "reported=320k source=%s platform=%s",
@@ -5031,7 +5217,8 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # source's host is what is dead).
             return ("truncated", "", "地址域名不存在", 0)
         if _grace_cut_benched(candidate.source,
-                              candidate.platform):
+                              candidate.platform,
+                              candidate.token):
             return ("truncated", "", "高档等待超时", 0)
         if deadline_at - time.monotonic() < 0.25:
             # Launch floor (the search side has one; the race did
@@ -5040,14 +5227,19 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # burning a worker slot and an attempt row for a call
             # that could not answer. Never asked, no health hit.
             return ("truncated", "", "音源请求超时", 0)
-        candidate.called = True
         # qs rate gate (see _qs_gate_acquire): pacing is our
         # scheduling, excluded from the attempt duration like
         # the launch delay. A candidate the gate cannot admit
         # inside the budget was never asked: busy, no health.
+        # `called` is set only once the gate admits (dig
+        # round 8): it used to be set before the gate wait, so
+        # a candidate still queueing at budget end (called_at
+        # None) was rowed 超时未响应 and health-failed for a
+        # call that was never issued.
         if not await _qs_gate_acquire(candidate, background,
                                       deadline_at):
             return ("busy", "", "音源繁忙", 0)
+        candidate.called = True
         try:
             remaining = max(0.1, deadline_at - time.monotonic())
             # Attempt duration is measured from the actual call: the
@@ -5608,7 +5800,9 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         int((time.monotonic() - (
                             candidate.called_at
                             or race_started)) * 1000)))
-                    if candidate.called and not candidate.undeclared \
+                    if candidate.called \
+                            and candidate.called_at is not None \
+                            and not candidate.undeclared \
                             and not candidate.delivered:
                         failed_sources.add(
                             (candidate.source["id"],
@@ -5618,7 +5812,8 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                 if kind in ("live", "unreachable") \
                         and not candidate.undeclared:
                     _clear_grace_cut(candidate.source,
-                                     candidate.platform)
+                                     candidate.platform,
+                                     candidate.token)
                 if kind == "live":
                     _note_tier_latency(candidate, ms)
                     live.append((candidate.rank, batch_at, candidate.seq,
@@ -5696,6 +5891,16 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     grace_cut = fallback is not None and time.monotonic() < budget_end
     timed_out = set()  # candidates already carrying a timeout row
     for task, candidate in list(pending.items()):
+        if candidate.started and not candidate.called \
+                and not won and not grace_cut:
+            # Still queueing at the qs gate (or in a bench
+            # re-check) when the budget ended: never asked, so
+            # a busy non-verdict row -- not a timeout, and no
+            # health failure (dig round 8).
+            attempts.append(candidate.attempt(
+                "fail", "音源繁忙",
+                int((time.monotonic() - race_started) * 1000)))
+            continue
         if candidate.called and not won and not grace_cut:
             timed_out.add(id(candidate))
             # A candidate that already delivered an address was
@@ -5713,7 +5918,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             # deadline) never had a fair exposure: log the
             # timeout, do not count it toward demotion.
             if not candidate.undeclared and not candidate.delivered and (
-                    candidate.called_at is None or
+                    candidate.called_at is not None and
                     budget_end - candidate.called_at >= 1.0):
                 failed_sources.add((candidate.source["id"],
                                     candidate.source.get("script_hash")))
@@ -5761,6 +5966,24 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     "fail", "高档等待超时",
                     int((time.monotonic() - (
                         candidate.called_at or race_started)) * 1000)))
+        # Same-tier late arrivals count too (dig round 7): a
+        # flac candidate still pending when another flac won
+        # had the same fair exposure and lost on latency, but
+        # only higher-tier cuts were counted, so a chronically
+        # slow same-tier source never benched and held a
+        # first-wave slot every race. Streak only, no attempt
+        # row: it is not a higher-tier non-verdict and must not
+        # pollute the upgrade-spell inconclusive check.
+        noted_same = set()
+        for candidate in pending.values():
+            if candidate.rank != winner[0].rank \
+                    or not candidate.called:
+                continue
+            same_key = (candidate.source.get("id"),
+                        candidate.platform, candidate.token)
+            if same_key not in noted_same:
+                noted_same.add(same_key)
+                _note_grace_cut(candidate)
     _cancel_background(pending)
     if outcome is not None:
         prefer_fallback = bool(
@@ -8294,7 +8517,8 @@ _lookup_executor = ThreadPoolExecutor(
 _lookup_inflight = {}        # (digest, quality) -> (Task, deadline)
 
 
-def _lookup_file_sync(digest, quality, deadline):
+def _lookup_file_sync(digest, quality, deadline,
+                      skip_nas_better=False):
     # A hung NAS mount leaves lookup threads stuck in stat;
     # cap how many may pile up inside song_cache.lookup. Waiting
     # for a slot is bounded by the caller's deadline: the old
@@ -8315,12 +8539,16 @@ def _lookup_file_sync(digest, quality, deadline):
     try:
         if time.monotonic() >= deadline:
             return None
+        if skip_nas_better:
+            return song_cache.lookup(
+                digest, quality, skip_nas_better=True)
         return song_cache.lookup(digest, quality)
     finally:
         _lookup_slots.release()
 
 
-async def _lookup_file(digest, quality, deadline=None, _retried=False):
+async def _lookup_file(digest, quality, deadline=None,
+                       _retried=False, skip_nas_better=False):
     """song_cache.lookup off the event loop, time-capped: it stats
     directories, and the NAS archive is a slow relay -- a hung
     mount used to stall every request on the loop. On timeout
@@ -8338,7 +8566,10 @@ async def _lookup_file(digest, quality, deadline=None, _retried=False):
         timeout = min(timeout, deadline - time.monotonic())
     if timeout <= 0.02:
         return None
-    key = (digest, quality)
+    # skip_nas_better in the key: a proven-absent caller joining
+    # a full lookup is fine, but a full caller joining a skipped
+    # one would miss the archive's better tier.
+    key = (digest, quality, skip_nas_better)
     existing = _lookup_inflight.get(key)
     task = existing[0] if existing else None
     leader_deadline = existing[1] if existing else None
@@ -8350,7 +8581,7 @@ async def _lookup_file(digest, quality, deadline=None, _retried=False):
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 _lookup_executor, _lookup_file_sync, digest, quality,
-                deadline_at)
+                deadline_at, skip_nas_better)
 
         task = asyncio.create_task(leader())
         _lookup_inflight[key] = (task, leader_deadline)
@@ -8384,7 +8615,8 @@ async def _lookup_file(digest, quality, deadline=None, _retried=False):
             # joined a prefetch lookup waited a whole second lookup
             # on every genuine miss).
             return await _lookup_file(
-                digest, quality, deadline=deadline, _retried=True)
+                digest, quality, deadline=deadline, _retried=True,
+                skip_nas_better=skip_nas_better)
         return result
     except asyncio.TimeoutError:
         _warn_persist("lookup-timeout",
@@ -8439,6 +8671,8 @@ def _below_desired(req, token):
 _INCONCLUSIVE_REASONS = ("音源繁忙", "验活未确认", "高档等待超时",
                          "超时未响应", "音源请求超时",
                          "后端无响应（超时）", "网络错误",
+                         "音源维护中", "认歌未确认",
+                         "地址域名不存在",
                          "无法确认音频大小，疑似试听/占位音频")
 
 
@@ -8465,7 +8699,43 @@ def _upgrade_inconclusive(req, body):
     # (404/410 carry 播放地址已失效 instead and stay definitive.)
     return any(a.get("reason") in _INCONCLUSIVE_REASONS
                or str(a.get("reason") or "").startswith("后端错误")
+               or "维护" in str(a.get("reason") or "")
                for a in higher)
+
+
+def _upgrade_digest(req):
+    """The one digest upgrade spells are keyed by (dig round 7).
+
+    Callers used to pass the duration-bucketed _song_digest, so
+    the same recording queued with duration metadata in another
+    bucket (or none, or under a fallback identity) earned a
+    fresh spell per spelling and re-raced inside the 6h window
+    the first spelling had proven. The no-duration digest is
+    the alias identity every variant shares."""
+    return _song_digest(req, include_duration=False)
+
+
+def _upgrade_spell_until(req):
+    """Monotonic expiry of this song's upgrade spell, or 0.
+
+    Restores persisted spells first (see the bench snapshot):
+    a restart used to forget every proven-absent spell, so the
+    first rewarm batch after a deploy re-raced every 320k-only
+    song in the queue."""
+    _load_bench()
+    digest = _upgrade_digest(req)
+    if digest in _upgrade_inflight:
+        return time.monotonic() + UPGRADE_RETRY_SECONDS
+    last = _upgrade_attempts.get(digest)
+    if last is None:
+        return 0.0
+    attempt, spell = last if isinstance(last, tuple) \
+        else (last, UPGRADE_RETRY_SECONDS)
+    return attempt + spell
+
+
+def _upgrade_spell_active(req):
+    return _upgrade_spell_until(req) > time.monotonic()
 
 
 def _note_upgrade_attempt(digest, spell):
@@ -8475,11 +8745,13 @@ def _note_upgrade_attempt(digest, spell):
     a digest re-attempted after its spell expired still sat at
     the eviction head: the next new digest at the cap evicted
     it and forgot the spell it had just earned, re-racing the
-    same song at once."""
+    same song at once. Persisted with the bench snapshot so a
+    restart does not clear proven spells (dig round 7)."""
     _upgrade_attempts.pop(digest, None)
     while len(_upgrade_attempts) >= CACHE_LIMIT:
         _upgrade_attempts.pop(next(iter(_upgrade_attempts)), None)
     _upgrade_attempts[digest] = (time.monotonic(), spell)
+    _schedule_bench_flush()
 
 
 def _schedule_upgrade(req, user_id, digest,
@@ -8491,6 +8763,10 @@ def _schedule_upgrade(req, user_id, digest,
     play. Throttled per song so a song that only exists at the
     low tier is not re-raced every play, and bounded with the
     prefetch queue."""
+    # One spell per recording, whatever digest spelling the
+    # caller computed (see _upgrade_digest).
+    digest = _upgrade_digest(req)
+    _load_bench()
     now = time.monotonic()
     if digest in _upgrade_inflight:
         return False
@@ -8913,11 +9189,16 @@ async def _resolve_track(req, user_id, log=True, background=False,
             "resolve_ms": int((time.monotonic() - started) * 1000)}
     if log:
         logger.info("resolve done title=%s status=%d ms=%d "
-                 "hit_kind=%s leader_background=%s",
+                 "hit_kind=%s leader_background=%s "
+                 "winner_source=%s winner_platform=%s "
+                 "winner_quality=%s",
                  req.title[:64], status,
                  body["resolve_ms"],
                  body.get("hit_kind") or "cold",
-                 leader_background)
+                 leader_background,
+                 body.get("source_name") or "",
+                 body.get("platform") or "",
+                 body.get("quality") or "")
         attempts = body["attempts"]
         winner = attempts[-1] if status == 200 and attempts else None
         # Fire-and-forget: the playable address must not wait on a
@@ -9071,7 +9352,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             cached and not confirmed and not upgrade
             and candidate.source["id"] is not None
             and _below_desired(req, candidate.token)
-            and _song_digest(req) in _upgrade_inflight)
+            and _upgrade_digest(req) in _upgrade_inflight)
         if upgrade_scheduled and not cached:
             log.info("low-tier win %s: upgrade race scheduled, "
                      "low download skipped title=%s",
@@ -9230,7 +9511,11 @@ async def _resolve_track_inner(req, user_id, background=False,
         # under a fallback identity.
         def desired(quality):
             if req.quality == "auto":
-                return quality == "flac"
+                # flac24bit on disk is desired too (dig
+                # round 8): hunting fallback digests for a
+                # flac copy paid NAS stats per tap/rewarm
+                # for a size preference, not a quality gain.
+                return quality in ("flac", "flac24bit")
             return quality == req.quality
 
         def better(quality, incumbent):
@@ -9247,11 +9532,16 @@ async def _resolve_track_inner(req, user_id, background=False,
         lookup_deadline = time.monotonic() + (
             BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS if background
             else FILE_LOOKUP_BUDGET_SECONDS)
+        # Proven-absent spell: skip the NAS better-pick stat
+        # behind a local low-tier hit (see _already_cached).
+        spell_active = _upgrade_spell_active(req)
         for item in dict.fromkeys(
                 (digest, no_duration,
                  *_fallback_song_digests(req), legacy)):
-            hit = await _lookup_file(item, req.quality,
-                                     deadline=lookup_deadline)
+            hit = await _lookup_file(
+                item, req.quality, deadline=lookup_deadline,
+                **({"skip_nas_better": True}
+                   if spell_active else {}))
             if hit is None:
                 continue
             if item != digest and not await asyncio.get_running_loop(
@@ -9493,10 +9783,15 @@ async def _resolve_track_inner(req, user_id, background=False,
     # passing them unconditionally would break build/race test
     # doubles with the historical signature for no gain.
     build_kwargs = {}
+    # Bench-skipped higher-tier candidates (dig round 8):
+    # collected only for upgrade races, where they decide
+    # whether a low landing proved the higher tier absent.
+    bucket_skips = []
     if background:
         build_kwargs["wave_delay"] = BACKGROUND_WAVE_DELAY
     if upgrade:
         build_kwargs["tier_delays"] = UPGRADE_TIER_LAUNCH_DELAYS
+        build_kwargs["skipped"] = bucket_skips
     carried_buckets = (_build_buckets(
         req, sources, capabilities, carried, **build_kwargs)
         if carried else {})
@@ -9538,6 +9833,21 @@ async def _resolve_track_inner(req, user_id, background=False,
         pick = await _search_identity(
             req, sources, capabilities, search_platforms, identity_timeout,
             background=background)
+        if pick is None and upgrade and _identity_miss_until(
+                req, search_platforms) <= time.monotonic():
+            # Identity miss without a proven-absence negative
+            # cache (busy/error/abandoned/cooldown/no
+            # searchers): the alternate platforms were never
+            # judged, so a low carried landing must not burn
+            # the long upgrade spell (dig round 8).
+            bucket_skips.append({
+                "source_name": "认歌", "source_id": None,
+                "platform": search_platforms[0]
+                if search_platforms else "",
+                "quality": "flac" if req.quality == "auto"
+                else req.quality,
+                "result": "fail", "reason": "认歌未确认",
+                "duration_ms": 0})
         if pick is None or time.monotonic() >= budget_end:
             return None
         buckets = _build_buckets(
@@ -9631,6 +9941,15 @@ async def _resolve_track_inner(req, user_id, background=False,
         pick2 = await _search_identity(
             req, sources, capabilities, remaining_platforms,
             min(identity_timeout, search_left), background=background)
+        if pick2 is None and _identity_miss_until(
+                req, remaining_platforms) <= time.monotonic():
+            bucket_skips.append({
+                "source_name": "认歌", "source_id": None,
+                "platform": remaining_platforms[0],
+                "quality": "flac" if req.quality == "auto"
+                else req.quality,
+                "result": "fail", "reason": "认歌未确认",
+                "duration_ms": 0})
         if pick2 is None or time.monotonic() >= budget_end \
                 or pick2["platform"] not in remaining_platforms:
             # The variant-key peek can hand back the SAME pick
@@ -9865,6 +10184,23 @@ async def _resolve_track_inner(req, user_id, background=False,
         outcome = min(fallbacks, key=lambda o: (o[0].rank, o[3])) \
             if fallbacks else None
     if outcome is not None:
+        if bucket_skips and _below_desired(req, outcome[0].token):
+            # One synthetic non-verdict row for the best
+            # bench-skipped / identity-unjudged higher tier
+            # (dig round 8): without it the definitive rows
+            # beside it read as "higher tier proven absent".
+            order = AUTO_ORDER if req.quality == "auto" \
+                else list(reversed(TOKEN_ORDER))
+            higher_skips = [
+                row for row in bucket_skips
+                if row.get("quality") in order
+                and outcome[0].token in order
+                and order.index(row["quality"])
+                < order.index(outcome[0].token)]
+            if higher_skips:
+                attempts.append(min(
+                    higher_skips,
+                    key=lambda row: order.index(row["quality"])))
         if pending and _below_desired(req, outcome[0].token):
             # A sibling phase was cancelled with the winner
             # below desired: its higher-tier candidates left
@@ -10602,30 +10938,65 @@ def _prefetch_satisfied_key(req):
 
 
 def _prefetch_satisfied_warm(req):
-    """This song's prefetch resolved 200 recently AND its address
-    is still warm: re-queueing it would only re-ensure a download
-    the download layer dedupes/backoffs anyway (see
-    PREFETCH_SATISFIED_SECONDS)."""
+    """This song's prefetch resolved 200 recently AND re-queueing
+    it would do no new work: either its address is still warm,
+    or it was served from the file cache and the upgrade spell
+    that file hit earned is still running (dig round 7: a
+    320k-only song has no warm address -- the file hit is the
+    whole answer -- so the address-only check re-queued it on
+    every rewarm batch, each paying the multi-digest lookup
+    plus the NAS better-pick stat, forever). The spell is
+    re-checked at read time: an inconclusive race shortens it,
+    and expiry must let the next rewarm re-race."""
     key = _prefetch_satisfied_key(req)
-    if _prefetch_satisfied.get(key, 0) <= time.monotonic():
-        _prefetch_satisfied.pop(key, None)
-        return False
-    return _resolved_peek_warm(req)
-
-
-def _note_prefetch_satisfied(req):
     now = time.monotonic()
-    for key in [k for k, until in _prefetch_satisfied.items()
-                if until <= now]:
-        del _prefetch_satisfied[key]
+    if _prefetch_satisfied.get(key, 0) <= now:
+        _prefetch_satisfied.pop(key, None)
+        _prefetch_satisfied_file.pop(key, None)
+        _prefetch_satisfied_desired.pop(key, None)
+        return False
+    if _resolved_peek_warm(req):
+        return True
+    if _prefetch_satisfied_desired.get(key, 0) > now:
+        # Desired-tier file already on disk: nothing a
+        # re-queue could improve, spell or no spell.
+        return True
+    return (_prefetch_satisfied_file.get(key, 0) > now
+            and _upgrade_spell_active(req))
+
+
+def _note_prefetch_satisfied(req, file_hit=False,
+                             desired_file=False):
+    now = time.monotonic()
+    for table in (_prefetch_satisfied, _prefetch_satisfied_file,
+                  _prefetch_satisfied_desired):
+        for key in [k for k, until in table.items()
+                    if until <= now]:
+            del table[key]
     key = _prefetch_satisfied_key(req)
     # Refreshing an existing key must not evict another song
     # (the cap check ran before the assignment either way) and
     # moves it to the recent end.
     _prefetch_satisfied.pop(key, None)
     while len(_prefetch_satisfied) >= CACHE_LIMIT:
-        _prefetch_satisfied.pop(next(iter(_prefetch_satisfied)), None)
-    _prefetch_satisfied[key] = now + PREFETCH_SATISFIED_SECONDS
+        evicted = next(iter(_prefetch_satisfied))
+        _prefetch_satisfied.pop(evicted, None)
+        _prefetch_satisfied_file.pop(evicted, None)
+        _prefetch_satisfied_desired.pop(evicted, None)
+    until = now + PREFETCH_SATISFIED_SECONDS
+    if desired_file:
+        _prefetch_satisfied_desired[key] = until
+    else:
+        _prefetch_satisfied_desired.pop(key, None)
+    if file_hit:
+        # Ride the upgrade spell (up to 6h at 320k), not just
+        # the 600s address window; the read-time spell check
+        # above still cuts it short when the spell does.
+        until = max(until, _upgrade_spell_until(req))
+        _prefetch_satisfied_file[key] = until
+    else:
+        _prefetch_satisfied_file.pop(key, None)
+    _prefetch_satisfied[key] = until
 
 
 async def _already_cached(req):
@@ -10641,6 +11012,12 @@ async def _already_cached(req):
     # Sequential for the same lookup-slot reason as file_hit.
     primary = _song_digest(req)
     below_desired = False
+    # Inside the upgrade spell the higher tier is proven absent
+    # (or a race is already running): the NAS better-pick stat
+    # (~0.5s on the relay) cannot change the answer, and a
+    # below-desired file is as cached as this song gets until
+    # the spell expires (dig round 7 rewarm loop).
+    spell_active = _upgrade_spell_active(req)
     lookup_deadline = time.monotonic() \
         + BACKGROUND_FILE_LOOKUP_BUDGET_SECONDS
     for digest in dict.fromkeys((
@@ -10648,8 +11025,10 @@ async def _already_cached(req):
             _song_digest(req, include_duration=False),
             *_fallback_song_digests(req),
             _legacy_song_digest(req))):
-        hit = await _lookup_file(digest, req.quality,
-                                 deadline=lookup_deadline)
+        hit = await _lookup_file(
+            digest, req.quality, deadline=lookup_deadline,
+            **({"skip_nas_better": True}
+                   if spell_active else {}))
         if hit is None:
             continue
         if digest != primary and not await asyncio.get_running_loop(
@@ -10658,6 +11037,8 @@ async def _already_cached(req):
         quality = hit[0]["quality"]
         if req.quality == "auto":
             if quality in ("flac", "flac24bit"):
+                _note_prefetch_satisfied(
+                    req, file_hit=True, desired_file=True)
                 return True
             # Auto with only a 128k/320k file still wants an
             # upgrade race -- but keep checking fallback digests:
@@ -10666,6 +11047,8 @@ async def _already_cached(req):
             below_desired = True
             continue
         if quality == req.quality:
+            _note_prefetch_satisfied(
+                req, file_hit=True, desired_file=True)
             return True
         below_desired = True  # explicit below-tier: fallback may
         # hold the exact tier; if none does, the low file is
@@ -10673,6 +11056,13 @@ async def _already_cached(req):
         # still queue (the resolve serves the low file and
         # schedules the upgrade race) instead of reporting the
         # song cached at a tier it is not.
+    # Below desired everywhere, but the upgrade spell is
+    # running: queueing only re-serves the same low file and
+    # re-checks the same spell (the rewarm loop). Cached until
+    # the spell expires and a re-race can prove something new.
+    if below_desired and spell_active:
+        _note_prefetch_satisfied(req, file_hit=True)
+        return True
     return False
 
 
@@ -10686,6 +11076,17 @@ def _prefetch_key(req, user_id=None):
     # bucket -- so the queue key and the race key can never
     # fork apart again.
     return f"{user_id}|{_dedupe_key(req)}"
+
+
+def _body_desired_file(req, body):
+    """Resolve body served a desired-tier file hit."""
+    if not isinstance(body, dict) \
+            or body.get("hit_kind") != "file":
+        return False
+    quality = body.get("quality")
+    if req.quality == "auto":
+        return quality in ("flac", "flac24bit")
+    return quality == req.quality
 
 
 async def _prefetch_one(req, user_id, generation=0,
@@ -10758,7 +11159,10 @@ async def _prefetch_one(req, user_id, generation=0,
                 status, _body = await _resolve_track(
                     req, user_id, log=False, background=True)
                 if status == 200:
-                    _note_prefetch_satisfied(req)
+                    _note_prefetch_satisfied(
+                        req, file_hit=isinstance(_body, dict)
+                        and _body.get("hit_kind") == "file",
+                        desired_file=_body_desired_file(req, _body))
                     break
                 # Address died between peek and resolve: fall
                 # through to the normal slotted race below.
@@ -10881,7 +11285,16 @@ async def _prefetch_one(req, user_id, generation=0,
                     gate.release(priority, key)
                 break
             if status == 200:
-                _note_prefetch_satisfied(req)
+                _note_prefetch_satisfied(
+                    req, file_hit=any(
+                        isinstance(b, dict)
+                        and b.get("hit_kind") == "file"
+                        for b in (locals().get("_body"),
+                                  locals().get("_lb"))),
+                    desired_file=any(
+                        _body_desired_file(req, b)
+                        for b in (locals().get("_body"),
+                                  locals().get("_lb"))))
                 break
         # status=200 means the address is warm and the file
         # download is scheduled; song_cache logs the landing (or
@@ -10892,18 +11305,32 @@ async def _prefetch_one(req, user_id, generation=0,
         # (3 slots) or paid the 3s retry sleep + a second race
         # from one whose own identity+race was slow
         # (production 2026-12-20 cold prefetch 3.4-15.8s).
+        winner_source = winner_platform = winner_quality = ""
         if status == 200:
             for _done_body in (locals().get("_body"),
                                locals().get("_lb")):
                 if isinstance(_done_body, dict) \
                         and _done_body.get("hit_kind"):
                     hit_kind = _done_body["hit_kind"]
+                    # Winner identity on the done line (dig
+                    # round 7): which source/platform/tier
+                    # actually warmed the song used to need a
+                    # second log's archaeology.
+                    winner_source = str(
+                        _done_body.get("source_name") or "")
+                    winner_platform = str(
+                        _done_body.get("platform") or "")
+                    winner_quality = str(
+                        _done_body.get("quality") or "")
                     break
         log.info("prefetch done title=%s status=%d ms=%d "
-                 "hit_kind=%s queue_ms=%d attempts=%d priority=%d",
+                 "hit_kind=%s queue_ms=%d attempts=%d priority=%d "
+                 "winner_source=%s winner_platform=%s "
+                 "winner_quality=%s",
                  req.title[:64], status or 0,
                  int((time.monotonic() - started) * 1000),
-                 hit_kind, queue_ms, attempts_used, priority)
+                 hit_kind, queue_ms, attempts_used, priority,
+                 winner_source, winner_platform, winner_quality)
     except Exception:
         # Best-effort, but not silent: a prefetch that died here
         # used to leave no trace at all (production 天地龙鳞:

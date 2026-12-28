@@ -27,7 +27,7 @@ class Dig100CTests(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         tmp = tempfile.mkdtemp()
         os.environ['DATABASE_URL'] = 'sqlite:///' + tmp + '/t.db'
-        os.environ['JWT_' + 'SECRET'] = 'x' * 40
+        os.environ['JWT_' + 'SECRET'] = 'x' * 32 + 'abcdef12'
         from fastapi.testclient import TestClient
         import app.main as main
         from app.db import PlaylistSong, SessionLocal, User, engine, init_db
@@ -38,6 +38,7 @@ class Dig100CTests(unittest.TestCase):
         try:
             with TestClient(main.app, raise_server_exceptions=False,
                             base_url='https://testserver') as c:
+                from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
                 self.checks(c, main, SessionLocal, User, PlaylistSong,
                             TokenSession, Operator, OptionStore,
                             ProbeRecord, Controls, runtime,

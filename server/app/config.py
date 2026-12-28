@@ -1,4 +1,5 @@
 import logging
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -122,6 +123,14 @@ settings = Settings()
 # so root stayed at WARNING and every log.info (prefetch accepted,
 # identity search outcome) was silently dropped. Configure once here
 # (config is imported by every entry point) so docker logs show them.
-logging.basicConfig(level=logging.INFO,
-                    format='%(asctime)s %(levelname)s %(name)s %(message)s')
+_LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').strip().upper()
+logging.basicConfig(
+    level=getattr(logging, _LOG_LEVEL, logging.INFO)
+    if _LOG_LEVEL in ('DEBUG', 'INFO', 'WARNING', 'ERROR',
+                      'CRITICAL') else logging.INFO,
+    format='%(asctime)s %(levelname)s %(name)s %(message)s')
+if _LOG_LEVEL not in ('DEBUG', 'INFO', 'WARNING', 'ERROR',
+                      'CRITICAL'):
+    logging.getLogger('imun.config').warning(
+        'LOG_LEVEL=%r not recognised; using INFO', _LOG_LEVEL)
 logging.getLogger('httpx').setLevel(logging.WARNING)

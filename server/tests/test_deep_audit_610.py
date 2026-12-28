@@ -243,7 +243,8 @@ class Pass9SceneKeyTest(unittest.IsolatedAsyncioTestCase):
         by_id = {r['id']: r for r in rows}
         self.assertEqual(by_id['sleep']['scene'], '11')
         self.assertNotIn('huge', by_id)
-        self.assertFalse(degraded)
+        # Dig round 7 partial-shell floor: one scene is degraded.
+        self.assertTrue(degraded)
 
     async def test_scene_remap_resets_session(self):
         catalog = QishuiCatalog()

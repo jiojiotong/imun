@@ -47,6 +47,7 @@ class Dig100b2130Tests(unittest.TestCase):
         try:
             with TestClient(main.app, raise_server_exceptions=False,
                             base_url='https://testserver') as c:
+                from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
                 self.checks(c, ctx)
         finally:
             engine.dispose()

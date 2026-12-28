@@ -50,6 +50,7 @@ class Dig500CTests(unittest.TestCase):
         try:
             with TestClient(main.app, raise_server_exceptions=False,
                             base_url='https://testserver') as c:
+                from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
                 self.checks(c, tmp, settings, SessionLocal, User,
                             Favorite, Playlist, AudioSource,
                             AdminSession, Operator, OptionStore,

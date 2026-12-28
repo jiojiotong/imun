@@ -100,6 +100,7 @@ def exercise():
 
     with TestClient(app, base_url='https://testserver',
                     raise_server_exceptions=False) as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         account = {'email': 'audit@example.com',
                    'password': secrets.token_urlsafe(20)}
         user = c.post('/v1/auth/register', json=account).json()

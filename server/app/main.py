@@ -803,8 +803,11 @@ def _health_observability():
     except Exception:
         platforms = {}
     fields["platforms"] = platforms
-    # Newest auto DB backup age: the daily backup silently
-    # stopping was invisible until a restore was needed.
+    # Newest DB backup age (auto or manual, dig round 8:
+    # a fresh manual backup beside a stalled daily job
+    # still means a restorable copy exists): the daily
+    # backup silently stopping was invisible until a
+    # restore was needed.
     try:
         import glob as _glob
         import time as _time_mod
@@ -814,7 +817,7 @@ def _health_observability():
             if db_path and not db_path.startswith(":") else ""
         stamps = [os.path.getmtime(path) for path in
                   _glob.glob(os.path.join(
-                      backup_dir, "imun-auto-*.db"))]
+                      backup_dir, "imun-*.db"))]
         if stamps:
             fields["backup_age_hours"] = round(
                 max(0.0, (_time_mod.time() - max(stamps)) / 3600),
@@ -829,8 +832,40 @@ def _health_observability():
     return fields
 
 
+def _healthz_detailed(request) -> bool:
+    """Detailed observability only for loopback (the Docker
+    healthcheck / local curl; uvicorn proxy-headers rewrite
+    request.client to the real public IP behind nginx) or a
+    valid admin session. Public anonymous callers get ok /
+    service / database only (dig round 7): disk free, cache
+    size, NAS/backup/platform account state are operator
+    facts, not a public status page. A direct internal call
+    (request None, tests) is detailed. Existing consumers
+    checked: Docker HEALTHCHECK and README curl are loopback,
+    the App does not read healthz fields."""
+    if request is None:
+        return True
+    host = request.client.host if request.client else ""
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        from .admin_auth import COOKIE, digest as _admin_digest
+        from .ops import AdminSession, Operator
+        token = request.cookies.get(COOKIE, "")
+        if not token:
+            return False
+        with SessionLocal() as db:
+            operator = db.get(Operator, 1)
+            record = db.get(AdminSession, _admin_digest(token))
+            return bool(operator and operator.password_hash
+                        and record
+                        and record.expires > _time.time())
+    except Exception:
+        return False
+
+
 @app.api_route("/healthz", methods=["GET", "HEAD"])
-def healthz():
+def healthz(request: Request = None):
     # Real check, still light. Counting sqlite_master was not
     # enough: if the DB file is lost, SQLite recreates an empty
     # one on connect and the count succeeds -- green health over
@@ -842,7 +877,9 @@ def healthz():
     # ride along as observability only: a full cache disk must
     # not restart-loop the container.
     import os
-    checks = {"database": "error", **_health_observability()}
+    detailed = _healthz_detailed(request)
+    checks = {"database": "error",
+              **(_health_observability() if detailed else {})}
     # Observability only, like song_cache_writable below: a
     # missing Node/worker must be visible here (it used to boot
     # green while every resolve failed), but must not 503 --
@@ -909,6 +946,10 @@ def healthz():
         _log_throttled("healthz-db",
                        "healthz database check failed",
                        exc_info=True)
+        if not detailed:
+            return JSONResponse(
+                {"ok": False, "service": "imun-server",
+                 "database": "error"}, status_code=503)
         return JSONResponse({"ok": False, "service": "imun-server",
                              **checks}, status_code=503)
     # The cache dir is created lazily by the first lookup/
@@ -916,6 +957,9 @@ def healthz():
     # os.access on the missing dir reported not-writable while
     # the parent mount was fine. A missing dir under a writable
     # parent is writable-in-effect.
+    if not detailed:
+        return {"ok": True, "service": "imun-server",
+                "database": "ok"}
     cache_dir = settings.song_cache_dir
     checks["song_cache_writable"] = os.access(
         cache_dir if os.path.isdir(cache_dir)
@@ -1529,7 +1573,10 @@ def _favorite_response(row: Favorite) -> FavoriteResponse:
 
 
 @app.get("/v1/me/favorites", response_model=list[FavoriteResponse])
-def favorites(user: User = Depends(current_user), db: Session = Depends(db_session)):
+def favorites(limit: int | None = Query(default=None, ge=1, le=10000),
+              offset: int = Query(default=0, ge=0, le=100000),
+              user: User = Depends(current_user),
+              db: Session = Depends(db_session)):
     # One row per normalized identity, newest first: legacy
     # variant rows ("0123" beside "123") read back as two
     # favorites with one client key (duplicate list ids, the
@@ -1552,7 +1599,11 @@ def favorites(user: User = Depends(current_user), db: Session = Depends(db_sessi
             # to shadow it, so the refreshed title/cover never
             # showed. Exact content wins, at the variant's slot.
             rows[slot] = (response, True)
-    return [response for response, _exact in rows]
+    # Optional paging over the deduped list (dig round 8);
+    # no limit keeps the historical whole-list answer.
+    page = rows[offset:offset + limit] if limit is not None \
+        else rows[offset:]
+    return [response for response, _exact in page]
 
 def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) -> FavoriteResponse:
     """Re-adding a favorite refreshes its display data in place.
@@ -2415,19 +2466,30 @@ def _reorder_playlist_songs(value, playlist, db):
 
 
 @app.delete("/v1/me/playlists/{playlist_id}/songs", status_code=204)
-def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "bodian"] = Query(),
+def delete_playlist_song(playlist_id: IdPath,
+                         provider: Literal["netease", "qishui", "qq", "kugou", "bodian"] = Query(),
                          remote_id: str = Query(min_length=1, max_length=4096),
-                         playlist: Playlist = Depends(owned_playlist),
+                         user: User = Depends(current_user),
                          db: Session = Depends(db_session)):
     # Idempotent: deleting a song another device already removed
-    # is still success, so sync retries converge.
+    # is still success, so sync retries converge. The playlist
+    # itself already deleted (another device, a replayed sync)
+    # is the same desired end state: 204, not the owned_playlist
+    # dependency's 404 (dig round 7, mirroring delete_playlist).
     try:
         remote_id = _normalize_remote_id(
             provider, clean_remote_id(remote_id))
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     with _write_lock:
-        _fresh_playlist(db, playlist.id, playlist.user_id)
+        _require_active_user(db, user.id)
+        playlist = db.scalar(select(Playlist).where(
+            Playlist.id == playlist_id,
+            Playlist.user_id == user.id))
+        if playlist is None:
+            log.info("playlist song deleted playlist=%s "
+                     "provider=%s rows=0", playlist_id, provider)
+            return
         # Canonical scan: a legacy " 456 " row reads back as 456,
         # so deleting 456 must remove it (the SQL predicate only
         # knew leading-zero variants).
@@ -2440,8 +2502,8 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
             db.execute(sql_delete(PlaylistSong).where(
                 PlaylistSong.id.in_(ids)))
         db.commit()
-    log.info("playlist song deleted playlist=%s provider=%s",
-             playlist.id, provider)
+    log.info("playlist song deleted playlist=%s provider=%s "
+             "rows=%d", playlist.id, provider, len(ids))
 
 
 @app.delete("/v1/me/playlists/{playlist_id}", status_code=204)

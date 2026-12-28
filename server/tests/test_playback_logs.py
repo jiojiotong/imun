@@ -53,6 +53,7 @@ def exercise():
     admin_secret = secrets.token_urlsafe(9)[:12]
     headers = {'X-Imun-Console': '1', 'Origin': 'https://testserver'}
     with TestClient(app, base_url='https://testserver') as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         account = {'email': 'listener@example.com',
                    'password': secrets.token_urlsafe(20)}
         user = c.post('/v1/auth/register', json=account).json()

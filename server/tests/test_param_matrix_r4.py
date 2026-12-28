@@ -97,6 +97,7 @@ def exercise():
     catalog._qishui_search_failed_at = time.monotonic()
 
     with TestClient(app) as client:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         account = {'email': 'matrix@example.com',
                    'password': secrets.token_urlsafe(20)}
         response = client.post('/v1/auth/register', json=account)
@@ -131,15 +132,15 @@ def exercise():
 
         # Search: overlong paste truncates, control characters are
         # cleaned, provider spelling is normalized.
-        response = client.get('/v1/catalog/search/songs',
+        response = client.get('/v1/catalog/search/songs', headers=auth,
                               params={'q': 'x' * 300, 'provider': 'NETEASE'})
         assert response.status_code == 200, response.text
         assert adapters['netease'].seen[-1][0] == 'x' * 200
         response = client.get('/v1/catalog/search/songs?q=%00%E6%99%B4%E5%A4%A9'
-                              '&provider=netease')
+                              '&provider=netease', headers=auth)
         assert response.status_code == 200, response.text
         assert adapters['netease'].seen[-1][0] == '晴天'
-        response = client.get('/v1/catalog/search/songs',
+        response = client.get('/v1/catalog/search/songs', headers=auth,
                               params={'q': '\x00\x01'})
         assert response.status_code == 422, response.text
 

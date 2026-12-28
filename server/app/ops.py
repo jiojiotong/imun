@@ -125,13 +125,23 @@ def sanitize_controls(value, registration_default=True):
     keys are dropped, values are coerced where the intent is clear,
     and anything else falls back to that field's default. Every
     repair is logged so the drift is visible, not silent.
+
+    Registration is the exception (dig round 7): a missing or
+    corrupt stored row, a missing key, or an unusable value
+    falls back to False, never to the env default -- public
+    registration used to spring open on exactly the boot where
+    the stored controls were lost. Only an explicitly stored
+    true (still ANDed with settings.register_enabled at the
+    call sites) opens it. registration_default is kept for
+    signature compatibility and no longer opens anything.
     """
     log = logging.getLogger('imun.ops')
-    defaults = Controls(registration=registration_default)
+    defaults = Controls(registration=False)
     if not isinstance(value, dict):
         if value is not None:
             log.warning('stored controls are not an object (%s); '
-                        'using defaults', type(value).__name__)
+                        'using defaults, registration closed',
+                        type(value).__name__)
         return defaults
     cleaned = {}
     for key, item in value.items():
@@ -241,6 +251,9 @@ def sanitize_failures(value):
 
 class ServiceState:
     def __init__(self):
+        # Pre-boot placeholder only: lifespan runs boot()
+        # (which fail-closes registration via sanitize_controls
+        # when no explicit stored true exists) before serving.
         self.controls = Controls(registration=settings.register_enabled)
         self.pending = {}
         # count() runs on the event loop, flush() on executor

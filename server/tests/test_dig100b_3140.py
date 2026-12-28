@@ -179,7 +179,8 @@ class Pass35QishuiRadiosModes(unittest.IsolatedAsyncioTestCase):
         scenes = [r for r in rows if r["scene"]]
         self.assertEqual(len(scenes), 1)
         self.assertEqual(scenes[0]["scene"], "31")
-        self.assertFalse(degraded)
+        # Round 7 partial-shell floor: one scene is degraded.
+        self.assertTrue(degraded)
         self.assertEqual(QishuiCatalog._mode_preference({}), {})
         self.assertEqual(
             QishuiCatalog._mode_preference({"id": "familiar"}),

@@ -131,6 +131,15 @@ def _copy_to_nas(dst):
             print('nas copy size mismatch; discarded')
             return
         os.replace(nas_tmp, nas_dst)
+        # CIFS mounts can ignore chmod (forceuid/file_mode):
+        # verify the landed mode and warn loudly instead of
+        # assuming 0600 held on the archive (dig round 8).
+        # A warning, not a failure: the local backup is the
+        # primary, and the copy still beats no copy.
+        mode = os.stat(nas_dst).st_mode & 0o777
+        if mode != 0o600:
+            print(f'WARNING nas backup mode is {mode:04o}, '
+                  f'expected 0600: {nas_dst}')
         autos = sorted(glob.glob(
             os.path.join(NAS_DIR, 'imun-auto-*.db')))
         for old in autos[:-KEEP]:

@@ -264,7 +264,7 @@ def playback_log_list(page:int=Query(1,ge=1,le=100000),db:Session=Depends(db_ses
 _SONG_CACHE_FILE = re.compile(
     r'^(wy|qs|tx|kg|kw|mg)_[A-Za-z0-9_-]{1,80}_'
     r'(flac24bit|flac|320k|128k)_[0-9a-f]{16}\.'
-    r'(flac|mp3|m4a|aac|wav|ape|wma)$')
+    r'(flac|mp3|m4a|aac|wav|aiff|ape|wma)$')
 # Maintenance-card numbers, not playback data: five minutes of
 # staleness (the card shows its 统计于 timestamp, and 刷新 forces a
 # rescan) in exchange for not re-walking the NAS relay mount every
@@ -638,14 +638,28 @@ def _save_settings(patch,db):
     # when the patch then failed validation or the optimistic-lock
     # comparison, so a rejected save still changed live state.
     row=db.get(OptionStore,1)
-    stored=None
-    if row is not None:
-        stored=sanitize_controls(
-            row.value,registration_default=settings.register_enabled)
-    effective=stored if stored is not None else runtime.controls
+    # A deleted controls row is a lost stored row, not a
+    # reason to fall back to runtime (dig round 8): runtime
+    # may still carry registration=True from boot, and
+    # saving any other setting then wrote it back,
+    # resurrecting public registration. sanitize_controls
+    # (None) fail-closes registration like every other
+    # lost-row path.
+    stored=sanitize_controls(
+        row.value if row is not None else None,
+        registration_default=settings.register_enabled)
+    effective=stored
     current=effective.model_dump()
     current['registration']=current['registration'] and settings.register_enabled
     updates=patch.changes
+    if row is None and updates.get('registration') is False \
+            and patch.expected.get('registration') is True:
+        # Explicitly closing registration against a lost row:
+        # the page read runtime's True, the stored truth is
+        # already fail-closed False. Accept the close (the
+        # written value is False either way) instead of a
+        # stale-page 409 for doing the safe thing.
+        current['registration']=True
     if not updates or updates.keys()!=patch.expected.keys() or not updates.keys()<=current.keys():
         raise HTTPException(422,'请刷新页面后重新提交修改项')
     for key,old in patch.expected.items():
@@ -699,7 +713,7 @@ def _save_settings(patch,db):
     # is a settings change like any other: cached catalog answers
     # and probe verdicts from the old controls must not outlive it.
     adopted=False
-    if stored is not None and stored!=runtime.controls:
+    if stored!=runtime.controls:
         log.warning('stored controls differ from runtime; '
                     'adopting stored values on settings save')
         changed=[name for name in PROVIDERS if any(
@@ -898,12 +912,19 @@ def _backup(db):
         source.close()
         tmp.replace(folder/label)
         for old in files[9:]:
-            (folder/old['name']).unlink(missing_ok=True)
+            # -wal/-shm siblings rotate with their backup
+            # (dig round 8): left behind, they outlived the
+            # rotation forever and a later same-name restore
+            # could pair a stale WAL with a newer file.
+            for suffix in ('','-wal','-shm'):
+                (folder/(old['name']+suffix)).unlink(
+                    missing_ok=True)
         event(db,'完成数据库备份',label)
         db.commit()
         return {'file':label}
     finally:
-        tmp.unlink(missing_ok=True)
+        for suffix in ('','-wal','-shm'):
+            Path(str(tmp)+suffix).unlink(missing_ok=True)
 
 
 @router.get('/library')
@@ -1040,6 +1061,29 @@ def _drop_resolved(source_id, script=None):
     resolve.evict_resolved_for_source(source_id, digest)
 
 
+def _seed_source_update(source, fetched_from_url):
+    """Seed/wake auto-update state after an import or edit.
+
+    A brand-new row had no state entry, so its first check
+    waited on other sources' due times; a same-name upgrade
+    kept the old failure backoff (up to 24h) against a URL
+    that may have just changed (dig round 8). Best-effort:
+    seeding never fails the admin write."""
+    if not (source.source_url or "").strip():
+        return
+    try:
+        from . import source_updates
+        source_updates.seed_imported(
+            source.id, script=source.script,
+            source_url=source.source_url,
+            version=source.version or "",
+            fetched_from_url=fetched_from_url,
+            enabled=bool(source.enabled))
+    except Exception:
+        log.warning("seed source update failed id=%s",
+                    source.id, exc_info=True)
+
+
 def _mark_source_due(source):
     """Newly enabled source with a URL is due its first update
     check now (source_updates.mark_due_now wakes the loop)."""
@@ -1167,9 +1211,17 @@ def _store_imported(db, script, name, version, source_url, enabled,
             raise HTTPException(409, f'音源「{row.name}」已在库中（脚本相同），未重复导入')
         # Case-insensitive like the repo preview matching:
         # "Fish" in the library and an imported "fish" used to
-        # become two rows the preview called an update.
-        if same_name is None \
-                and row.name.casefold() == name.casefold():
+        # become two rows the preview called an update. A
+        # version baked into @name （墨澜音乐源v2.4.0 ->
+        # v2.5.0) is the same source too when it arrives
+        # from the same URL (dig round 8): upgrade + rename
+        # in place instead of a second row.
+        if same_name is None and (
+                row.name.casefold() == name.casefold()
+                or (source_url
+                    and (row.source_url or "") == source_url
+                    and audio_sources.names_match_modulo_version(
+                        row.name, name))):
             same_name = row
     if same_name is not None:
         previous_version = same_name.version or ''
@@ -1177,6 +1229,8 @@ def _store_imported(db, script, name, version, source_url, enabled,
         downgrade, warning = _downgrade_warning(previous_version, version)
         same_name.script = script
         same_name.version = version
+        # Version-in-name rename rides the upgrade (above).
+        same_name.name = name
         # A paste import carries no source_url; overwriting
         # with "" silently killed auto-update for sources
         # whose URL cannot be re-entered in the UI (Hei's
@@ -1192,6 +1246,8 @@ def _store_imported(db, script, name, version, source_url, enabled,
         _source_event(db, '更新音源', same_name)
         db.commit()
         db.refresh(same_name)
+        _seed_source_update(same_name,
+                            fetched_from_url=bool(source_url))
         _drop_resolved(same_name.id, previous_script)
         log.info('audio source upgraded in place id=%s name=%s '
                  'version %s -> %s enabled=%s downgrade=%s',
@@ -1211,6 +1267,8 @@ def _store_imported(db, script, name, version, source_url, enabled,
     _source_event(db, '导入音源' if source_url else '创建音源', source)
     db.commit()
     db.refresh(source)
+    _seed_source_update(source,
+                        fetched_from_url=bool(source_url))
     log.info('audio source imported id=%s name=%s version=%s enabled=%s',
              source.id, source.name, version, bool(source.enabled))
     return source, False, {
@@ -1223,8 +1281,19 @@ def _store_imported(db, script, name, version, source_url, enabled,
 
 @router.get('/audio-sources')
 def list_audio_sources(db: Session = Depends(db_session)):
+    # Lightweight rows (dig round 8): no script bodies, no
+    # credential-bearing source_url; editing fetches the
+    # detail row below on demand.
     rows = db.scalars(select(AudioSource).order_by(AudioSource.id))
-    return [audio_sources.serialize(row, admin=True) for row in rows]
+    return [audio_sources.serialize(row, admin=True, detail=False)
+            for row in rows]
+
+
+@router.get('/audio-sources/{source_id}')
+def get_audio_source(source_id: IdPath,
+                     db: Session = Depends(db_session)):
+    return audio_sources.serialize(
+        get_source(db, source_id), admin=True)
 
 
 @router.post('/audio-sources')
@@ -1621,12 +1690,16 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
             # bytes (the edit dialog always sends the script) keeps them.
             source.capabilities = None
             drop_resolved = True
-            # The stored bytes no longer come from source_url:
-            # keeping it made the repo list mark that file
-            # 已导入 (URL match) even though the library copy
-            # had been hand-edited away from it, so the original
-            # could never be re-imported to restore it.
-            source.source_url = ''
+            # source_url is PRESERVED across a hand edit
+            # (dig round 8): clearing it silently killed
+            # auto-update for sources whose panel URL cannot
+            # be re-entered in the UI. The edited bytes are
+            # seeded as a hotfix below, so a same-version
+            # remote build cannot overwrite the edit; a
+            # genuinely newer version still updates. The
+            # repo list may read the file as 已导入 by URL --
+            # re-importing the identical script is a 409
+            # either way, and a newer one upgrades in place.
         source.script = value.script
         source.name = checked['name']
         source.version = checked['version']
@@ -1650,10 +1723,15 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
         # updated_at and write an audit event, invalidating
         # every other open dialog for a change that never was.
         return audio_sources.serialize(source, admin=True)
+    script_changed = source.script != retired_script
     source.updated_at = datetime.utcnow()
     _source_event(db, '更新音源', source)
     db.commit()
     db.refresh(source)
+    if script_changed:
+        # Hotfix seed: same-version remote must not undo
+        # the hand edit (see source_url note above).
+        _seed_source_update(source, fetched_from_url=False)
     if drop_resolved:
         _drop_resolved(source.id, retired_script)
     if newly_enabled:

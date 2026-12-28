@@ -418,7 +418,11 @@ class TierGraceTest(unittest.TestCase):
 
     def test_upgrade_prefers_unconfirmed_flac_over_confirmed_320k(self):
         self.lat.update({"flac": 0.05, "320k": 0.1})
-        self.verdicts["flac"] = {"ok": False, "kind": "timeout"}
+        # Probe saw a flac content-type but timed out on size:
+        # container evidence, so the unconfirmed flac keeps its
+        # tier (a bare .flac suffix no longer counts, round 7).
+        self.verdicts["flac"] = {"ok": False, "kind": "timeout",
+                                 "content_type": "audio/flac"}
         outcome = self.race(background=True)
         self.assertEqual(outcome[0].token, "320k")
         self.assertTrue(outcome[2])
@@ -484,7 +488,9 @@ class TierGraceTest(unittest.TestCase):
                     retry_seconds=R.UPGRADE_RETRY_SECONDS_320K,
                     delay_seconds=0))
                 await asyncio.sleep(0.05)
-            return R._upgrade_attempts["digest-x"][1]
+            # Round 7: spell key is the unified no-duration
+            # digest, not the caller's spelling.
+            return R._upgrade_attempts[R._upgrade_digest(REQ)][1]
 
         spell = asyncio.run(run_case({
             "quality": "320k",

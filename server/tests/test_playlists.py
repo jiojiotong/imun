@@ -24,6 +24,7 @@ class PlaylistTests(unittest.TestCase):
             self.assertEqual(engine.url.database, f"{tmp}/test.db")
             try:
                 with TestClient(app) as client:
+                    from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
                     self.check_playlists(client)
             finally:
                 engine.dispose()

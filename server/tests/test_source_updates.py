@@ -192,8 +192,10 @@ class SourceUpdateTests(unittest.TestCase):
                              "skipped")
         self.assertEqual(len(calls), 1)
         # Manual check inside 60s: cooldown. After 60s it may
-        # retry despite backoff (admin fixed the panel), and
-        # the second failure doubles the backoff to 2h.
+        # retry despite backoff (admin fixed the panel).
+        # A 503 is transient (dig round 8): the backoff stays
+        # capped at 1h however often it repeats, so recovery
+        # is picked up within the hour the outage ends.
         outcome = asyncio.run(source_updates.check_all(
             fetch=fetch, manual=True, now=t0 + 30))
         self.assertEqual(outcome["results"][0]["status"], "skipped")
@@ -205,7 +207,7 @@ class SourceUpdateTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         entry = source_updates._state_entry(row_id)
         self.assertAlmostEqual(entry["next_due_at"],
-                               t0 + 61 + 2 * 3600)
+                               t0 + 61 + 3600)
         # Persisted: dropping the in-memory cache (restart)
         # still sees the failure and honours the backoff.
         source_updates._state_cache = None

@@ -16,13 +16,14 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings.database_url = f"sqlite:///{tmp}/test.db"
             from pydantic import SecretStr
-            settings.jwt_secret = SecretStr("x" * 40)
+            settings.jwt_secret = SecretStr("x" * 32 + "abcdef12")
             from app.main import app
             from app.db import engine, init_db
             init_db()
             try:
                 from fastapi.testclient import TestClient
                 with TestClient(app) as client:
+                    from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
                     self.check_profile(client)
             finally:
                 engine.dispose()

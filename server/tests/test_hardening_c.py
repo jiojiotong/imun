@@ -43,6 +43,7 @@ def exercise():
 
     pw = secrets.token_urlsafe(20)
     with TestClient(app, base_url='https://testserver') as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         # healthz really checks the DB.
         health = c.get('/healthz')
         assert health.status_code == 200 and health.json()['database'] == 'ok'
@@ -241,7 +242,10 @@ def exercise():
     assert cleaned.registration is False and cleaned.per_minute == 120
     assert cleaned.shelf_seconds == 300
     assert sanitize_controls('garbage').per_minute == 240
-    assert sanitize_controls(None).registration is True
+    # Dig round 7: missing/corrupt controls fail closed.
+    assert sanitize_controls(None).registration is False
+    assert sanitize_controls('garbage').registration is False
+    assert sanitize_controls({}).registration is False
 
     # FK enforcement is on and migrations are registered.
     with engine.connect() as conn:

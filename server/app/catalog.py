@@ -14,7 +14,7 @@ from .schemas import CatalogItem, CatalogDetail, clean_text
 from .transport import UpstreamProviderError
 from .licensed import backend, mode_info
 from .ops import runtime
-from .security import optional_user
+from .security import current_user, optional_user
 from . import music_index as library
 
 router = APIRouter(prefix='/v1/catalog')
@@ -651,8 +651,12 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
         # A playlist the upstream now reports as empty (track_count
         # 0) is really empty; serving the previous snapshot forever
         # hid every song removal. Empty-with-a-count is the degraded
-        # shape that still falls back.
-        if kind=='detail' and not value.track_count:
+        # shape that still falls back. A DEGRADED empty shell
+        # (anonymous/generic answer, count 0) is not a healthy
+        # empty verdict either (dig round 8): it bypassed the
+        # snapshot and blanked the detail. Only a healthy
+        # empty returns as-is.
+        if kind=='detail' and not value.track_count and not degraded:
             return value, degraded
         previous=await library.run(library.read,name,remote,limit,True)
         if previous:
@@ -853,7 +857,12 @@ async def search(response: Response, q: str = Query(min_length=1),
                  provider: str | None = None, limit: int = Query(30, ge=1, le=100),
                  offset: int = Query(0, ge=0, le=100000),
                  refresh: bool = False,
-                 user=Depends(optional_user)):
+                 # Search drives the platform account chain
+                 # (account search, corpus fallback, identity
+                 # warm): imun login required (dig round 7).
+                 # The shelf/detail/radios/modes lists stay
+                 # anonymous read-only.
+                 user=Depends(current_user)):
     refresh = _effective_refresh(refresh, user)
     text = _clean_search_text(q)
     if not text:
@@ -1206,7 +1215,11 @@ async def radios(response: Response,
 
 
 @router.get('/radios/{remote_id}', response_model=CatalogDetail)
-async def radio(response: Response, remote_id: str):
+async def radio(response: Response, remote_id: str,
+                # A feed draw is stateful account work (seen
+                # ring, warm resolves), not catalog browsing:
+                # imun login required (dig round 7).
+                user=Depends(current_user)):
     remote_id = _catalog_remote_id(remote_id, '电台编号无效')
     # No shared cache: the 120s cache handed the identical radio batch
     # to the first tap, the refresh button and every refill inside the
@@ -1355,7 +1368,11 @@ async def modes(response: Response = None, refresh: bool = False,
 
 
 @router.get('/modes/{mode_id}', response_model=list[CatalogItem])
-async def mode_feed(response: Response, mode_id: str):
+async def mode_feed(response: Response, mode_id: str,
+                    # Stateful account feed draw: imun login
+                    # required (dig round 7); the modes list
+                    # itself stays anonymous read-only.
+                    user=Depends(current_user)):
     # One 25s budget for list + feed together: the list fetch alone
     # may take _cached's 18s, and stacking the feed's own 25s after
     # it put the answer past the client's timeout, so the phone

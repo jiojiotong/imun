@@ -108,7 +108,8 @@ def exercise():
     from app.ops import AdminSession, TokenSession, runtime
 
     init_db()
-    with TestClient(app, base_url="https://testserver") as c:
+    with TestClient(app, base_url="https://testserver",
+                    client=("127.0.0.1", 50000)) as c:
         health = c.get("/healthz")
         assert health.status_code == 200, health.text
         body = health.json()

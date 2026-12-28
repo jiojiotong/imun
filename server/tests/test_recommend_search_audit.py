@@ -118,7 +118,9 @@ class ModesTest(unittest.TestCase):
         by_id = {m["id"]: m for m in modes}
         self.assertEqual(by_id["familiar"]["scene"], "")
         self.assertEqual(by_id["night"]["scene"], "10")
-        self.assertFalse(catalog.degraded_modes)
+        # Dig round 7 partial-shell floor: a single scene is a
+        # degraded draw, cached only briefly.
+        self.assertTrue(catalog.degraded_modes)
 
         async def empty_read(url, **options):
             return {"feed_mode_block": []}

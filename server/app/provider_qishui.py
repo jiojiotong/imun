@@ -1072,10 +1072,18 @@ class QishuiCatalog(CatalogProvider):
             log.warning('qishui radios account page failed', exc_info=True)
         stations = self._parse_radios(
             result, expected_flag=account_flag) if result else {}
-        if stations:
+        # Partial-shell floor (dig round 7): an account page
+        # answering a handful of stations is a shell, not the
+        # ~30-station shelf; accepting it as healthy pinned the
+        # short list for the full shelf TTL and never tried the
+        # anonymous draw. Below the floor, fall through and
+        # keep whichever draw is fuller, marked degraded.
+        floor = min(8, limit)
+        if len(stations) >= floor:
             self.degraded_radios = False
             log.info('qishui radios via account')
             return list(stations.values())[:limit], False
+        partial = stations
         # An account page with no radio resources (stale session
         # answering a shell body) used to raise here instead of
         # falling back: `if result` was truthy for the shell, so the
@@ -1093,13 +1101,23 @@ class QishuiCatalog(CatalogProvider):
                     json={'block_type': 'discover_playlist_mix',
                           'sub_channel_id': -2,
                           'exposure_radio_list': []})
-        except TimeoutError:
+        except Exception:
             # Bare TimeoutError escaped the provider contract
             # (every other path raises UpstreamProviderError).
+            # A partial account shell in hand still beats an
+            # error page (round 7: any anonymous failure, not
+            # just timeout, keeps the partial shelf).
+            if partial:
+                log.warning('qishui radios anonymous draw failed; '
+                            'serving partial account shelf',
+                            exc_info=True)
+                return list(partial.values())[:limit], True
             raise UpstreamProviderError(
                 self.name, 'Radio metadata unavailable') from None
         stations = self._parse_radios(
             result, preserve_meta=True, expected_flag=account_flag)
+        if len(stations) < len(partial):
+            stations = partial
         if not stations:
             raise UpstreamProviderError(self.name, 'Radio metadata unavailable')
         return list(stations.values())[:limit], True
@@ -1153,10 +1171,14 @@ class QishuiCatalog(CatalogProvider):
                     scenes += 1
         # No scene modes parsed (degraded upstream answer) is not the
         # same as "no scene modes exist": flag it so catalog.py
-        # caches the short list only briefly.
-        self.degraded_modes = scenes == 0
+        # caches the short list only briefly. Partial-shell
+        # floor (dig round 7): one or two scenes is the same
+        # shell answer with a garnish, not the full scene row;
+        # it used to pin for the full 1800s modes TTL.
+        self.degraded_modes = scenes < 3
         if self.degraded_modes:
-            log.warning('qishui modes returned no scene modes')
+            log.warning('qishui modes returned %d scene modes',
+                        scenes)
         return list(result.values()), self.degraded_modes
 
     async def _feed_page_full(self, path: str, payload: dict):

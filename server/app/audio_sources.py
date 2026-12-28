@@ -94,6 +94,62 @@ def clean_name(value):
     return re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()[:200]
 
 
+_NAME_VERSION_SUFFIX = re.compile(
+    r"[\s_\-·.]*[\(\[【（]?\s*[vV]?\d+(?:\.\d+){1,3}"
+    r"(?:[-+][0-9A-Za-z.]+)?\s*[\)\]】）]?\s*$"
+    r"|[\s_\-·.]+[vV]\d+\s*$")
+
+
+def name_without_version(name):
+    """Name with a trailing version suffix stripped.
+
+    Some authors bake the version into @name （墨澜音乐源
+    v2.4.0): every release then reads as a different source
+    -- auto-update refused the rename, and a re-import
+    created a second row instead of upgrading (dig
+    round 8). Only a trailing dotted version (or a
+    separated vN) strips; the base must keep a non-digit,
+    so a name that IS a version never collapses to empty.
+    """
+    text = str(name or "").strip()
+    stripped = _NAME_VERSION_SUFFIX.sub("", text).strip(
+        " \t_-·.")
+    if stripped and any(not ch.isdigit() for ch in stripped):
+        return stripped
+    return text
+
+
+def names_match_modulo_version(left, right):
+    """Same source name, ignoring a baked-in version suffix."""
+    a = name_without_version(left).casefold()
+    b = name_without_version(right).casefold()
+    return bool(a) and a == b
+
+
+def source_origin_label(source_url):
+    """Host-only origin label for the admin list.
+
+    The stored URL can carry a panel key in its path/query;
+    the list shows where a source came from, never the
+    credential-bearing address (dig round 8). GitHub raw
+    reads as GitHub; a panel direct link shows host:port.
+    """
+    url = str(source_url or "").strip()
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if host == IMPORT_HOST:
+        return "GitHub"
+    return f"{host}:{port}" if port else host
+
+
 def validate_script(script, name=None, fallback_name=None):
     """Static checks only; returns {name, version, bytes}. Never executes JS."""
     if not isinstance(script, str) or not script.strip():
@@ -825,17 +881,31 @@ def last_update_check(source_id):
     }
 
 
-def serialize(source, admin=False):
+def serialize(source, admin=False, detail=True):
+    """Admin/client row shape.
+
+    detail=False is the admin LIST shape (dig round 8):
+    no script body (up to 5MB per row, every list load)
+    and no source_url (panel links carry a key); the
+    origin label and has_source_url carry what the list
+    displays, and editing fetches the detail row on
+    demand. Single-row write responses keep detail."""
     item = {
         "id": source.id,
         "name": source.name,
         "version": source.version or "",
-        "script": source.script,
         "enabled": bool(source.enabled),
-        "source_url": source.source_url or "",
         "capabilities": decode_capabilities(getattr(source, "capabilities", None)),
         "updated_at": source.updated_at.isoformat() + "Z",
     }
+    if detail:
+        item["script"] = source.script
+        item["source_url"] = source.source_url or ""
+    if admin:
+        item["source_origin"] = source_origin_label(
+            source.source_url)
+        item["has_source_url"] = bool(
+            (source.source_url or "").strip())
     if admin:
         item["created_at"] = source.created_at.isoformat() + "Z"
         item["script_sha256"] = script_sha256(source.script)

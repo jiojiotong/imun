@@ -38,6 +38,7 @@ def exercise():
     headers={'X-Imun-Console':'1','Origin':'https://testserver'}
     base='/admin/api/'
     with TestClient(app,base_url='https://testserver') as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         assert c.get('/admin/').status_code==200
         assert c.get('/admin/app.js').status_code==200
         assert c.get('/admin/screen.css').status_code==200
@@ -85,7 +86,7 @@ def exercise():
         licensed.reload_exports()
         post('settings',delta(off,netease=True,netease_licensed=True))
         assert c.get('/v1/catalog/playlists?provider=netease').json()[0]['track_count']==1
-        match=c.get('/v1/catalog/search/songs?q=sample&provider=netease').json()
+        match=c.get('/v1/catalog/search/songs?q=sample&provider=netease',headers=auth).json()
         assert len(match)==1 and match[0]['metadata']=={'album':'Sample'}
         assert c.get('/v1/catalog/playlists/netease/83').json()['items'][0]['id']=='23'
         export['expires']='2000-01-01T00:00:00Z'

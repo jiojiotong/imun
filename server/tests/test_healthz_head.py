@@ -25,7 +25,11 @@ class HealthzHeadTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         init_db()
-        cls.client = TestClient(app, raise_server_exceptions=False)
+        # Loopback client: detailed observability is
+        # loopback/admin only since dig round 7.
+        cls.client = TestClient(
+            app, raise_server_exceptions=False,
+            client=("127.0.0.1", 50000))
 
     def test_healthz_observability_fields(self):
         r = self.client.get("/healthz")

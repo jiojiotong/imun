@@ -47,7 +47,11 @@ MANUAL_COOLDOWN_SECONDS = 60
 _SHA_HISTORY_MAX = 8
 _STATE_MAX_SOURCES = 512
 PROBE_BUDGET_SECONDS = 60
-PROBE_MAX_ATTEMPTS = 8
+# 12 = every declared platform's first AND second preset
+# track (6 platforms x 2): at 8 the last platforms' second
+# tracks were never reached, so one dead preset song could
+# fail a healthy wide source (dig round 8).
+PROBE_MAX_ATTEMPTS = 12
 PROBE_CALL_TIMEOUT = 15
 
 # Same preset tracks as the browser probe (web/probe.js): known
@@ -97,13 +101,27 @@ _last_round = {"at": None, "counts": {}}
 # the console summarised that old ledger as the round the
 # admin had just asked for (dig round 6).
 _active_round_kind = None
+_round_started_at = None    # monotonic, when the round began
+# Live round progress (dig round 8): done/total/current
+# plus results so far, so the console polls a moving
+# ledger instead of a bare "checking" for the whole
+# serial round. current is a source NAME (admin-only
+# status endpoint; healthz never reads this).
+_round_progress = {"done": 0, "total": 0, "current": "",
+                   "results": []}
 _loop_heartbeat_at = None   # monotonic, update_loop liveness
 _loop_restarts = 0
+# A round running past this is hung, not thorough: serial
+# per-source checks are individually time-bounded, and the
+# heartbeat does not beat during a round, so running used to
+# mask a stall forever in loop_stale (dig round 7).
+ROUND_STALE_SECONDS = 1800
 
 
 def _set_active_round(kind):
-    global _active_round_kind
+    global _active_round_kind, _round_started_at
     _active_round_kind = kind
+    _round_started_at = time.monotonic() if kind else None
 
 # --- Persisted per-source check state --------------------------------------
 # Last-check time/status/message, consecutive failures, next due
@@ -162,9 +180,56 @@ def _load_state_locked():
     return data
 
 
+def _merge_external_state_locked(path):
+    """Fold another writer's newer state in before saving.
+
+    The load-side stamp check only reloads on the NEXT load:
+    load (stamp A) -> mutate -> overlapping process writes B
+    -> our save used to roll B back wholesale (dig round 7).
+    Re-stat at save time; on a changed stamp, merge per source
+    keeping the entry with the later last_check_at (ties keep
+    ours, the mutation being saved), union of keys."""
+    global _state_cache
+    if _state_stamp(path) == _state_cache_stamp:
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict) \
+            or not isinstance(raw.get("sources"), dict):
+        return
+    ours = (_state_cache or {}).get("sources") or {}
+    merged = {}
+    for key in set(ours) | set(raw["sources"]):
+        mine = ours.get(key)
+        theirs = raw["sources"].get(key)
+        if not isinstance(theirs, dict):
+            if isinstance(mine, dict):
+                merged[key] = mine
+            continue
+        if not isinstance(mine, dict):
+            merged[key] = theirs
+            continue
+        try:
+            mine_at = float(mine.get("last_check_at") or 0)
+        except (TypeError, ValueError):
+            mine_at = 0
+        try:
+            theirs_at = float(theirs.get("last_check_at") or 0)
+        except (TypeError, ValueError):
+            theirs_at = 0
+        merged[key] = theirs if theirs_at > mine_at else mine
+    _state_cache = {"sources": merged}
+    log.info("source update state merged external writer "
+             "entries=%d", len(merged))
+
+
 def _save_state_locked():
     global _state_cache_stamp
     path = audio_sources.update_state_path()
+    _merge_external_state_locked(path)
     try:
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -217,11 +282,37 @@ def _sanitize_message(message):
     return audio_sources.sanitize_update_message(message)
 
 
+_TRANSIENT_RE = re.compile(
+    r"维护|繁忙|超时|timeout|timed out|网络|network|连接|"
+    r"connect|dns|解析失败|temporarily|"
+    r"\b(429|500|502|503|504)\b|HTTP (429|5\d\d)",
+    re.IGNORECASE)
+
+
+def failure_backoff_kind(exc_or_message):
+    """'transient' (503/maintenance/network: retry within
+    the hour, however often it repeats) or 'deterministic'
+    (validation/name/shrink/dead address: the doubling
+    backoff to 24h). One ladder for both meant a panel in
+    announced maintenance earned a 24h exile, and a
+    deterministically broken candidate was re-probed hourly
+    (dig round 8)."""
+    status = getattr(exc_or_message, "status", None)
+    kind = getattr(exc_or_message, "kind", None)
+    if status in (429, 500, 502, 503, 504) \
+            or kind in ("timeout", "network"):
+        return "transient"
+    if _TRANSIENT_RE.search(str(exc_or_message or "")):
+        return "transient"
+    return "deterministic"
+
+
 def _record(row_id, *, status, message, now, version="",
             url_fingerprint="", script_sha="", sha_history=None,
             failed=False, neutral=False,
             failed_candidate_sha=None,
-            failed_candidate_reason=None, hotfix_sha=None):
+            failed_candidate_reason=None, hotfix_sha=None,
+            backoff=None):
     """Persist one check outcome; returns the stored entry."""
     with _state_lock:
         state = _load_state_locked()
@@ -233,9 +324,15 @@ def _record(row_id, *, status, message, now, version="",
             failures = 0
         if failed:
             failures += 1
-            delay = min(BACKOFF_BASE_SECONDS
-                        * (2 ** min(failures - 1, 10)),
-                        BACKOFF_MAX_SECONDS)
+            if backoff == "transient":
+                # 503/maintenance/network: capped at the 1h
+                # base however long the outage runs, so the
+                # source recovers within the hour it ends.
+                delay = BACKOFF_BASE_SECONDS
+            else:
+                delay = min(BACKOFF_BASE_SECONDS
+                            * (2 ** min(failures - 1, 10)),
+                            BACKOFF_MAX_SECONDS)
             next_due = now + delay
         elif neutral:
             # Hysteresis skip: neither success nor failure; keep
@@ -337,13 +434,30 @@ def _standard_token(declared):
     return known[0] if known else "128k"
 
 
-async def probe_script(script, name, version, source_id):
+def _old_top_token(old_capabilities):
+    """Highest tier the stored build declared, or None."""
+    best = None
+    for entry in (old_capabilities or {}).values():
+        for quality in entry.get("qualitys", []):
+            if quality in _TOKEN_ORDER and (
+                    best is None or _TOKEN_ORDER.index(quality)
+                    > _TOKEN_ORDER.index(best)):
+                best = quality
+    return best
+
+
+async def probe_script(script, name, version, source_id,
+                       old_top_token=None):
     """Server-side liveness probe; (ok, capabilities_json, message).
 
     Runs the candidate script in a throwaway LX pool (negative id,
     so the live worker for this source is never disturbed), reads
     the inited capabilities, then proves one real playback address
     with probe_media (Range head, 6s, non-audio/placeholder dead).
+    The standard (lowest) tier proves liveness; when the stored
+    build declared a higher top tier, that tier is spot-checked
+    too before the update may land (dig round 8): a new build
+    whose flac silently broke passed on its 128k alone.
     """
     from . import lx_runtime
 
@@ -379,34 +493,90 @@ async def probe_script(script, name, version, source_id):
                     _PRESET_TRACKS.get(platform, [])):
                 rounds.append((index, platform, entry, hit))
         rounds.sort(key=lambda item: item[0])
+
+        async def attempt(platform, hit, token):
+            """(ok, message) for one musicUrl + probe_media."""
+            remaining = deadline - time.monotonic()
+            if remaining < 0.25:
+                return False, "探活预算已用完（超时）"
+            try:
+                reply = await pool.call(
+                    source, platform, "musicUrl",
+                    {"type": token,
+                     "musicInfo": _music_info(platform, hit)},
+                    timeout=min(PROBE_CALL_TIMEOUT, remaining),
+                    background=True)
+            except Exception as exc:
+                return False, (
+                    f"用《{hit['name']}》测：拿不到播放地址：{exc}")
+            url = reply.get("url") if isinstance(reply, dict) else ""
+            if not url or not str(url).strip():
+                return False, (
+                    f"用《{hit['name']}》测：音源没有返回有效地址")
+            # probe_media rides the REMAINING probe budget
+            # (dig round 8): it used to take its full 6s
+            # past the deadline, holding the round (and the
+            # manual-check lock) beyond its own budget.
+            remaining = deadline - time.monotonic()
+            if remaining < 0.25:
+                return False, "探活预算已用完（超时）"
+            verdict = await asyncio.to_thread(
+                audio_sources.probe_media, str(url).strip(),
+                _duration_ms(hit), min(6.0, remaining))
+            if not verdict.get("ok"):
+                return False, (
+                    f"用《{hit['name']}》测："
+                    f"{verdict.get('message') or '播放地址已失效'}")
+            actual = verdict.get("actual_quality")
+            if actual in _TOKEN_ORDER and \
+                    _TOKEN_ORDER.index(actual) \
+                    < _TOKEN_ORDER.index(token):
+                return False, (
+                    f"用《{hit['name']}》测：{token} 地址实际"
+                    f"只有 {actual}，高档已证伪")
+            return True, f"{platform}《{hit['name']}》地址验活通过"
+
         for _index, platform, entry, hit in rounds:
             if attempts >= PROBE_MAX_ATTEMPTS \
                     or time.monotonic() >= deadline:
                 return False, encoded, last
             attempts += 1
-            remaining = deadline - time.monotonic()
-            try:
-                reply = await pool.call(
-                    source, platform, "musicUrl",
-                    {"type": _standard_token(entry["qualitys"]),
-                     "musicInfo": _music_info(platform, hit)},
-                    timeout=min(PROBE_CALL_TIMEOUT, remaining),
-                    background=True)
-            except Exception as exc:
-                last = f"用《{hit['name']}》测：拿不到播放地址：{exc}"
+            token = _standard_token(entry["qualitys"])
+            ok, message = await attempt(platform, hit, token)
+            if not ok:
+                last = message
                 continue
-            url = reply.get("url") if isinstance(reply, dict) else ""
-            if not url or not str(url).strip():
-                last = f"用《{hit['name']}》测：音源没有返回有效地址"
-                continue
-            verdict = await asyncio.to_thread(
-                audio_sources.probe_media, str(url).strip(),
-                _duration_ms(hit))
-            if verdict.get("ok"):
+            if old_top_token and old_top_token != token:
+                # High-tier spot check on the platform that
+                # just proved itself, else any platform the
+                # new build declares the old top tier on.
+                spot = None
+                if old_top_token in entry["qualitys"]:
+                    spot = (platform, hit)
+                else:
+                    for other in _PLATFORM_ORDER:
+                        other_entry = capabilities.get(other)
+                        if other_entry and "musicUrl" in \
+                                other_entry["actions"] and \
+                                old_top_token in \
+                                other_entry["qualitys"] and \
+                                _PRESET_TRACKS.get(other):
+                            spot = (other,
+                                    _PRESET_TRACKS[other][0])
+                            break
+                if spot is None:
+                    return False, encoded, (
+                        f"高档抽验未通过：新版未声明旧最高档 "
+                        f"{old_top_token}，保留旧版")
+                spot_ok, spot_message = await attempt(
+                    spot[0], spot[1], old_top_token)
+                if not spot_ok:
+                    return False, encoded, (
+                        f"高档抽验未通过（{old_top_token}）："
+                        f"{spot_message}，保留旧版")
                 return True, encoded, (
-                    f"{platform}《{hit['name']}》地址验活通过")
-            last = (f"用《{hit['name']}》测："
-                    f"{verdict.get('message') or '播放地址已失效'}")
+                    f"{message}；{old_top_token} 高档抽验通过")
+            return True, encoded, message
         return False, encoded, last
     finally:
         await pool.shutdown()
@@ -567,9 +737,13 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
     def finish(status, message, failed=False, neutral=False,
                version=None, script_sha=None, sha_history=None,
                failed_candidate_sha=None,
-               failed_candidate_reason=None, hotfix=None):
+               failed_candidate_reason=None, hotfix=None,
+               backoff=None):
         recorded = _record(
             row_id, status=status, message=message, now=now,
+            backoff=backoff or (
+                failure_backoff_kind(message) if failed
+                else None),
             version=version if version is not None else old_version,
             url_fingerprint=url_fp,
             script_sha=script_sha or old_sha,
@@ -610,7 +784,8 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
     except Exception as exc:
         log.warning("source update fetch failed id=%s name=%s: %s",
                     row_id, name, _sanitize_message(exc))
-        return finish("failed", f"拉取更新失败：{exc}", failed=True)
+        return finish("failed", f"拉取更新失败：{exc}", failed=True,
+                      backoff=failure_backoff_kind(exc))
     candidate_sha = audio_sources.script_sha256(script)
     if candidate_sha == old_sha:
         return finish("unchanged", "无更新")
@@ -640,13 +815,19 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
                     row_id, name, exc)
         return finish("failed",
                       f"新脚本校验未通过，保留旧版：{exc}",
-                      failed=True)
-    if checked["name"].casefold() != name.casefold():
+                      failed=True, backoff="deterministic")
+    if checked["name"].casefold() != name.casefold() and not \
+            audio_sources.names_match_modulo_version(
+                checked["name"], name):
         # The URL now serves a different source: never silently
-        # rename/replace the row the admin configured.
+        # rename/replace the row the admin configured. A
+        # version baked into @name changing with the release
+        # （墨澜音乐源v2.4.0 -> v2.5.0, same stored URL) is
+        # the same source and renames in place below (dig
+        # round 8).
         return finish("failed",
                       "新脚本名称与已导入音源不一致，保留旧版",
-                      failed=True)
+                      failed=True, backoff="deterministic")
     if _is_downgrade(old_version, checked["version"]):
         # The stored URL can lag the imported script (author repo
         # file older than a newer build imported from elsewhere):
@@ -703,8 +884,24 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             "远端脚本与此前版本相同（疑似横跳），保留现版；"
             "如需回滚请手动导入",
             neutral=True)
+    # High-tier spot check target: the stored build's top
+    # declared tier. Injected test probes with the historical
+    # 4-arg shape keep working.
+    old_top = _old_top_token(
+        audio_sources.decode_capabilities(old_caps))
+    probe_kwargs = {}
+    try:
+        import inspect
+        params = inspect.signature(probe).parameters
+        if "old_top_token" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values()):
+            probe_kwargs["old_top_token"] = old_top
+    except (TypeError, ValueError):
+        pass
     ok, capabilities, message = await probe(
-        script, checked["name"], checked["version"], row_id)
+        script, checked["name"], checked["version"], row_id,
+        **probe_kwargs)
     if not ok:
         log.warning("source update probe failed id=%s name=%s: %s",
                     row_id, name, _sanitize_message(message))
@@ -721,7 +918,7 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             "failed",
             f"新脚本能力明显缩水（{shrink}），保留旧版；"
             "如确认接受请手动导入",
-            failed=True,
+            failed=True, backoff="deterministic",
             failed_candidate_sha=candidate_sha,
             failed_candidate_reason="shrink")
     with SessionLocal() as db:
@@ -735,6 +932,18 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
                 "unchanged", "音源已被修改，跳过本次更新",
                 script_sha=audio_sources.script_sha256(row.script),
                 sha_history=history)
+        if checked["name"].casefold() != row.name.casefold():
+            # Rename only when no other row wears the new
+            # name; a clash keeps the old name (the script
+            # still updates -- name is a label here).
+            taken = any(
+                other_name.casefold()
+                == checked["name"].casefold()
+                for (other_name,) in db.execute(
+                    select(AudioSource.name).where(
+                        AudioSource.id != row_id)))
+            if not taken:
+                row.name = checked["name"]
         row.script = script
         row.version = checked["version"]
         row.capabilities = capabilities
@@ -780,19 +989,26 @@ async def check_all(fetch=None, probe=None, manual=True, now=None):
     admin can see why a source was not re-fetched."""
     if not _check_lock.acquire(blocking=False):
         return {"running": True, "results": [],
-                "round_kind": _active_round_kind}
+                "round_kind": _active_round_kind,
+                **{key: _round_progress[key]
+                   for key in ("done", "total", "current")}}
     _set_active_round("manual" if manual else "timer")
     try:
         with SessionLocal() as db:
             # Columns only: selecting whole rows loaded every
             # stored script (up to 5MB each) just to list ids.
-            ids = [row_id for row_id, url in db.execute(
-                select(AudioSource.id, AudioSource.source_url)
-                .where(AudioSource.enabled.is_(True))
-                .order_by(AudioSource.id))
-                if (url or "").strip()]
+            rows = [(row_id, name) for row_id, name, url
+                    in db.execute(
+                        select(AudioSource.id, AudioSource.name,
+                               AudioSource.source_url)
+                        .where(AudioSource.enabled.is_(True))
+                        .order_by(AudioSource.id))
+                    if (url or "").strip()]
         results = []
-        for row_id in ids:
+        _round_progress.update(done=0, total=len(rows),
+                               current="", results=[])
+        for row_id, row_name in rows:
+            _round_progress["current"] = row_name or "" 
             try:
                 result = await check_one(row_id, fetch=fetch,
                                          probe=probe,
@@ -816,13 +1032,20 @@ async def check_all(fetch=None, probe=None, manual=True, now=None):
                               recorded["consecutive_failures"]}
             if result:
                 results.append(result)
+            _round_progress.update(
+                done=_round_progress["done"] + 1,
+                results=list(results))
+        _round_progress["current"] = ""
         counts = {}
         for result in results:
             counts[result["status"]] = \
                 counts.get(result["status"], 0) + 1
         _last_round.update(at=time.time(), counts=counts)
         return {"running": False, "results": results,
-                "round_kind": "manual" if manual else "timer"}
+                "round_kind": "manual" if manual else "timer",
+                "done": _round_progress["done"],
+                "total": _round_progress["total"],
+                "current": ""}
     finally:
         _set_active_round(None)
         _check_lock.release()
@@ -852,12 +1075,24 @@ def manual_check_status():
     # round's ledger. Present no results and mark them stale;
     # the console keys its summary off round_kind/started.
     timer_running = lock_held and not manual_running
+    # Incremental results while the manual round runs (dig
+    # round 8): the progress ledger, not the empty list
+    # the console used to poll until the round settled.
+    live_results = list(_round_progress["results"]) \
+        if manual_running else list(_manual_run["results"])
     return {"running": bool(manual_running or lock_held),
             "round_kind": round_kind,
             "started_at": _iso(_manual_run["started_at"]),
             "finished_at": _iso(_manual_run["finished_at"]),
-            "results": ([] if timer_running
-                        else list(_manual_run["results"])),
+            "done": _round_progress["done"]
+            if (manual_running or lock_held)
+            else len(_manual_run["results"]),
+            "total": _round_progress["total"]
+            if (manual_running or lock_held)
+            else len(_manual_run["results"]),
+            "current": _round_progress["current"]
+            if (manual_running or lock_held) else "",
+            "results": [] if timer_running else live_results,
             "results_stale": bool(timer_running
                                   and _manual_run["results"]),
             "error": _manual_run["error"]}
@@ -968,18 +1203,29 @@ def update_observability():
     heartbeat_age = (None if _loop_heartbeat_at is None else
                      max(0.0, time.monotonic()
                          - _loop_heartbeat_at))
+    running = _check_lock.locked()
+    running_seconds = (
+        max(0.0, time.monotonic() - _round_started_at)
+        if running and _round_started_at is not None else None)
     return {
-        "running": _check_lock.locked(),
+        "running": running,
         "round_kind": _active_round_kind,
+        "running_seconds": (
+            None if running_seconds is None
+            else round(running_seconds, 1)),
         "loop_heartbeat_age_seconds": (
             None if heartbeat_age is None
             else round(heartbeat_age, 1)),
-        # A live loop beats at least every sleep slice round;
-        # >15min without a beat (and no round running) is a
-        # stall, surfaced instead of green silence.
-        "loop_stale": bool(heartbeat_age is not None
-                           and heartbeat_age > 900
-                           and not _check_lock.locked()),
+        # A live loop beats at least every sleep slice; >15min
+        # without a beat and no round running is a stall. A
+        # round running past ROUND_STALE_SECONDS is one too:
+        # "running" used to suppress stale forever, so a hung
+        # round read green (dig round 7).
+        "loop_stale": bool(
+            (heartbeat_age is not None
+             and heartbeat_age > 900 and not running)
+            or (running_seconds is not None
+                and running_seconds > ROUND_STALE_SECONDS)),
         "loop_restarts": _loop_restarts,
         "last_round_at": _iso(_last_round.get("at")),
         "last_round_counts": dict(_last_round.get("counts")
@@ -1049,6 +1295,57 @@ def mark_due_now(row_id):
         entry["next_due_at"] = now
         _save_state_locked()
     _wake_event.set()
+
+
+def seed_imported(row_id, *, script, source_url, version="",
+                  fetched_from_url=True, enabled=True):
+    """Seed update state for a just-imported/edited source.
+
+    Fetched from its URL just now: the stored bytes ARE the
+    remote's, so record them (sha/url fingerprint/history)
+    and due the next check one interval out -- a new row
+    with no entry otherwise waited on other sources' dues,
+    and its first check re-fetched identical bytes.
+    Hand-pasted/edited over a retained URL: the bytes are a
+    hotfix (same-version remote must not overwrite), due
+    now when enabled so a newer remote is picked up
+    promptly, with the old failure backoff cleared -- it
+    described the previous script/URL (dig round 8).
+    """
+    if not (source_url or "").strip():
+        return
+    now = time.time()
+    sha = audio_sources.script_sha256(script or "")
+    with _state_lock:
+        state = _load_state_locked()
+        previous = state["sources"].get(str(row_id)) or {}
+        history = [item for item in
+                   previous.get("sha_history") or []
+                   if isinstance(item, str)]
+        if sha not in history:
+            history = (history + [sha])[-_SHA_HISTORY_MAX:]
+        state["sources"][str(row_id)] = {
+            # No fake last_check: seeding is not a check,
+            # and stamping one would manual-cooldown the
+            # admin's immediate 立即检查更新 click.
+            "last_check_at": previous.get("last_check_at") or 0,
+            "last_status": previous.get("last_status") or "",
+            "message": previous.get("message") or "",
+            "consecutive_failures": 0,
+            "next_due_at": now + CHECK_INTERVAL_SECONDS
+            if fetched_from_url else now,
+            "version": str(version or "")[:64],
+            "source_url_sha256": _url_fingerprint(source_url),
+            "script_sha256": sha,
+            "sha_history": history,
+            "failed_candidate_sha256": "",
+            "failed_candidate_reason": "",
+            "admin_hotfix_sha256": "" if fetched_from_url
+            else sha,
+        }
+        _save_state_locked()
+    if enabled and not fetched_from_url:
+        _wake_event.set()
 
 
 def _beat():

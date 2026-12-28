@@ -85,7 +85,9 @@ def exercise():
     assert usage['bytes'] == 1000 and usage['files'] == 1, usage
     alias.unlink()
 
-    with TestClient(app, base_url='https://testserver') as client:
+    with TestClient(app, base_url='https://testserver',
+                    client=('127.0.0.1', 50000)) as client:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         # --- pass 22/25: name headroom, avatar trailer + versions
         r = client.post('/v1/auth/register', json={
             'email': 'dig@example.com', 'password': 'password1234',

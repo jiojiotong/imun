@@ -647,6 +647,7 @@ def exercise():
     pw = secrets.token_urlsafe(20)
     account = {"email": "r5@example.com", "password": pw}
     with TestClient(app, base_url="https://testserver") as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         # Rate-limit buckets: healthz / console GET / password change.
         buckets = []
         real_allowed = runtime.allowed

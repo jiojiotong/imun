@@ -214,10 +214,13 @@ class UnconfirmedDemotionTest(unittest.TestCase):
         self.assertEqual(cand.token, "320k")
 
     def test_flac_suffix_kept(self):
+        # Dig round 7: a .flac suffix is the source's own
+        # claim, not container evidence -- demoted like any
+        # other unproven lossless claim.
         cand = self.cand()
-        self.assertFalse(R._demote_unconfirmed(
+        self.assertTrue(R._demote_unconfirmed(
             cand, req(), "https://cdn.example/a.flac"))
-        self.assertEqual(cand.token, "flac")
+        self.assertEqual(cand.token, "320k")
 
     def test_proven_ext_kept(self):
         cand = self.cand()
@@ -263,6 +266,10 @@ class IdempotentDeleteTest(unittest.TestCase):
         client = TestClient(app, base_url='https://testserver')
         client.__enter__()
         self.addCleanup(client.__exit__, None, None, None)
+        # Dig round 7: boot fail-closes registration without an
+        # explicitly stored true; this test opens it explicitly.
+        from app.ops import runtime
+        runtime.controls.registration = True
         r = client.post("/v1/auth/register", json={
             "email": f"dig6_{int(time.time())}@example.com",
             "password": "dig6-password-1",

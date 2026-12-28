@@ -60,6 +60,7 @@ def exercise():
     pw = secrets.token_urlsafe(20)
     with TestClient(app, base_url='https://testserver',
                     raise_server_exceptions=False) as c:
+        from app.ops import runtime as _rt7; _rt7.controls.registration = True  # round7 fail-closed
         r = c.post('/v1/auth/register',
                    json={'email': 'a@example.com', 'password': pw})
         assert r.status_code == 200, r.text

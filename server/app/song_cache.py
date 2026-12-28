@@ -282,6 +282,27 @@ class _PriorityExecutor:
             self._cond.notify()
         return future
 
+    def reprioritize(self, future, priority):
+        """Move a still-queued future to a better priority.
+
+        A download queued as a tier upgrade and later
+        re-ensured as the next track kept its upgrade slot
+        behind every normal download (dig round 8). The
+        original sequence number stays, so FIFO order inside
+        the new class is by first queueing. False when the
+        future already left the heap (running/done)."""
+        with self._cond:
+            for index, (old, seq, item, fn) in enumerate(
+                    self._heap):
+                if item is future:
+                    if priority >= old:
+                        return False
+                    self._heap[index] = (priority, seq, item, fn)
+                    heapq.heapify(self._heap)
+                    self._cond.notify()
+                    return True
+            return False
+
     def _worker(self):
         while True:
             with self._cond:
@@ -1143,7 +1164,13 @@ def observability():
     with _lock:
         entry = _index.get(str(_local_dir()))
         deferred = len(_sync_deferred)
-        failed = len(_sync_failed)
+        # Only failures still inside their backoff are
+        # pending; an expired record nobody re-ensured sat
+        # in nas_pending forever, reading as a growing
+        # archive gap that no longer existed (dig round 8).
+        failed = sum(
+            1 for record in _sync_failed.values()
+            if record and record[0] > time.monotonic())
     if entry is not None and \
             time.monotonic() - _cache_bytes_at > 60:
         total = 0
@@ -1475,11 +1502,15 @@ def _note_nas_lookup_latency(started, what):
                     int(_NAS_SLOW_SKIP_SECONDS))
 
 
-def lookup(digest, quality):
+def lookup(digest, quality, skip_nas_better=False):
     """(info, where) for a cached song, local before NAS, else None.
 
     A NAS-only hit schedules the pull-back to local disk; this play
-    streams from the NAS path meanwhile."""
+    streams from the NAS path meanwhile. skip_nas_better (the
+    caller's upgrade spell proved the higher tier absent) and a
+    local hit already at the desired tier both skip the NAS
+    better-pick: its readability stat cost ~0.5s on the relay
+    behind hits it could not improve (dig round 7)."""
     local = _local_dir()
     if _local_readable():
         hit = _indexed_pick(local, digest, quality)
@@ -1505,7 +1536,19 @@ def lookup(digest, quality):
             # spell: serve local now, the upgrade race / next
             # play finds the better copy once the breaker closes.
             nas_better = None
-            probe_token = _claim_nas_lookup_probe()
+            # A local lossless file is desired for auto
+            # (dig round 8): _nas_better_pick already refuses
+            # to displace a local flac24bit with a NAS flac,
+            # so the pick behind it could only pay the NAS
+            # readability stat (~0.5s) and return None --
+            # every tap and every rewarm batch. The flac
+            # size preference still governs NAS-only picks
+            # and low-tier local hits.
+            desired = (hit["quality"] in ("flac", "flac24bit")
+                       if quality == "auto"
+                       else hit["quality"] == quality)
+            probe_token = None if (skip_nas_better or desired) \
+                else _claim_nas_lookup_probe()
             if probe_token is not None:
                 nas_started = time.monotonic()
                 try:
@@ -1706,6 +1749,10 @@ def _schedule(fn, *args, executor=None, max_pending=None):
     # made the next rewarm re-queue it behind the same workers).
     queue_record = {
         "queued_at": queued_at, "drain_seconds": 0.0,
+        "priority": priority,
+        "meta": args[0] if fn.__name__ == "_download" and args
+        and isinstance(args[0], dict) else None,
+        "executor": None,
         "estimated_bytes": _DOWNLOAD_ESTIMATED_BYTES.get(
             args[0].get("quality"), 10 * 1024 * 1024)
         if fn.__name__ == "_download" and args
@@ -1717,10 +1764,15 @@ def _schedule(fn, *args, executor=None, max_pending=None):
         # before the try; keeping every exit on the same
         # finally makes a missed free impossible to re-add).
         try:
+            # The record's priority, not the submit-time
+            # closure: a re-ensure may have promoted this
+            # queued download, and its stale bound must
+            # follow the class it now queues in.
             stale_seconds = min(
                 _DOWNLOAD_QUEUE_STALE_MAX_SECONDS,
                 (_DOWNLOAD_QUEUE_STALE_UPGRADE_SECONDS
-                 if priority >= DOWNLOAD_PRIORITY_UPGRADE
+                 if queue_record.get("priority", priority)
+                 >= DOWNLOAD_PRIORITY_UPGRADE
                  else _DOWNLOAD_QUEUE_STALE_SECONDS)
                 + queue_record["drain_seconds"])
             waited = time.monotonic() - queue_record["queued_at"]
@@ -1762,8 +1814,39 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                         and not entry[0].running():
                     now = time.monotonic()
                     entry[3]["queued_at"] = now
+                    new_priority = entry[2]
+                    if priority < entry[2]:
+                        # Re-ensure at a better class (upgrade
+                        # queued, now the next track): promote
+                        # the queued future, its record, the
+                        # futures tuple eviction/cancel read,
+                        # and the meta the download's rate
+                        # share reads -- all four, or the
+                        # promotion is cosmetic (dig round 8).
+                        new_priority = priority
+                        entry[3]["priority"] = priority
+                        pool = entry[3].get("executor") \
+                            or _download_executor
+                        reprioritize = getattr(
+                            pool, "reprioritize", None)
+                        if reprioritize is not None:
+                            reprioritize(entry[0], priority)
+                        meta = entry[3].get("meta")
+                        incoming = args[0] if args and isinstance(
+                            args[0], dict) else {}
+                        if isinstance(meta, dict):
+                            for field in (
+                                    "url", "platform", "song_id",
+                                    "title", "artist",
+                                    "duration_ms", "source_name",
+                                    "_background"):
+                                if incoming.get(field) not in (
+                                        None, ""):
+                                    meta[field] = incoming[field]
+                            meta["_priority"] = priority
+                            meta["_queued_at"] = now
                     _download_futures[key] = (
-                        entry[0], now, entry[2], entry[3])
+                        entry[0], now, new_priority, entry[3])
             return False
         if fn.__name__ == "_download":
             # Lazily drop finished futures (a done-callback would
@@ -1845,6 +1928,7 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                         fn.__name__, key[1])
             return False
         if fn.__name__ == "_download":
+            queue_record["executor"] = pool
             _download_futures[key] = (
                 future, queued_at, priority, queue_record)
     return True
@@ -4649,8 +4733,16 @@ def schedule_tier_alias(info, quality):
 
 def _tier_alias(meta):
     _alias(meta)
+    # Both directories (dig round 8): _alias copies the
+    # source sidecar into local AND NAS, and patching only
+    # the local one left the archive sidecar naming the
+    # actual tier under the alias filename forever.
     _patch_sidecar_quality(_local_dir() / meta["target_filename"],
                            meta["quality"])
+    nas = _nas_dir()
+    if nas is not None:
+        _patch_sidecar_quality(nas / meta["target_filename"],
+                               meta["quality"])
 
 
 def _alias(meta):
