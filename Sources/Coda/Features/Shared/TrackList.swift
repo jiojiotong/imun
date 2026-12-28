@@ -176,7 +176,6 @@ struct TrackRow: View {
             listedOrder: snapshot.listedOrder)
     }
     private var isHovering: Bool { hoveredTrackID == track.id }
-    @Environment(\.isFocused) private var isFocused
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }
     private var isOffline: Bool { downloadState.isOffline }
     private var isPlayable: Bool { playability == .playable || isOffline }
@@ -324,13 +323,6 @@ struct TrackRow: View {
         // Keep the row and its virtual scroll extent in agreement (#3).
         .frame(height: rowHeight)
         .opacity(isPlayable && !needsNetwork ? 1 : 0.45)
-        .background {
-            #if os(tvOS)
-            // Monochrome focus platter for the remote.
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(isFocused ? 0.12 : 0))
-            #endif
-        }
         .contentShape(Rectangle())
     }
 

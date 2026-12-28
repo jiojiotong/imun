@@ -30,9 +30,9 @@ struct AddToPlaylistContent: View {
     @State private var createdPlaylistID: Int?
     @State private var createdPlaylistName: String?
 
-    private var foreground: Color { isPlayerPanel ? .white : .primary }
-    private var secondaryForeground: Color { isPlayerPanel ? .white.opacity(0.6) : .secondary }
-    private var separator: Color { isPlayerPanel ? .white.opacity(0.08) : .primary.opacity(0.08) }
+    private var foreground: Color { isPlayerPanel ? Theme.PlayerChrome.ink() : .primary }
+    private var secondaryForeground: Color { isPlayerPanel ? Theme.PlayerChrome.ink(0.6) : .secondary }
+    private var separator: Color { isPlayerPanel ? Theme.PlayerChrome.stroke(0.18) : .primary.opacity(0.08) }
 
     private var playlists: [PlaylistSummary] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,7 +54,7 @@ struct AddToPlaylistContent: View {
                     actionIcon("PlaylistClose", size: 22)
                         .frame(width: 36, height: 36)
                         .modifier(PlaylistControlSurface(isPlayerPanel: isPlayerPanel,
-                            playerFill: .white.opacity(0.08), shape: Circle(), interactive: true))
+                            playerFill: Theme.PlayerChrome.fill(0.08), shape: Circle(), interactive: true))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -85,7 +85,7 @@ struct AddToPlaylistContent: View {
             .foregroundStyle(secondaryForeground)
             .padding(Theme.Spacing.control)
             .modifier(PlaylistControlSurface(isPlayerPanel: isPlayerPanel,
-                playerFill: .black.opacity(0.18), shape: Capsule()))
+                playerFill: Theme.PlayerChrome.fill(0.28), shape: Capsule()))
 
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {

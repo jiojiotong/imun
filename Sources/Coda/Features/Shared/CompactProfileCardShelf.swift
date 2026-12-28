@@ -25,7 +25,7 @@ struct CompactProfileCardShelf<Item: Identifiable, Card: View>: View {
                 HorizontalCardLoadingColumn(rows: 1, width: width, cornerRadius: 10)
             }
             .compatScrollClipDisabled()
-            .frame(height: width + 58)
+            .frame(height: width + 58 + TVLayout.shelfLiftPadding * 2)
         }
         .frame(minHeight: 140)
     }

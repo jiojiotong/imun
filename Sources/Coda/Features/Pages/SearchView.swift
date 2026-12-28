@@ -422,6 +422,11 @@ struct SearchView: View {
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
+                    #if os(tvOS)
+                    // The clear button removes itself; without
+                    // this the remote focus had nowhere to land.
+                    searchFocused = true
+                    #endif
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -434,7 +439,7 @@ struct SearchView: View {
         }
         .padding(.leading, Theme.Spacing.component)
         .padding(.trailing, searchText.isEmpty ? 16 : 4)
-        .frame(minHeight: 48)
+        .frame(minHeight: TVLayout.isTV ? 64 : 48)
         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         .tvFocusStroke(searchFocused)
         .accessibilityElement(children: .contain)
@@ -446,9 +451,11 @@ struct SearchView: View {
             await Task.yield()
             guard !Task.isCancelled, focusRequested else { return }
             focusRequested = false
-            #if os(macOS)
+            #if os(macOS) || os(tvOS)
             // On iPad, opening Explore must not raise the keyboard; the field
-            // focuses only when tapped.
+            // focuses only when tapped. On tvOS focus is the cursor:
+            // landing on the field is the point of switching here
+            // (Select opens the keyboard, down enters the shelves).
             searchFocused = true
             #endif
         }
@@ -532,6 +539,11 @@ struct SearchView: View {
         searchFocused = false
         searchText = keyword
         model.setQuery(keyword)
+        #if os(tvOS)
+        // The chip row rebuilds for the new query and the
+        // tapped chip may vanish; land back on the field.
+        searchFocused = true
+        #endif
     }
 
     private var tabPicker: some View {
@@ -579,14 +591,21 @@ struct SearchView: View {
 
     @ViewBuilder
     private var songPageFooter: some View {
-        if model.isLoadingMoreSongs, model.tab == .songs {
-            MusicLibraryLoadingView(rowsPerColumn: 2)
-        } else if model.songPageError != nil {
-            Button("加载更多失败，点击重试") {
+        if model.tab == .songs, model.isLoadingMoreSongs || model.songPageError != nil {
+            // The button stays (guarded) while the next page
+            // loads: swapping it for skeleton rows dropped the
+            // tvOS focus walking the results.
+            Button {
+                guard !model.isLoadingMoreSongs else { return }
                 Task { await model.loadMoreSongs() }
+            } label: {
+                HStack(spacing: 8) {
+                    if model.isLoadingMoreSongs { ProgressView().controlSize(.small) }
+                    Text(model.songPageError != nil ? "加载更多失败，点击重试" : "加载更多")
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(Rectangle())
         }
     }
 

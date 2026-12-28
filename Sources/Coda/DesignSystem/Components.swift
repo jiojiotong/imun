@@ -128,10 +128,13 @@ struct SectionHeader: View {
                         DisclosureChevron()
                             .offset(x: isHovering ? 2 : 0)
                     }
-                    .frame(minHeight: 44)
+                    // 56 on TV: a 44pt header is a thin focus
+                    // target across the room.
+                    .frame(minHeight: TVLayout.isTV ? 56 : 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .tvFocusLift()
                 .scrollAwareHover { hovering in
                     withAnimation(AppAnimation.quick) { isHovering = hovering }
                 }
@@ -155,15 +158,18 @@ struct PlayCountBadge: View {
     let count: Int
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.tight) {
+        // Scaled up on TV, where the cover it sits on is 300pt
+        // and read across the room; the phone badge vanished.
+        HStack(spacing: TVLayout.isTV ? 6 : Theme.Spacing.tight) {
             Image(systemName: "play.fill")
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: TVLayout.isTV ? 14 : 8, weight: .bold))
             Text(Formatters.playCount(count))
-                .font(Theme.Typography.badge.weight(.semibold))
+                .font(TVLayout.isTV ? .system(size: 18, weight: .semibold)
+                                    : Theme.Typography.badge.weight(.semibold))
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, Theme.Spacing.small)
-        .padding(.vertical, Theme.Spacing.tight)
+        .padding(.horizontal, TVLayout.isTV ? 12 : Theme.Spacing.small)
+        .padding(.vertical, TVLayout.isTV ? 6 : Theme.Spacing.tight)
         // A static fill, not a live material: shelves show dozens of these,
         // and each backdrop blur is re-sampled every frame while the window
         // scales (app switcher, player zoom), which made the home page stutter.
@@ -235,8 +241,8 @@ enum NowPlayingSliderStyle {
 struct PlayerSliderRail: View {
     var fraction: Double
     var axis: Axis = .horizontal
-    var fillColor: Color = .white
-    var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
+    var fillColor: Color = Theme.PlayerChrome.ink()
+    var trackColor: Color = Theme.PlayerChrome.ink(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
     var showsThumb = false
@@ -259,7 +265,7 @@ struct PlayerSliderRail: View {
                            height: horizontal ? thickness : filledLength)
                     .opacity(value > 0 ? 1 : 0)
                 Circle()
-                    .fill(.white)
+                    .fill(fillColor)
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     // Animate the thumb size without springing its final position.
                     .animation(.spring(response: 0.24, dampingFraction: 0.72), value: thumbDiameter)
@@ -281,8 +287,8 @@ struct PlayerSliderRail: View {
 struct PlayerSlider: View {
     var fraction: Double
     var axis: Axis = .horizontal
-    var fillColor: Color = .white
-    var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
+    var fillColor: Color = Theme.PlayerChrome.ink()
+    var trackColor: Color = Theme.PlayerChrome.ink(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
@@ -296,8 +302,8 @@ struct PlayerSlider: View {
 
     // Explicit initializer: call sites pass the accessibility
     // arguments after onCancelled, in this exact order.
-    init(fraction: Double, axis: Axis = .horizontal, fillColor: Color = .white,
-         trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity),
+    init(fraction: Double, axis: Axis = .horizontal, fillColor: Color = Theme.PlayerChrome.ink(),
+         trackColor: Color = Theme.PlayerChrome.ink(NowPlayingSliderStyle.trackOpacity),
          trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight,
          onChanged: @escaping (Double) -> Void,
          onEnded: @escaping (Double) -> Void = { _ in },
@@ -529,7 +535,7 @@ struct PlayerArtworkFrame: ViewModifier {
             // borderless.
             .overlay {
                 if style == .detail, size > 100 {
-                    shape.strokeBorder(.white.opacity(0.28), lineWidth: 0.5)
+                    shape.strokeBorder(Theme.PlayerChrome.stroke(0.28), lineWidth: 0.5)
                 }
             }
     }
@@ -598,7 +604,7 @@ struct MonoPlaylistActions: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: onPlay) {
+            Button { guard playEnabled else { return }; onPlay() } label: {
                 Label(playTitle, systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.Mono.background(colorScheme))
@@ -607,9 +613,9 @@ struct MonoPlaylistActions: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.pressable)
-            .disabled(!playEnabled)
+            .tvFocusLift()
             .opacity(playEnabled ? 1 : 0.35)
-            Button(action: onShuffle) {
+            Button { guard playEnabled else { return }; onShuffle() } label: {
                 Label("随机播放", systemImage: "shuffle")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
@@ -618,10 +624,15 @@ struct MonoPlaylistActions: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.pressable)
-            .disabled(!playEnabled)
+            .tvFocusLift()
             .opacity(playEnabled ? 1 : 0.35)
             if let onRefresh {
-                Button(action: onRefresh) {
+                // Guard, never disable: see sync/mode buttons —
+                // a self-disabling refresh drops tvOS focus.
+                Button {
+                    guard !isRefreshing else { return }
+                    onRefresh()
+                } label: {
                     Group {
                         if isRefreshing {
                             ProgressView().controlSize(.small)
@@ -636,8 +647,8 @@ struct MonoPlaylistActions: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(.pressable)
-                .disabled(isRefreshing)
-                .accessibilityLabel(refreshLabel ?? "刷新")
+                .tvFocusLift()
+                .accessibilityLabel(isRefreshing ? "正在刷新" : (refreshLabel ?? "刷新"))
             }
         }
     }

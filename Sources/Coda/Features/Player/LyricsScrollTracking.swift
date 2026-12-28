@@ -20,6 +20,15 @@ private struct LyricsScrollTracking: ViewModifier {
         Group {
             if #available(iOS 18, macOS 15, tvOS 18, *) {
                 content.onScrollPhaseChange { _, phase in
+                    #if os(tvOS)
+                    // tvOS browsing is focus-driven and owned by the
+                    // lyrics column's focus state machine. Focus
+                    // scrolling must not arm the timed auto-resume:
+                    // it would yank the list back to the playing line
+                    // three seconds after the person stops moving
+                    // focus, mid-read.
+                    return
+                    #else
                     switch phase {
                     case .interacting, .decelerating:
                         resumeTask?.cancel()
@@ -33,6 +42,7 @@ private struct LyricsScrollTracking: ViewModifier {
                     @unknown default:
                         break
                     }
+                    #endif
                 }
             } else {
                 #if os(tvOS)
@@ -70,6 +80,10 @@ private struct LyricsScrollTracking: ViewModifier {
     }
 
     private func scheduleResume() {
+        #if os(tvOS)
+        // No timed resume on tvOS; see the phase handler above.
+        return
+        #else
         resumeTask?.cancel()
         resumeTask = Task { @MainActor in
             try? await Task.sleep(for: Self.holdDuration)
@@ -78,6 +92,7 @@ private struct LyricsScrollTracking: ViewModifier {
             isUserScrolling = false
             onResume()
         }
+        #endif
     }
 }
 

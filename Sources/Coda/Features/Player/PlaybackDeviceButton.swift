@@ -10,7 +10,7 @@ import SwiftUI
 /// and AirPlay. The picker covers the full label's tap area.
 struct CurrentPlaybackDeviceButton: View {
     var showsName = true
-    var tint: Color = .white.opacity(0.85)
+    var tint: Color = Theme.PlayerChrome.ink(0.85)
     @State private var deviceName = ""
     @State private var deviceSymbol = UIDevice.current.userInterfaceIdiom == .tv ? "appletv"
             : UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
@@ -133,7 +133,11 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+            #if os(tvOS)
+            overrideUserInterfaceStyle = .light
+            #else
             overrideUserInterfaceStyle = .dark
+            #endif
             anchor.isUserInteractionEnabled = false
             fallback.tintColor = .clear
             fallback.activeTintColor = .clear
@@ -158,7 +162,7 @@ private struct AnchoredAirPlayPicker: UIViewRepresentable {
             let focused = context.nextFocusedView === button
             coordinator.addCoordinatedAnimations {
                 self.button.backgroundColor = focused
-                    ? UIColor.white.withAlphaComponent(0.22) : .clear
+                    ? UIColor.black.withAlphaComponent(0.12) : .clear
                 self.button.layer.cornerRadius = 12
                 self.transform = focused
                     ? CGAffineTransform(scaleX: 1.06, y: 1.06) : .identity
@@ -357,7 +361,7 @@ private struct OutputDevicePanel: View {
                                          : AnyShapeStyle(Color.primary.opacity(0.1)))
                     Image(systemName: symbol)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(isSelected ? AnyShapeStyle(.white)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.white)
                                                     : AnyShapeStyle(.primary))
                 }
                 .frame(width: 26, height: 26)
@@ -555,7 +559,7 @@ enum SoundSettings {
 /// Same device-and-name utility row as iPad, backed by the Mac audio engine.
 struct CurrentPlaybackDeviceButton: View {
     var showsName = true
-    var tint: Color = .white.opacity(0.85)
+    var tint: Color = Theme.PlayerChrome.ink(0.85)
     @ObservedObject private var controller = AudioOutputController.shared
     @State private var isPresented = false
 

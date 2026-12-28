@@ -221,7 +221,11 @@ struct SleepTimerTransportButton: View {
             showsSheet = true
         }
         .sheet(isPresented: $showsSheet) {
+            #if os(tvOS)
+            SleepTimerWheelSheet(player: player).preferredColorScheme(.light)
+            #else
             SleepTimerWheelSheet(player: player)
+            #endif
         }
     }
 }

@@ -46,6 +46,9 @@ struct AudioEffectsView: View {
     @ObservedObject private var soundEffects = SoundEffectSettings.shared
     @Environment(\.dismiss) private var dismiss
     @State private var tab: AudioEffectsTab
+    #if os(tvOS)
+    @FocusState private var tabPickerFocused: Bool
+    #endif
 
     init(initialTab: AudioEffectsTab = .effects) {
         _tab = State(initialValue: initialTab)
@@ -60,6 +63,9 @@ struct AudioEffectsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                #if os(tvOS)
+                .focused($tabPickerFocused)
+                #endif
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 2)
@@ -103,7 +109,20 @@ struct AudioEffectsView: View {
                 }
             }
         }
-        .preferredColorScheme(nil)
+        #if os(tvOS)
+        // Deterministic entry point: land on the tab picker, down
+        // walks into the panel. Without this the sheet's first focus
+        // was wherever the engine guessed (toolbar or a preset chip).
+        .defaultFocus($tabPickerFocused, true)
+        #endif
+        // The player is always dark; nil here followed the system
+        // scheme and presented a light sheet over it on tvOS/iOS
+        // light mode.
+        #if os(tvOS)
+        .preferredColorScheme(.light)
+        #else
+        .preferredColorScheme(.dark)
+        #endif
         .onAppear(perform: updateRoute)
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: RunLoop.main)) { _ in

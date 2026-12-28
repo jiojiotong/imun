@@ -446,7 +446,11 @@ final class FluidBackgroundNativeView: PlatformView {
         wantsLayer = true
         layer?.addSublayer(fallback)
         #else
+        #if os(tvOS)
+        backgroundColor = UIColor(red: 0.969, green: 0.961, blue: 0.949, alpha: 1)
+        #else
         backgroundColor = .black
+        #endif
         isUserInteractionEnabled = false
         layer.addSublayer(fallback)
         NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),

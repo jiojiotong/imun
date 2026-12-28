@@ -339,7 +339,11 @@ struct ImunLibraryView: View {
             } else if store.errorMessage == nil {
                 // The section used to vanish entirely when empty,
                 // so a new account never learned where likes land.
+                #if os(tvOS)
+                notice("还没有喜欢的歌。在歌曲的更多操作中选择添加到「我喜欢」试试。") { EmptyView() }
+                #else
                 notice("还没有喜欢的歌。点歌曲旁的爱心试试。") { EmptyView() }
+                #endif
             }
         }
     }
@@ -443,7 +447,8 @@ struct ImunLibraryView: View {
             }
             .buttonStyle(.plain)
             .tvFocusLift()
-            .disabled(playingListIDs.contains(list.id))
+            // Guard in playPersonalList, never disable: the
+            // spinner swap used to drop tvOS focus mid-load.
             .accessibilityLabel("播放歌单\(list.title)")
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -489,6 +494,7 @@ struct ImunLibraryView: View {
     @ViewBuilder private func favoritesContent(_ grouped: [String: [ImunCatalogItem]]) -> some View {
         if let error = store.errorMessage {
             notice(error) {
+                UnauthorizedLoginButton(message: error)
                 Button { Task { await store.refresh() } } label: {
                     Text("重试").frame(minHeight: 44).contentShape(Rectangle())
                 }
@@ -504,7 +510,11 @@ struct ImunLibraryView: View {
             && (grouped["album"] ?? []).isEmpty && (grouped["artist"] ?? []).isEmpty {
             // Also covers "only liked songs": the shelves area
             // used to render as unexplained blank space.
+            #if os(tvOS)
+            notice("还没有收藏的歌单、专辑或歌手。在歌单、专辑或歌手页选择收藏试试。") { EmptyView() }
+            #else
             notice("还没有收藏的歌单、专辑或歌手。点歌单旁的星标试试。") { EmptyView() }
+            #endif
         }
     }
 
@@ -617,11 +627,15 @@ struct ImunPersonalLists: View {
             HStack {
                 Text(track == nil ? "我的歌单" : "添加到歌单").font(.headline)
                 Spacer()
-                Button { loadLists() } label: {
+                Button {
+                    guard !isLoadingLists else { return }
+                    loadLists()
+                } label: {
                     Image(systemName: "arrow.clockwise")
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).tvFocusLift().disabled(isLoadingLists)
+                .buttonStyle(.plain).tvFocusLift()
+                .opacity(isLoadingLists ? 0.45 : 1)
                 .accessibilityLabel("刷新歌单列表")
                 Button("关闭") { dismiss() }
             }
@@ -642,14 +656,21 @@ struct ImunPersonalLists: View {
                         if value.unicodeScalars.count > 512 { title = Self.limitedTitle(value) }
                     }
                 Button(track == nil ? "创建" : (trackCanBeSaved ? "创建并添加" : "创建空歌单")) { perform(nil) }
-                    .disabled(busy || !api.isLoggedIn || trimmedTitle.isEmpty)
-            }.disabled(busy)
+                    // Guard in perform, never disable: disabling
+                    // the focused create row mid-create dropped
+                    // tvOS focus (and the field with it).
+                    .opacity(busy || !api.isLoggedIn || trimmedTitle.isEmpty ? 0.45 : 1)
+            }
             if busy || isLoadingLists { ProgressView() }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
             if loadFailed {
                 Text("歌单列表加载失败，仍可新建歌单。")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("重试加载歌单") { loadLists() }.disabled(isLoadingLists)
+                Button("重试加载歌单") {
+                    guard !isLoadingLists else { return }
+                    loadLists()
+                }
+                .opacity(isLoadingLists ? 0.45 : 1)
             } else if listsLoaded && lists.isEmpty && !isLoadingLists {
                 Text("还没有歌单，输入名称即可创建。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -691,7 +712,8 @@ struct ImunPersonalLists: View {
             #if !os(tvOS)
             .scrollContentBackground(.hidden)
             #endif
-            .disabled(busy)
+            // No .disabled(busy): row actions guard busy, and
+            // disabling the list dropped tvOS focus mid-action.
         }.padding().frame(minWidth: 280, minHeight: 300)
         .tvContentWidth(1000)
         .monoPageBackground()
@@ -886,6 +908,10 @@ struct ImunPersonalLists: View {
     private func perform(_ selected: ImunPersonalList?) {
         guard !busy else { return }
         guard api.isLoggedIn else { report("请先登录 imun 账号"); return }
+        // Captured now: the create field is no longer disabled
+        // while busy, so reading trimmedTitle inside the task
+        // could pick up the next title being typed.
+        let capturedTitle = trimmedTitle
         let revision = api.tokenRevision
         busy = true
         message = ""
@@ -924,7 +950,7 @@ struct ImunPersonalLists: View {
                         report("已添加到「\(selected.title)」")
                         dismiss()
                     } else {
-                        let name = trimmedTitle
+                        let name = capturedTitle
                         guard !name.isEmpty else { report("请输入歌单名称"); return }
                         let list: ImunPersonalList
                         let feedback: String
@@ -954,7 +980,7 @@ struct ImunPersonalLists: View {
                     guard !songs.isEmpty else { report("歌单还是空的"); return }
                     if ImunSongQueue(songs).play() { dismiss() }
                 } else {
-                    let name = trimmedTitle
+                    let name = capturedTitle
                     guard !name.isEmpty else { report("请输入歌单名称"); return }
                     let list = try await api.createList(name,
                                 idempotencyKey: createKey(title: name, song: nil))
@@ -1539,7 +1565,11 @@ struct ImunLikedSongsDetail: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, 12)
             if songs.isEmpty {
+                #if os(tvOS)
+                Text("还没有喜欢的歌。在歌曲的更多操作中选择添加到「我喜欢」试试。")
+                #else
                 Text("还没有喜欢的歌。点歌曲旁的爱心试试。")
+                #endif
                     .font(.subheadline).foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Layout.contentInset)
                 Spacer()

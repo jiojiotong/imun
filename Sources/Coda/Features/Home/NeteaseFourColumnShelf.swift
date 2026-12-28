@@ -48,7 +48,7 @@ struct CompactPlaylistShelf: View {
                 }
                 .tvFocusSection()
                 .compatScrollClipDisabled()
-                .frame(height: cardWidth + titleAllowance)
+                .frame(height: cardWidth + titleAllowance + TVLayout.shelfLiftPadding * 2)
         }
         .frame(minHeight: 142)
     }

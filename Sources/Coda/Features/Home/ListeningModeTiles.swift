@@ -21,7 +21,13 @@ struct ListeningModeTile: View {
         let selectedForeground = colorScheme == .dark ? Theme.accentDeep : Color.white
         let iconTint = isSelected ? selectedForeground : Theme.LikedMusic.accent(colorScheme)
 
-        Button(action: action) {
+        // Pending keeps the tile focusable (guard only):
+        // disabling it the moment it was pressed dropped tvOS
+        // focus while the mode loaded.
+        Button {
+            guard !isPending else { return }
+            action()
+        } label: {
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
@@ -58,7 +64,6 @@ struct ListeningModeTile: View {
         .buttonStyle(PressableButtonStyle(pressScale: 1))
         .hoverEffect(reduceMotion ? .highlight : .lift)
         #endif
-        .disabled(isPending)
         .accessibilityLabel(title)
         .accessibilityValue(isPending ? "正在加载" : (isSelected ? "已选中" : ""))
         .accessibilityHint(isPending ? "正在加载推荐歌曲" : "播放此场景的推荐歌曲")

@@ -203,17 +203,26 @@ struct StorageSpaceSections: View {
                 Image(systemName: item.icon)
             }
             if item.isDeletable {
-                if isClearing(item) {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button("删除", role: .destructive) { pendingDeletion = item }
-                        .buttonStyle(.borderless)
-                        .tvFocusLift()
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                        .disabled(busy || size == 0)
-                        .accessibilityLabel(Text("删除\(item.title)"))
+                // Guard, never disable or swap out: clearing
+                // replaced/disabled the focused delete button
+                // and dropped tvOS focus mid-delete. The button
+                // stays, showing the spinner in its label.
+                Button(role: .destructive) {
+                    guard !busy, size != 0 else { return }
+                    pendingDeletion = item
+                } label: {
+                    if isClearing(item) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("删除")
+                    }
                 }
+                .buttonStyle(.borderless)
+                .tvFocusLift()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .opacity(busy || size == 0 ? 0.45 : 1)
+                .accessibilityLabel(Text("删除\(item.title)"))
             }
         }
         .accessibilityElement(children: .contain)

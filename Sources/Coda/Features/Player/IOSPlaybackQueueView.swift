@@ -15,7 +15,7 @@ struct IOSInlinePlaybackQueueView: View {
                         .font(Theme.Typography.sectionTitle.weight(.bold))
                     Text(player.upcomingTrackCount > rows.count ? "\(player.upcomingTrackCount) 首歌曲 · 显示前 \(rows.count) 首" : "\(player.upcomingTrackCount) 首歌曲")
                         .font(Theme.Typography.secondary.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.55))
                 }
                 Spacer(minLength: 8)
             }
@@ -27,23 +27,17 @@ struct IOSInlinePlaybackQueueView: View {
                 if rows.isEmpty {
                     Text(player.currentTrack == nil ? "播放队列是空的" : "没有待播歌曲")
                         .font(Theme.Typography.body)
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.55))
                         .frame(maxWidth: .infinity, minHeight: 140)
-                        #if !os(tvOS)
                         .listRowSeparator(.hidden)
-                        #endif
                         .listRowBackground(Color.clear)
                 }
                 PlaybackHandoffList()
-                    #if !os(tvOS)
                     .listRowSeparator(.hidden)
-                    #endif
                     .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
-            #if !os(tvOS)
             .scrollContentBackground(.hidden)
-            #endif
             #if os(iOS) || os(tvOS)
             #if !os(tvOS)
             .environment(\.editMode, .constant(.active))
@@ -58,7 +52,7 @@ struct IOSInlinePlaybackQueueView: View {
                 ], startPoint: .top, endPoint: .bottom)
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(Theme.PlayerChrome.ink())
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.trackListInset)
         .padding(.top, flushPanelEdges ? 0 : Theme.Spacing.component)
         .accessibilityIdentifier("inlinePlaybackQueue")
@@ -74,6 +68,7 @@ struct IOSInlinePlaybackQueueView: View {
         ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
             inlineRow(item.track, upcomingIndex: index)
                 .listRowInsets(EdgeInsets(top: 10, leading: flushPanelEdges ? 0 : 8, bottom: 10, trailing: flushPanelEdges ? 0 : 8))
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
         }
         #else
@@ -124,10 +119,10 @@ struct IOSInlinePlaybackQueueView: View {
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                     Text(track.name)
                         .font(Theme.Typography.body.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.95))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.95))
                     Text(track.artistNames)
                         .font(Theme.Typography.secondary)
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.55))
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -146,11 +146,19 @@ struct CardGrid<Content: View>: View {
     private var isCompact: Bool { false }
     #endif
 
+    /// TV floor is the TV card size: callers passing a phone-sized
+    /// minWidth (or the 178 default) otherwise grid tiny cards
+    /// across a 1920pt screen. A larger explicit minWidth stands.
+    private var effectiveMinWidth: CGFloat {
+        TVLayout.isTV ? max(minWidth, TVLayout.cardSize) : minWidth
+    }
+
     private var columns: [GridItem] {
         isCompact
             ? [GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top),
                GridItem(.flexible(), spacing: Theme.Spacing.component, alignment: .top)]
-            : [GridItem(.adaptive(minimum: minWidth, maximum: fixedColumnWidth ? minWidth : minWidth + 40),
+            : [GridItem(.adaptive(minimum: effectiveMinWidth,
+                                  maximum: fixedColumnWidth ? effectiveMinWidth : effectiveMinWidth + 40),
                         spacing: Theme.Spacing.component, alignment: .top)]
     }
 
@@ -163,6 +171,30 @@ struct CardGrid<Content: View>: View {
 }
 
 // MARK: - Error / empty states
+
+/// "去登录" for 401-style error states: retrying a signed-out
+/// request can never succeed, so the error must offer the way in.
+/// Renders nothing for ordinary failures.
+struct UnauthorizedLoginButton: View {
+    let message: String
+    @Environment(\.openLogin) private var openLogin
+
+    static func isUnauthorized(_ message: String) -> Bool {
+        message.contains("请先登录") || message.contains("未登录")
+            || message.contains("登录已失效") || message.contains("401")
+    }
+
+    var body: some View {
+        if Self.isUnauthorized(message) {
+            Button("去登录", action: openLogin)
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .tvFocusLift()
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("unauthorized-login")
+        }
+    }
+}
 
 struct ErrorStateView: View {
     let message: String
@@ -181,10 +213,14 @@ struct ErrorStateView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
-            Button("重试", action: retry)
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accent)
-                .padding(.top, Theme.Spacing.small)
+            HStack(spacing: Theme.Spacing.control) {
+                UnauthorizedLoginButton(message: message)
+                Button("重试", action: retry)
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
+                    .tvFocusLift()
+            }
+            .padding(.top, Theme.Spacing.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(Theme.Layout.emptyStateInset)

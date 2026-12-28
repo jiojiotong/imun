@@ -176,6 +176,7 @@ struct LibraryView: View {
                                               size: width, cornerRadius: 10)
                             }
                             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     }
                 }
@@ -200,6 +201,7 @@ struct LibraryView: View {
                                 }
                             }
                             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                         }
                     }
                 }
@@ -351,6 +353,7 @@ struct LibraryView: View {
                                                   size: width, cornerRadius: 10)
                                 }
                                 .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                             }
                             }
                         } header: {
@@ -379,6 +382,7 @@ struct LibraryView: View {
                                     }
                                 }
                                 .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
                             }
                             }
                         } header: {
@@ -423,6 +427,7 @@ struct LibraryView: View {
                                   size: width, cornerRadius: 10)
             }
             .buttonStyle(.interactiveCard)
+                            .tvFocusLift()
         }
         .padding(.vertical, 8)
         .listRowInsets(EdgeInsets())

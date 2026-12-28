@@ -143,7 +143,9 @@ struct EqualizerPanel: View {
                         }
                     }
                     if equalizer.selectedPresetID == EqualizerSettings.customPresetID {
-                        presetChip(title: "未保存自定义", selected: true) {}
+                        // Status, not an action: a focusable chip here
+                        // is a dead stop in the tvOS focus walk.
+                        presetChip(title: "未保存自定义", selected: true, focusable: false) {}
                     }
                 }
                 .padding(.vertical, 2)
@@ -173,20 +175,32 @@ struct EqualizerPanel: View {
         Button("删除", role: .destructive) { deleteTarget = preset }
     }
 
-    private func presetChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(selected ? .semibold : .regular))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                .background(Capsule().fill(selected ? Theme.accentDeep : Theme.Mono.fill(colorScheme)))
-                .foregroundStyle(selected ? Color.white : Color.primary)
+    private func presetChip(title: String, selected: Bool, focusable: Bool = true,
+                            action: @escaping () -> Void) -> some View {
+        Group {
+            if focusable {
+                Button(action: action) { presetChipLabel(title: title, selected: selected) }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+            } else {
+                // Plain label: not a button, so the focus engine
+                // walks straight past it.
+                presetChipLabel(title: title, selected: selected)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+            }
         }
-        .buttonStyle(.plain)
-        .tvFocusLift()
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func presetChipLabel(title: String, selected: Bool) -> some View {
+        Text(title)
+            .font(.subheadline.weight(selected ? .semibold : .regular))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .background(Capsule().fill(selected ? Theme.accentDeep : Theme.Mono.fill(colorScheme)))
+            .foregroundStyle(selected ? Color.white : Color.primary)
     }
 
     private var bandCard: some View {
@@ -209,8 +223,9 @@ struct EqualizerPanel: View {
                 }
             }
             #if os(tvOS)
-            // Chevron steppers add two rows the iPad height clipped.
-            .frame(height: 240)
+            // Chevron steppers add two rows the iPad height clipped;
+            // the taller band labels below need the extra room.
+            .frame(height: 268)
             #else
             .frame(height: 200)
             #endif
@@ -289,12 +304,22 @@ private struct EqualizerBandSlider: View {
         #endif
     }
 
+    /// Gain/frequency labels: 10pt is a phone size; across a room
+    /// the band values were unreadable on tvOS.
+    private var labelFontSize: CGFloat {
+        #if os(tvOS)
+        16
+        #else
+        10
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             Text(gainText)
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .font(.system(size: labelFontSize, weight: .medium).monospacedDigit())
                 .foregroundStyle(isActive ? Color.primary : Color.secondary)
-                .frame(height: 14)
+                .frame(height: labelFontSize + 4)
             #if os(tvOS)
             bandButton(systemImage: "chevron.up", label: "增大") {
                 gain = min(range.upperBound, gain + 1)
@@ -350,7 +375,7 @@ private struct EqualizerBandSlider: View {
             }
             #endif
             Text(frequencyLabel)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: labelFontSize, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -450,6 +475,13 @@ private struct EqualizerPresetNameSheet: View {
             }
         }
         .presentationDetents([.medium])
+        // Presented from the player's dark audio sheet; do not fall
+        // back to the system scheme for the nested presentation.
+        #if os(tvOS)
+        .preferredColorScheme(.light)
+        #else
+        .preferredColorScheme(.dark)
+        #endif
     }
 }
 #endif

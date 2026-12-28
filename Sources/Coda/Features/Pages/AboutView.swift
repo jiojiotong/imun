@@ -110,6 +110,13 @@ private struct AppIconImage: View {
         Image(nsImage: NSApp.applicationIconImage)
             .resizable()
             .scaledToFit()
+        #elseif os(tvOS)
+        // tvOS icons are layered brand assets; CFBundleIcons
+        // lookup finds nothing and fell back to a music note.
+        Image("ImunLogo")
+            .resizable()
+            .scaledToFit()
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         #else
         if let icon = Self.primaryIcon {
             Image(uiImage: icon)
@@ -124,7 +131,7 @@ private struct AppIconImage: View {
         #endif
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS)
     private static let primaryIcon: UIImage? = {
         for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
             guard let icons = Bundle.main.object(forInfoDictionaryKey: key) as? [String: Any],
@@ -159,6 +166,7 @@ private struct AboutLinkRow: View {
                     .truncationMode(.middle)
             }
         }
+        .tvFocusableText()
         #else
         Link(destination: url) {
             HStack(spacing: 12) {
@@ -219,11 +227,14 @@ struct OpenSourceLicensesView: View {
                     Text("感谢以上开源项目及其作者。各项目的许可证以其仓库中的文本为准。")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
+                        .tvFocusableText()
                 }
             }
             .pageFormRows()
         }
         .pageFormStyle()
+        // TV: same reading column as Settings, not full panel width.
+        .tvContentWidth(1150)
         .nativeTabBarScrolling()
         .navigationTitle("开源许可与致谢")
         #if os(iOS) || os(tvOS)
@@ -265,7 +276,10 @@ private struct ProjectRow: View {
 
     var body: some View {
         #if os(tvOS)
+        // Plain text row: without a focus stop the remote could
+        // never walk (or scroll) the acknowledgement list.
         content(showsArrow: false)
+            .tvFocusableText()
         #else
         if let url = entry.url {
             Link(destination: url) { content(showsArrow: true) }

@@ -6,6 +6,9 @@ struct SettingsView: View {
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
     #endif
     @Environment(\.openDestination) private var openDestination
+    #if os(tvOS)
+    @ObservedObject private var api = ImunServerAPI.shared
+    #endif
     @StateObject private var storageModel = StorageSpaceModel()
     @State private var pendingStorageDeletion: StorageItem?
     @State private var automaticCacheLimitMB: Int?
@@ -23,7 +26,30 @@ struct SettingsView: View {
             Group {
                 // No imun account section: login, registration,
                 // password change and logout live on the library
-                // ("我的") page account panel.
+                // ("我的") page account panel. On TV the settings
+                // tab still needs a way across to that panel, so
+                // one account row routes there.
+                #if os(tvOS)
+                Section {
+                    Button {
+                        openDestination(.sidebar(.account))
+                    } label: {
+                        HStack {
+                            Label("imun 账号", systemImage: "person.crop.circle")
+                            Spacer()
+                            Text(api.email ?? String(localized: "未登录"))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            DisclosureChevron()
+                        }
+                        .foregroundStyle(.primary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                }
+                #endif
                 #if os(macOS)
                 MusicAccountsSection(presentation: accountsPresentation)
                 #endif

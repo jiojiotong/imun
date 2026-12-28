@@ -623,7 +623,7 @@ private struct StandardHomeView: View {
         } placeholder: {
             EmptyView()
         }
-        .frame(height: showsSecondRow ? featureCardSize * 2 + 16 : featureCardSize)
+        .frame(height: (showsSecondRow ? featureCardSize * 2 + 16 : featureCardSize) + TVLayout.shelfLiftPadding * 2)
         .tvFocusSection()
         .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
@@ -1012,7 +1012,7 @@ struct HomeToplistsSection: View {
                     }
                 }
                 .tvFocusSection()
-                .frame(height: model.toplists.isEmpty ? 0 : toplistHeight)
+                .frame(height: model.toplists.isEmpty ? 0 : toplistHeight + TVLayout.shelfLiftPadding * 2)
             }
         }
     }

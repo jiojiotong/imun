@@ -6,9 +6,10 @@ extension View {
     /// navigation links get a visible focused state without changing
     /// the iOS/macOS appearance (where this is a no-op).
     @ViewBuilder
-    func tvFocusLift() -> some View {
+    func tvFocusLift(cornerRadius: CGFloat = 18) -> some View {
         #if os(tvOS)
-        hoverEffect(.lift)
+        modifier(TVFocusRing(cornerRadius: cornerRadius))
+            .hoverEffect(.lift)
         #else
         self
         #endif
@@ -51,9 +52,13 @@ extension View {
     func tvFocusStroke(_ isFocused: Bool, cornerRadius: CGFloat = 12) -> some View {
         #if os(tvOS)
         overlay {
+            // Dual ring: white outer + ink inner stays visible on
+            // warm-white pages and on dark artwork alike.
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(isFocused ? 0.55 : 0),
-                              lineWidth: 2)
+                .strokeBorder(Color.white.opacity(isFocused ? 1 : 0), lineWidth: 10)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0), lineWidth: 5)
+                .allowsHitTesting(false)
         }
         #else
         self
@@ -62,8 +67,43 @@ extension View {
 }
 
 #if os(tvOS)
+/// The TV cursor. System lift alone was invisible at 3 metres on
+/// warm-white cards (user report): every focusable stop now also
+/// gets a dual ring (10pt white outer, 5pt ink inner — visible on
+/// light pages and dark artwork), a light fill, 1.03 scale and a
+/// shadow. Selection stays a filled ink capsule; focus is the ring.
+private struct TVFocusRing: ViewModifier {
+    let cornerRadius: CGFloat
+    // FocusState bound to the wrapped control itself: reading
+    // \.isFocused in this ancestor modifier never fires (it
+    // reports the nearest focusable *ancestor*, not descendants).
+    @FocusState private var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .focused($isFocused)
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(isFocused ? 0.08 : 0))
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isFocused ? 1 : 0), lineWidth: 10)
+                    .allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0), lineWidth: 5)
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(isFocused && !reduceMotion ? 1.03 : 1)
+            .shadow(color: .black.opacity(isFocused ? 0.28 : 0), radius: 14, y: 6)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isFocused)
+    }
+}
+
 private struct TVFocusableText: ViewModifier {
-    @Environment(\.isFocused) private var isFocused
+    @FocusState private var isFocused: Bool
 
     func body(content: Content) -> some View {
         content
@@ -71,9 +111,10 @@ private struct TVFocusableText: ViewModifier {
             .padding(.vertical, 8)
             .background {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(isFocused ? 0.10 : 0))
+                    .fill(Color.primary.opacity(isFocused ? 0.14 : 0))
             }
             .focusable()
+            .focused($isFocused)
     }
 }
 
@@ -113,10 +154,14 @@ struct TVStepControl: View {
 
     var body: some View {
         HStack(spacing: 16) {
+            // Guard, never disable: reaching the bound while this
+            // button holds focus would drop focus entirely if the
+            // button disabled itself. Dimming shows the bound.
             stepButton(systemImage: "minus", label: "减小") {
+                guard value > range.lowerBound else { return }
                 value = max(range.lowerBound, value - step)
             }
-            .disabled(value <= range.lowerBound)
+            .opacity(value <= range.lowerBound ? 0.35 : 1)
 
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
@@ -128,9 +173,10 @@ struct TVStepControl: View {
             .frame(height: 6)
 
             stepButton(systemImage: "plus", label: "增大") {
+                guard value < range.upperBound else { return }
                 value = min(range.upperBound, value + step)
             }
-            .disabled(value >= range.upperBound)
+            .opacity(value >= range.upperBound ? 0.35 : 1)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityLabelText)

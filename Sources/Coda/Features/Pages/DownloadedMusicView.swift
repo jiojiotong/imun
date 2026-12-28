@@ -29,6 +29,24 @@ struct DownloadedMusicView: View {
     private var pendingCount: Int { downloads.pendingJobs.count }
 
     var body: some View {
+        #if os(tvOS)
+        if isSelecting {
+            content.onExitCommand {
+                // Menu backs out of selection before it pops
+                // the page; the handler is only attached while
+                // selecting so normal Menu-back is untouched.
+                selectedIDs = []
+                isSelecting = false
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+
+    private var content: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
         TrackListScrollView(trackIDs: visible.map(\.id), spacing: Theme.Spacing.component) {
@@ -112,10 +130,11 @@ struct DownloadedMusicView: View {
             if !trackLayout.usesPanel || isSelecting {
                 ToolbarItem(placement: .primaryAction) {
                     Button(isSelecting ? String(localized: "完成") : String(localized: "选择")) {
+                        guard !isRemoving, isSelecting || !displayed.isEmpty else { return }
                         selectedIDs = []
                         isSelecting.toggle()
                     }
-                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .opacity(isRemoving || (!isSelecting && displayed.isEmpty) ? 0.45 : 1)
                     .accessibilityIdentifier("select-downloads")
                 }
             }
@@ -146,24 +165,40 @@ struct DownloadedMusicView: View {
             let ids = Set(tracks.map(\.id))
             let allSelected = !ids.isEmpty && ids.isSubset(of: selectedIDs)
             Button(allSelected ? String(localized: "取消全选") : String(localized: "全选")) {
+                guard !isRemoving else { return }
                 selectedIDs = allSelected ? [] : ids
             }
             #if !os(tvOS)
             .keyboardShortcut("a", modifiers: .command)
             #endif
             .accessibilityIdentifier("select-all-downloads")
+            #if os(tvOS)
+            // The shell hides the navigation toolbar, so the
+            // toolbar's 完成 is unreachable on TV; the header
+            // carries its own exit from selection mode.
+            Button(String(localized: "完成")) {
+                guard !isRemoving else { return }
+                selectedIDs = []
+                isSelecting = false
+            }
+            .accessibilityIdentifier("finish-select-downloads")
+            #endif
             Button("移除下载", role: .destructive) {
-                pendingRemoval = selectedIDs.intersection(ids)
+                // Guard, never disable: disabling the focused
+                // header mid-removal dropped tvOS focus.
+                guard !isRemoving else { return }
+                let removal = selectedIDs.intersection(ids)
+                guard !removal.isEmpty else { return }
+                pendingRemoval = removal
                 removalScope = downloads.accountScope
                 confirmRemoval = true
             }
-            .disabled(selectedIDs.isEmpty)
+            .opacity(selectedIDs.isEmpty || isRemoving ? 0.45 : 1)
             .accessibilityIdentifier("remove-selected-downloads")
         }
         .font(Theme.Typography.body.weight(.medium))
         .buttonStyle(.borderless)
         .tvFocusLift()
-        .disabled(isRemoving)
         .padding(.horizontal, Theme.Layout.contentInset)
         .pageHeaderTopPadding(Theme.Spacing.control)
     }
@@ -356,9 +391,10 @@ struct DownloadTasksView: View {
                     Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
                 }
             }
-            .disabled(!downloads.pendingJobs.contains { [.failed, .unavailable].contains($0.status) })
-            Button("取消未完成任务", role: .destructive) { confirmCancelAll = true }
-                .disabled(downloads.pendingJobs.isEmpty)
+            Button("取消未完成任务", role: .destructive) {
+                guard !downloads.pendingJobs.isEmpty else { return }
+                confirmCancelAll = true
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(Theme.Typography.body.weight(.semibold))
@@ -372,11 +408,18 @@ struct DownloadTasksView: View {
         #endif
         .fixedSize()
         .accessibilityLabel("更多下载操作")
-        .disabled(downloads.pendingJobs.isEmpty)
+        // Never disabled: its items guard themselves, and a
+        // disabled menu is a dead focus stop on tvOS.
+        .opacity(downloads.pendingJobs.isEmpty ? 0.45 : 1)
     }
 
     private func taskButton(_ title: LocalizedStringKey, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        // Guard, never disable: pausing/resuming flips enabled
+        // under the focused button and dropped tvOS focus.
+        Button {
+            guard enabled else { return }
+            action()
+        } label: {
             Label(title, systemImage: icon)
                 .font(Theme.Typography.body.weight(.medium))
                 .lineLimit(1)
@@ -388,7 +431,7 @@ struct DownloadTasksView: View {
         }
         .buttonStyle(.pressable)
         .tvFocusLift()
-        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
 }
 
@@ -641,7 +684,9 @@ struct DownloadCollectionButton: View {
         #if !os(tvOS)
         .help(title)
         #endif
-        .disabled(isSubmitting || isRemoving || (!isActive && !canResume && (!enabled || tracks.isEmpty)))
+        // Guard in activate, never disable: submitting flipped
+        // this focused button disabled and dropped tvOS focus.
+        .opacity(isSubmitting || isRemoving || (!isActive && !canResume && (!enabled || tracks.isEmpty)) ? 0.45 : 1)
         .alert(removalTitle, isPresented: $confirmRemoval) {
             Button("移除下载", role: .destructive) { removeDownloads() }
             Button("取消", role: .cancel) {}
@@ -695,6 +740,7 @@ struct DownloadCollectionButton: View {
 
     private func activate() {
         guard !isSubmitting, !isRemoving else { return }
+        guard isActive || canResume || (enabled && !tracks.isEmpty) else { return }
         if !isActive && !canResume && isComplete { requestRemoval(); return }
         guard account.isLoggedIn else { openLogin(); return }
         if isActive {

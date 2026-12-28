@@ -54,7 +54,7 @@ struct LyricText: View {
                 segments: [RubySegment(line.text)],
                 size: size,
                 weight: weight,
-                color: color.opacity(0.28),
+                color: color.opacity(Theme.PlayerChrome.karaokeFloor),
                 alignment: alignment,
                 rounded: rounded
             )
@@ -66,7 +66,7 @@ struct LyricText: View {
                     color: color,
                     alignment: alignment,
                     rounded: rounded,
-                    alphas: alphas.map { max(0, ($0 - 0.28) / 0.72) }
+                    alphas: alphas.map { max(0, ($0 - Theme.PlayerChrome.karaokeFloor) / (1 - Theme.PlayerChrome.karaokeFloor)) }
                 )
             }
             // Keep the per-frame wipe inside this row's own geometry: without

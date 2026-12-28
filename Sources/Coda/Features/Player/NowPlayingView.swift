@@ -231,7 +231,11 @@ struct NowPlayingView: View {
             }
             #endif
         }
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
+        // Warm paper player: ink chrome on the veiled backdrop.
+        .environment(\.colorScheme, .light)
+        .preferredColorScheme(.light)
+        #elseif os(iOS)
         // The iPad player is an overlay. A preferredColorScheme would escape
         // to the app window, then flip the browsing page when this view exits.
         .environment(\.colorScheme, .dark)
@@ -390,9 +394,20 @@ struct NowPlayingView: View {
             )
             .ignoresSafeArea()
         } else {
-            NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
-                                      colors: colors, playing: player.isPlaying)
-                .environment(\.colorScheme, backgroundColorScheme)
+            ZStack {
+                NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
+                                          colors: colors, playing: player.isPlaying)
+                    // tvOS: light fluid backdrop (brightness 0.98 vs dark
+                    // 0.80, ceiling 0.82) under a warm-white veil, ink
+                    // foreground — the dark variant read as near-black.
+                    .environment(\.colorScheme, UIDevice.current.userInterfaceIdiom == .tv ? .light : backgroundColorScheme)
+                #if os(tvOS)
+                Theme.PlayerChrome.backdropVeil
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                #endif
+            }
         }
         #else
         NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
@@ -932,10 +947,10 @@ struct NowPlayingView: View {
                                 .font(.system(size: 15, weight: .medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.92))
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Capsule().fill(.white.opacity(contrast == .increased ? 0.30 : 0.22)))
-                        .overlay(Capsule().stroke(.white.opacity(contrast == .increased ? 0.5 : 0.3), lineWidth: 0.5))
+                        .background(Capsule().fill(Theme.PlayerChrome.fill(contrast == .increased ? 0.30 : 0.22)))
+                        .overlay(Capsule().stroke(Theme.PlayerChrome.stroke(contrast == .increased ? 0.5 : 0.3), lineWidth: 0.5))
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.plain)
@@ -1377,7 +1392,7 @@ struct NowPlayingView: View {
                 Text("暂无歌词")
                     .font(.subheadline)
             }
-            .foregroundStyle(.white.opacity(0.5))
+            .foregroundStyle(Theme.PlayerChrome.ink(0.5))
         }
     }
 
@@ -1394,6 +1409,10 @@ struct NowPlayingView: View {
             VStack(spacing: Theme.Spacing.small) {
                 playbackContentPanel
                     .environment(\.nowPlayingFlushPanelEdges, true)
+                    // Right column inner gutter on TV: flush edges
+                    // put lyrics/queue text hard against the
+                    // centre divider.
+                    .padding(.leading, TVLayout.isTV ? 36 : 0)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 HStack {
                     Spacer(minLength: 0)
@@ -1655,7 +1674,7 @@ struct NowPlayingView: View {
                         #endif
                 }
             }
-                .foregroundStyle(.white.opacity(selected ? 1 : 0.65))
+                .foregroundStyle(Theme.PlayerChrome.ink(selected ? 1 : 0.65))
                 #if os(tvOS)
                 .frame(width: 56, height: 56)
                 #else
@@ -1663,7 +1682,7 @@ struct NowPlayingView: View {
                 #endif
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.white.opacity(selected ? 0.16 : 0))
+                        .fill(Theme.PlayerChrome.fill(selected ? 0.16 : 0))
                         .padding(3)
                 }
                 .contentShape(Rectangle())
@@ -1799,11 +1818,11 @@ struct NowPlayingView: View {
     private func artworkSurface(size: CGFloat, cornerRadius: CGFloat? = nil) -> some View {
         ZStack {
             Rectangle()
-                .fill(.white.opacity(0.06))
+                .fill(Theme.PlayerChrome.fill(0.06))
                 .overlay(
                     Image(systemName: "music.note")
                         .font(.system(size: 48, weight: .light))
-                        .foregroundStyle(.white.opacity(0.3))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.3))
                 )
             if let artworkImage {
                 Image(platformImage: artworkImage)
@@ -1813,7 +1832,7 @@ struct NowPlayingView: View {
             }
         }
         .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
-        .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
+        .shadow(color: .black.opacity(Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.2 : 0.45), radius: 36, y: 18)
         .animation(reducePlayerMotion ? nil : .easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
         .animation(reducePlayerMotion ? nil : AppAnimation.bouncy, value: player.isPlaying)
@@ -1830,32 +1849,32 @@ struct NowPlayingView: View {
             VStack(spacing: 10) {
                 Image(systemName: "music.quarternote.3")
                     .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(Theme.PlayerChrome.ink(0.4))
                 Text("纯音乐，请欣赏")
                     .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(Theme.PlayerChrome.ink(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if player.lyrics != nil {
             Text("暂无歌词")
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(Theme.PlayerChrome.ink(0.6))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: Theme.Spacing.control) {
                 #if os(iOS) || os(tvOS)
                 if player.lyricsLoadFailed {
                     Text("歌词加载失败")
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.6))
                     Button("重新加载") {
                         Task { await player.loadCurrentLyricsIfNeeded() }
                     }
                     .buttonStyle(.bordered)
-                    .tint(.white)
+                    .tint(Theme.PlayerChrome.ink())
                 } else {
-                    ProgressView().controlSize(.small).tint(.white)
+                    ProgressView().controlSize(.small).tint(Theme.PlayerChrome.ink())
                 }
                 #else
-                ProgressView().controlSize(.small).tint(.white)
+                ProgressView().controlSize(.small).tint(Theme.PlayerChrome.ink())
                 #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1887,7 +1906,7 @@ struct LyricMainText: View {
         // frame karaoke drawing is an overlay and cannot resize the scroll rows.
         LyricText(
             line: line, size: size, weight: weight,
-            color: .white.opacity(isActive ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+            color: Theme.PlayerChrome.ink(isActive ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
         alignment: alignment
     )
     .opacity(karaoke ? 0 : 1)
@@ -1912,7 +1931,7 @@ struct LyricMainText: View {
             let progress = LyricHighlightRevealProgress.progress(
                 playbackTime: time, timing: $0, detectionMode: .character,
                 durationThreshold: 0.95)
-            return 0.28 + 0.72 * progress
+            return Theme.PlayerChrome.karaokeFloor + (1 - Theme.PlayerChrome.karaokeFloor) * progress
         }
         let joined = words.map(\.text).joined()
         guard joined.count != line.text.count else { return alphas }
@@ -2032,8 +2051,16 @@ private struct NowPlayingTrackInfoRow: View {
             }
         }
         .sheet(item: $addToPlaylistTrack) { track in
+            #if os(tvOS)
+            Group {
+                if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
+                else { AddToPlaylistSheet(track: track) }
+            }
+            .preferredColorScheme(.light)
+            #else
             if ImunServerAPI.isConfigured { ImunPersonalLists(track: track) }
             else { AddToPlaylistSheet(track: track) }
+            #endif
         }
     }
 
@@ -2064,7 +2091,7 @@ private struct NowPlayingTrackInfoRow: View {
             HStack(spacing: 2) {
                 Text(player.currentTrack?.name ?? "")
                     .font(titleFont)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.PlayerChrome.ink())
                     .lineLimit(1)
                     // Long titles shrink instead of truncating, so the
                     // full name stays visible beside the compact buttons.
@@ -2087,7 +2114,7 @@ private struct NowPlayingTrackInfoRow: View {
                         NowPlayingTrackDestinationLinks(
                             track: track,
                             font: subtitleFont,
-                            color: .white.opacity(artistLinkOpacity),
+                            color: Theme.PlayerChrome.ink(artistLinkOpacity),
                             onOpenDestination: onOpenDestination
                         )
                     }
@@ -2108,7 +2135,7 @@ private struct NowPlayingTrackInfoRow: View {
             HStack(spacing: 6) {
                 Text(player.currentTrack?.name ?? "")
                     .font(titleFont)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.PlayerChrome.ink())
                     .lineLimit(1)
             }
             if let track = player.currentTrack {
@@ -2118,7 +2145,7 @@ private struct NowPlayingTrackInfoRow: View {
                 NowPlayingTrackDestinationLinks(
                     track: track,
                     font: subtitleFont,
-                    color: .white.opacity(artistLinkOpacity),
+                    color: Theme.PlayerChrome.ink(artistLinkOpacity),
                     onOpenDestination: onOpenDestination
                 )
             }
@@ -2153,10 +2180,10 @@ private struct NowPlayingTrackInfoRow: View {
     private func artistCapsuleLabel(_ name: String) -> some View {
         Text(name)
             .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(Theme.PlayerChrome.ink(0.9))
             .padding(.horizontal, 14).padding(.vertical, 7)
-            .background(Capsule().fill(.white.opacity(contrast == .increased ? 0.30 : 0.22)))
-            .overlay(Capsule().stroke(.white.opacity(contrast == .increased ? 0.5 : 0.3), lineWidth: 0.5))
+            .background(Capsule().fill(Theme.PlayerChrome.fill(contrast == .increased ? 0.30 : 0.22)))
+            .overlay(Capsule().stroke(Theme.PlayerChrome.stroke(contrast == .increased ? 0.5 : 0.3), lineWidth: 0.5))
             // 44pt hit height without growing the visible capsule.
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -2175,11 +2202,11 @@ private struct NowPlayingTrackInfoRow: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 22, height: 22)
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.PlayerChrome.ink())
                 .frame(width: usesArtworkPageSizing ? 36 : 44, height: 44)
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.white.opacity((playlistPanelSelected || addToPlaylistTrack != nil) ? 0.16 : 0))
+                        .fill(Theme.PlayerChrome.fill((playlistPanelSelected || addToPlaylistTrack != nil) ? 0.16 : 0))
                         .padding(3)
                 }
                 .contentShape(Rectangle())
@@ -2192,7 +2219,7 @@ private struct NowPlayingTrackInfoRow: View {
     }
 
     private func favoriteButton(for track: Track) -> some View {
-        PlayerFavoriteButton(trackID: track.id, size: 22, side: usesArtworkPageSizing ? 36 : 44, tint: .white)
+        PlayerFavoriteButton(trackID: track.id, size: 22, side: usesArtworkPageSizing ? 36 : 44, tint: Theme.PlayerChrome.ink())
             .accessibilityIdentifier("immersiveFavoriteButton")
     }
 }
@@ -2200,7 +2227,7 @@ private struct NowPlayingTrackInfoRow: View {
 struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var player: PlayerService
     let track: Track
-    var tint: Color = .white.opacity(0.88)
+    var tint: Color = Theme.PlayerChrome.ink(0.88)
     var accessibilityID = "immersiveMoreMenu"
     var showsLyricsAdjustment = true
     var showsPlaybackControls = false
@@ -2264,8 +2291,12 @@ struct NowPlayingTrackMoreMenu: View {
             moreButtonLabel
         }
         .menuOrder(.fixed)
-        .tint(.white)
+        .tint(Theme.PlayerChrome.ink())
+        #if os(tvOS)
+        .preferredColorScheme(.light)
+        #else
         .preferredColorScheme(.dark)
+        #endif
         .buttonStyle(.pressable)
         .tvFocusLift()
         #if os(tvOS)
@@ -2287,7 +2318,7 @@ struct NowPlayingTrackMoreMenu: View {
     private var moreButtonLabel: some View {
         Image(systemName: "ellipsis")
             .font(usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium))
-            .foregroundStyle(usesPortraitStyle ? .white : tint)
+            .foregroundStyle(usesPortraitStyle ? Theme.PlayerChrome.ink() : tint)
             .frame(width: usesPortraitStyle ? min(40, buttonWidth) : 44, height: usesPortraitStyle ? 40 : 44)
             .contentShape(Circle())
     }
@@ -2518,7 +2549,7 @@ struct NowPlayingTrackMoreMenu: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 20, height: 20)
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.PlayerChrome.ink())
         }
     }
     #endif
@@ -2546,7 +2577,7 @@ struct NowPlayingScrubber: View {
     var showsRemainingTime = false
     var rowHeight: CGFloat = 44
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
-    var tint: Color = .white
+    var tint: Color = Theme.PlayerChrome.ink()
     var showsQualityControl = true
     var alignsWithTrackSummary = false
     @EnvironmentObject private var player: PlayerService
@@ -2815,7 +2846,7 @@ private struct DesktopPlayerHandle: View {
     @State private var isHovering = false
 
     var body: some View {
-        Capsule().fill(.white.opacity(isDragging || isHovering ? 0.6 : 0.38))
+        Capsule().fill(Theme.PlayerChrome.fill(isDragging || isHovering ? 0.6 : 0.38))
             .frame(width: 44, height: NowPlayingSplitGeometry.handleHeight)
             .frame(width: 120, height: 24, alignment: .top)
             .contentShape(Rectangle())

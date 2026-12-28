@@ -37,12 +37,12 @@ struct NowPlayingPortraitArtwork: View {
 
     var body: some View {
         ZStack {
-            Rectangle().fill(.white.opacity(0.06))
+            Rectangle().fill(Theme.PlayerChrome.fill(0.06))
                 .overlay {
                     if image == nil {
                         Image(systemName: "music.note")
                             .font(.system(size: isPhoneCard && isArtworkPage ? min(96, max(48, panelHeight * 0.2)) : 48, weight: .light))
-                            .foregroundStyle(.white.opacity(0.3))
+                            .foregroundStyle(Theme.PlayerChrome.ink(0.3))
                     }
                 }
             if let image {
@@ -71,8 +71,8 @@ struct NowPlayingPortraitArtwork: View {
             // bottom, so there is no continuous hard outline.
             cardShape.strokeBorder(
                 LinearGradient(
-                    colors: [.white.opacity(isArtworkPage ? NowPlayingArtworkCardMetrics.borderOpacity : 0),
-                             .white.opacity(isArtworkPage ? 0.03 : 0)],
+                    colors: [Theme.PlayerChrome.fill(isArtworkPage ? NowPlayingArtworkCardMetrics.borderOpacity : 0),
+                             Theme.PlayerChrome.fill(isArtworkPage ? 0.03 : 0)],
                     startPoint: .top, endPoint: .bottom),
                 lineWidth: NowPlayingArtworkCardMetrics.borderWidth)
         }

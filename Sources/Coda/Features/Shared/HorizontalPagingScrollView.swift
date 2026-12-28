@@ -86,15 +86,33 @@ struct HorizontalPagingScrollView<Content: View, Placeholder: View>: View {
                         .allowsHitTesting(false)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("正在加载更多")
-                } else if loading.error != nil {
-                    Button("加载更多失败，点击重试") {
-                        Task { await loading.loadMore?() }
+                } else if let error = loading.error {
+                    // Show why it failed, offer login for a 401
+                    // (retrying signed out can never succeed),
+                    // and keep the retry focusable on tvOS.
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("加载更多失败：\(error)")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            UnauthorizedLoginButton(message: error)
+                            Button("重试") {
+                                Task { await loading.loadMore?() }
+                            }
+                            .tvFocusLift()
+                            .frame(minHeight: 44)
+                        }
                     }
+                    .frame(width: TVLayout.isTV ? 360 : 240, alignment: .leading)
                     .padding(.leading, spacing)
                 }
             }
             .padding(.horizontal, horizontalInset)
+            // Room for the tvOS focus lift to scale into instead
+            // of clipping at the viewport's top/bottom edges.
+            .padding(.vertical, TVLayout.shelfLiftPadding)
         }
+        .compatScrollClipDisabled()
         .coordinateSpace(name: coordinateSpace)
         .onGeometryChange(for: CGRect.self) { geometry in
             CGRect(origin: .zero, size: geometry.size)

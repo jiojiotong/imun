@@ -141,6 +141,7 @@ struct PlaylistInlineSearchField: View {
     @Binding var isFocused: Bool
     var placeholder: String = String(localized: "搜索")
     @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: Theme.Spacing.small) {
@@ -164,6 +165,19 @@ struct PlaylistInlineSearchField: View {
                 .accessibilityLabel("清除搜索")
             }
         }
+        // TV: a real 64pt field with a fill and a focus ring —
+        // the bare plain field was an invisible focus stop with
+        // no affordance across the room. Mac keeps the bare field
+        // its header chrome already frames.
+        .padding(.horizontal, TVLayout.isTV ? 20 : 0)
+        .frame(height: TVLayout.isTV ? 64 : nil)
+        .background {
+            if TVLayout.isTV {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Theme.Mono.fill(colorScheme))
+            }
+        }
+        .tvFocusStroke(focused, cornerRadius: 16)
     }
 }
 #endif

@@ -79,6 +79,66 @@ enum Theme {
         }
     }
 
+    /// Now-playing chrome colours. iOS/macOS keep the white-on-artwork
+    /// system; tvOS sits on the warm paper backdrop (fluid artwork under
+    /// a warm-white veil), so the same roles resolve to ink. Call sites
+    /// pass the opacity they used for white; the tvOS mapping re-weights
+    /// fills/strokes so ink does not read heavier than white did.
+    enum PlayerChrome {
+        /// Text/icons/tint.
+        static func ink(_ opacity: Double = 1) -> Color {
+            #if os(tvOS)
+            // Secondary ink needs a floor on the veiled backdrop:
+            // white 0.25/0.55 would land at ~1.6/~3.2 contrast.
+            accentDeep.opacity(opacity >= 1 ? 1 : opacity <= 0 ? 0 : 0.35 + 0.65 * opacity)
+            #else
+            Color.white.opacity(opacity)
+            #endif
+        }
+        /// Capsule/chip/panel fills behind ink.
+        static func fill(_ opacity: Double) -> Color {
+            #if os(tvOS)
+            accentDeep.opacity(opacity * 0.45)
+            #else
+            Color.white.opacity(opacity)
+            #endif
+        }
+        /// Hairline strokes around chips.
+        static func stroke(_ opacity: Double) -> Color {
+            #if os(tvOS)
+            accentDeep.opacity(opacity * 0.6)
+            #else
+            Color.white.opacity(opacity)
+            #endif
+        }
+        /// Lyric glow / pressed-row wash.
+        static func glow(_ opacity: Double) -> Color {
+            #if os(tvOS)
+            accentDeep.opacity(opacity * 0.5)
+            #else
+            Color.white.opacity(opacity)
+            #endif
+        }
+        /// Warm veil over the fluid artwork backdrop (tvOS only;
+        /// clear elsewhere so iOS keeps the full-bleed artwork).
+        /// Unsung karaoke ink floor; ink on warm paper needs more
+        /// than white on artwork did.
+        static var karaokeFloor: Double {
+            #if os(tvOS)
+            0.42
+            #else
+            0.28
+            #endif
+        }
+        static var backdropVeil: Color {
+            #if os(tvOS)
+            Mono.background(.light).opacity(0.72)
+            #else
+            Color.clear
+            #endif
+        }
+    }
+
     enum Radius {
         static let badge: CGFloat = 4
         static let small: CGFloat = 6
@@ -134,7 +194,12 @@ enum Theme {
 
     enum Layout {
         static var contentInset: CGFloat {
-            #if os(iOS) || os(tvOS)
+            #if os(tvOS)
+            // One left edge for every TV page: 48 inside the safe
+            // area, matching TVLayout.contentInset and the shell's
+            // top bar / player bar.
+            48
+            #elseif os(iOS)
             UIDevice.current.userInterfaceIdiom == .phone ? Spacing.phonePage : Spacing.page
             #else
             Spacing.page

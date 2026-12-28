@@ -9,7 +9,7 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
     let words: [LyricWord]
     let size: CGFloat
     let weight: Font.Weight
-    var color: Color = .white
+    var color: Color = Theme.PlayerChrome.ink()
     var alignment: NSTextAlignment = .left
     var rounded: Bool = false
     /// The wipe only advances while this reads true; otherwise the line stays
@@ -144,7 +144,7 @@ private struct KaraokeLineContent {
                           rounded: rounded, width: proposed)
         if let cached = sizeCache[key] { return cached }
         let style = RubyAttributedString.Style(
-            size: size, weight: weight.platform, color: .white, rubyColor: .white,
+            size: size, weight: weight.platform, color: Theme.PlayerChrome.ink(), rubyColor: Theme.PlayerChrome.ink(),
             rubyScale: 0.5, alignment: alignment, rounded: rounded
         )
         let attributed = RubyAttributedString.make(segments, style: style)

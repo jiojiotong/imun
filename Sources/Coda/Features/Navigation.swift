@@ -125,6 +125,25 @@ enum TVLayout {
     static var modeTileSize: CGFloat { isTV ? 280 : 98 }
     /// Home song-shelf column: wider rows, fewer columns across.
     static var songColumnWidth: CGFloat { isTV ? 440 : Theme.Layout.homeSongColumnWidth }
+    /// Vertical room inside a horizontal shelf so the tvOS focus
+    /// lift (hoverEffect scale) is not clipped by the scroll
+    /// viewport's top/bottom edges. Fixed-height shelf wrappers
+    /// add twice this to their height on TV.
+    static var shelfLiftPadding: CGFloat { isTV ? 14 : 0 }
+}
+
+/// Bridge for destinations opened from outside the tvOS shell —
+/// the now-playing cover (artist/album/downloaded links) is
+/// presented by IOSMainWindow, so it inherits that window's
+/// openDestination, whose iPad path the TV shell never reads.
+/// TVMainWindow registers its own router here while alive;
+/// IOSMainWindow forwards to it on tvOS instead of appending to
+/// the dead iPad stack.
+@MainActor
+final class TVDestinationRouter {
+    static let shared = TVDestinationRouter()
+    var handler: ((Destination) -> Void)?
+    private init() {}
 }
 
 enum SidebarItem: Hashable {

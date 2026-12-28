@@ -216,7 +216,11 @@ struct PlayerTransportButtonStyle: ButtonStyle {
                          : (focused && !reduceMotion ? 1.12 : 1))
             .background {
                 Circle()
-                    .fill(tint.opacity(configuration.isPressed ? 0.1 : (focused ? 0.22 : 0)))
+                    .fill(tint.opacity(configuration.isPressed ? 0.1 : (focused ? 0.32 : 0)))
+                    .overlay {
+                        Circle().strokeBorder(tint.opacity(focused ? 1 : 0), lineWidth: 5)
+                            .allowsHitTesting(false)
+                    }
                     .frame(width: diameter, height: diameter)
                     .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
             }

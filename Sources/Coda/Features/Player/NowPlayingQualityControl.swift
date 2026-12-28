@@ -107,7 +107,7 @@ struct NowPlayingQualityControl: View {
         } label: {
             HStack(spacing: 4) {
                 if player.isSwitchingAudioQuality {
-                    ProgressView().controlSize(.mini).tint(.white)
+                    ProgressView().controlSize(.mini).tint(Theme.PlayerChrome.ink())
                 } else if let badgeQuality,
                           [AudioQuality.lossless, .hires, .jyeffect, .sky, .jymaster].contains(badgeQuality) {
                     QualityWaveMark()
@@ -122,11 +122,11 @@ struct NowPlayingQualityControl: View {
             #else
             .font(.system(size: 10.5, weight: .medium))
             #endif
-            .foregroundStyle(.white.opacity(0.70))
+            .foregroundStyle(Theme.PlayerChrome.ink(0.70))
             .padding(.horizontal, 7)
             .frame(height: 21)
             .overlay {
-                Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
+                Capsule().strokeBorder(Theme.PlayerChrome.stroke(0.28), lineWidth: 0.75)
             }
             .fixedSize(horizontal: true, vertical: false)
             .frame(maxWidth: .infinity, minHeight: 44)
@@ -134,7 +134,11 @@ struct NowPlayingQualityControl: View {
         }
         .buttonStyle(.plain)
         .tvFocusLift()
-        .disabled(title.isEmpty || player.currentTrack == nil || player.isSwitchingAudioQuality)
+        // Not disabled while a switch is in flight: disabling the
+        // focused button drops tvOS focus entirely. The menu stays
+        // openable and the option setters below guard re-entry
+        // (switchAudioQuality guards again in the service).
+        .disabled(title.isEmpty || player.currentTrack == nil)
         .accessibilityLabel("当前音质")
         .accessibilityValue(title)
         .accessibilityHint("选择当前歌曲音质或总是最高")
@@ -161,7 +165,7 @@ struct NowPlayingQualityControl: View {
                 get: { !settings.alwaysHighestAudioQuality
                     && settings.audioQuality.unifiedTier == option.quality.unifiedTier },
                 set: { selected in
-                    guard selected else { return }
+                    guard selected, !player.isSwitchingAudioQuality else { return }
                     Task { await player.switchAudioQuality(to: option.quality, alwaysHighest: false) }
                 }
             ))
@@ -175,6 +179,7 @@ struct NowPlayingQualityControl: View {
         Toggle("总是最高", isOn: Binding(
             get: { settings.alwaysHighestAudioQuality },
             set: { selected in
+                guard !player.isSwitchingAudioQuality else { return }
                 Task { await player.switchAudioQuality(
                     to: selected ? nil : settings.audioQuality.unifiedTier,
                     alwaysHighest: selected) }

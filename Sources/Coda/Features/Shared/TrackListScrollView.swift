@@ -24,7 +24,13 @@ struct MusicLibraryTrackLayout: DynamicProperty {
     // Measure that column so rotation, sidebar toggles and multitasking all
     // update the list without relying on the device's size class alone.
     var columns: Int {
-        phoneLayout.isEnabled ? 1 : (contentWidth >= 700 ? 2 : 1)
+        // tvOS: one full-width column. Two columns split the focus
+        // path left/right across the room and halve every row.
+        #if os(tvOS)
+        return 1
+        #else
+        return phoneLayout.isEnabled ? 1 : (contentWidth >= 700 ? 2 : 1)
+        #endif
     }
     var usesPlaylistHero: Bool { phoneLayout.isEnabled }
     static let dividedColumnSpacing = Theme.Layout.dividedColumnSpacing
@@ -128,7 +134,9 @@ struct MusicLibraryLoadingView: View {
         let panelInset: CGFloat = showsHorizontalPanel ? Theme.Spacing.component : 0
         return GeometryReader { geometry in
             let available = max(1, geometry.size.width - 2 * horizontalInset)
-            let columns = !isCompact && geometry.size.width >= 700 ? 2 : 1
+            // tvOS: one full-width column, matching the real
+            // shelf; the 1920pt width must not split it in two.
+            let columns = !TVLayout.isTV && !isCompact && geometry.size.width >= 700 ? 2 : 1
             let fittedWidth = max(1, (available - CGFloat(columns - 1) * 24) / CGFloat(columns)
                                   - (isCompact ? 20 : 0))
             let columnWidth = fixedColumnWidth.map { max(1, min($0, available - (isCompact ? 20 : 0))) } ?? fittedWidth
@@ -140,10 +148,12 @@ struct MusicLibraryLoadingView: View {
                     }
                 }
                 .padding(.horizontal, horizontalInset)
+                .padding(.vertical, TVLayout.shelfLiftPadding)
             }
+            .compatScrollClipDisabled()
             .padding(.vertical, panelInset)
         }
-        .frame(height: CGFloat(rowsPerColumn) * effectiveRowHeight + CGFloat(max(0, rowsPerColumn - 1)) + 2 * panelInset)
+        .frame(height: CGFloat(rowsPerColumn) * effectiveRowHeight + CGFloat(max(0, rowsPerColumn - 1)) + 2 * panelInset + TVLayout.shelfLiftPadding * 2)
     }
 }
 
@@ -234,7 +244,9 @@ struct MusicTrackPanel: View {
         let panelInset: CGFloat = showsHorizontalPanel ? Theme.Spacing.component : 0
         return GeometryReader { geometry in
             let available = max(1, geometry.size.width - 2 * horizontalInset)
-            let columns = !isCompact && geometry.size.width >= 700 ? 2 : 1
+            // tvOS: one full-width column (see the skeleton);
+            // a fixed column width still packs several across.
+            let columns = !TVLayout.isTV && !isCompact && geometry.size.width >= 700 ? 2 : 1
             let peek: CGFloat = isCompact && tracks.count > rows ? 20 : 0
             let fittedWidth = max(1, (available - CGFloat(columns - 1) * 24) / CGFloat(columns) - peek)
             let columnWidth = fixedColumnWidth.map { max(1, min($0, available - peek)) } ?? fittedWidth
@@ -253,7 +265,7 @@ struct MusicTrackPanel: View {
             }
             .padding(.vertical, panelInset)
         }
-        .frame(height: CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) + 2 * panelInset)
+        .frame(height: CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) + 2 * panelInset + TVLayout.shelfLiftPadding * 2)
     }
 }
 

@@ -236,14 +236,10 @@ struct CustomUnblockSource: UnblockSource {
     /// source scripts anymore, including ones an older build synced.
     /// Idempotent and cheap; called at bootstrap.
     static func purgeLegacyLocalSources() {
-        let support = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask).first
-        if let support {
-            let directory = support
-                .appendingPathComponent(CodaIdentity.namespace, isDirectory: true)
-                .appendingPathComponent("CustomSources", isDirectory: true)
-            try? FileManager.default.removeItem(at: directory)
-        }
+        // CodaDirectories maps Application Support to Caches on
+        // tvOS, where the support directory is not writable.
+        let directory = CodaDirectories.applicationSupport("CustomSources")
+        try? FileManager.default.removeItem(at: directory)
         for key in ["imun.identityCache", "imun.lastWinningSourceID", "imun.sourceHealth"] {
             UserDefaults.standard.removeObject(forKey: key)
         }

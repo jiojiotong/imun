@@ -22,12 +22,17 @@ struct TVMainWindow: View {
     }
 
     @State private var selected: TVTab = .home
+    /// Tabs built so far. A page is instantiated on first
+    /// selection only — building all five up front fired every
+    /// page's load tasks (and focus candidates) at launch.
+    @State private var visited: Set<TVTab> = [.home]
     @State private var homePath: [Destination] = []
     @State private var explorePath: [Destination] = []
     @State private var libraryPath: [Destination] = []
     @State private var downloadedPath: [Destination] = []
     @State private var settingsPath: [Destination] = []
     @State private var exploreFocusRequested = false
+    @Namespace private var topBarFocusNamespace
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,9 +44,25 @@ struct TVMainWindow: View {
         .preferredColorScheme(.light)
         .environment(\.iPadChrome, .native)
         .environment(\.openDestination, openDestination)
+        // Browsing root: the remote's Play/Pause button toggles
+        // playback wherever focus sits (the player cover and its
+        // panels keep their own handlers while presented).
+        .onPlayPauseCommand { player.togglePlayPause() }
+        .onAppear { TVDestinationRouter.shared.handler = openDestination }
+        .onDisappear { TVDestinationRouter.shared.handler = nil }
+        .onChange(of: account.sessionRevision) { _ in
+            // Account switch: no stack may keep the previous
+            // account's pages. Back to home, other tabs rebuild
+            // lazily on next selection.
+            homePath = []; explorePath = []; libraryPath = []
+            downloadedPath = []; settingsPath = []
+            exploreFocusRequested = false
+            visited = [.home]
+            selected = .home
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if player.hasCurrentTrack {
-                TVPlayerBar()
+                TVPlayerBar(onExit: exitFromPlayerBar)
                     .padding(.horizontal, 48)
                     .padding(.top, 12)
                     .padding(.bottom, 20)
@@ -59,21 +80,29 @@ struct TVMainWindow: View {
                 .foregroundStyle(.primary)
             Spacer()
             ForEach(TVTab.allCases, id: \.self) { tab in
-                TVTabButton(title: tab.rawValue, isSelected: selected == tab) {
-                    selected = tab
-                    if tab == .explore {
-                        // 切到探索默认聚焦搜索框（等页面启用后再请求）
-                        DispatchQueue.main.async { exploreFocusRequested = true }
+                TVTabButton(title: tab.rawValue, isSelected: selected == tab,
+                            focusNamespace: topBarFocusNamespace) {
+                    if selected == tab {
+                        // Reselect pops the tab back to its root.
+                        pathBinding(for: tab).wrappedValue = []
+                        if tab == .explore { requestExploreFocus() }
+                    } else {
+                        select(tab)
+                        if tab == .explore { requestExploreFocus() }
                     }
                 }
             }
             Spacer()
             // 与左侧 logo 等宽占位，标签保持居中
             Text("imun").font(.system(size: 40, weight: .bold)).opacity(0)
+                .accessibilityHidden(true)
         }
-        .padding(.horizontal, 64)
+        .padding(.horizontal, 48)
         .padding(.vertical, 22)
         .focusSection()
+        // Scope for the selected tab's prefersDefaultFocus: focus
+        // entering the bar lands on the current tab.
+        .focusScope(topBarFocusNamespace)
     }
 
     // MARK: 内容（每标签独立栈，保活但非选中不可聚焦）
@@ -105,10 +134,41 @@ struct TVMainWindow: View {
     @ViewBuilder
     private func page<Content: View>(_ tab: TVTab,
                                      @ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .opacity(selected == tab ? 1 : 0)
-            .disabled(selected != tab)
-            .zIndex(selected == tab ? 1 : 0)
+        if visited.contains(tab) {
+            content()
+                .opacity(selected == tab ? 1 : 0)
+                .disabled(selected != tab)
+                .accessibilityHidden(selected != tab)
+                .zIndex(selected == tab ? 1 : 0)
+        }
+    }
+
+    private func select(_ tab: TVTab) {
+        visited.insert(tab)
+        selected = tab
+    }
+
+    /// Ask the explore page to focus its search field once it is
+    /// the visible page (next runloop, after selection lands).
+    /// Root only: with a page pushed on the explore stack the
+    /// search field sits under it, and focusing it would strand
+    /// the remote on an invisible field.
+    private func requestExploreFocus() {
+        DispatchQueue.main.async {
+            guard explorePath.isEmpty else { return }
+            exploreFocusRequested = true
+        }
+    }
+
+    /// Menu while focus is in the bottom player bar: pop one
+    /// level if the current tab is pushed, otherwise swallow —
+    /// at a tab root the system would exit the app, which reads
+    /// as the bar ejecting the user for pressing Menu.
+    private func exitFromPlayerBar() {
+        let binding = pathBinding(for: selected)
+        if !binding.wrappedValue.isEmpty {
+            binding.wrappedValue.removeLast()
+        }
     }
 
     private func pathBinding(for tab: TVTab) -> Binding<[Destination]> {
@@ -123,25 +183,49 @@ struct TVMainWindow: View {
 
     private func openDestination(_ destination: Destination) {
         player.showNowPlaying = false
-        // 侧边栏式路由映射到标签，不再 push 一个盖内容的页面
+        // 路由型目标（侧边栏式入口）重置目标标签的栈，而不是在
+        // 旧栈上再叠一层：旧栈会让 Menu 退回无关页面、同一页
+        // 反复叠加。页面内链接仍走 append 保历史。
         if case .sidebar(let item) = destination {
             switch item {
-            case .home: selected = .home; return
-            case .search: selected = .explore; return
+            case .home:
+                route(to: .home, resetting: [])
+            case .search:
+                route(to: .explore, resetting: [])
+                requestExploreFocus()
             case .account, .likedSongs, .collections, .cloud, .recents, .daily:
-                selected = .library
-            case .downloaded: selected = .downloaded; return
-            case .settings: selected = .settings; return
-            case .fm, .playlist:
-                break
+                route(to: .library, resetting: [destination])
+            case .downloaded:
+                route(to: .downloaded, resetting: [])
+            case .settings:
+                route(to: .settings, resetting: [])
+            case .fm:
+                route(to: .home, resetting: [destination])
+            case .playlist(let id):
+                route(to: .home, resetting: [.playlist(id)])
             }
-            if case .playlist(let id) = item {
-                append(.playlist(id)); return
-            }
-            append(destination); return
+            return
         }
-        if destination == .downloaded { selected = .downloaded; return }
+        if destination == .downloaded {
+            route(to: .downloaded, resetting: [])
+            return
+        }
+        if case .search(let query) = destination,
+           query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            route(to: .explore, resetting: [])
+            requestExploreFocus()
+            return
+        }
         append(destination)
+    }
+
+    /// Switch tab and replace its stack in one step (route-type
+    /// destinations). Visited first, so a tab built for the first
+    /// time already shows the reset stack.
+    private func route(to tab: TVTab, resetting path: [Destination]) {
+        visited.insert(tab)
+        pathBinding(for: tab).wrappedValue = path
+        selected = tab
     }
 
     private func append(_ destination: Destination) {
@@ -155,24 +239,37 @@ struct TVMainWindow: View {
 private struct TVTabButton: View {
     let title: String
     let isSelected: Bool
+    let focusNamespace: Namespace.ID
     let action: () -> Void
-    @Environment(\.isFocused) private var isFocused
+    // Bound to the Button below; \.isFocused read in this parent
+    // view never fires for a child Button.
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 30, weight: isSelected ? .bold : .regular))
-                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.55))
+                // One weight in both states plus a floor width:
+                // bolding only the selected tab resized it and
+                // shoved its neighbours sideways on every switch.
+                // Selection reads from the filled capsule instead.
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.78))
+                .frame(minWidth: 96)
                 .padding(.horizontal, 30)
                 .padding(.vertical, 12)
                 .background(isSelected ? Theme.accentDeep : Color.clear, in: Capsule())
                 .overlay {
-                    Capsule().strokeBorder(Color.primary, lineWidth: isFocused ? 4 : 0)
+                    Capsule().strokeBorder(Color.white.opacity(isFocused ? 1 : 0), lineWidth: 10)
+                    Capsule().strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0), lineWidth: 5)
                 }
-                .scaleEffect(isFocused ? 1.06 : 1)
+                .scaleEffect(isFocused ? 1.08 : 1)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .focused($isFocused)
+        // Focus entering the top bar lands on the current tab,
+        // not whichever tab is geometrically nearest.
+        .prefersDefaultFocus(isSelected, in: focusNamespace)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -180,7 +277,9 @@ private struct TVTabButton: View {
 /// 浏览页底部播放条：封面+歌名（确定开播放页）、上一首/播放/下一首、
 /// 进度。高度由 safeAreaInset 预留，不与列表重叠。
 private struct TVPlayerBar: View {
+    var onExit: () -> Void = {}
     @EnvironmentObject private var player: PlayerService
+    @Namespace private var barFocusNamespace
 
     var body: some View {
         HStack(spacing: 28) {
@@ -197,6 +296,10 @@ private struct TVPlayerBar: View {
                             .font(.system(size: 22))
                             .foregroundStyle(.secondary).lineLimit(1)
                     }
+                    // Fixed title width: long names truncate in
+                    // place instead of pushing the transport
+                    // controls and progress around per track.
+                    .frame(width: 460, alignment: .leading)
                 }
                 .contentShape(Rectangle())
             }
@@ -209,6 +312,7 @@ private struct TVPlayerBar: View {
             barButton("backward.fill", label: "上一首", action: player.previous)
             barButton(player.isPlaying ? "pause.fill" : "play.fill",
                       label: player.isPlaying ? "暂停" : "播放",
+                      isDefaultFocus: true,
                       action: player.togglePlayPause)
             barButton("forward.fill", label: "下一首", action: player.next)
 
@@ -235,7 +339,10 @@ private struct TVPlayerBar: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(Theme.Mono.hairline(.light), lineWidth: 1)
         }
-        .focusSection()
+        // Entering the bar from the list lands on Play/Pause
+        // (preferred default in this scope), not on the cover.
+        .focusScope(barFocusNamespace)
+        .onExitCommand(perform: onExit)
     }
 
     private var progressFraction: CGFloat {
@@ -250,6 +357,7 @@ private struct TVPlayerBar: View {
     }
 
     private func barButton(_ icon: String, label: String,
+                           isDefaultFocus: Bool = false,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
@@ -260,6 +368,7 @@ private struct TVPlayerBar: View {
         }
         .buttonStyle(.plain)
         .tvFocusLift()
+        .prefersDefaultFocus(isDefaultFocus, in: barFocusNamespace)
         .accessibilityLabel(label)
     }
 }

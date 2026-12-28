@@ -57,7 +57,7 @@ struct ImunSearchPage: View {
                     }
                 }
                 .padding(.leading, 16).padding(.trailing, query.isEmpty ? 16 : 4)
-                .frame(minHeight: 48)
+                .frame(minHeight: TVLayout.isTV ? 64 : 48)
                 .background(Theme.Mono.fill(colorScheme),
                             in: RoundedRectangle(cornerRadius: 12))
                 .tvFocusStroke(focused)
@@ -90,19 +90,24 @@ struct ImunSearchPage: View {
                             // Partial pages are not cached, and only a
                             // forced reload proves the missing source
                             // is back instead of replaying the cache.
-                            Button { Task { await load(reset: true, force: true) } } label: {
+                            Button {
+                                guard !loading else { return }
+                                Task { await load(reset: true, force: true) }
+                            } label: {
                                 Text("重新搜索").frame(minHeight: 44).contentShape(Rectangle())
                             }
-                            .font(.caption).disabled(loading)
+                            .font(.caption).tvFocusLift()
                         }.padding(.horizontal, Theme.Layout.contentInset)
                     }
                     ImunSongRows(queue: queue)
-                    if loading {
+                    if loading && queue.songs.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding()
                             .accessibilityLabel("正在搜索")
                     }
                     else if let error {
                         Text(error).font(.subheadline).foregroundStyle(.secondary)
+                            .padding(.horizontal, Theme.Layout.contentInset)
+                        UnauthorizedLoginButton(message: error)
                             .padding(.horizontal, Theme.Layout.contentInset)
                         Button(offset == 0 ? "重试" : "重试加载更多") {
                             Task { await load(reset: offset == 0, force: true) }
@@ -115,14 +120,30 @@ struct ImunSearchPage: View {
                             Button("重新搜索") { Task { await load(reset: true, force: true) } }
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                    } else if hasMore {
+                    } else if hasMore || loading {
                         // Prefetch the next page as the button
                         // scrolls into view instead of waiting
                         // for a tap plus a full round trip; the
                         // button remains as the manual fallback.
-                        Button("加载更多") { Task { await load(reset: false) } }
-                            .frame(maxWidth: .infinity, minHeight: 44).padding()
-                            .onAppear { Task { await load(reset: false) } }
+                        // It also stays (guarded) while loading:
+                        // swapping it for a spinner dropped the
+                        // tvOS focus that was walking the results.
+                        Button {
+                            guard !loading else { return }
+                            Task { await load(reset: false) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if loading { ProgressView().controlSize(.small) }
+                                Text(loading ? "加载中…" : "加载更多")
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .padding()
+                        .onAppear {
+                            guard hasMore, !loading else { return }
+                            Task { await load(reset: false) }
+                        }
                     }
                 }
                 PlayerClearanceSpacer()
@@ -161,7 +182,9 @@ struct ImunSearchPage: View {
             await Task.yield()
             guard !Task.isCancelled, focusRequested else { return }
             focusRequested = false
-            #if os(macOS)
+            #if os(macOS) || os(tvOS)
+            // tvOS: focus is the cursor; switching to 探索 lands
+            // on the field (Select opens the keyboard).
             focused = true
             #endif
         }

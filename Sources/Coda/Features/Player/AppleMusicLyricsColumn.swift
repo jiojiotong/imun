@@ -82,6 +82,20 @@ struct AppleMusicLyricsColumn: View {
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
     @State private var isUserScrolling = false
+    #if os(tvOS)
+    /// Minimal tvOS browsing state machine. `focusedLine` is the row
+    /// holding remote focus (nil when focus is outside the column);
+    /// `tvBrowsing` latches on when focus moves to a line other than
+    /// the playing one and off when focus leaves the column, lands
+    /// back on the playing line, or Select seeks. While latched,
+    /// follow scrolling is suppressed (see `follow`): line changes,
+    /// external seeks and lyric reloads only move the highlight.
+    /// Entry/exit happen on focus movement only, so after a Select
+    /// seek the playing line advancing past the still-focused seek
+    /// target does not re-enter browsing on its own.
+    @FocusState private var focusedLine: Int?
+    @State private var tvBrowsing = false
+    #endif
     @State private var scrollGeometry = LyricScrollGeometry()
     #if os(macOS)
     @State private var movement: DesktopLyricScrollTransition?
@@ -89,6 +103,16 @@ struct AppleMusicLyricsColumn: View {
     @State private var movement: LyricScrollMovement?
     #endif
     @State private var seekFeedback: LyricSeekFeedback?
+
+    /// Browsing by hand (touch/wheel) or, on tvOS, by remote focus.
+    /// Drives the rows' browsing appearance and suppresses following.
+    private var isBrowsingLyrics: Bool {
+        #if os(tvOS)
+        return isUserScrolling || tvBrowsing
+        #else
+        return isUserScrolling
+        #endif
+    }
 
     private let anchor = UnitPoint(x: 0.5, y: 0.36)
 
@@ -119,7 +143,7 @@ struct AppleMusicLyricsColumn: View {
                                 line: line,
                                 isActive: cursor.activeIndices.contains(index),
                                 distance: index - (activeIndex ?? 0),
-                                isBrowsing: isUserScrolling,
+                                isBrowsing: isBrowsingLyrics,
                                 isSeekTarget: seekFeedback?.index == index,
                                 fontSize: fontSize,
                                 viewportHeight: viewport.size.height
@@ -129,6 +153,12 @@ struct AppleMusicLyricsColumn: View {
                                 )
                                 player.seek(to: line.time - player.lyricsTimeOffset)
                                 isUserScrolling = false
+                                #if os(tvOS)
+                                // Select is the explicit "play from here":
+                                // browsing ends and following resumes from
+                                // the seek target.
+                                tvBrowsing = false
+                                #endif
                                 follow(index, proxy: proxy, height: viewport.size.height, animated: true, isManualSeek: true)
                             }
                             // Rows only re-render when their own visual inputs
@@ -157,6 +187,9 @@ struct AppleMusicLyricsColumn: View {
                             #endif
                             .id(line.id)
                             .accessibilityIdentifier("syncedLyricLine-\(index)")
+                            #if os(tvOS)
+                            .focused($focusedLine, equals: index)
+                            #endif
                         }
                         Color.clear.frame(height: viewport.size.height * (1 - anchor.y))
                     }
@@ -245,6 +278,27 @@ struct AppleMusicLyricsColumn: View {
                         movement = nil
                     }
                 }
+                #if os(tvOS)
+                .onChange(of: focusedLine) { line in
+                    guard let line else {
+                        // Focus left the column: following may resume
+                        // on the next line change. No immediate scroll,
+                        // so leaving to the transport never yanks the
+                        // list under the person's eyes.
+                        tvBrowsing = false
+                        return
+                    }
+                    if line == activeIndex {
+                        tvBrowsing = false
+                    } else if !tvBrowsing {
+                        tvBrowsing = true
+                        seekFeedback = nil
+                        // Stop any in-flight follow animation from
+                        // fighting the focus engine's own scrolling.
+                        movement = nil
+                    }
+                }
+                #endif
                 .onDisappear {
                     seekFeedback = nil
                     movement = nil
@@ -278,7 +332,9 @@ struct AppleMusicLyricsColumn: View {
                         if index == feedback.index { return }
                         seekFeedback = nil
                     }
-                    if isUserScrolling {
+                    if isBrowsingLyrics {
+                        // Browsing: highlight (and row distance) only,
+                        // never scroll the list out from under the reader.
                         activeIndex = index
                     } else {
                         follow(index, proxy: proxy, height: viewport.size.height, animated: true)
@@ -308,7 +364,7 @@ struct AppleMusicLyricsColumn: View {
                 #else
                 .onChange(of: viewport.size) { _ in
                     DispatchQueue.main.async {
-                        if !isUserScrolling {
+                        if !isBrowsingLyrics {
                             follow(activeIndex, proxy: proxy, animated: false)
                         }
                     }
@@ -342,6 +398,17 @@ struct AppleMusicLyricsColumn: View {
         _ index: Int?, proxy: ScrollViewProxy, height: CGFloat = 0, animated: Bool,
         isManualSeek: Bool = false, isBrowsingReturn: Bool = false
     ) {
+        #if os(tvOS)
+        // While focus browsing is latched, every non-manual follow —
+        // line change, external seek, lyric reload, resize, re-present
+        // — only updates the highlight. The one exception is Select
+        // on a line (isManualSeek), which clears the latch first.
+        if tvBrowsing && !isManualSeek {
+            activeIndex = index.flatMap { lyrics.lines.indices.contains($0) ? $0 : nil }
+            movement = nil
+            return
+        }
+        #endif
         guard let index, lyrics.lines.indices.contains(index) else {
             activeIndex = nil
             movement = nil
@@ -806,9 +873,15 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var opacity: Double {
         if isActive || isSeekTarget || remoteFocused { return 1 }
+        #if os(tvOS)
+        if centered { return 0.55 }
+        if isBrowsing || contrast == .increased { return 0.8 }
+        return distance < 0 ? 0.45 : max(0.45, 0.68 - Double(abs(distance)) * 0.055)
+        #else
         if centered { return 0.4 }
         if isBrowsing || contrast == .increased { return 0.72 }
         return distance < 0 ? 0.30 : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
+        #endif
     }
 
     private var blur: CGFloat {
@@ -820,7 +893,11 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var annotationFont: Font {
         let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
+        // Translation/romaji scale with the 10-foot main line
+        // (44-58pt); title3 read as a footnote across the room.
+        let size: CGFloat = max(28, fontSize * 0.55)
+        #elseif os(iOS)
         let size: CGFloat = centered ? 14 : UIFont.preferredFont(forTextStyle: showsRomanization ? .callout : .title3).pointSize
         #else
         // Match iOS Callout and Title 3 at the default text size.
@@ -832,7 +909,7 @@ private struct AppleMusicLyricRow: View, Equatable {
     private var annotationColor: Color {
         // Increased contrast raised the main line but left
         // translation/romaji at 0.25 white, still unreadable.
-        .white.opacity(isActive ? 0.76 : (contrast == .increased ? 0.72 : 0.25))
+        Theme.PlayerChrome.ink(isActive ? 0.76 : (contrast == .increased ? 0.72 : 0.25))
     }
 
     @ViewBuilder
@@ -866,13 +943,13 @@ private struct AppleMusicLyricRow: View, Equatable {
                         .foregroundStyle(annotationColor)
                 }
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(Theme.PlayerChrome.ink())
             .multilineTextAlignment(centered ? .center : .leading)
             .fixedSize(horizontal: false, vertical: true)
             .opacity(opacity)
             .scaleEffect(centered || isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: centered ? .center : .leading)
             // A transparent shadow still costs an offscreen pass per visible row.
-            .shadow(color: .white.opacity(isActive && !centered ? 0.14 : 0), radius: isActive && !centered ? 12 : 0)
+            .shadow(color: Theme.PlayerChrome.glow(isActive && !centered ? 0.14 : 0), radius: isActive && !centered ? 12 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
                        value: opacity)
             .blur(radius: blur)
@@ -905,8 +982,7 @@ private struct LyricPressButtonStyle: ButtonStyle {
         return configuration.label
             .background {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.white.opacity(configuration.isPressed || isSeekTarget ? 0.12
-                                         : (remoteFocused ? 0.18 : 0)))
+                    .fill(Theme.PlayerChrome.fill(configuration.isPressed || isSeekTarget ? 0.12 : (remoteFocused ? 0.18 : 0)))
                     // Flush columns have no horizontal gutter: expanding the
                     // background there cuts its rounded corners off at the viewport.
                     .padding(.horizontal, flushPanelEdges ? 0 : -8)

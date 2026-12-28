@@ -42,6 +42,22 @@ struct ImunRecommendationSection: View {
     /// cache; a plain re-appearance keeps using the cached page.
     @State private var forceRefresh = false
     @ObservedObject private var api = ImunServerAPI.shared
+    /// Measured so the loading placeholder can reserve the exact
+    /// shelf height; seeded with a TV/phone width so the first
+    /// frame does not jump when the measurement lands.
+    @State private var availableWidth: CGFloat = TVLayout.isTV ? 1920 : 393
+    /// Same geometry ImunCardRow lays out with, so swapping the
+    /// spinner for the shelf moves nothing below it.
+    private var shelfHeight: CGFloat {
+        let rowCount = TVLayout.isTV ? 1 : 2
+        let spacing: CGFloat = TVLayout.isTV ? 24 : 10
+        let side = min(TVLayout.cardSize,
+                       max(1, (availableWidth - 2 * TVLayout.contentInset - 3 * spacing) / 4))
+        let cardHeight = side + (TVLayout.isTV ? 76 : 38) + 6
+        return cardHeight * CGFloat(rowCount)
+            + spacing * CGFloat(rowCount - 1)
+            + TVLayout.shelfLiftPadding * 2
+    }
     /// Account the displayed items belong to; a switch must not
     /// keep showing (or seed from) the previous account's shelf.
     @State private var loadedScope: String?
@@ -55,16 +71,21 @@ struct ImunRecommendationSection: View {
             HStack {
                 Text(label).font(Theme.Typography.sectionTitle)
                 Spacer()
-                if loading { ProgressView() }
-                else {
-                    Button { forceRefresh = true; request = UUID() } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).tvFocusLift().accessibilityLabel("刷新\(label)")
-                }
+                Button {
+                    guard !loading else { return }
+                    forceRefresh = true; request = UUID()
+                } label: {
+                    Group {
+                        if loading { ProgressView() }
+                        else { Image(systemName: "arrow.clockwise") }
+                    }.frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).tvFocusLift()
+                .accessibilityLabel(loading ? "正在刷新\(label)" : "刷新\(label)")
             }.padding(.horizontal, TVLayout.contentInset)
             if let error {
                 HStack(spacing: 12) {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
+                    UnauthorizedLoginButton(message: error)
                     if !loading {
                         Button { forceRefresh = true; request = UUID() } label: {
                             Text("重试").frame(minHeight: 44).contentShape(Rectangle())
@@ -75,8 +96,14 @@ struct ImunRecommendationSection: View {
                 }.padding(.horizontal, TVLayout.contentInset)
             }
             if !items.isEmpty { ImunCardRow(items: items, rowCount: TVLayout.isTV ? 1 : 2) }
-            else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
+            else if loading {
+                ProgressView().frame(maxWidth: .infinity, minHeight: shelfHeight)
+            }
         }
+        .background(GeometryReader { geometry in
+            Color.clear.onAppear { availableWidth = geometry.size.width }
+                .onChange(of: geometry.size.width) { availableWidth = $0 }
+        })
         .onChange(of: refreshID) { _ in
             forceRefresh = true
             request = UUID()
@@ -130,8 +157,10 @@ struct ImunCardRow: View {
     /// page's double row: four across, two down, eight a screen,
     /// scrolling sideways for the rest of the shelf.
     var rowCount: Int = 1
-    @State private var availableWidth: CGFloat = 0
-    @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = TVLayout.isTV ? 54 : 38
+    /// Seeded near the real width (side is capped at cardSize on
+    /// TV) so cards do not start 1pt wide and jump on measure.
+    @State private var availableWidth: CGFloat = TVLayout.isTV ? 1920 : 393
+    @ScaledMetric(relativeTo: .caption) private var titleHeight: CGFloat = TVLayout.isTV ? 76 : 38
     private var spacing: CGFloat { TVLayout.isTV ? 24 : 10 }
     /// Four across on a phone; capped at the shared card size so
     /// iPad/Mac shelves do not balloon to quarter-window covers.
@@ -181,18 +210,23 @@ struct ImunCardRow: View {
                     }
                 }
                 .padding(.horizontal, TVLayout.contentInset)
+                .padding(.vertical, TVLayout.shelfLiftPadding)
             } else {
                 LazyHStack(alignment: .top, spacing: spacing) {
                     ForEach(items, id: \.key) { item in card(item) }
                 }
                 .padding(.horizontal, TVLayout.contentInset)
+                .padding(.vertical, TVLayout.shelfLiftPadding)
             }
         }
         // Left/right moves card to card and scrolls the shelf;
-        // up/down leaves to the neighbouring section.
+        // up/down leaves to the neighbouring section. Vertical
+        // room + clip off so the focus lift is not cut.
         .tvFocusSection()
+        .compatScrollClipDisabled()
         .frame(height: cardHeight * CGFloat(rowCount)
-               + spacing * CGFloat(rowCount - 1), alignment: .top)
+               + spacing * CGFloat(rowCount - 1)
+               + TVLayout.shelfLiftPadding * 2, alignment: .top)
         .background(GeometryReader { geometry in
             Color.clear.onAppear { availableWidth = geometry.size.width }
                 .onChange(of: geometry.size.width) { availableWidth = $0 }
@@ -275,7 +309,9 @@ struct ImunSaveButton: View {
         let saved = favorites.contains(item)
         Button {
             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
-            guard !favorites.isLoading else { return }
+            // Guard, never .disabled: disabling the focused button
+            // mid-save drops tvOS focus to nowhere.
+            guard !saving, !favorites.isLoading else { return }
             saving = true
             Task {
                 defer { saving = false }
@@ -293,9 +329,79 @@ struct ImunSaveButton: View {
                 }
             }.frame(width: 44, height: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).tvFocusLift().disabled(saving || favorites.isLoading)
-        .opacity(favorites.isLoading ? 0.45 : 1)
+        .buttonStyle(.plain).tvFocusLift()
+        .opacity(saving || favorites.isLoading ? 0.45 : 1)
         .accessibilityLabel(saved ? "取消收藏\(item.title)" : "收藏\(item.title)到 imun")
+    }
+}
+
+/// Song row content; a separate view so \.isFocused (set on the
+/// focused Button's label subtree) can paint the tvOS focus
+/// platter: light fill plus an ink stroke, monochrome like the
+/// rest of imun. The heart at the row end is the TV favourite
+/// marker (no save-button focus stop there); long-press收藏
+/// is announced through the Button's accessibility hint.
+private struct ImunSongRowLabel: View {
+    let item: ImunCatalogItem
+    let isCurrent: Bool
+    let isPlaying: Bool
+    let isFavorite: Bool
+    @Environment(\.isFocused) private var isFocused
+
+    var body: some View {
+        HStack(spacing: 10) {
+            CachedAsyncImage(url: item.coverURL.resizedImageURL(128))
+                .frame(width: TVLayout.isTV ? 72 : 46, height: TVLayout.isTV ? 72 : 46)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.title)
+                    .font(TVLayout.isTV ? .title3.weight(isCurrent ? .bold : .semibold)
+                          : .body.weight(isCurrent ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.platformName).font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary).fixedSize()
+                    Text(item.subtitle)
+                        .font(TVLayout.isTV ? .subheadline : .caption)
+                        .foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if isCurrent {
+                Image(systemName: isPlaying
+                      ? "speaker.wave.2.fill" : "pause.fill")
+                    .font(.caption).foregroundStyle(.primary)
+                    .accessibilityHidden(true)
+            }
+            if let duration = item.durationMS, duration > 0 {
+                Text(imunDurationText(duration))
+                    .font((TVLayout.isTV ? Font.subheadline : Font.caption).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if TVLayout.isTV {
+                Image(systemName: isFavorite ? "heart.fill" : "heart")
+                    .font(.title3)
+                    .foregroundStyle(isFavorite ? Color.primary : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, TVLayout.isTV ? 20 : 0)
+        .padding(.vertical, TVLayout.isTV ? 14 : 0)
+        .background {
+            if TVLayout.isTV {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.primary.opacity(isFocused ? 0.14 : 0))
+            }
+        }
+        .overlay {
+            if TVLayout.isTV {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0),
+                                  lineWidth: 5)
+            }
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -312,52 +418,36 @@ struct ImunSongRows: View {
     @State private var addToPlaylistTrack: Track?
 
     var body: some View {
-        ForEach(queue.songs, id: \.key) { item in
-            HStack(spacing: 4) {
-                Button { play(item) } label: {
-                    HStack(spacing: 10) {
-                        CachedAsyncImage(url: item.coverURL.resizedImageURL(128))
-                            .frame(width: TVLayout.isTV ? 72 : 46, height: TVLayout.isTV ? 72 : 46)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title)
-                                .font(TVLayout.isTV ? .title3.weight(isCurrent(item) ? .bold : .semibold)
-                                      : .body.weight(isCurrent(item) ? .semibold : .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                Text(item.platformName).font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary).fixedSize()
-                                Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        if isCurrent(item) {
-                            Image(systemName: playing.isPlaying
-                                  ? "speaker.wave.2.fill" : "pause.fill")
-                                .font(.caption).foregroundStyle(.primary)
-                                .accessibilityHidden(true)
-                        }
-                        if let duration = item.durationMS, duration > 0 {
-                            Text(imunDurationText(duration))
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                .tvFocusLift()
-                .accessibilityLabel(isCurrent(item)
-                    ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
-                    : "\(item.title)，\(item.subtitle)")
-                #if !os(tvOS)
-                ImunSaveButton(item: item)
-                #endif
+        // One focus section for the whole list: a section per row
+        // made up/down re-enter each row as its own island.
+        VStack(spacing: 0) {
+            ForEach(queue.songs, id: \.key) { item in
+                HStack(spacing: 4) {
+                    Button { play(item) } label: {
+                        ImunSongRowLabel(item: item, isCurrent: isCurrent(item),
+                                         isPlaying: playing.isPlaying,
+                                         isFavorite: favorites.contains(item))
+                    }
+                    .buttonStyle(.plain)
+                    .tvFocusLift()
+                    // On the Button itself, not the row container:
+                    // long-press Select must reach the focused row.
+                    .contextMenu { rowMenuItems(item) }
+                    .accessibilityLabel(isCurrent(item)
+                        ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
+                        : "\(item.title)，\(item.subtitle)")
+                    .accessibilityHint(favorites.contains(item)
+                        ? "长按可取消收藏" : "长按可收藏到 imun")
+                    #if !os(tvOS)
+                    ImunSaveButton(item: item)
+                    #endif
+                }
+                .padding(.leading, TVLayout.contentInset)
+                .padding(.trailing, TVLayout.isTV ? 48 : 10)
+                .padding(.vertical, TVLayout.isTV ? 6 : 7)
             }
-            .contextMenu { rowMenuItems(item) }
-            .tvFocusSection()
-            .padding(.leading, TVLayout.contentInset)
-            .padding(.trailing, TVLayout.isTV ? 24 : 10)
-            .padding(.vertical, TVLayout.isTV ? 10 : 7)
         }
+        .tvFocusSection()
         .sheet(item: $addToPlaylistTrack) { track in
             ImunPersonalLists(track: track)
         }
@@ -438,7 +528,12 @@ struct ImunPlaylistView: View {
     private func playlistActions(_ visibleQueue: ImunSongQueue) -> some View {
         #if os(tvOS)
         HStack(spacing: 16) {
-            Button { playQueue(visibleQueue) } label: {
+            Button {
+                // Guard, never .disabled: an empty filter result
+                // must not drop focus off the preferred button.
+                guard !visibleQueue.songs.isEmpty else { return }
+                playQueue(visibleQueue)
+            } label: {
                 Label(filterTerm.isEmpty ? "播放全部" : "播放筛选结果", systemImage: "play.fill")
                     .font(.headline)
                     .foregroundStyle(Theme.Mono.background(colorScheme))
@@ -449,9 +544,9 @@ struct ImunPlaylistView: View {
             .buttonStyle(.plain)
             .tvFocusLift()
             .tvDefaultFocus(in: pageFocusNamespace)
-            .disabled(visibleQueue.songs.isEmpty)
             .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
             Button {
+                guard !visibleQueue.songs.isEmpty else { return }
                 playQueue(ImunSongQueue(visibleQueue.songs.shuffled()))
             } label: {
                 Label("随机播放", systemImage: "shuffle")
@@ -463,9 +558,11 @@ struct ImunPlaylistView: View {
             }
             .buttonStyle(.plain)
             .tvFocusLift()
-            .disabled(visibleQueue.songs.isEmpty)
             .opacity(visibleQueue.songs.isEmpty ? 0.35 : 1)
-            Button { forceRefresh = true; request = UUID() } label: {
+            Button {
+                guard !loading else { return }
+                forceRefresh = true; request = UUID()
+            } label: {
                 Group {
                     if loading { ProgressView() }
                     else {
@@ -480,8 +577,7 @@ struct ImunPlaylistView: View {
             }
             .buttonStyle(.plain)
             .tvFocusLift()
-            .disabled(loading)
-            .accessibilityLabel(item.kind == "radio" ? "刷新电台曲目" : "刷新歌单")
+            .accessibilityLabel(loading ? "正在刷新" : (item.kind == "radio" ? "刷新电台曲目" : "刷新歌单"))
         }
         .frame(maxWidth: 760, alignment: .leading)
         .tvFocusSection()
@@ -561,17 +657,25 @@ struct ImunPlaylistView: View {
                 if queue.songs.isEmpty && loading { ProgressView().padding() }
                 else if queue.songs.isEmpty, let error {
                     Text(error).foregroundStyle(.secondary).padding()
-                    Button("重新加载") { forceRefresh = true; request = UUID() }
-                        .tvFocusLift().frame(minHeight: 44).disabled(loading)
+                    UnauthorizedLoginButton(message: error)
+                    Button("重新加载") {
+                        guard !loading else { return }
+                        forceRefresh = true; request = UUID()
+                    }
+                        .tvFocusLift().frame(minHeight: 44)
                 } else if queue.songs.isEmpty {
                     Text("当前暂无可读取的公开曲目，仍可收藏歌单。")
                         .font(.subheadline).foregroundStyle(.secondary).padding()
-                    Button("重新加载") { forceRefresh = true; request = UUID() }
-                        .tvFocusLift().frame(minHeight: 44).disabled(loading)
+                    Button("重新加载") {
+                        guard !loading else { return }
+                        forceRefresh = true; request = UUID()
+                    }
+                        .tvFocusLift().frame(minHeight: 44)
                 } else {
                     if let error {
                         HStack(spacing: 12) {
                             Text(error).font(.subheadline).foregroundStyle(.secondary)
+                            UnauthorizedLoginButton(message: error)
                             if !loading {
                                 Button("重试") { forceRefresh = true; request = UUID() }
                                     .tvFocusLift().font(.subheadline).frame(minHeight: 44)
@@ -617,16 +721,20 @@ struct ImunPlaylistView: View {
                         // its own on tvOS; ring it while focused.
                         if TVLayout.isTV && filterFocused {
                             RoundedRectangle(cornerRadius: 12)
-                                .strokeBorder(Color.primary.opacity(0.55), lineWidth: 3)
+                                .strokeBorder(Theme.accentDeep, lineWidth: 5)
                         }
                     }
                     .padding(.horizontal, TVLayout.contentInset)
                     .padding(.top, 12)
                     .padding(.bottom, TVLayout.contentInset)
                     if visibleQueue.songs.isEmpty {
-                        Text("没有匹配「\(filter)」的歌曲")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity).padding()
+                        VStack(spacing: 12) {
+                            Text("没有匹配「\(filter)」的歌曲")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button("清除筛选") { filter = "" }
+                                .tvFocusLift().frame(minHeight: 44)
+                        }
+                        .frame(maxWidth: .infinity).padding()
                     } else {
                         ImunSongRows(queue: visibleQueue,
                                      playAction: { playQueue(visibleQueue, startAt: $0) })
@@ -714,7 +822,10 @@ private struct ImunPublicModes: View {
     @State private var loadedScope: String?
     @ScaledMetric(relativeTo: .subheadline) private var maxTileSize: CGFloat = TVLayout.modeTileSize
     @Namespace private var modeFocusNamespace
-    @State private var availableWidth: CGFloat = 393
+    /// Seeded near the real width so TV tiles start at their
+    /// capped size instead of phone-width and jumping.
+    @State private var availableWidth: CGFloat = TVLayout.isTV ? 1920 : 393
+    @Environment(\.openLogin) private var openLogin
     /// Four across, two down on a phone (eight modes a screen,
     /// matching the double-row shelves below); capped at the old
     /// tile size so iPad/Mac tiles do not balloon.
@@ -750,17 +861,28 @@ private struct ImunPublicModes: View {
                 Button("模式刷新失败，离线显示上次内容，点此重试") {
                     forceRefresh = true; reload = UUID()
                 }
+                .tvFocusLift()
                 .font(.subheadline).foregroundStyle(.secondary)
                 .padding(.horizontal, TVLayout.contentInset)
             }
             if failed && modes.isEmpty {
                 Button("模式加载失败，点此重试") { loaded = false; forceRefresh = true; reload = UUID() }
+                    .tvFocusLift()
                     .padding(.horizontal, TVLayout.contentInset)
-            } else if !loaded && modes.isEmpty { ProgressView().frame(maxWidth: .infinity) }
+            } else if !loaded && modes.isEmpty {
+                // Reserve the tile shelf's final height (single
+                // row on TV, double row on phone) so sections
+                // below do not jump when the modes land.
+                ProgressView().frame(maxWidth: .infinity,
+                                     minHeight: (TVLayout.isTV ? tileSize
+                                                 : tileSize * 2 + 10)
+                                         + TVLayout.shelfLiftPadding * 2)
+            }
             else if modes.isEmpty {
                 HStack(spacing: 12) {
                     Text("暂无可用模式").font(.subheadline).foregroundStyle(.secondary)
                     Button("重试") { loaded = false; forceRefresh = true; reload = UUID() }
+                        .tvFocusLift()
                         .font(.subheadline)
                 }.padding(.horizontal, TVLayout.contentInset)
             }
@@ -774,7 +896,14 @@ private struct ImunPublicModes: View {
                                         ListeningModeTile(title: mode.title, icon: icon(mode.id),
                                                           isSelected: modePlayer.activeModeID == mode.id,
                                                           isPending: modePlayer.pendingModeID == mode.id) {
-                                            modePlayer.play(mode)
+                                            // Modes are signed-in feeds:
+                                            // a guest tap goes straight
+                                            // to login instead of a
+                                            // doomed fetch and a toast.
+                                            guard ImunServerAPI.shared.isLoggedIn else {
+                                                openLogin(); return
+                                            }
+                                            modePlayer.play(mode, onUnauthorized: openLogin)
                                         }
                                         .frame(width: tileSize, height: tileSize)
                                         .tvDefaultFocus(mode.id == modes.first?.id,
@@ -788,11 +917,14 @@ private struct ImunPublicModes: View {
                         }
                     }
                     .padding(.horizontal, TVLayout.contentInset)
+                    .padding(.vertical, TVLayout.shelfLiftPadding)
                 }
                 .tvFocusSection()
                 .tvFocusScope(modeFocusNamespace)
-                .frame(height: !TVLayout.isTV && modes.count > 4
-                       ? tileSize * 2 + 10 : tileSize,
+                .compatScrollClipDisabled()
+                .frame(height: (!TVLayout.isTV && modes.count > 4
+                       ? tileSize * 2 + 10 : tileSize)
+                       + TVLayout.shelfLiftPadding * 2,
                        alignment: .top)
                 .background(GeometryReader { geometry in
                     Color.clear.onAppear { availableWidth = geometry.size.width }
@@ -1019,7 +1151,18 @@ private final class ImunModeContinuation: ObservableObject {
 
     // MARK: - Entry
 
-    func play(_ mode: ImunServerAPI.Mode) {
+    private static func isUnauthorized(_ error: Error) -> Bool {
+        if let apiError = error as? ImunAPIError {
+            switch apiError {
+            case .unauthorized, .serverStatus(401, _): return true
+            default: break
+            }
+        }
+        return UnauthorizedLoginButton.isUnauthorized(error.localizedDescription)
+    }
+
+    func play(_ mode: ImunServerAPI.Mode,
+              onUnauthorized: (() -> Void)? = nil) {
         // A second tap on the mode already loading only burned
         // another server draw and restarted the wait.
         guard pendingModeID != mode.id else { return }
@@ -1044,7 +1187,14 @@ private final class ImunModeContinuation: ObservableObject {
             } catch {
                 if self.entryGeneration == generation, !Task.isCancelled,
                    ImunCatalogSnapshotStore.currentScope == scope {
-                    ToastCenter.shared.show(error.localizedDescription)
+                    // An expired token is not a toast-and-retry
+                    // state: retrying can never succeed signed
+                    // out, so go straight to login.
+                    if Self.isUnauthorized(error), let onUnauthorized {
+                        onUnauthorized()
+                    } else {
+                        ToastCenter.shared.show(error.localizedDescription)
+                    }
                 }
             }
         }

@@ -588,6 +588,17 @@ struct PlayerTransportControls: View {
         #endif
     }
 
+    /// tvOS has no hover tooltip and the loop glyphs alone do not
+    /// say which of the four modes is current, so the button carries
+    /// the mode name as a small caption under the glyph.
+    private var loopCaption: String? {
+        #if os(tvOS)
+        return player.loopMode.title
+        #else
+        return nil
+        #endif
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             #if os(iOS) || os(tvOS)
@@ -629,7 +640,7 @@ struct PlayerTransportControls: View {
             PlayerTransportButton(icon: player.loopMode.icon,
                                   label: player.loopMode.title, size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off || player.shuffleEnabled, disabled: player.isFMMode,
-                                  isToggle: true, action: player.cycleLoopMode)
+                                  isToggle: true, caption: loopCaption, action: player.cycleLoopMode)
             #else
             PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
                                   label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
@@ -648,7 +659,7 @@ struct PlayerTransportControls: View {
 }
 
 enum PlayerControlAppearance {
-    static let tint: Color = .white
+    static let tint: Color = Theme.PlayerChrome.ink()
     static let barTint: Color = .primary
 }
 
@@ -665,22 +676,34 @@ struct PlayerTransportButton: View {
     /// Toggle-like buttons announce 已开启/已关闭; momentary ones
     /// (previous/next/trash) must not claim a state they do not have.
     var isToggle = false
+    /// Small text under the glyph (tvOS loop mode). The accessibility
+    /// label already carries the same words, so it is hidden there.
+    var caption: String? = nil
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .modifier(PlayerSymbolTransition(symbol: icon))
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: width, height: height)
-                .background {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(tint.opacity(active ? 0.14 : 0))
-                        .frame(width: min(width, size + 16), height: min(height, size + 12))
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .modifier(PlayerSymbolTransition(symbol: icon))
+                    .font(.system(size: size, weight: .semibold))
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
                 }
-                .contentShape(Rectangle())
+            }
+            .foregroundStyle(tint)
+            .frame(width: width, height: height)
+            .background {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(tint.opacity(active ? 0.14 : 0))
+                    .frame(width: min(width, caption == nil ? size + 16 : max(size + 16, 88)),
+                           height: min(height, caption == nil ? size + 12 : size + 36))
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
         .tvFocusLift()

@@ -71,13 +71,19 @@ struct KaraokeGlyphRenderer {
             context.scaleBy(x: scale, y: scale)
             let rect = CGRect(x: -tile.rect.width / 2, y: -tile.rect.height / 2,
                               width: tile.rect.width, height: tile.rect.height)
-            context.setAlpha(0.28)
+            context.setAlpha(Theme.PlayerChrome.karaokeFloor)
             context.draw(tile.image, in: rect)
             if progress > 0 {
                 context.setAlpha(1)
                 // Shadow is applied to the revealed layer, so unsung ink cannot glow.
-                context.setShadow(offset: .zero, blur: size * 0.24,
-                                  color: PlatformColor.white.withAlphaComponent(glow * 0.65).cgColor)
+                context.setShadow(offset: .zero, blur: size * (Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.14 : 0.24),
+                                  color: {
+                                      #if os(tvOS)
+                                      PlatformColor.black.withAlphaComponent(glow * 0.35).cgColor
+                                      #else
+                                      PlatformColor.white.withAlphaComponent(glow * 0.65).cgColor
+                                      #endif
+                                  }())
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
                 context.draw(tile.image, in: rect)
                 if progress < 1 {

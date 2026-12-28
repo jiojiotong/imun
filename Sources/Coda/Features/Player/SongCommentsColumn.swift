@@ -83,7 +83,7 @@ struct SongCommentsColumn: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if account.provider == .netease { composer }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(Theme.PlayerChrome.ink())
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.contentInset)
         .padding(.top, flushPanelEdges ? 0 : Theme.Spacing.component)
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
@@ -114,11 +114,11 @@ struct SongCommentsColumn: View {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 if model.comments.isEmpty {
                     if model.isLoading {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(Theme.PlayerChrome.ink())
                             .frame(maxWidth: .infinity, minHeight: 140)
                     } else if let error = model.errorMessage {
                         VStack(spacing: Theme.Spacing.component) {
-                            Text(error).foregroundStyle(.white.opacity(0.65))
+                            Text(error).foregroundStyle(Theme.PlayerChrome.ink(0.65))
                             Button("重新加载") { Task { await model.reload() } }
                                 .buttonStyle(.bordered)
                             if account.authenticatedAccountID == nil {
@@ -130,13 +130,13 @@ struct SongCommentsColumn: View {
                     } else {
                         Text("还没有评论，来说说你的感受吧")
                             .font(Theme.Typography.body)
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(Theme.PlayerChrome.ink(0.6))
                             .frame(maxWidth: .infinity, minHeight: 140)
                     }
                 }
                 if let error = model.refreshError {
                     VStack(spacing: Theme.Spacing.small) {
-                        Text(error).font(Theme.Typography.caption).foregroundStyle(.white.opacity(0.6))
+                        Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.PlayerChrome.ink(0.6))
                         Button("重新刷新") { Task { await model.reload() } }
                     }
                     .frame(maxWidth: .infinity)
@@ -147,12 +147,12 @@ struct SongCommentsColumn: View {
                 if model.hasMore {
                     VStack(spacing: Theme.Spacing.small) {
                         if let error = model.loadMoreError {
-                            Text(error).font(Theme.Typography.caption).foregroundStyle(.white.opacity(0.6))
+                            Text(error).font(Theme.Typography.caption).foregroundStyle(Theme.PlayerChrome.ink(0.6))
                         }
                         Button {
                             Task { await model.loadMore() }
                         } label: {
-                            if model.isLoadingMore { ProgressView().tint(.white) }
+                            if model.isLoadingMore { ProgressView().tint(Theme.PlayerChrome.ink()) }
                             else { Text(model.loadMoreError == nil ? "加载更多" : "重试") }
                         }
                         .disabled(model.isLoading || model.isLoadingMore)
@@ -180,10 +180,10 @@ struct SongCommentsColumn: View {
                     VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                         Text(comment.user.nickname)
                             .font(Theme.Typography.secondary.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(Theme.PlayerChrome.ink(0.7))
                         Text(comment.date, style: .date)
                             .font(Theme.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.4))
+                            .foregroundStyle(Theme.PlayerChrome.ink(0.4))
                     }
                     Spacer(minLength: 4)
                     Button {
@@ -195,7 +195,7 @@ struct SongCommentsColumn: View {
                             Image(systemName: comment.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
                                 .font(.system(size: 14))
                         }
-                        .foregroundStyle(.white.opacity(comment.liked ? 1 : 0.5))
+                        .foregroundStyle(Theme.PlayerChrome.ink(comment.liked ? 1 : 0.5))
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
@@ -207,7 +207,7 @@ struct SongCommentsColumn: View {
                 }
                 Text(comment.content)
                     .font(Theme.Typography.body)
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(Theme.PlayerChrome.ink(0.9))
                     #if !os(tvOS)
                     .textSelection(.enabled)
                     #endif
@@ -216,10 +216,10 @@ struct SongCommentsColumn: View {
                     Text((reply.user.map { "@\($0.nickname)：" } ?? "")
                          + (reply.content ?? String(localized: "原评论已删除")))
                         .font(Theme.Typography.secondary)
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Theme.PlayerChrome.ink(0.55))
                         .padding(Theme.Spacing.control)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        .background(Theme.PlayerChrome.fill(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
                 HStack(spacing: Theme.Spacing.component) {
                     Button("回复") {
@@ -229,7 +229,7 @@ struct SongCommentsColumn: View {
                     }
                     .disabled(account.provider != .netease)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(Theme.PlayerChrome.ink(0.5))
                     .buttonStyle(.plain)
                     .tvFocusLift()
                     .frame(minWidth: 44, minHeight: 44, alignment: .leading)
@@ -271,7 +271,7 @@ struct SongCommentsColumn: View {
                 Text("登录后参与评论")
                     .font(Theme.Typography.body.weight(.medium))
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                    .background(Theme.PlayerChrome.fill(0.1), in: RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
             .tvFocusLift()
@@ -281,12 +281,12 @@ struct SongCommentsColumn: View {
                     HStack {
                         Text("回复 @\(reply.user.nickname)")
                             .font(Theme.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(Theme.PlayerChrome.ink(0.65))
                             .lineLimit(1)
                         Spacer()
                         Button { model.replyingTo = nil } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.white.opacity(0.6))
+                                .foregroundStyle(Theme.PlayerChrome.ink(0.6))
                                 .frame(width: 44, height: 44)
                         }
                         .accessibilityLabel("取消回复")
@@ -299,7 +299,7 @@ struct SongCommentsColumn: View {
                         .focused($isComposing)
                         .disabled(model.isSubmitting)
                         .padding(Theme.Spacing.control)
-                        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Theme.PlayerChrome.fill(0.09), in: RoundedRectangle(cornerRadius: 12))
                     Button {
                         Task {
                             if await model.send() {
@@ -309,11 +309,11 @@ struct SongCommentsColumn: View {
                         }
                     } label: {
                         Group {
-                            if model.isSubmitting { ProgressView().tint(.white) }
+                            if model.isSubmitting { ProgressView().tint(Theme.PlayerChrome.ink()) }
                             else { Image(systemName: "arrow.up").font(.system(size: 17, weight: .bold)) }
                         }
                         .frame(width: 44, height: 44)
-                        .background(.white.opacity(0.15), in: Circle())
+                        .background(Theme.PlayerChrome.fill(0.15), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .tvFocusLift()

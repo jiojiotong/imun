@@ -73,6 +73,9 @@ struct ImunAccountSection: View {
                 if registering {
                     TextField("名字", text: $displayName)
                         .textContentType(.name)
+                        #if os(tvOS)
+                        .frame(minHeight: 64)
+                        #endif
                         .submitLabel(.next)
                         .focused($loginField, equals: .name)
                         .onSubmit { loginField = .email }
@@ -85,6 +88,9 @@ struct ImunAccountSection: View {
                 TextField("邮箱", text: $email)
                     .textContentType(.username)
                     .autocorrectionDisabled()
+                    #if os(tvOS)
+                    .frame(minHeight: 64)
+                    #endif
                     .submitLabel(.next)
                     .focused($loginField, equals: .email)
                     .onSubmit { loginField = .password }
@@ -94,6 +100,9 @@ struct ImunAccountSection: View {
                     #endif
                 SecureField(registering ? "设置密码（至少 10 位）" : "密码", text: $password)
                     .textContentType(registering ? .newPassword : .password)
+                    #if os(tvOS)
+                    .frame(minHeight: 64)
+                    #endif
                     .submitLabel(.go)
                     .focused($loginField, equals: .password)
                     .onSubmit { startSubmit() }
@@ -106,20 +115,28 @@ struct ImunAccountSection: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
-                .disabled(!canSubmit)
+                // Guard in startSubmit, never disable: disabling
+                // the focused submit button mid-login dropped
+                // tvOS focus to nowhere.
+                .opacity(canSubmit ? 1 : 0.45)
                 Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
+                    guard !busy else { return }
                     registering.toggle()
                     error = nil
                 }
                 .buttonStyle(.borderless)
                 .tvFocusLift()
-                .disabled(busy)
+                .opacity(busy ? 0.45 : 1)
             }
         } header: {
             Text("imun 账号")
         } footer: {
             Text("收藏保存在你的 imun 账号中，可在其他设备上登录查看。")
         }
+        #if os(tvOS)
+        // Land on the email field; Select opens the keyboard.
+        .defaultFocus($loginField, .email)
+        #endif
         .onDisappear {
             submitTask?.cancel()
             if !api.isLoggedIn { api.cancelAuthentication() }
@@ -439,7 +456,12 @@ struct ImunAccountPanel: View {
     /// Small sync icon right after the account name; spins while
     /// favorites/playlists refresh.
     private var syncButton: some View {
-        Button(action: onSync) {
+        // Guard, never disable: disabling the focused sync
+        // button mid-sync dropped tvOS focus to nowhere.
+        Button {
+            guard !isSyncing else { return }
+            onSync()
+        } label: {
             Group {
                 if isSyncing {
                     ProgressView().controlSize(.small).tint(.secondary)
@@ -454,7 +476,6 @@ struct ImunAccountPanel: View {
         }
         .buttonStyle(.plain)
         .tvFocusLift()
-        .disabled(isSyncing)
         .accessibilityLabel(isSyncing ? "正在同步收藏" : "同步收藏")
     }
 
@@ -700,6 +721,9 @@ struct ImunAccountPanel: View {
                     }
             }
             Button {
+                // Guard, never disable: disabling the focused
+                // submit button mid-login dropped tvOS focus.
+                guard canSubmit else { return }
                 busy = true
                 error = nil
                 submitTask?.cancel()
@@ -722,9 +746,9 @@ struct ImunAccountPanel: View {
             }
             .buttonStyle(.plain)
             .tvFocusLift()
-            .disabled(!canSubmit)
             .opacity(canSubmit ? 1 : 0.45)
             Button(registering ? "已有账号，去登录" : "创建 imun 账号") {
+                guard !busy else { return }
                 registering.toggle()
                 error = nil
             }
@@ -734,11 +758,15 @@ struct ImunAccountPanel: View {
             .contentShape(Rectangle())
             .buttonStyle(.plain)
             .tvFocusLift()
-            .disabled(busy)
+            .opacity(busy ? 0.45 : 1)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
         // TV: a centred sign-in column, not fields spanning the panel.
         .tvContentWidth(760)
+        #if os(tvOS)
+        // Land on the email field; Select opens the keyboard.
+        .defaultFocus($loginField, .email)
+        #endif
     }
 
     private func field<Content: View>(isFocused: Bool,
@@ -746,7 +774,7 @@ struct ImunAccountPanel: View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
         return content()
             .padding(.horizontal, Theme.Spacing.component)
-            .frame(minHeight: 52)
+            .frame(minHeight: TVLayout.isTV ? 64 : 52)
             .background { tileBackground(shape) }
             // Plain fields draw no tvOS focus platter; ring the tile.
             .tvFocusStroke(isFocused, cornerRadius: Theme.Radius.panel)

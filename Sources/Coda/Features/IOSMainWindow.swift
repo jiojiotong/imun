@@ -821,7 +821,13 @@ public struct IOSMainWindow: View {
     /// The app's intended scheme, read on this ancestor so the search-active
     /// tab environment can't invert it (#31).
     private var resolvedColorScheme: ColorScheme {
+        #if os(tvOS)
+        // TV is warm-white monochrome end to end; following a dark
+        // system appearance made pages/sheets near-black at 3 metres.
+        .light
+        #else
         settings.appearance.colorScheme ?? systemColorScheme
+        #endif
     }
 
     @State private var selectedTab: IOSTab = .home
@@ -848,7 +854,11 @@ public struct IOSMainWindow: View {
             .environmentObject(toasts)
             .environmentObject(artworkStore)
             .tint(Theme.accent)
+            #if os(tvOS)
+            .preferredColorScheme(.light)
+            #else
             .preferredColorScheme(settings.appearance.colorScheme)
+            #endif
             .environment(\.openLogin, { showLogin = true })
             .environment(\.openDestination, openDestination)
             .modifier(PlaybackLifecycle())
@@ -874,7 +884,11 @@ public struct IOSMainWindow: View {
             }
             #endif
             .sheet(isPresented: $showLogin) {
+                #if os(tvOS)
+                ImunLoginSheet().preferredColorScheme(.light)
+                #else
                 ImunLoginSheet()
+                #endif
             }
             .modifier(FirstLaunchOnboarding())
             .overlay(alignment: .top) {
@@ -1114,6 +1128,15 @@ public struct IOSMainWindow: View {
 
     private func openDestination(_ destination: Destination) {
         player.showNowPlaying = false
+        #if os(tvOS)
+        // The TV shell owns five tab stacks; this window's iPad
+        // path is never read there, so artist/album/downloaded
+        // links from the player cover used to go nowhere.
+        if let handler = TVDestinationRouter.shared.handler {
+            handler(destination)
+            return
+        }
+        #endif
         if UIDevice.current.isPadOrTV {
             iPadPath.appendIfNotCurrent(destination)
             return
