@@ -233,7 +233,15 @@ async def qs_music_url(request: Request, body: MusicUrlRequest):
     client = request.client.host if request.client else "unknown"
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    if not token or not hmac.compare_digest(token, own_token()):
+    # Bytes comparison: compare_digest on str raises TypeError
+    # for non-ASCII input, so a token with e.g. Chinese chars
+    # 500ed before the auth-fail rate limit below ever counted
+    # it -- an unthrottled guessing oracle. Encoding both sides
+    # makes every presented token a plain mismatch (401, and
+    # counted toward the authfail limit).
+    if not token or not hmac.compare_digest(
+            token.encode("utf-8", "surrogatepass"),
+            own_token().encode("utf-8", "surrogatepass")):
         limited = not _rate_ok(f"authfail:{client}", 30)
         _log_auth_failure(client,
                           "missing" if not token else "mismatch",

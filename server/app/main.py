@@ -744,6 +744,24 @@ def _health_observability():
             shutil.disk_usage(probe or "/").free
     except OSError:
         fields["disk_free_bytes"] = None
+    # Signer + source-update round observability: counts and
+    # cooldowns only, never URLs/tokens/messages. A signer in
+    # cooldown or an update round stuck running used to be
+    # invisible here while healthz stayed green.
+    try:
+        from . import account_qishui
+        fields["qishui_signer"] = \
+            account_qishui.signer_observability()
+    except Exception:
+        fields["qishui_signer"] = {"configured": False,
+                                   "cooling_down": False,
+                                   "cooldown_seconds": 0}
+    try:
+        from . import source_updates
+        fields["source_updates"] = \
+            source_updates.update_observability()
+    except Exception:
+        fields["source_updates"] = {"running": False}
     partners = {}
     for provider in ("netease", "qishui"):
         try:

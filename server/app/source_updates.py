@@ -81,6 +81,7 @@ _TOKEN_ORDER = ("128k", "320k", "flac", "flac24bit")
 # One check round at a time, process-wide: the timer and the admin
 # button must not fetch/probe the same sources concurrently.
 _check_lock = threading.Lock()
+_last_round = {"at": None, "counts": {}}
 
 # --- Persisted per-source check state --------------------------------------
 # Last-check time/status/message, consecutive failures, next due
@@ -175,7 +176,9 @@ def _sanitize_message(message):
 
 def _record(row_id, *, status, message, now, version="",
             url_fingerprint="", script_sha="", sha_history=None,
-            failed=False, neutral=False):
+            failed=False, neutral=False,
+            failed_candidate_sha=None,
+            failed_candidate_reason=None):
     """Persist one check outcome; returns the stored entry."""
     with _state_lock:
         state = _load_state_locked()
@@ -212,6 +215,20 @@ def _record(row_id, *, status, message, now, version="",
             "sha_history": list(sha_history)[-_SHA_HISTORY_MAX:]
                 if sha_history is not None
                 else list(previous.get("sha_history") or []),
+            # Deterministic verdicts (capability shrink /
+            # downgrade) on a candidate sha: re-fetching the
+            # identical bytes next round must not re-pay the
+            # probe to re-learn the same verdict. None keeps
+            # the previous verdict; the entry is invalidated
+            # wholesale when the stored script/URL changes.
+            "failed_candidate_sha256":
+                previous.get("failed_candidate_sha256", "")
+                if failed_candidate_sha is None
+                else failed_candidate_sha,
+            "failed_candidate_reason":
+                previous.get("failed_candidate_reason", "")
+                if failed_candidate_reason is None
+                else failed_candidate_reason,
         }
         state["sources"][str(row_id)] = entry
         if len(state["sources"]) > _STATE_MAX_SOURCES:
@@ -476,7 +493,9 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
         history = (history + [old_sha])[-_SHA_HISTORY_MAX:]
 
     def finish(status, message, failed=False, neutral=False,
-               version=None, script_sha=None, sha_history=None):
+               version=None, script_sha=None, sha_history=None,
+               failed_candidate_sha=None,
+               failed_candidate_reason=None):
         recorded = _record(
             row_id, status=status, message=message, now=now,
             version=version if version is not None else old_version,
@@ -484,7 +503,9 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             script_sha=script_sha or old_sha,
             sha_history=history if sha_history is None
             else sha_history,
-            failed=failed, neutral=neutral)
+            failed=failed, neutral=neutral,
+            failed_candidate_sha=failed_candidate_sha,
+            failed_candidate_reason=failed_candidate_reason)
         with SessionLocal() as db:
             row = db.get(AudioSource, row_id)
             return _result(row, status, message, version=version,
@@ -520,6 +541,25 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
     candidate_sha = audio_sources.script_sha256(script)
     if candidate_sha == old_sha:
         return finish("unchanged", "无更新")
+    if candidate_sha == entry.get("failed_candidate_sha256") \
+            and entry.get("failed_candidate_reason") in (
+                "shrink", "downgrade"):
+        # Identical bytes already judged deterministically
+        # (capability shrink after a full probe, or an older
+        # version): re-probing them every round only re-pays
+        # the probe budget. Neutral, not a fresh failure --
+        # the failure count/backoff from the original verdict
+        # stands, and a changed remote sha is judged afresh.
+        reason = ("能力缩水" if entry["failed_candidate_reason"]
+                  == "shrink" else "版本更旧")
+        log.info("source update known-bad candidate skipped "
+                 "id=%s name=%s reason=%s",
+                 row_id, name, entry["failed_candidate_reason"])
+        return finish(
+            "skipped",
+            f"远端脚本与上次判定{reason}的版本相同，"
+            "跳过探活，保留现版",
+            neutral=True)
     try:
         checked = audio_sources.validate_script(script)
     except audio_sources.ScriptError as exc:
@@ -541,10 +581,17 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
         log.info("source update downgrade skipped id=%s name=%s "
                  "stored=%s remote=%s",
                  row_id, name, old_version, checked["version"])
+        # Neutral, not success: a downgrade verdict must not
+        # reset the consecutive-failure count other failures
+        # earned (the remote serving an older build says
+        # nothing about the panel being healthy again).
         return finish(
             "unchanged",
             f"远端版本 {checked['version']} 比库中 "
-            f"{old_version} 更旧，跳过")
+            f"{old_version} 更旧，跳过",
+            neutral=True,
+            failed_candidate_sha=candidate_sha,
+            failed_candidate_reason="downgrade")
     if candidate_sha in history:
         # Flip-flop hysteresis: the remote is serving a build
         # this row already ran and moved away from, at no newer
@@ -578,7 +625,9 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             "failed",
             f"新脚本能力明显缩水（{shrink}），保留旧版；"
             "如确认接受请手动导入",
-            failed=True)
+            failed=True,
+            failed_candidate_sha=candidate_sha,
+            failed_candidate_reason="shrink")
     with SessionLocal() as db:
         row = db.get(AudioSource, row_id)
         if row is None:
@@ -664,26 +713,102 @@ async def check_all(fetch=None, probe=None, manual=True, now=None):
                               recorded["consecutive_failures"]}
             if result:
                 results.append(result)
+        counts = {}
+        for result in results:
+            counts[result["status"]] = \
+                counts.get(result["status"], 0) + 1
+        _last_round.update(at=time.time(), counts=counts)
         return {"running": False, "results": results}
     finally:
         _check_lock.release()
 
 
+def update_observability():
+    """Update-round status for healthz: counts/times only,
+    no source names, messages or URLs."""
+    with _state_lock:
+        entries = list(
+            _load_state_locked()["sources"].values())
+    dues = []
+    failures = 0
+    for entry in entries:
+        try:
+            due = float(entry.get("next_due_at") or 0)
+        except (TypeError, ValueError):
+            due = 0
+        if due > 0:
+            dues.append(due)
+        try:
+            if int(entry.get("consecutive_failures") or 0) > 0:
+                failures += 1
+        except (TypeError, ValueError):
+            pass
+    return {
+        "running": _check_lock.locked(),
+        "last_round_at": _iso(_last_round.get("at")),
+        "last_round_counts": dict(_last_round.get("counts")
+                                  or {}),
+        "sources_tracked": len(entries),
+        "sources_in_backoff": failures,
+        "next_due_at": _iso(min(dues)) if dues else None,
+    }
+
+
+def _next_sleep_seconds(now=None):
+    """Sleep until the nearest persisted next_due_at.
+
+    The fixed 6h sleep quantized every failure backoff to the
+    loop's own grid: a source due again in 1h (first failure)
+    was re-checked up to 6h late, and one due in 6h05 waited
+    12h. Floor 5min (a due time already past after a round
+    means the round skipped it for a reason a tight loop
+    would only re-hit), cap one normal interval."""
+    now = time.time() if now is None else now
+    with _state_lock:
+        entries = list(
+            _load_state_locked()["sources"].values())
+    dues = []
+    for entry in entries:
+        try:
+            due = float(entry.get("next_due_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if due > 0:
+            dues.append(due)
+    if not dues:
+        return CHECK_INTERVAL_SECONDS
+    return max(300.0, min(CHECK_INTERVAL_SECONDS,
+                          min(dues) - now))
+
+
 async def update_loop():
-    """Lifespan background task: first round after warm-up, then 6h.
+    """Lifespan background task: first round after warm-up.
 
     Rounds honour the persisted due times, so the first round
     after a restart skips sources checked <1h ago or sitting in
-    failure backoff instead of re-hammering a dead panel."""
+    failure backoff instead of re-hammering a dead panel. The
+    sleep between rounds runs to the nearest next_due_at, so
+    failure backoff (1h doubling) is honoured on its own
+    schedule instead of the fixed 6h grid."""
     await asyncio.sleep(FIRST_CHECK_DELAY_SECONDS)
     while True:
+        sleep_for = None
         try:
             outcome = await check_all(manual=False)
-            log.info("source update round done: %s",
-                     [(r["name"], r["status"])
-                      for r in outcome["results"]])
+            if outcome.get("running"):
+                # A manual round holds the lock: retry shortly
+                # instead of sleeping a whole interval past
+                # every due time that round does not cover.
+                sleep_for = 60.0
+            else:
+                log.info("source update round done: %s",
+                         [(r["name"], r["status"])
+                          for r in outcome["results"]])
         except asyncio.CancelledError:
             raise
         except Exception:
             log.warning("source update round failed", exc_info=True)
-        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+            sleep_for = 300.0
+        if sleep_for is None:
+            sleep_for = _next_sleep_seconds()
+        await asyncio.sleep(sleep_for)

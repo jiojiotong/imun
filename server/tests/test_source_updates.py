@@ -300,8 +300,13 @@ class SourceUpdateTests(unittest.TestCase):
                     '"qualitys":["128k","320k"]}}')
             return True, caps, "ok"
 
+        # Different candidate bytes: the identical NEW sha is
+        # now skipped by its recorded shrink verdict without
+        # re-probing (dig round 2), so the lost-flac branch
+        # needs a fresh candidate to judge.
         outcome = asyncio.run(source_updates.check_all(
-            fetch=lambda url: (url, NEW), probe=probe_lost_flac,
+            fetch=lambda url: (url, NEW + "// v2b"),
+            probe=probe_lost_flac,
             manual=True, now=2_000_000_000.0))
         self.assertEqual(outcome["results"][0]["status"], "failed")
         self.assertIn("最高音质", outcome["results"][0]["message"])

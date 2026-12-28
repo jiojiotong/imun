@@ -416,9 +416,13 @@ class ShelfSwrTest(unittest.IsolatedAsyncioTestCase):
             return (["new"], False)
 
         started = time.monotonic()
-        rows, degraded = await catalog._cached(key, 300, fetch)
+        result = await catalog._cached(key, 300, fetch)
+        rows, degraded = result
         self.assertEqual(rows, ["old"])
-        self.assertTrue(degraded)
+        # SWR stale is not degraded (dig round 2): the last
+        # healthy draw, marked stale separately.
+        self.assertFalse(degraded)
+        self.assertEqual(result.stale_kind, "swr")
         self.assertLess(time.monotonic() - started, 0.04)
         await self.drain(key)
         rows, degraded = await catalog._cached(key, 300, fetch)
@@ -433,9 +437,11 @@ class ShelfSwrTest(unittest.IsolatedAsyncioTestCase):
         async def fetch():
             return (["new"], False)
 
-        rows, degraded = await catalog._cached(key, 300, fetch)
+        result = await catalog._cached(key, 300, fetch)
+        rows, degraded = result
         self.assertEqual(rows, ["old"])
-        self.assertTrue(degraded)
+        self.assertFalse(degraded)
+        self.assertEqual(result.stale_kind, "swr")
         await self.drain(key)
         rows, _ = await catalog._cached(key, 300, fetch)
         self.assertEqual(rows, ["new"])
@@ -471,9 +477,13 @@ class ShelfSwrTest(unittest.IsolatedAsyncioTestCase):
             raise UpstreamProviderError(
                 "qishui", "down", status_code=502)
 
-        rows, degraded = await catalog._cached(key, 300, boom)
+        result = await catalog._cached(key, 300, boom)
+        rows, degraded = result
         self.assertEqual(rows, ["old"])
-        self.assertTrue(degraded)
+        # SWR serve before the background failure lands: not
+        # degraded yet, stale-marked instead.
+        self.assertFalse(degraded)
+        self.assertEqual(result.stale_kind, "swr")
         await self.drain(key)
         # Cooldown: next tap serves stale without respawning.
         rows, _ = await catalog._cached(key, 300, boom)

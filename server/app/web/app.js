@@ -856,7 +856,7 @@ function repoItemView(item,index){
  return `<div class="src-item" data-repo-index="${index}">
   <div class="src-main">
    <div class="src-title"><b>${esc(item.name)}</b>${item.latest?chip('最新'):chip(item.version?versionLabel(item.version):'直链','gray')}</div>
-   <small class="src-meta" title="${esc(item.url)}">${esc(meta)}</small>
+   <small class="src-meta">${esc(meta)}</small>
    ${probeLogView(item)}
   </div>
   <div class="src-side">${done?'<button type="button" class="src-import" disabled>已导入</button>':probing?'<button type="button" class="src-import" disabled>探活中…</button>':button('src-repo-import',action,'primary src-import',index)}</div>
@@ -941,11 +941,23 @@ function sourceItemView(s){
  const batchDisabled=reprobeDisabled;
  const meta=[versionLabel(s.version),sourceOrigin(s.source_url),'更新于 '+stamp(s.updated_at)]
   .filter(Boolean).join(' · ');
+ // Last auto-update verdict (admin-only field): status, failure
+ // streak, next due and reason, so a source silently sitting in
+ // backoff is visible without opening anything. The full
+ // source_url never goes in a title attribute -- panel links
+ // carry a key in the query and a hover/screenshot would leak it.
+ const uc=s.update_check;
+ const ucLabel=uc?({updated:'已更新',unchanged:'无更新',failed:'更新失败',skipped:'已跳过'}[uc.status]||uc.status):'';
+ const ucText=uc?`更新检查：${ucLabel}${uc.checked_at?' · '+stamp(uc.checked_at):''}`
+  +(uc.consecutive_failures?` · 连续失败 ${fmt(uc.consecutive_failures)} 次`:'')
+  +(uc.next_due_at?' · 下次 '+stamp(uc.next_due_at):'')
+  +(uc.message?' · '+uc.message:''):'';
  return `<div class="src-item src-owned${s.enabled?'':' is-off'}" data-source-id="${s.id}">
   <div class="src-main">
    <div class="src-title"><span class="src-dot" aria-hidden="true"></span><b>${esc(s.name)}</b>
     <span class="src-state">${s.enabled?'已启用':'已停用'}</span>${capabilityChip(s.capabilities)}</div>
-   <small class="src-meta" title="${esc(s.source_url||'')}">${esc(meta)}</small>
+   <small class="src-meta">${esc(meta)}</small>
+   ${ucText?`<small class="src-meta">${esc(ucText)}</small>`:''}
    ${log?`<small class="probe-log ${esc(log.status)}">${esc(probeLogText(log))}</small>`:''}
   </div>
   <div class="src-actions">${button('src-reprobe',probing?'探活中…':'重新探活','',s.id,reprobeDisabled)}${button('src-edit','编辑','',s.id,batchDisabled)}${button('src-toggle',s.enabled?'停用':'启用','',s.id,batchDisabled)}${button('src-delete','删除','danger',s.id,batchDisabled)}</div>
@@ -1336,7 +1348,8 @@ async function sourceAction(action,id,el){
     const updated=r.results.filter(x=>x.status==='updated');
     const failed=r.results.filter(x=>x.status==='failed');
     const unchanged=r.results.filter(x=>x.status==='unchanged');
-    state.sourceUpdateSummary=`更新检查完成：已更新 ${fmt(updated.length)} · 无更新 ${fmt(unchanged.length)} · 失败保留旧版 ${fmt(failed.length)}`
+    const skipped=r.results.filter(x=>x.status==='skipped');
+    state.sourceUpdateSummary=`更新检查完成：已更新 ${fmt(updated.length)} · 无更新 ${fmt(unchanged.length)} · 失败保留旧版 ${fmt(failed.length)} · 跳过 ${fmt(skipped.length)}`
      +(updated.length?'；'+updated.map(x=>`「${x.name}」${x.message}`).join('；'):'')
      +(failed.length?'；'+failed.map(x=>`「${x.name}」${x.message}`).join('；'):'');
    }

@@ -38,7 +38,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
@@ -851,6 +851,12 @@ _search_active = {}        # (source_id, platform) -> identity
 _dead_endpoints = {}       # (source_id, script_hash, platform)
                                # -> (monotonic expiry, host): returned
                                # address host proven NXDOMAIN
+_maintenance_until = {}    # (source_id, script_hash) -> monotonic
+                           # expiry: the source's backend said
+                           # it is under maintenance (Hei panel
+                           # message); bench the whole source
+                           # for the window instead of health-
+                           # failing every candidate it refuses
 _dead_hosts = {}           # host -> monotonic expiry (NXDOMAIN is a
                                # property of the host, whoever returns it)
 _fake_tier = {}            # (source_id, script_hash, platform) ->
@@ -865,6 +871,17 @@ _bench_pending = None       # deploy used to re-ask every dead
                             # and re-probe every NXDOMAIN host
                             # from scratch (2026-12-21)
 _bench_lock = threading.Lock()
+_bench_note_lock = threading.RLock()  # bench note/clear/claim
+                               # read-modify-write (streak +1,
+                               # noted, claim refcount) raced
+                               # across concurrent searches:
+                               # two notes read the same streak
+                               # and one increment vanished, a
+                               # clear landed between a note's
+                               # streak and until writes and
+                               # resurrected half a bench.
+                               # RLock: notes release probe
+                               # claims inside the lock.
 _tier_latency = {}         # (source_id, script_hash, platform,
                                # token) -> [seconds] recent genuine
                                # (claimed == proven) live deliveries,
@@ -882,6 +899,12 @@ _prefetch_satisfied = {}   # no-duration digest|quality -> monotonic
 _dead_lock = threading.Lock()  # _dead_endpoints/_dead_hosts are also
                                # written from unwrap fetch threads
 _identity_cache = {}
+_identity_hit_log = {"count": 0, "last": 0.0}  # throttled
+                               # identity-cache-hit logging:
+                               # hits were invisible, so identity
+                               # hit rate could not be read from
+                               # logs at all; one line a minute
+                               # carries the count since the last
 _identity_miss_cache = {}    # cache_key -> monotonic expiry (background only)
 _identity_retry_streak = {}  # cache_key -> (streak, monotonic of
                              # last cooldown write): consecutive
@@ -2008,6 +2031,15 @@ def _bench_probe_after(source, platform, kind, action=None):
         cap)
 
 
+def _bench_note_locked(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _bench_note_lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@_bench_note_locked
 def _bench_probe_aged(source, platform, kind, action=None,
                       now=None):
     """Half-open eligibility: this bench was noted at least
@@ -2024,6 +2056,7 @@ def _bench_probe_aged(source, platform, kind, action=None,
             source, platform, kind, action)
 
 
+@_bench_note_locked
 def _search_probe_claimed(source, platform, kind, now=None):
     """Another search already holds this bench's half-open
     probe: restoring it here too would run concurrent probes
@@ -2037,6 +2070,7 @@ def _search_probe_claimed(source, platform, kind, now=None):
     return bool(claim and claim[1] > now)
 
 
+@_bench_note_locked
 def _claim_search_probe(source, platform, kind, ttl, now=None):
     if now is None:
         now = time.monotonic()
@@ -2059,6 +2093,26 @@ def _claim_search_probe(source, platform, kind, ttl, now=None):
         claim[1] = max(claim[1], now + ttl)
 
 
+@_bench_note_locked
+def _try_claim_search_probe(source, platform, kind, ttl,
+                            now=None):
+    """Atomic check-and-claim for single-flight probes.
+
+    probe_available() + restore() were two steps: two
+    concurrent background searches both saw the bench
+    unclaimed and both restored it, launching duplicate
+    probes of one benched searcher on one worker -- the
+    contention that timed probes out and re-benched it.
+    True when this caller now holds the (only) claim."""
+    if now is None:
+        now = time.monotonic()
+    if _search_probe_claimed(source, platform, kind, now):
+        return False
+    _claim_search_probe(source, platform, kind, ttl, now)
+    return True
+
+
+@_bench_note_locked
 def _release_search_probe(source, platform, kind):
     """The probe's verdict landed (bench cleared or re-noted):
     the claim has done its job. A restored hedge that never
@@ -2072,6 +2126,7 @@ def _release_search_probe(source, platform, kind):
             _search_probe_claims.pop(key, None)
 
 
+@_bench_note_locked
 def _note_search_unsupported(source, platform, action):
     _load_bench()
     now = time.monotonic()
@@ -2101,6 +2156,7 @@ def _note_search_unsupported(source, platform, action):
              source.get("name"), platform, action, streak, duration)
 
 
+@_bench_note_locked
 def _clear_search_unsupported(source, platform, action):
     _load_bench()
     """An answer via this spelling proves it can search: lift
@@ -2139,6 +2195,8 @@ def _search_error_category(exc):
     LXError. "empty" is an answered search with no hits."""
     if _is_busy(exc):
         return "busy"
+    if _is_maintenance(exc):
+        return "maintenance"
     if _is_search_unsupported(exc):
         return "unsupported"
     if _SEARCH_EMPTY_RE.search(str(exc)):
@@ -2149,6 +2207,7 @@ def _search_error_category(exc):
     return "error"
 
 
+@_bench_note_locked
 def _note_search_error(source, platform, category):
     _load_bench()
     """Count a generic search error; bench short when warranted.
@@ -2197,6 +2256,7 @@ def _note_search_error(source, platform, category):
     return True
 
 
+@_bench_note_locked
 def _clear_search_error(source, platform):
     _load_bench()
     """An answer proves the searcher works: reset the error
@@ -2213,6 +2273,7 @@ def _clear_search_error(source, platform):
         _schedule_bench_flush()
 
 
+@_bench_note_locked
 def _note_search_slow(source, platform):
     _load_bench()
     """Bench a searcher that was abandoned after a fair window, for
@@ -2237,6 +2298,7 @@ def _note_search_slow(source, platform):
                  source.get("name"), platform, streak, duration)
 
 
+@_bench_note_locked
 def _clear_search_slow(source, platform):
     _load_bench()
     """An answer inside the cap proves it is not slow (the
@@ -2292,6 +2354,101 @@ def _dead_endpoint_benched(source, platform):
         entry = _dead_endpoints.get(
             (source["id"], source.get("script_hash"), platform))
     return bool(entry and entry[0] > time.monotonic())
+
+
+_MAINTENANCE_RE = re.compile(
+    r"维护|预计完成|预计恢复|maintenance|under maintenance",
+    re.I)
+MAINTENANCE_MIN_BENCH_SECONDS = 3600
+MAINTENANCE_MAX_BENCH_SECONDS = 24 * 3600
+
+
+def _maintenance_bench_seconds(text, now_wall=None):
+    """Bench length from a maintenance message.
+
+    "预计2小时后完成" / "预计30分钟" parse as durations,
+    "预计 14:30 完成" as a local clock time (today, or
+    tomorrow when already past). Floor 1h whatever the
+    message claims -- panels routinely overrun their own
+    estimate, and re-asking inside the window only collects
+    the same refusal; cap 24h so a garbled date cannot bench
+    a source for a week."""
+    text = str(text or "")
+    seconds = None
+    match = re.search(
+        r"(\d+(?:\.\d+)?)\s*(小时|钟头|hours?|hrs?|h\b)",
+        text, re.I)
+    if match:
+        seconds = float(match.group(1)) * 3600
+    else:
+        match = re.search(
+            r"(\d+(?:\.\d+)?)\s*(分钟|分|minutes?|mins?|m\b)",
+            text, re.I)
+        if match:
+            seconds = float(match.group(1)) * 60
+    if seconds is None:
+        match = re.search(r"(\d{1,2})[:：](\d{2})", text)
+        if match and int(match.group(1)) < 24 \
+                and int(match.group(2)) < 60:
+            now_wall = time.time() if now_wall is None \
+                else now_wall
+            local = time.localtime(now_wall)
+            target = time.mktime((
+                local.tm_year, local.tm_mon, local.tm_mday,
+                int(match.group(1)), int(match.group(2)), 0,
+                0, 0, -1))
+            if target <= now_wall:
+                target += 86400
+            seconds = target - now_wall
+    if seconds is None:
+        seconds = MAINTENANCE_MIN_BENCH_SECONDS
+    return int(max(MAINTENANCE_MIN_BENCH_SECONDS,
+                   min(MAINTENANCE_MAX_BENCH_SECONDS, seconds)))
+
+
+def _is_maintenance(exc):
+    return bool(_MAINTENANCE_RE.search(str(exc or "")))
+
+
+def _note_maintenance(source, exc):
+    """Bench the whole source for its maintenance window.
+
+    The refusal is the backend announcing downtime, not the
+    source failing a song: recording it as a health failure
+    demoted Hei through every maintenance spell and it kept
+    launching (and failing) in every race meanwhile. Bench
+    instead, health untouched; it races again at expiry or
+    on a script-hash change."""
+    if not source or source.get("id") is None:
+        return 0
+    _load_bench()
+    seconds = _maintenance_bench_seconds(exc)
+    now = time.monotonic()
+    key = (source["id"], source.get("script_hash"))
+    with _dead_lock:
+        fresh = _maintenance_until.get(key, 0) <= now
+        _maintenance_until[key] = max(
+            _maintenance_until.get(key, 0), now + seconds)
+        for stale in [k for k, until
+                      in _maintenance_until.items()
+                      if until <= now and k != key]:
+            del _maintenance_until[stale]
+    _schedule_bench_flush()
+    if fresh:
+        log.info("maintenance bench source=%s for %ds reason=%s",
+                 source.get("name"), seconds,
+                 _clean_reason(exc)[:120])
+    return seconds
+
+
+def _maintenance_benched(source):
+    _load_bench()
+    if not source or source.get("id") is None:
+        return False
+    with _dead_lock:
+        until = _maintenance_until.get(
+            (source["id"], source.get("script_hash")), 0)
+    return until > time.monotonic()
 
 
 def _fake_tier_key(source, platform):
@@ -2529,15 +2686,27 @@ def _load_bench_locked():
             continue
         key = key + (row[3],)
         exp, streak = until(row[4]), streak_of(row[5])
-        if exp is not None:
-            _search_unsupported_until.setdefault(key, exp)
-            noted = mono(row[6])
-            if noted is not None:
-                _search_bench_noted_at.setdefault(
-                    key + ("unsupported",), noted)
-            restored += 1
+        # noted restores even when the stored expiry already
+        # passed: at the long-bench streak the effective
+        # expiry is noted + 7d (see
+        # _search_unsupported_until_effective), so dropping
+        # noted with an expired 1800s exp resurrected a
+        # streak-55 searcher on restart -- the exact bench
+        # the long cooldown exists to hold. Streak first,
+        # then noted, then the effective expiry recomputed
+        # from both.
+        noted = mono(row[6])
         if streak:
             _search_unsupported_streak.setdefault(key, streak)
+        if noted is not None and noted <= now_mono:
+            _search_bench_noted_at.setdefault(
+                key + ("unsupported",), noted)
+        if exp is not None:
+            _search_unsupported_until.setdefault(key, exp)
+            restored += 1
+        elif _search_unsupported_until_effective(key) \
+                > now_mono:
+            restored += 1
     for name, untils, streaks, kind in (
             ("error", _search_error_until,
              _search_error_streak, "error"),
@@ -2548,15 +2717,20 @@ def _load_bench_locked():
             if key is None:
                 continue
             exp, streak = until(row[3]), streak_of(row[4])
-            if exp is not None:
-                untils.setdefault(key, exp)
-                noted = mono(row[5])
-                if noted is not None:
-                    _search_bench_noted_at.setdefault(
-                        key + (kind,), noted)
-                restored += 1
+            # Same noted-without-expiry restore as
+            # unsupported: probe ageing is measured from
+            # noted, and an expired bench whose noted was
+            # dropped read as fresh (never probe-aged) or,
+            # worse, lost the streak's age entirely.
+            noted = mono(row[5])
             if streak:
                 streaks.setdefault(key, streak)
+            if noted is not None and noted <= now_mono:
+                _search_bench_noted_at.setdefault(
+                    key + (kind,), noted)
+            if exp is not None:
+                untils.setdefault(key, exp)
+                restored += 1
     for row in (data.get("fake") or [])[-512:]:
         key = key_of(row, 9)
         if key is None or row[3] not in TOKEN_ORDER:
@@ -2598,6 +2772,15 @@ def _load_bench_locked():
             if exp is not None:
                 with _dead_lock:
                     _dead_hosts.setdefault(row[0][:253], exp)
+    for row in (data.get("maintenance") or [])[-512:]:
+        key = key_of(row, 4)
+        exp = until(row[3]) if key else None
+        if key is None or exp is None:
+            continue
+        with _dead_lock:
+            _maintenance_until.setdefault(
+                (key[0], key[1]), exp)
+        restored += 1
     for row in (data.get("tier_latency") or [])[-512:]:
         key = key_of(row, 5)
         if key is None or row[3] not in TOKEN_ORDER \
@@ -2723,6 +2906,7 @@ def _bench_snapshot():
                       for tier, entry in tiers.items()]
         dead_items = list(_dead_endpoints.items())
         host_items = list(_dead_hosts.items())
+        maintenance_items = list(_maintenance_until.items())
     for key, tier, entry in fake_items:
         if now_mono - entry.get("last_at", 0) \
                 > FAKE_TIER_STRIKE_MEMORY_SECONDS:
@@ -2743,6 +2927,10 @@ def _bench_snapshot():
         ([host, wall(exp)] for host, exp in host_items
          if exp > now_mono),
         key=lambda row: row[1], reverse=True)[:512]
+    payload["maintenance"] = sorted(
+        ([key[0], key[1], "-", wall(exp)]
+         for key, exp in maintenance_items if exp > now_mono),
+        key=lambda row: row[3], reverse=True)[:512]
     payload["tier_latency"] = [
         [key[0], key[1], key[2], key[3],
          list(samples[-TIER_LATENCY_SAMPLES:])]
@@ -3769,6 +3957,16 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
             undeclared = not any(
                 str(t).strip().lower() in TOKEN_ORDER
                 for t in declared.get("qualitys", []))
+            if _maintenance_benched(source):
+                # Backend announced maintenance: asking only
+                # collects the same refusal per tier/platform
+                # and health-fails the source for downtime it
+                # declared. It races again at bench expiry.
+                _warn_throttled(
+                    f"maintenance-bench-skip:{source['id']}",
+                    "maintenance bench skip source=%s",
+                    source.get("name"))
+                continue
             if _dead_endpoint_benched(source, platform):
                 # Proven NXDOMAIN host: asking again only pays a
                 # musicUrl call for an address on a host that does
@@ -4252,6 +4450,105 @@ def _normalize_music_url(url):
     return value
 
 
+# --- qs per-source rate gate --------------------------------------
+# Molan's qs backend rate-limits at ~3 calls/second: a prefetch
+# batch fanning flac+320k (+128k/flac24bit on release) for five
+# songs at one source fired 10+ calls in the same second and
+# collected limiter refusals that read as source failures. A
+# per-source token bucket (3/s, burst 3 -- one song's real tiers
+# plus headroom, so a cold foreground tap never waits on a full
+# bucket) plus an in-flight cap paces starts; background
+# (prefetch) waiters yield to foreground waiters, and a qs 128k
+# candidate waits (bounded) while the same source's flac+320k
+# are in flight, since 128k is the fallback tier and its call
+# only competes with the tiers that would beat it.
+QS_GATE_RATE_PER_SECOND = 3.0
+QS_GATE_BURST = 3.0
+QS_GATE_MAX_INFLIGHT = 6
+QS_GATE_BG_MAX_INFLIGHT_WITH_FG = 4
+QS_GATE_LOW_TIER_WAIT_SECONDS = 1.2
+_qs_gate = {}  # source_id -> {tokens, updated, inflight{token:n},
+               # fg_inflight, fg_waiters}
+
+
+def _qs_gate_state(source_id):
+    state = _qs_gate.get(source_id)
+    if state is None:
+        if len(_qs_gate) >= 128:
+            _qs_gate.pop(next(iter(_qs_gate)), None)
+        state = {"tokens": QS_GATE_BURST,
+                 "updated": time.monotonic(),
+                 "inflight": {}, "fg_inflight": 0,
+                 "fg_waiters": 0}
+        _qs_gate[source_id] = state
+    return state
+
+
+async def _qs_gate_acquire(candidate, background, deadline_at):
+    """True when the qs call may start (release owed)."""
+    if candidate.platform != "qs" \
+            or candidate.source.get("id") is None:
+        return True
+    state = _qs_gate_state(candidate.source["id"])
+    if not background:
+        state["fg_waiters"] += 1
+    low_wait_until = time.monotonic() \
+        + QS_GATE_LOW_TIER_WAIT_SECONDS
+    try:
+        while True:
+            now = time.monotonic()
+            state["tokens"] = min(
+                QS_GATE_BURST,
+                state["tokens"] + (now - state["updated"])
+                * QS_GATE_RATE_PER_SECOND)
+            state["updated"] = now
+            inflight = state["inflight"]
+            total = sum(inflight.values())
+            cap = QS_GATE_MAX_INFLIGHT
+            if background and (state["fg_waiters"]
+                               or state["fg_inflight"]):
+                cap = QS_GATE_BG_MAX_INFLIGHT_WITH_FG
+            low_blocked = (
+                candidate.token == "128k"
+                and inflight.get("flac", 0) > 0
+                and inflight.get("320k", 0) > 0
+                and now < low_wait_until)
+            # Prefetch yields the next token to a waiting tap.
+            fg_blocked = background and state["fg_waiters"] > 0
+            if state["tokens"] >= 1.0 and total < cap \
+                    and not low_blocked and not fg_blocked:
+                state["tokens"] -= 1.0
+                inflight[candidate.token] = \
+                    inflight.get(candidate.token, 0) + 1
+                if not background:
+                    state["fg_inflight"] += 1
+                return True
+            remaining = deadline_at - now
+            if remaining < 0.25:
+                return False
+            await asyncio.sleep(min(0.05, remaining))
+    finally:
+        if not background:
+            state["fg_waiters"] = max(
+                0, state["fg_waiters"] - 1)
+
+
+def _qs_gate_release(candidate, background):
+    if candidate.platform != "qs" \
+            or candidate.source.get("id") is None:
+        return
+    state = _qs_gate.get(candidate.source["id"])
+    if state is None:
+        return
+    inflight = state["inflight"]
+    if inflight.get(candidate.token, 0) > 1:
+        inflight[candidate.token] -= 1
+    else:
+        inflight.pop(candidate.token, None)
+    if not background:
+        state["fg_inflight"] = max(0, state["fg_inflight"] - 1)
+
+
 async def _run_candidate(candidate, req, deadline_at, background=False):
     """(kind, url, reason, duration_ms); kind live|unreachable|dead."""
     # Initialised before the try: a failure in the launch-delay
@@ -4279,6 +4576,11 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             else:
                 await asyncio.sleep(candidate.delay)
         candidate.started = True
+        if _maintenance_benched(candidate.source):
+            # Built before the bench landed (a sibling tier
+            # just collected the maintenance refusal): never
+            # asked, no health failure.
+            return ("maintenance", "", "音源维护中", 0)
         if _dead_endpoint_benched(candidate.source,
                                   candidate.platform):
             # Built before the bench landed (a concurrent race
@@ -4295,24 +4597,43 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # burning a worker slot and an attempt row for a call
             # that could not answer. Never asked, no health hit.
             return ("truncated", "", "音源请求超时", 0)
-        remaining = max(0.1, deadline_at - time.monotonic())
         candidate.called = True
-        # Attempt duration is measured from the actual call: the
-        # launch stagger / second-wave delay is our scheduling,
-        # not the source's latency, and counting it inflated
-        # demoted sources' average耗时 by the full wave delay
-        # (the log schema documents duration as wave-excluded).
-        candidate.called_at = time.monotonic()
-        started = candidate.called_at
-        call_timeout = min(CANDIDATE_TIMEOUT, remaining)
-        reply = await pool.call(
-            candidate.source, candidate.platform, "musicUrl",
-            {"type": candidate.token, "musicInfo": candidate.info},
-            timeout=call_timeout,
-            background=background)
+        # qs rate gate (see _qs_gate_acquire): pacing is our
+        # scheduling, excluded from the attempt duration like
+        # the launch delay. A candidate the gate cannot admit
+        # inside the budget was never asked: busy, no health.
+        if not await _qs_gate_acquire(candidate, background,
+                                      deadline_at):
+            return ("busy", "", "音源繁忙", 0)
+        try:
+            remaining = max(0.1, deadline_at - time.monotonic())
+            # Attempt duration is measured from the actual call: the
+            # launch stagger / second-wave delay is our scheduling,
+            # not the source's latency, and counting it inflated
+            # demoted sources' average耗时 by the full wave delay
+            # (the log schema documents duration as wave-excluded).
+            candidate.called_at = time.monotonic()
+            started = candidate.called_at
+            call_timeout = min(CANDIDATE_TIMEOUT, remaining)
+            reply = await pool.call(
+                candidate.source, candidate.platform, "musicUrl",
+                {"type": candidate.token,
+                 "musicInfo": candidate.info},
+                timeout=call_timeout,
+                background=background)
+        finally:
+            _qs_gate_release(candidate, background)
         url = _normalize_music_url(
             reply.get("url") if isinstance(reply, dict) else "")
         if not url:
+            message = ""
+            if isinstance(reply, dict):
+                message = str(reply.get("error")
+                              or reply.get("message") or "")
+            if _is_maintenance(message):
+                _note_maintenance(candidate.source, message)
+                return ("maintenance", "", _clean_reason(message),
+                        int((time.monotonic() - started) * 1000))
             return ("dead", "", "音源没有返回有效地址",
                     int((time.monotonic() - started) * 1000))
         # A host already proven NXDOMAIN (by any source) cannot
@@ -4394,6 +4715,10 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
     except LXError as exc:
         if _is_busy(exc):
             return ("busy", "", "音源繁忙",
+                    int((time.monotonic() - started) * 1000))
+        if _is_maintenance(exc):
+            _note_maintenance(candidate.source, exc)
+            return ("maintenance", "", _clean_reason(exc),
                     int((time.monotonic() - started) * 1000))
         _note_downgrade_refusal(candidate, req, exc)
         return ("dead", "", _clean_reason(exc),
@@ -4517,6 +4842,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
     pending = {}          # task -> candidate
     live = []             # (rank, finished_at, seq, outcome)
     grace_end = None
+    effective_grace = tier_grace  # grace actually in force
+                                  # (qs short grace / pressure
+                                  # shrink differ from the nominal
+                                  # tier_grace the cut log used
+                                  # to print, hiding which clock
+                                  # really cut the higher tier)
     grace_rank = None     # best rank grace_end was computed for
     grace_since = None    # first live winner's finish: the
                           # pressure-shrunk deadline anchors here
@@ -4678,6 +5009,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                                  if not background
                                  or queue_pressure()
                                  else QS_BACKGROUND_HIGHER_TIER_GRACE)
+                        effective_grace = grace
                         qs_grace_end = min(
                             item[1] for item in best_items) + grace
                         if now >= qs_grace_end:
@@ -4710,6 +5042,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                     grace = (min(tier_grace, HIGHER_TIER_GRACE)
                              if queue_pressure()
                              else tier_grace)
+                    effective_grace = grace
                     grace_end = max(
                         grace_since + grace,
                         exposure_floor(best_rank))
@@ -4864,7 +5197,7 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                         # leave no attempt row at all.
                         attempts.append(
                             candidate.attempt("fail", reason, ms))
-                elif kind in ("busy", "truncated"):
+                elif kind in ("busy", "truncated", "maintenance"):
                     # Never asked (worker busy / prefetch yield) or
                     # cut off by our own budget sliver: an attempt
                     # for the log, not a health failure.
@@ -4943,11 +5276,12 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             # exposure floor usually extends it well past the
             # grace, which the old line hid).
             log.info("tier grace cut title=%s winner=%s cut=%d "
-                     "best_cut=%s grace=%.1fs waited=%.1fs "
+                     "best_cut=%s grace=%.1fs nominal_grace=%.1fs "
+                     "waited=%.1fs "
                      "exposure=%.1fs background=%s",
                      req.title[:64], winner[0].token, len(cut),
                      min(cut, key=lambda c: c.rank).token,
-                     tier_grace,
+                     effective_grace, tier_grace,
                      time.monotonic() - race_started,
                      effective_exposure(), background)
             for candidate in cut:
@@ -5535,6 +5869,17 @@ def _identity_miss_until(req, platforms, retry=False):
     return best
 
 
+def _note_identity_cache_hit(req, variant=False):
+    _identity_hit_log["count"] += 1
+    now = time.monotonic()
+    if now - _identity_hit_log["last"] < 60:
+        return
+    count = _identity_hit_log["count"]
+    _identity_hit_log.update(count=0, last=now)
+    log.info("identity cache hit title=%s variant=%s "
+             "hits_since_last=%d", req.title[:64], variant, count)
+
+
 def _identity_cache_peek(req, platforms):
     _load_identity_cache()
     key = _identity_cache_key(req, platforms)
@@ -5548,6 +5893,7 @@ def _identity_cache_peek(req, platforms):
         # LRU touch: a pick served every day must not be the next
         # eviction victim behind one-off picks.
         _identity_cache[key] = _identity_cache.pop(key)
+        _note_identity_cache_hit(req)
         return cached[1]
     # Platform-variant fallback: prefetch searched [tx,kg,kw]
     # (carried qs) and filed the pick; the tap carrying no ID
@@ -5570,6 +5916,7 @@ def _identity_cache_peek(req, platforms):
     if best is None:
         return None
     _identity_cache[best_key] = _identity_cache.pop(best_key)
+    _note_identity_cache_hit(req, variant=True)
     return best[1]
 
 
@@ -6003,17 +6350,27 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         and _search_probe_claimed(item[2], item[3], item[1], now))
 
     def restore(item):
-        restored_items.append(item)
-        covered.add(item[3])
         # Single-flight: claim this bench's probe for the whole
         # search (queue wait + deadline extension included).
         # Concurrent background searches skip a claimed bench
         # instead of piling duplicate probes onto its worker;
         # a foreground tap still probes (one song, and it
         # ignores slow/error benches outright), but its claim
-        # still holds background duplicates off.
-        _claim_search_probe(item[2], item[3], item[1],
-                            timeout + 3.0, now)
+        # still holds background duplicates off. The claim is
+        # the atomic verdict (probe_available above is only a
+        # pre-filter): losing the race means another search
+        # is already probing this bench, so do not restore.
+        if background or proven_unsupported(item):
+            if not _try_claim_search_probe(
+                    item[2], item[3], item[1],
+                    timeout + 3.0, now):
+                return False
+        else:
+            _claim_search_probe(item[2], item[3], item[1],
+                                timeout + 3.0, now)
+        restored_items.append(item)
+        covered.add(item[3])
+        return True
 
     def proven_unsupported(item):
         return item[1] == "unsupported" and \
@@ -6232,7 +6589,8 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                 # why, so dead searchers were invisible.
                 category = _search_error_category(exc)
                 log.log(
-                    logging.INFO if category in ("busy", "empty")
+                    logging.INFO if category in (
+                        "busy", "empty", "maintenance")
                     else logging.WARNING,
                     "identity search error source=%s platform=%s "
                     "action=%s ms=%d category=%s reason=%s",
@@ -6251,6 +6609,12 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
             # the musicUrl streak, and busy refusals never
             # asked it at all.
             category = _search_error_category(exc)
+            if category == "maintenance":
+                # Declared downtime: bench the source, count
+                # nothing against search health, and report a
+                # non-verdict like busy.
+                _note_maintenance(source, exc)
+                return [], "busy"
             if category == "busy":
                 return [], "busy"
             if category == "empty":
@@ -6283,6 +6647,9 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                     except LXError as retry_exc:
                         retry_category = _search_error_category(
                             retry_exc)
+                        if retry_category == "maintenance":
+                            _note_maintenance(source, retry_exc)
+                            return [], "busy"
                         if retry_category == "busy":
                             return [], "busy"
                         if retry_category == "empty":
@@ -7316,6 +7683,7 @@ async def resolve_track(req: ResolveRequest, user=Depends(current_user)):
         background=req.purpose == "prefetch")
     if status != 200:
         return JSONResponse(body, status_code=status)
+    body.pop("hit_kind", None)
     return body
 
 
@@ -7950,8 +8318,11 @@ async def _resolve_track(req, user_id, log=True, background=False,
             "resolve_ms": int((time.monotonic() - started) * 1000)}
     if log:
         logger.info("resolve done title=%s status=%d ms=%d "
-                 "leader_background=%s", req.title[:64], status,
-                 body["resolve_ms"], leader_background)
+                 "hit_kind=%s leader_background=%s",
+                 req.title[:64], status,
+                 body["resolve_ms"],
+                 body.get("hit_kind") or "cold",
+                 leader_background)
         attempts = body["attempts"]
         winner = attempts[-1] if status == 200 and attempts else None
         # Fire-and-forget: the playable address must not wait on a
@@ -8175,7 +8546,16 @@ async def _resolve_track_inner(req, user_id, background=False,
             "验活未确认" if not confirmed
             else "缓存命中" if cached else "", ms)
         resolve_ms = elapsed_ms()
+        # Hit classification for the resolve/prefetch logs:
+        # file (local/NAS bytes, source id None), address
+        # (resolved-address cache), cold (raced sources).
+        # Without it hit-rate questions needed ms archaeology.
+        # Internal only: the route strips it from the reply.
+        hit_kind = ("cold" if not cached
+                    else "file" if candidate.source["id"] is None
+                    else "address")
         return {
+            "hit_kind": hit_kind,
             "url": url,
             "source_name": candidate.source["name"],
             "source_id": candidate.source["id"],
@@ -9689,6 +10069,7 @@ async def _prefetch_one(req, user_id, generation=0,
         status = None
         queue_ms = 0
         attempts_used = 0
+        hit_kind = "cold"
         for attempt in range(2):
             attempts_used = attempt + 1
             if attempt:
@@ -9851,11 +10232,18 @@ async def _prefetch_one(req, user_id, generation=0,
         # (3 slots) or paid the 3s retry sleep + a second race
         # from one whose own identity+race was slow
         # (production 2026-12-20 cold prefetch 3.4-15.8s).
+        if status == 200:
+            for _done_body in (locals().get("_body"),
+                               locals().get("_lb")):
+                if isinstance(_done_body, dict) \
+                        and _done_body.get("hit_kind"):
+                    hit_kind = _done_body["hit_kind"]
+                    break
         log.info("prefetch done title=%s status=%d ms=%d "
-                 "queue_ms=%d attempts=%d priority=%d",
+                 "hit_kind=%s queue_ms=%d attempts=%d priority=%d",
                  req.title[:64], status or 0,
                  int((time.monotonic() - started) * 1000),
-                 queue_ms, attempts_used, priority)
+                 hit_kind, queue_ms, attempts_used, priority)
     except Exception:
         # Best-effort, but not silent: a prefetch that died here
         # used to leave no trace at all (production 天地龙鳞:

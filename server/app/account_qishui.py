@@ -2319,6 +2319,29 @@ def _snapshot(obj):
     last_stage, last_error_code, last_http = obj.last_stage, obj.last_error_code, obj.last_http
 
 
+def signer_observability():
+    """Signer status for healthz: configured + cooldown only.
+
+    Never calls the signer (a health poll must not pay a
+    signature, and the URL/token are not health data). The
+    cooldown is the observable that matters: while it runs,
+    signed qishui pages fail fast to the anonymous path."""
+    failed_at = getattr(_default, "_sign_failed_at", None) \
+        if _default is not None else None
+    cooldown = 0.0
+    if isinstance(failed_at, (int, float)):
+        cooldown = max(0.0, 30.0 - (time.monotonic()
+                                     - failed_at))
+    return {
+        # A default 127.0.0.1 signer URL always applies, so
+        # this is configured unless explicitly blanked out.
+        "configured": os.getenv("QISHUI_SIGNER_URL", None)
+        != "",
+        "cooldown_seconds": round(cooldown, 1),
+        "cooling_down": cooldown > 0,
+    }
+
+
 async def close_account():
     global _default
     obj, _default = _default, None

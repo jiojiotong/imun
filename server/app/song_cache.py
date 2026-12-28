@@ -3779,6 +3779,14 @@ def _link_nas_same_sha(nas, filename, source_stat, sha):
 
 
 _copy_locks = {}             # filename -> [lock, refcount]
+_sha_copy_locks = {}         # sha256 -> [lock, refcount]: syncs
+                             # of alias names holding identical
+                             # bytes serialize on the sha, so the
+                             # second finds the first's NAS copy
+                             # registered and hardlinks it instead
+                             # of both copying the full song
+                             # concurrently (the per-filename
+                             # lock never made alias names meet)
 
 
 @contextmanager
@@ -3811,6 +3819,29 @@ def _filename_copy_lock(filename):
                 _copy_locks.pop(filename, None)
 
 
+@contextmanager
+def _sha_copy_lock(sha, fallback=""):
+    """Serialize NAS copies of identical bytes (see above).
+
+    No sha (legacy sidecar-less file) falls back to the
+    filename key, which at least keeps same-name behaviour."""
+    key = str(sha or "").lower() or f"name:{fallback}"
+    with _lock:
+        entry = _sha_copy_locks.setdefault(
+            key, [threading.Lock(), 0])
+        entry[1] += 1
+        lock = entry[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _lock:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                _sha_copy_locks.pop(key, None)
+
+
 def _stamp_sync_ok(filename):
     """Record a verified local==NAS file, bounded: the pull
     paths stamped without the cap the sync path had, so an
@@ -3819,17 +3850,30 @@ def _stamp_sync_ok(filename):
     evicted the freshest-verified names first."""
     with _lock:
         _sync_ok.pop(filename, None)
-        if len(_sync_ok) >= 1000:
+        # 8192, not 1000: the archive passed 1014 names and
+        # the cap evicted still-valid stamps, so schedule_sync
+        # re-verified (NAS sidecar read ~0.8s) files it had
+        # just stamped. A stamp is a filename + float; the
+        # table is cheaper than one re-verify.
+        if len(_sync_ok) >= 8192:
             _sync_ok.pop(next(iter(_sync_ok)), None)
         _sync_ok[filename] = time.monotonic()
 
 
 def _sync_to_nas(filename):
     with _filename_copy_lock(filename):
-        _sync_to_nas_locked(filename)
+        # Read the local sidecar sha first (local, cheap) so
+        # alias names serialize on identical bytes; the
+        # locked body re-reads sidecars once inside, where
+        # the first sync's registration is now visible to
+        # _link_nas_same_sha.
+        source_data = _sidecar_data(_local_dir() / filename)
+        with _sha_copy_lock(source_data.get("sha256"),
+                            filename):
+            _sync_to_nas_locked(filename, source_data)
 
 
-def _sync_to_nas_locked(filename):
+def _sync_to_nas_locked(filename, source_data=None):
     nas = _nas_dir()
     if nas is None:
         return
@@ -3850,8 +3894,10 @@ def _sync_to_nas_locked(filename):
     # Each sidecar read once for the whole sync (a NAS sidecar
     # read over the relay is ~0.8s; this path used to read the
     # target's three times). A missing target has no sidecar
-    # worth a relay round trip.
-    source_data = _sidecar_data(source)
+    # worth a relay round trip. The caller already read the
+    # local sidecar for the sha lock; reuse it.
+    if source_data is None:
+        source_data = _sidecar_data(source)
     target_data = _sidecar_data(target) \
         if _regular_file_stat(target) is not None else {}
     try:
@@ -4205,6 +4251,21 @@ def _alias(meta):
 
 
 def _alias_locked(meta, filename):
+    # Serialize with syncs of identical bytes (see
+    # _sha_copy_lock): the alias NAS copy and the original
+    # name's sync used to run concurrently, each missing the
+    # other's registration and both copying the full song.
+    local_data = _sidecar_data(
+        _local_dir() / meta["filename"])
+    sha = local_data.get("sha256")
+    if not sha and _nas_dir() is not None:
+        sha = _sidecar_data(
+            _nas_dir() / meta["filename"]).get("sha256")
+    with _sha_copy_lock(sha, filename):
+        _alias_locked_inner(meta, filename, local_data)
+
+
+def _alias_locked_inner(meta, filename, local_data=None):
     for directory, create in ((_local_dir(), True), (_nas_dir(), False)):
         # NAS aliasing needs only readability to check an existing
         # target; the link/copy itself fails (logged) on a
@@ -4219,8 +4280,11 @@ def _alias_locked(meta, filename):
             source_stat = _regular_file_stat(source)
             if source_stat is None or source_stat.st_size == 0:
                 continue
-            # Sidecars once per directory (NAS read ~0.8s).
-            source_data = _sidecar_data(source)
+            # Sidecars once per directory (NAS read ~0.8s);
+            # the local one was already read for the sha lock.
+            source_data = local_data if (
+                create and local_data is not None) \
+                else _sidecar_data(source)
             target_data = _sidecar_data(target) \
                 if _regular_file_stat(target) is not None else {}
             if _same_file_verified(source, target,
@@ -4425,6 +4489,42 @@ def sync_missing_to_nas():
     except OSError as exc:
         log.warning("song cache startup sync scan failed: %s", exc)
         return
+    # Pre-filter against one NAS listing: queueing every local
+    # name made each sync re-verify size+sidecar sha over the
+    # relay (~0.8s a file, 992 files = 11 minutes of startup
+    # churn for an archive that was already complete). Only
+    # missing or size-mismatched names queue; same name+size
+    # is taken as archived at startup (the heal path on
+    # lookup/prune still sha-verifies before trusting it).
+    # Any listing failure queues everything: never miss a
+    # sync to save a scan.
+    try:
+        nas_sizes = {}
+        with os.scandir(nas) as entries:
+            for entry in entries:
+                if not _parse(entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        nas_sizes[entry.name] = \
+                            entry.stat(
+                                follow_symlinks=False).st_size
+                except OSError:
+                    continue
+        candidates = []
+        for name in names:
+            local_stat = _regular_file_stat(local / name)
+            if local_stat is None:
+                continue
+            if nas_sizes.get(name) != local_stat.st_size:
+                candidates.append(name)
+        log.info("song cache startup sync scan local=%d "
+                 "nas=%d candidates=%d", len(names),
+                 len(nas_sizes), len(candidates))
+        names = candidates
+    except OSError as exc:
+        log.warning("song cache startup sync NAS scan failed, "
+                    "queueing all: %s", exc)
     with _lock:
         if _startup_sync_running:
             log.info("song cache startup sync already running, "

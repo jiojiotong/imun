@@ -202,6 +202,32 @@ def _degraded_header(response, names):
         response.headers['X-Imun-Platform-Degraded'] = ','.join(names)
 
 
+class _StaleResult(tuple):
+    """A _cached result served stale, marked as such.
+
+    Stale is not degraded: an SWR answer is the last healthy
+    draw served while a background revalidation runs, but it
+    used to be stamped degraded=True, so every shelf past its
+    300s TTL carried X-Imun-Platform-Degraded and the client
+    reported the platform unavailable / prompted re-login on
+    perfectly good data. The degraded flag now keeps its
+    original meaning (anonymous/generic draw, or stale-if-
+    error where the upstream actually failed); staleness
+    travels separately as stale_kind ('swr' | 'error') and
+    routes surface it as X-Imun-Stale, never as degraded."""
+
+    def __new__(cls, items, stale_kind):
+        self = super().__new__(cls, items)
+        self.stale_kind = stale_kind
+        return self
+
+
+def _stale_header(response, result):
+    kind = getattr(result, 'stale_kind', None)
+    if kind and response is not None:
+        response.headers['X-Imun-Stale'] = kind
+
+
 def _clean_catalog_rows(rows, provider, kind, cap=None,
                         dedupe=True):
     """Rows the client can actually render, first sighting wins.
@@ -312,8 +338,9 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     # already rendered -- one transient upstream 502 must not
     # blank them. A still-valid entry whose explicit refresh
     # fails is stale for every kind (the refresh used to 502 away
-    # a shelf that was inside its TTL). Serving stale is always
-    # degraded, whatever the original draw was.
+    # a shelf that was inside its TTL). Stale-if-error is
+    # degraded (the upstream failed); SWR stale is not (see
+    # _StaleResult) -- the two used to share one forced flag.
     # Stale-while-revalidate for the shelves: an expired
     # playlist shelf / radios entry (TTL shelf_seconds, 300s)
     # used to revalidate synchronously in front of the tap --
@@ -330,22 +357,31 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                and (key[2] == 'list'
                     or key[1:3] == ('qishui', 'radios')))
     stale = None
+    stale_swr = None
     if hit and (hit[0] > time.monotonic()
                 or (len(key) >= 3 and (key[2] in ('detail', 'list')
                                        or key[1:3] in (('qishui', 'radios'),
                                                        ('qishui', 'modes'))))):
-        stale = hit[1]
-        if isinstance(stale, tuple) and len(stale) >= 2 \
-                and isinstance(stale[-1], bool):
-            stale = (*stale[:-1], True)
-        elif not isinstance(stale, tuple):
+        raw = hit[1]
+        if isinstance(raw, tuple) and len(raw) >= 2 \
+                and isinstance(raw[-1], bool):
+            # Stale-if-error: the upstream failed, so the
+            # answer IS degraded. SWR: no failure yet, the
+            # original degraded verdict stands as drawn.
+            stale = _StaleResult((*raw[:-1], True), 'error')
+            stale_swr = _StaleResult(raw, 'swr')
+        elif not isinstance(raw, tuple):
             # Pre-(rows,degraded) cache shape.
-            stale = (stale, True)
+            stale = _StaleResult((raw, True), 'error')
+            stale_swr = _StaleResult((raw, False), 'swr')
+        else:
+            stale = _StaleResult(raw, 'error')
+            stale_swr = _StaleResult(raw, 'swr')
     if key in _pending:
-        if swr and stale is not None:
+        if swr and stale_swr is not None:
             # A revalidation is already in flight; the stale
             # copy answers now instead of queueing behind it.
-            return stale
+            return stale_swr
         if refresh:
             # A refresh joining a draw an ordinary request
             # started still observed its failure: without this
@@ -485,7 +521,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                              key[1:], type(exc).__name__)
 
             _pending[key] = asyncio.create_task(revalidate())
-        return stale
+        return stale_swr
     task = asyncio.create_task(perform())
     _pending[key] = task
     return await asyncio.shield(task)
@@ -604,12 +640,14 @@ async def playlists(response: Response, provider: str,
     # anonymous shelf after the account shelf landed. The snapshot
     # remains the stale-if-error fallback inside indexed().
     started = time.monotonic()
-    rows, degraded = await _cached(
+    _result = await _cached(
         (provider, 'list', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
         lambda: indexed(adapter, 'list', fetch_shelf,
                         limit=count, fresh_local=False),
         refresh=refresh)
+    rows, degraded = _result
+    _stale_header(response, _result)
     # Shelf had no timing line (search/feed/detail do): a slow
     # 歌单架 could not be attributed to provider/cache/upstream
     # from production logs (measured: no record at all).
@@ -681,12 +719,14 @@ async def playlist(response: Response, provider: str, remote_id: str,
     # never re-asked). The snapshot remains the stale-if-error /
     # empty-result fallback inside indexed().
     started = time.monotonic()
-    detail, degraded = await _cached(
+    _result = await _cached(
         (provider, 'detail', remote_id),
         lambda pair: 60 if pair[1] else runtime.controls.detail_seconds,
         lambda: indexed(adapter, 'detail', fetch_detail,
                         remote_id, fresh_local=False),
         refresh=refresh)
+    detail, degraded = _result
+    _stale_header(response, _result)
     log.info('catalog detail timing provider=%s playlist=%s '
              'songs=%d degraded=%s refresh=%s ms=%d', provider,
              remote_id, len(detail.items), degraded, refresh,
@@ -970,9 +1010,11 @@ async def search(response: Response, q: str = Query(min_length=1),
             return deduped, upstream_full, degraded
 
         try:
-            rows, full, degraded = await _cached(
+            _result = await _cached(
                 key, lambda r: 60 if r[2] else 300, lookup,
                 refresh=refresh, timeout=_SEARCH_BUDGET)
+            rows, full, degraded = _result
+            stale_kind = getattr(_result, 'stale_kind', None)
         except Exception:
             _note_search_missing(
                 adapter.name, normalized, count, page_offset)
@@ -984,7 +1026,7 @@ async def search(response: Response, q: str = Query(min_length=1),
         else:
             _clear_search_missing(
                 adapter.name, normalized, count, page_offset)
-        return rows, full, degraded
+        return rows, full, degraded, stale_kind
 
     search_started = time.monotonic()
     results = await asyncio.gather(*(page(a) for a in adapters), return_exceptions=True)
@@ -1036,6 +1078,10 @@ async def search(response: Response, q: str = Query(min_length=1),
     _degraded_header(response, [
         a.name for a, p in zip(adapters, results)
         if isinstance(p, tuple) and p[2]])
+    _stale_kinds = [p[3] for p in results
+                    if isinstance(p, tuple) and len(p) > 3 and p[3]]
+    if _stale_kinds:
+        response.headers['X-Imun-Stale'] = _stale_kinds[0]
     pages = [p[0] for p in results if isinstance(p, tuple)]
     # A failed provider is itself a reason to load more while the
     # healthy side is still producing rows: its missing page is
@@ -1076,11 +1122,13 @@ async def radios(response: Response,
             rows, 'qishui', 'radio', cap=count), degraded
 
     started = time.monotonic()
-    rows, degraded = await _cached(
+    _result = await _cached(
         ('qishui', 'radios', count),
         lambda pair: 60 if pair[1] else runtime.controls.shelf_seconds,
         fetch_radios,
         refresh=refresh)
+    rows, degraded = _result
+    _stale_header(response, _result)
     log.info('catalog radios timing rows=%d degraded=%s '
              'refresh=%s ms=%d', len(rows), degraded, refresh,
              int((time.monotonic() - started) * 1000))
@@ -1150,12 +1198,14 @@ async def modes(response: Response = None, refresh: bool = False):
     modes_started = time.monotonic()
     feeds = public_feeds()
     try:
-        rows, degraded = await _cached(
+        _result = await _cached(
             ('qishui', 'modes'),
             # A degraded mode list (no scene modes parsed) must not pin
             # the scene modes away for the full 30 minutes.
             lambda pair: 120 if pair[1] else 1800,
             lambda: _fetch_status(feeds, 'modes'), refresh=refresh)
+        rows, degraded = _result
+        _stale_header(response, _result)
     except HTTPException as exc:
         if exc.status_code not in (502, 429, 503):
             raise

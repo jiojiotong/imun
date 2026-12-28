@@ -363,7 +363,8 @@ def fetch_update_script(url):
         headers={"Accept": "application/javascript, text/plain, */*",
                  "User-Agent": "imun-server audio-source update"},
         max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT,
-        allow_panel=True)
+        allow_panel=True,
+        redirect_pin=(parts.hostname, port))
     final = urlsplit(result["url"])
     if (final.hostname, final.port) != (parts.hostname, port):
         raise ScriptError("脚本直链重定向到其他地址，已拒绝")
@@ -1505,13 +1506,19 @@ def _arm_deadline_watchdog(response, deadline):
 
 def fetch_public(url, method="GET", headers=None, body=None,
                  max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None,
-                 https_only=False, allow_panel=False):
+                 https_only=False, allow_panel=False,
+                 redirect_pin=None):
     """Fetch a public URL, re-validating every redirect hop against SSRF.
 
     https_only (script direct links) also refuses a redirect that
     downgrades to http. allow_panel permits the panel host:port
     on the first hop and on redirect hops alike; without it a
     redirect onto the panel port is refused like a direct ask.
+    redirect_pin=(hostname, port) refuses any hop leaving that
+    exact host:port BEFORE following it: checking only the
+    final URL (the old panel-update shape) still sent the
+    request -- key-bearing query and all, if the Location
+    carried it -- to wherever the panel chose to bounce it.
 
     The timeout is a TOTAL budget across redirect hops and body
     drip, not a per-hop inactivity allowance: httpx read timeouts
@@ -1556,8 +1563,24 @@ def fetch_public(url, method="GET", headers=None, body=None,
                         if not location:
                             raise ScriptError("上游重定向无效", status=502,
                                               kind="dead")
+                        joined = urljoin(current, location)
+                        if redirect_pin is not None:
+                            hop = urlsplit(joined)
+                            try:
+                                hop_port = hop.port
+                            except ValueError:
+                                hop_port = -1
+                            if hop_port is None:
+                                hop_port = (443 if hop.scheme
+                                            == "https" else 80)
+                            if ((hop.hostname or "").lower()
+                                    != redirect_pin[0].lower()
+                                    or hop_port != redirect_pin[1]):
+                                raise ScriptError(
+                                    "脚本直链重定向到其他地址，"
+                                    "已拒绝")
                         target = validate_public_url(
-                            urljoin(current, location), **panel_kw)
+                            joined, **panel_kw)
                         if https_only and urlsplit(target).scheme != "https":
                             raise ScriptError("脚本直链重定向到非 https 地址，已拒绝")
                         # Credentials belong to the host they were
