@@ -209,7 +209,7 @@ struct MusicTrackPanel: View {
     private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
         TrackListView(tracks: tracks, displayLimit: displayLimit, style: .likedMusic,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: true,
-                      columns: !isCompact && contentWidth >= 700 ? 2 : 1,
+                      columns: !TVLayout.isTV && !isCompact && contentWidth >= 700 ? 2 : 1,
                       showsRowSeparators: showsRowSeparators,
                       source: source, context: context,
                       removableFromPlaylistID: removableFromPlaylistID, onRemoved: onRemoved,

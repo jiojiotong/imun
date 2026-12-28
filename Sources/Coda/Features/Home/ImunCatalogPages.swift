@@ -74,7 +74,7 @@ struct ImunRecommendationSection: View {
                     }
                 }.padding(.horizontal, TVLayout.contentInset)
             }
-            if !items.isEmpty { ImunCardRow(items: items, rowCount: 2) }
+            if !items.isEmpty { ImunCardRow(items: items, rowCount: TVLayout.isTV ? 1 : 2) }
             else if loading { ProgressView().frame(maxWidth: .infinity, minHeight: 110) }
         }
         .onChange(of: refreshID) { _ in
@@ -317,11 +317,13 @@ struct ImunSongRows: View {
                 Button { play(item) } label: {
                     HStack(spacing: 10) {
                         CachedAsyncImage(url: item.coverURL.resizedImageURL(128))
-                            .frame(width: 46, height: 46)
+                            .frame(width: TVLayout.isTV ? 72 : 46, height: TVLayout.isTV ? 72 : 46)
                             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         VStack(alignment: .leading, spacing: 5) {
                             Text(item.title)
-                                .font(.body.weight(isCurrent(item) ? .semibold : .medium))
+                                .font(TVLayout.isTV ? .title3.weight(isCurrent(item) ? .bold : .semibold)
+                                      : .body.weight(isCurrent(item) ? .semibold : .medium))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                             HStack(spacing: 6) {
                                 Text(item.platformName).font(.caption2.weight(.medium))
@@ -346,19 +348,8 @@ struct ImunSongRows: View {
                 .accessibilityLabel(isCurrent(item)
                     ? "\(playing.isPlaying ? "正在播放" : "已暂停")：\(item.title)，\(item.subtitle)"
                     : "\(item.title)，\(item.subtitle)")
+                #if !os(tvOS)
                 ImunSaveButton(item: item)
-                #if os(tvOS)
-                Menu {
-                    rowMenuItems(item)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .tvFocusLift()
-                .accessibilityLabel("更多操作：\(item.title)")
                 #endif
             }
             .contextMenu { rowMenuItems(item) }
@@ -375,6 +366,15 @@ struct ImunSongRows: View {
     @ViewBuilder
     private func rowMenuItems(_ item: ImunCatalogItem) -> some View {
         Button("播放") { play(item) }
+        Button(favorites.contains(item) ? "取消收藏" : "收藏到 imun") {
+            guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
+            Task {
+                do { try await favorites.toggle(item) }
+                catch is CancellationError { return }
+                catch { ToastCenter.shared.show(error.localizedDescription) }
+            }
+        }
+        .disabled(favorites.isLoading)
         Button("添加到歌单…") {
             guard ImunServerAPI.shared.isLoggedIn else { openLogin(); return }
             guard let track = item.track() else {
@@ -537,15 +537,23 @@ struct ImunPlaylistView: View {
         let visibleQueue = visible
         return ScrollView {
             LazyVStack(spacing: 0) {
-                HStack(spacing: TVLayout.isTV ? 28 : 14) {
-                    CachedAsyncImage(url: item.coverURL.resizedImageURL(320))
-                        .frame(width: TVLayout.isTV ? 160 : 92, height: TVLayout.isTV ? 160 : 92)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(item.title).font(TVLayout.isTV ? .title2.bold() : .headline).lineLimit(3)
-                        Text(item.platformName).font(.subheadline).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: TVLayout.isTV ? 40 : 14) {
+                    CachedAsyncImage(url: item.coverURL.resizedImageURL(640))
+                        .frame(width: TVLayout.isTV ? 300 : 92, height: TVLayout.isTV ? 300 : 92)
+                        .clipShape(RoundedRectangle(cornerRadius: TVLayout.isTV ? 24 : 12))
+                    VStack(alignment: .leading, spacing: TVLayout.isTV ? 16 : 6) {
+                        Text(item.title)
+                            .font(TVLayout.isTV ? .system(size: 48, weight: .bold) : .headline)
+                            .foregroundStyle(.primary).lineLimit(3)
+                        Text(item.platformName)
+                            .font(TVLayout.isTV ? .title3 : .subheadline).foregroundStyle(.secondary)
                         if !loading && error == nil {
-                            Text("当前可读 \(queue.songs.count) 首").font(.caption).foregroundStyle(.secondary)
+                            Text("当前可读 \(queue.songs.count) 首")
+                                .font(TVLayout.isTV ? .title3 : .caption).foregroundStyle(.secondary)
+                        }
+                        if TVLayout.isTV && !queue.songs.isEmpty {
+                            playlistActions(visibleQueue)
+                                .padding(.top, 12)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     ImunSaveButton(item: item)
@@ -577,8 +585,10 @@ struct ImunPlaylistView: View {
                     // loaded playlist needs a refresh entry too,
                     // or songs added on the platform stay
                     // invisible until every cache layer expires.
-                    playlistActions(visibleQueue)
-                    .padding(.horizontal, TVLayout.contentInset)
+                    if !TVLayout.isTV {
+                        playlistActions(visibleQueue)
+                        .padding(.horizontal, TVLayout.contentInset)
+                    }
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField(item.kind == "radio" ? "在电台中搜索" : "在歌单中搜索", text: $filter)
@@ -703,6 +713,7 @@ private struct ImunPublicModes: View {
     @ObservedObject private var api = ImunServerAPI.shared
     @State private var loadedScope: String?
     @ScaledMetric(relativeTo: .subheadline) private var maxTileSize: CGFloat = TVLayout.modeTileSize
+    @Namespace private var modeFocusNamespace
     @State private var availableWidth: CGFloat = 393
     /// Four across, two down on a phone (eight modes a screen,
     /// matching the double-row shelves below); capped at the old
@@ -717,6 +728,8 @@ private struct ImunPublicModes: View {
     /// that unfolds every mode down the page. A short final
     /// screenful keeps its top row full and pads the bottom.
     private var columns: [[ImunServerAPI.Mode?]] {
+        // tvOS 效果图：模式一排大卡横滑，不双排挤占纵向焦点路径
+        if TVLayout.isTV { return modes.map { [$0] } }
         var result: [[ImunServerAPI.Mode?]] = []
         var start = 0
         while start < modes.count {
@@ -764,6 +777,8 @@ private struct ImunPublicModes: View {
                                             modePlayer.play(mode)
                                         }
                                         .frame(width: tileSize, height: tileSize)
+                                        .tvDefaultFocus(mode.id == modes.first?.id,
+                                                        in: modeFocusNamespace)
                                     } else {
                                         Color.clear.frame(width: tileSize, height: tileSize)
                                             .accessibilityHidden(true)
@@ -775,8 +790,9 @@ private struct ImunPublicModes: View {
                     .padding(.horizontal, TVLayout.contentInset)
                 }
                 .tvFocusSection()
-                .frame(height: modes.count > 4
-                       ? tileSize * 2 + (TVLayout.isTV ? 24 : 10) : tileSize,
+                .tvFocusScope(modeFocusNamespace)
+                .frame(height: !TVLayout.isTV && modes.count > 4
+                       ? tileSize * 2 + 10 : tileSize,
                        alignment: .top)
                 .background(GeometryReader { geometry in
                     Color.clear.onAppear { availableWidth = geometry.size.width }

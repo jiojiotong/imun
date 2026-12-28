@@ -209,17 +209,12 @@ struct TrackRow: View {
             // in an explicit Menu stop to the right instead of a
             // context menu nested inside the focusable row (which
             // trapped focus between the row and its inner buttons).
-            HStack(spacing: Theme.Spacing.small) {
-                Button(action: playSelectedTrack) { rowContent }
-                    .buttonStyle(.plain)
-                    .tvFocusLift()
-                    .accessibilityLabel("播放：\(track.name)，\(track.artistNames)")
-                Menu { contextMenuItems } label: { TVMoreActionsLabel() }
-                    .buttonStyle(.plain)
-                    .tvFocusLift()
-                    .accessibilityLabel("更多操作：\(track.name)")
-            }
-            .padding(.trailing, Theme.Spacing.small)
+            // 整行一个焦点：确定播放，长按确定出操作条（收藏等）
+            Button(action: playSelectedTrack) { rowContent }
+                .buttonStyle(.plain)
+                .tvFocusLift()
+                .accessibilityLabel("播放：\(track.name)，\(track.artistNames)")
+                .contextMenu { contextMenuItems }
             #else
             rowContent
                 .scrollAwareHover { hovering in

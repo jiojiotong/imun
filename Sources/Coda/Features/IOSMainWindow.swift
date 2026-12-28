@@ -994,9 +994,8 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var appContent: some View {
         #if os(tvOS)
-        // 1920pt wide: the regular sidebar layout, not the phone
-        // tab interface the .tv idiom would otherwise fall into.
-        MainWindow(path: $iPadPath)
+        // tvOS 独立壳：顶部标签栏 + 全宽内容，不套 iPad 浮动侧边栏。
+        TVMainWindow(showLogin: $showLogin)
         #else
         if UIDevice.current.userInterfaceIdiom == .pad {
             if #available(iOS 26.0, *) {

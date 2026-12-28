@@ -120,9 +120,9 @@ enum TVLayout {
     static var sidebarWidth: CGFloat { isTV ? 400 : Theme.Layout.sidebarWidth }
     /// Cover card edge in shelves and grids: about five across the
     /// content column with a peek of the next card.
-    static var cardSize: CGFloat { isTV ? 260 : Theme.Layout.cardSize }
+    static var cardSize: CGFloat { isTV ? 300 : Theme.Layout.cardSize }
     /// Listening-mode tile edge in the double-row mode shelf.
-    static var modeTileSize: CGFloat { isTV ? 160 : 98 }
+    static var modeTileSize: CGFloat { isTV ? 280 : 98 }
     /// Home song-shelf column: wider rows, fewer columns across.
     static var songColumnWidth: CGFloat { isTV ? 440 : Theme.Layout.homeSongColumnWidth }
 }
@@ -375,7 +375,10 @@ extension View {
     /// the translucent dock can blur the content passing behind it.
     @ViewBuilder
     func playerContentInset() -> some View {
-        #if os(iOS) || os(tvOS)
+        #if os(tvOS)
+        // tvOS 独立壳 safeAreaInset 已预留播放条高度，推入页不再叠加
+        self
+        #elseif os(iOS)
         if UIDevice.current.isPadOrTV {
             modifier(IPadPlayerContentInset())
         } else {
