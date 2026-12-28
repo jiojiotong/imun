@@ -10,11 +10,14 @@ validation, probe -- keeps the stored script untouched: a working
 source is never auto-updated into a broken one.
 """
 import asyncio
+import hashlib
+import json
 import logging
+import os
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 
@@ -26,8 +29,23 @@ log = logging.getLogger("imun.source_updates")
 
 CHECK_INTERVAL_SECONDS = 6 * 3600
 # First round waits out the startup warm-up (source workers,
-# qishui account restore) instead of competing with it.
+# qishui account restore) instead of competing with it. It also
+# respects the persisted per-source due time, so a restart 300s
+# after a check (or during a failure backoff) does not re-hammer
+# a panel that just answered 503.
 FIRST_CHECK_DELAY_SECONDS = 300
+# Failure backoff per source: 1h, doubling per consecutive
+# failure, capped at 24h. A manual admin check ignores the
+# backoff (the admin may have just fixed the panel) but keeps a
+# 60s cooldown so button-mashing cannot连打 the upstream.
+BACKOFF_BASE_SECONDS = 3600
+BACKOFF_MAX_SECONDS = 24 * 3600
+MANUAL_COOLDOWN_SECONDS = 60
+# Accepted-script sha history kept per source for flip-flop
+# hysteresis (remote alternating between two same-version
+# builds must not churn the stored script every round).
+_SHA_HISTORY_MAX = 8
+_STATE_MAX_SOURCES = 512
 PROBE_BUDGET_SECONDS = 60
 PROBE_MAX_ATTEMPTS = 8
 PROBE_CALL_TIMEOUT = 15
@@ -63,6 +81,160 @@ _TOKEN_ORDER = ("128k", "320k", "flac", "flac24bit")
 # One check round at a time, process-wide: the timer and the admin
 # button must not fetch/probe the same sources concurrently.
 _check_lock = threading.Lock()
+
+# --- Persisted per-source check state --------------------------------------
+# Last-check time/status/message, consecutive failures, next due
+# time and accepted-sha history, in a JSON file under /data (the
+# container's persistent volume; path shared with
+# audio_sources.last_update_check, which feeds the admin list).
+# Without it every restart forgot the failures and the first
+# round re-hit a dead panel 300s after boot, and the admin
+# console could not show why a source had not updated.
+_state_lock = threading.Lock()
+_state_cache = None       # {"sources": {str(id): entry}}
+_state_cache_path = None
+
+
+def _load_state_locked():
+    global _state_cache, _state_cache_path
+    path = audio_sources.update_state_path()
+    if _state_cache is not None and _state_cache_path == path:
+        return _state_cache
+    data = {"sources": {}}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if isinstance(raw, dict) \
+                and isinstance(raw.get("sources"), dict):
+            data = {"sources": {
+                str(key): value for key, value
+                in raw["sources"].items()
+                if isinstance(value, dict)}}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        # Corrupt/unreadable state must not block update checks;
+        # worst case one round runs without backoff memory.
+        log.warning("source update state unreadable at %s; "
+                    "starting fresh", path)
+    _state_cache, _state_cache_path = data, path
+    return data
+
+
+def _save_state_locked():
+    path = audio_sources.update_state_path()
+    try:
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        tmp = os.path.join(
+            directory,
+            f".{os.path.basename(path)}.{os.getpid()}."
+            f"{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(_state_cache, handle,
+                          ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)
+    except OSError:
+        # In-memory state still governs this process; a read-only
+        # /data must not fail the check round itself.
+        log.warning("source update state not persisted to %s",
+                    path, exc_info=True)
+
+
+def _state_entry(row_id):
+    with _state_lock:
+        entry = _load_state_locked()["sources"].get(str(row_id))
+        return dict(entry) if isinstance(entry, dict) else {}
+
+
+def _url_fingerprint(source_url):
+    # The stored URL can carry a panel key; only its hash is
+    # persisted, enough to notice an admin URL change.
+    return hashlib.sha256(
+        (source_url or "").encode("utf-8")).hexdigest()
+
+
+def _sanitize_message(message):
+    # Fetch errors can embed the source_url (panel key included);
+    # the persisted/admin-visible message keeps the reason, not
+    # the address.
+    text = re.sub(r"https?://\S+", "<url>", str(message or ""))
+    return text[:300]
+
+
+def _record(row_id, *, status, message, now, version="",
+            url_fingerprint="", script_sha="", sha_history=None,
+            failed=False, neutral=False):
+    """Persist one check outcome; returns the stored entry."""
+    with _state_lock:
+        state = _load_state_locked()
+        previous = state["sources"].get(str(row_id)) or {}
+        try:
+            failures = int(previous.get("consecutive_failures")
+                           or 0)
+        except (TypeError, ValueError):
+            failures = 0
+        if failed:
+            failures += 1
+            delay = min(BACKOFF_BASE_SECONDS
+                        * (2 ** min(failures - 1, 10)),
+                        BACKOFF_MAX_SECONDS)
+            next_due = now + delay
+        elif neutral:
+            # Hysteresis skip: neither success nor failure; keep
+            # the failure count, retry on the normal cadence.
+            next_due = now + CHECK_INTERVAL_SECONDS
+        else:
+            failures = 0
+            next_due = now + CHECK_INTERVAL_SECONDS
+        entry = {
+            "last_check_at": now,
+            "last_status": status,
+            "message": _sanitize_message(message),
+            "consecutive_failures": failures,
+            "next_due_at": next_due,
+            "version": str(version or "")[:64],
+            "source_url_sha256": url_fingerprint
+                or previous.get("source_url_sha256", ""),
+            "script_sha256": script_sha
+                or previous.get("script_sha256", ""),
+            "sha_history": list(sha_history)[-_SHA_HISTORY_MAX:]
+                if sha_history is not None
+                else list(previous.get("sha_history") or []),
+        }
+        state["sources"][str(row_id)] = entry
+        if len(state["sources"]) > _STATE_MAX_SOURCES:
+            oldest = sorted(
+                state["sources"].items(),
+                key=lambda item: item[1].get("last_check_at") or 0)
+            for key, _value in oldest[:len(state["sources"])
+                                       - _STATE_MAX_SOURCES]:
+                if key != str(row_id):
+                    del state["sources"][key]
+        _save_state_locked()
+        return dict(entry)
+
+
+def _iso(epoch):
+    try:
+        stamp = float(epoch)
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return datetime.fromtimestamp(stamp, timezone.utc) \
+        .isoformat().replace("+00:00", "Z")
 
 
 def _music_info(platform, hit):
@@ -195,14 +367,74 @@ def _is_downgrade(old_version, new_version):
     return new < old
 
 
-def _result(row, status, message, version=None):
-    return {"id": row.id, "name": row.name, "status": status,
-            "version": version if version is not None
-            else (row.version or ""),
-            "message": message}
+def _capability_shrink(old, new):
+    """Reason string when new capabilities are clearly poorer.
+
+    The probe proves one platform plays; it does not notice a
+    new build silently dropping the other platforms or the
+    lossless tiers the stored build had. Auto-update must not
+    trade a working wide source for a narrower one -- the admin
+    can still import it manually. Unknown old capabilities
+    (never probed) never block: there is nothing to shrink
+    from. Minor trims (one quality tier on one platform, one
+    action) pass; losing a musicUrl platform, the top quality
+    tier, two tiers on a platform, or half the actions does
+    not."""
+    if not old:
+        return None
+    if not new:
+        return "新版未声明任何平台能力"
+    lost = [platform for platform, entry in old.items()
+            if "musicUrl" in entry.get("actions", [])
+            and "musicUrl" not in
+            (new.get(platform) or {}).get("actions", [])]
+    if lost:
+        return "丢失平台 " + "、".join(sorted(lost))
+    if len(old) - len(new) >= 2:
+        return f"平台数 {len(old)} -> {len(new)}"
+    tiers = audio_sources.CAPABILITY_QUALITYS
+
+    def top(caps):
+        best = -1
+        for entry in caps.values():
+            for quality in entry.get("qualitys", []):
+                if quality in tiers:
+                    best = max(best, tiers.index(quality))
+        return best
+
+    if top(new) < top(old):
+        return (f"最高音质 {tiers[top(old)]} -> "
+                f"{tiers[top(new)] if top(new) >= 0 else '无'}")
+    for platform, entry in old.items():
+        kept = (new.get(platform) or {}).get("qualitys", [])
+        dropped = [q for q in entry.get("qualitys", [])
+                   if q not in kept]
+        if len(dropped) >= 2:
+            return f"{platform} 音质档位减少（{'、'.join(dropped)}）"
+    old_pairs = sum(len(e.get("actions", [])) for e in old.values())
+    new_pairs = sum(len(e.get("actions", [])) for e in new.values())
+    if old_pairs >= 4 and new_pairs * 2 < old_pairs:
+        return f"可用动作 {old_pairs} -> {new_pairs}"
+    return None
 
 
-async def check_one(row_id, fetch=None, probe=None):
+def _result(row, status, message, version=None, entry=None):
+    result = {"id": row.id, "name": row.name, "status": status,
+              "version": version if version is not None
+              else (row.version or ""),
+              "message": _sanitize_message(message)}
+    if entry:
+        # Same fields the admin list shows from the state file,
+        # so the check-updates response is self-explanatory.
+        result["checked_at"] = _iso(entry.get("last_check_at"))
+        result["next_due_at"] = _iso(entry.get("next_due_at"))
+        result["consecutive_failures"] = \
+            entry.get("consecutive_failures", 0)
+    return result
+
+
+async def check_one(row_id, fetch=None, probe=None, manual=False,
+                    now=None):
     """Check one source by id; returns a result dict.
 
     fetch(url) -> (canonical, script) and probe(script, name,
@@ -210,48 +442,98 @@ async def check_one(row_id, fetch=None, probe=None):
     for tests; production uses the SSRF-guarded fetch and the LX
     probe above. The row is re-read under the write path only when
     a verified update is stored, so a concurrent admin edit wins.
-    """
+
+    Backoff: an automatic check is skipped until the persisted
+    next_due_at (failure backoff 1h doubling to 24h, success
+    cadence 6h, so a restart's first round <1h after the last
+    check touches nothing). A manual check ignores backoff but
+    keeps a 60s cooldown. Every real check outcome is persisted
+    for the admin list; a skip records nothing, so it cannot
+    perpetuate its own cooldown."""
     fetch = fetch or audio_sources.fetch_update_script
     probe = probe or probe_script
+    now = time.time() if now is None else now
     with SessionLocal() as db:
         row = db.get(AudioSource, row_id)
         if row is None or not row.enabled or not (row.source_url or ""):
             return None
         snapshot = (row.name, row.version or "", row.script,
-                    row.source_url)
-    name, old_version, old_script, source_url = snapshot
+                    row.source_url, row.capabilities)
+    name, old_version, old_script, source_url, old_caps = snapshot
+    old_sha = audio_sources.script_sha256(old_script)
+    url_fp = _url_fingerprint(source_url)
+    entry = _state_entry(row_id)
+    history = [sha for sha in entry.get("sha_history") or []
+               if isinstance(sha, str)]
+    if entry and (entry.get("source_url_sha256") not in ("", url_fp)
+                  or entry.get("script_sha256")
+                  not in ("", old_sha)):
+        # The admin pointed the row at a new URL or imported a
+        # script by hand since the last check: backoff/history
+        # describe a different source than the one now stored.
+        entry, history = {}, []
+    if old_sha not in history:
+        history = (history + [old_sha])[-_SHA_HISTORY_MAX:]
+
+    def finish(status, message, failed=False, neutral=False,
+               version=None, script_sha=None, sha_history=None):
+        recorded = _record(
+            row_id, status=status, message=message, now=now,
+            version=version if version is not None else old_version,
+            url_fingerprint=url_fp,
+            script_sha=script_sha or old_sha,
+            sha_history=history if sha_history is None
+            else sha_history,
+            failed=failed, neutral=neutral)
+        with SessionLocal() as db:
+            row = db.get(AudioSource, row_id)
+            return _result(row, status, message, version=version,
+                           entry=recorded) if row else None
+
+    last_check = entry.get("last_check_at") or 0
+    if last_check:
+        if manual:
+            wait = MANUAL_COOLDOWN_SECONDS - (now - last_check)
+            if wait > 0:
+                with SessionLocal() as db:
+                    row = db.get(AudioSource, row_id)
+                    return _result(
+                        row, "skipped",
+                        f"刚检查过，{int(wait) + 1} 秒后再试",
+                        entry=entry) if row else None
+        else:
+            due = entry.get("next_due_at") \
+                or last_check + BACKOFF_BASE_SECONDS
+            if now < due:
+                with SessionLocal() as db:
+                    row = db.get(AudioSource, row_id)
+                    return _result(
+                        row, "skipped",
+                        "未到下次检查时间（失败退避/检查间隔内）",
+                        entry=entry) if row else None
     try:
         _canonical, script = await asyncio.to_thread(fetch, source_url)
     except Exception as exc:
         log.warning("source update fetch failed id=%s name=%s: %s",
-                    row_id, name, exc)
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(row, "failed", f"拉取更新失败：{exc}") \
-                if row else None
-    if audio_sources.script_sha256(script) == \
-            audio_sources.script_sha256(old_script):
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(row, "unchanged", "无更新") if row else None
+                    row_id, name, _sanitize_message(exc))
+        return finish("failed", f"拉取更新失败：{exc}", failed=True)
+    candidate_sha = audio_sources.script_sha256(script)
+    if candidate_sha == old_sha:
+        return finish("unchanged", "无更新")
     try:
         checked = audio_sources.validate_script(script)
     except audio_sources.ScriptError as exc:
         log.warning("source update invalid id=%s name=%s: %s",
                     row_id, name, exc)
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(row, "failed",
-                           f"新脚本校验未通过，保留旧版：{exc}") \
-                if row else None
+        return finish("failed",
+                      f"新脚本校验未通过，保留旧版：{exc}",
+                      failed=True)
     if checked["name"].casefold() != name.casefold():
         # The URL now serves a different source: never silently
         # rename/replace the row the admin configured.
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(row, "failed",
-                           "新脚本名称与已导入音源不一致，保留旧版") \
-                if row else None
+        return finish("failed",
+                      "新脚本名称与已导入音源不一致，保留旧版",
+                      failed=True)
     if _is_downgrade(old_version, checked["version"]):
         # The stored URL can lag the imported script (author repo
         # file older than a newer build imported from elsewhere):
@@ -259,22 +541,44 @@ async def check_one(row_id, fetch=None, probe=None):
         log.info("source update downgrade skipped id=%s name=%s "
                  "stored=%s remote=%s",
                  row_id, name, old_version, checked["version"])
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(
-                row, "unchanged",
-                f"远端版本 {checked['version']} 比库中 "
-                f"{old_version} 更旧，跳过") if row else None
+        return finish(
+            "unchanged",
+            f"远端版本 {checked['version']} 比库中 "
+            f"{old_version} 更旧，跳过")
+    if candidate_sha in history:
+        # Flip-flop hysteresis: the remote is serving a build
+        # this row already ran and moved away from, at no newer
+        # version (a newer label on identical bytes is impossible
+        # -- the version lives in the script header). Replacing
+        # again would churn the script and evict resolved
+        # addresses every round while the remote alternates.
+        # An intentional rollback is a manual import.
+        log.info("source update flip-flop skipped id=%s name=%s",
+                 row_id, name)
+        return finish(
+            "skipped",
+            "远端脚本与此前版本相同（疑似横跳），保留现版；"
+            "如需回滚请手动导入",
+            neutral=True)
     ok, capabilities, message = await probe(
         script, checked["name"], checked["version"], row_id)
     if not ok:
         log.warning("source update probe failed id=%s name=%s: %s",
                     row_id, name, message)
-        with SessionLocal() as db:
-            row = db.get(AudioSource, row_id)
-            return _result(row, "failed",
-                           f"新脚本探活未通过，保留旧版：{message}") \
-                if row else None
+        return finish("failed",
+                      f"新脚本探活未通过，保留旧版：{message}",
+                      failed=True)
+    shrink = _capability_shrink(
+        audio_sources.decode_capabilities(old_caps),
+        audio_sources.decode_capabilities(capabilities))
+    if shrink:
+        log.warning("source update capability shrink id=%s "
+                    "name=%s: %s", row_id, name, shrink)
+        return finish(
+            "failed",
+            f"新脚本能力明显缩水（{shrink}），保留旧版；"
+            "如确认接受请手动导入",
+            failed=True)
     with SessionLocal() as db:
         row = db.get(AudioSource, row_id)
         if row is None:
@@ -282,7 +586,10 @@ async def check_one(row_id, fetch=None, probe=None):
         if row.script != old_script:
             # Admin edited/imported while we probed; their write
             # is newer than this check's snapshot.
-            return _result(row, "unchanged", "音源已被修改，跳过本次更新")
+            return finish(
+                "unchanged", "音源已被修改，跳过本次更新",
+                script_sha=audio_sources.script_sha256(row.script),
+                sha_history=history)
         row.script = script
         row.version = checked["version"]
         row.capabilities = capabilities
@@ -293,10 +600,18 @@ async def check_one(row_id, fetch=None, probe=None):
               f"音源 #{row.id} {row.name} "
               f"{old_version or '?'} -> {checked['version'] or '?'}")
         db.commit()
-        result = _result(row, "updated",
-                         f"已更新 {old_version or '?'} -> "
-                         f"{checked['version'] or '?'}（{message}）",
-                         version=checked["version"])
+    recorded = _record(
+        row_id, status="updated",
+        message=f"已更新 {old_version or '?'} -> "
+                f"{checked['version'] or '?'}（{message}）",
+        now=now, version=checked["version"],
+        url_fingerprint=url_fp, script_sha=candidate_sha,
+        sha_history=(history + [candidate_sha])[-_SHA_HISTORY_MAX:])
+    with SessionLocal() as db:
+        row = db.get(AudioSource, row_id)
+        result = _result(row, "updated", recorded["message"],
+                         version=checked["version"],
+                         entry=recorded) if row else None
     # Retire resolved addresses minted by the old script.
     try:
         from . import resolve
@@ -310,8 +625,13 @@ async def check_one(row_id, fetch=None, probe=None):
     return result
 
 
-async def check_all(fetch=None, probe=None):
-    """One serial round over enabled sources with a source_url."""
+async def check_all(fetch=None, probe=None, manual=True, now=None):
+    """One serial round over enabled sources with a source_url.
+
+    manual=True is the admin button (60s per-source cooldown);
+    the timer passes manual=False and honours failure backoff.
+    Skipped sources are reported, not silently dropped, so the
+    admin can see why a source was not re-fetched."""
     if not _check_lock.acquire(blocking=False):
         return {"running": True, "results": []}
     try:
@@ -323,12 +643,25 @@ async def check_all(fetch=None, probe=None):
         for row_id in ids:
             try:
                 result = await check_one(row_id, fetch=fetch,
-                                         probe=probe)
+                                         probe=probe,
+                                         manual=manual, now=now)
             except Exception as exc:  # one source never blocks others
                 log.warning("source update check crashed id=%s",
                             row_id, exc_info=True)
-                result = {"id": row_id, "name": "", "status": "failed",
-                          "version": "", "message": f"检查失败：{exc}"}
+                recorded = _record(
+                    row_id, status="failed",
+                    message=f"检查失败：{exc}",
+                    now=time.time() if now is None else now,
+                    failed=True)
+                result = {"id": row_id, "name": "",
+                          "status": "failed", "version": "",
+                          "message": recorded["message"],
+                          "checked_at": _iso(
+                              recorded["last_check_at"]),
+                          "next_due_at": _iso(
+                              recorded["next_due_at"]),
+                          "consecutive_failures":
+                              recorded["consecutive_failures"]}
             if result:
                 results.append(result)
         return {"running": False, "results": results}
@@ -337,11 +670,15 @@ async def check_all(fetch=None, probe=None):
 
 
 async def update_loop():
-    """Lifespan background task: first round after warm-up, then 6h."""
+    """Lifespan background task: first round after warm-up, then 6h.
+
+    Rounds honour the persisted due times, so the first round
+    after a restart skips sources checked <1h ago or sitting in
+    failure backoff instead of re-hammering a dead panel."""
     await asyncio.sleep(FIRST_CHECK_DELAY_SECONDS)
     while True:
         try:
-            outcome = await check_all()
+            outcome = await check_all(manual=False)
             log.info("source update round done: %s",
                      [(r["name"], r["status"])
                       for r in outcome["results"]])

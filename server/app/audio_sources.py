@@ -10,10 +10,12 @@ any public host, fetched behind the SSRF guard below.
 """
 import hashlib
 import json
+import os
 import re
 import threading
 import time
-from urllib.parse import quote, unquote, urlsplit
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -351,12 +353,17 @@ def fetch_update_script(url):
             or parts.username or parts.password or parts.fragment
             or (parts.hostname, port) not in _PANEL_PORT_ALLOWLIST):
         raise ScriptError("脚本直链只允许 https 地址")
-    canonical = validate_public_url(value)
+    # Purpose-scoped panel allowance: only re-fetching a stored
+    # source_url (this function) may reach the panel host:port;
+    # the generic SSRF guard no longer waves it through for
+    # every caller/script (see _panel_request_allowed).
+    canonical = validate_public_url(value, allow_panel=True)
     result = fetch_public(
         canonical,
         headers={"Accept": "application/javascript, text/plain, */*",
                  "User-Agent": "imun-server audio-source update"},
-        max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT)
+        max_bytes=MAX_SCRIPT_BYTES, timeout=IMPORT_TIMEOUT,
+        allow_panel=True)
     final = urlsplit(result["url"])
     if (final.hostname, final.port) != (parts.hostname, port):
         raise ScriptError("脚本直链重定向到其他地址，已拒绝")
@@ -721,6 +728,78 @@ def decode_capabilities(stored):
         return None
 
 
+# --- Auto-update check state (written by source_updates) -------------------
+# Persisted per-source last-check outcome so the admin list can show
+# it after a restart, not only in the check-updates response. The
+# writer lives in source_updates (which imports this module), so the
+# path + reader live here to keep serialize() free of a cycle.
+UPDATE_STATE_ENV = "IMUN_SOURCE_UPDATE_STATE_FILE"
+_UPDATE_STATE_DEFAULT = "/data/source-update-state.json"
+_update_state_cache = {"key": None, "data": {}}
+_update_state_lock = threading.Lock()
+
+
+def update_state_path():
+    return os.getenv(UPDATE_STATE_ENV, "").strip() \
+        or _UPDATE_STATE_DEFAULT
+
+
+def _iso_epoch(value):
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return datetime.fromtimestamp(stamp, timezone.utc) \
+        .isoformat().replace("+00:00", "Z")
+
+
+def last_update_check(source_id):
+    """Sanitized last auto-update outcome for one source, or None.
+
+    Read-only and best-effort: a missing/corrupt state file reads
+    as "never checked" instead of breaking the admin list. Cached
+    by (path, mtime, size) so listing every source does not
+    re-parse the file per row."""
+    path = update_state_path()
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+    with _update_state_lock:
+        if _update_state_cache["key"] != key:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    raw = json.load(handle)
+                sources = raw.get("sources") \
+                    if isinstance(raw, dict) else None
+                data = sources if isinstance(sources, dict) else {}
+            except (OSError, ValueError):
+                data = {}
+            _update_state_cache.update(key=key, data=data)
+        entry = _update_state_cache["data"].get(str(source_id))
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("last_status")
+    if status not in ("updated", "unchanged", "failed", "skipped"):
+        return None
+    try:
+        failures = max(0, min(int(entry.get("consecutive_failures")
+                                  or 0), 10 ** 6))
+    except (TypeError, ValueError):
+        failures = 0
+    return {
+        "checked_at": _iso_epoch(entry.get("last_check_at")),
+        "status": status,
+        "message": str(entry.get("message") or "")[:300],
+        "consecutive_failures": failures,
+        "next_due_at": _iso_epoch(entry.get("next_due_at")),
+        "version": str(entry.get("version") or "")[:64],
+    }
+
+
 def serialize(source, admin=False):
     item = {
         "id": source.id,
@@ -736,6 +815,8 @@ def serialize(source, admin=False):
         item["created_at"] = source.created_at.isoformat() + "Z"
         item["script_sha256"] = script_sha256(source.script)
         item["git_blob_sha"] = git_blob_sha(source.script)
+        # Admin-only: clients never see update-check internals.
+        item["update_check"] = last_update_check(source.id)
     return item
 
 
@@ -950,14 +1031,110 @@ def _resolve_host(host):
 # non-standard port (Hei Music聚合源 fetches its runtime config from
 # its panel at :5000 and fails closed without it; every music
 # endpoint it then calls is standard-port). This is deliberately
-# NOT a general non-standard-port allowance: scripts still cannot
-# reach arbitrary ports, and the public-IP check below still
-# applies to these hosts.
+# NOT a general non-standard-port allowance, and it is no longer
+# global either: validate_public_url refuses the panel port
+# unless the caller passes allow_panel for a purpose that earned
+# it -- fetch_update_script re-fetching a stored source_url, or
+# the panel-owning source's own lx.request (probe_request checks
+# the calling source; see _panel_request_allowed). Any other
+# script asking for the panel IP:5000 is refused, and the
+# public-IP check below still applies to these hosts.
 _PANEL_PORT_ALLOWLIST = {("154.217.245.200", 5000)}
 
 
-def validate_public_url(url):
-    """http/https public addresses only; every resolved IP must be global."""
+def _is_panel_host_port(hostname, port):
+    return (hostname, port) in _PANEL_PORT_ALLOWLIST
+
+
+def _panel_owner(source_id):
+    """True when source_id's stored source_url is on the panel.
+
+    That row is the one source whose script legitimately talks
+    to the panel (its update link lives there); every other
+    source reaching for the same host:port is borrowing another
+    source's panel. Negative ids are the update probe's
+    throwaway worker for that same row."""
+    try:
+        row_id = abs(int(source_id))
+    except (TypeError, ValueError):
+        return False
+    try:
+        from .db import AudioSource, SessionLocal
+        with SessionLocal() as db:
+            row = db.get(AudioSource, row_id)
+            url = (row.source_url or "") if row else ""
+    except Exception:
+        return False
+    try:
+        parts = urlsplit(url.strip())
+        return _is_panel_host_port(parts.hostname, parts.port)
+    except ValueError:
+        return False
+
+
+def _caller_worker_source_id():
+    """Source id of the LX worker forwarding this lx.request.
+
+    lx_runtime calls probe_request without an identity argument
+    (its fetch closure runs inside _Worker._forward_request), so
+    until that call site passes source_id explicitly, recover it
+    from the forwarding frame: a `self` carrying source_id +
+    script from the lx_runtime module. Returns None for direct
+    callers (admin browser-probe sandbox, tests)."""
+    import sys
+    frame = sys._getframe(1)
+    try:
+        for _ in range(12):
+            if frame is None:
+                return None
+            owner = frame.f_locals.get("self")
+            if owner is not None \
+                    and isinstance(getattr(owner, "source_id", None),
+                                   int) \
+                    and isinstance(getattr(owner, "script", None), str) \
+                    and type(owner).__module__.endswith("lx_runtime"):
+                return owner.source_id
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
+
+
+def _panel_request_allowed(url, method, source_id=None, purpose=None):
+    """May this lx.request reach the panel host:port?
+
+    purpose="fetch_update" is fetch_update_script's stored-URL
+    re-fetch (server code, not a script). A script request must
+    come from the panel-owning source itself: identified by an
+    explicit source_id, or by the forwarding LX worker when the
+    caller did not pass one. With no identity at all (the admin
+    browser-probe sandbox probing a not-yet-stored script, where
+    Hei must still init), only the exact runtime-config shape
+    Hei fetches at startup is allowed -- other panel paths stay
+    refused, and an identified non-owner source is refused even
+    for that shape."""
+    if purpose == "fetch_update":
+        return True
+    effective = source_id if source_id is not None \
+        else _caller_worker_source_id()
+    if effective is not None:
+        return _panel_owner(effective)
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    actions = parse_qs(parts.query).get("action") or []
+    return (str(method or "GET").upper() in ("GET", "POST")
+            and parts.path == "/api"
+            and actions == ["source_runtime_config"])
+
+
+def validate_public_url(url, allow_panel=False):
+    """http/https public addresses only; every resolved IP must be global.
+
+    allow_panel additionally permits the exact panel host:port
+    pairs in _PANEL_PORT_ALLOWLIST; callers must have earned it
+    (see _panel_request_allowed), it is never the default."""
     if not isinstance(url, str):
         raise ScriptError("地址无效")
     value = url.strip()
@@ -972,8 +1149,9 @@ def validate_public_url(url):
     if (parts.scheme not in ("http", "https") or not parts.hostname
             or parts.username or parts.password
             or (port not in (None, 80, 443)
-                and (parts.hostname, port)
-                not in _PANEL_PORT_ALLOWLIST)):
+                and not (allow_panel
+                         and _is_panel_host_port(parts.hostname,
+                                                 port)))):
         raise ScriptError("只允许访问公网 http/https 地址")
     host = parts.hostname
     try:
@@ -1327,11 +1505,13 @@ def _arm_deadline_watchdog(response, deadline):
 
 def fetch_public(url, method="GET", headers=None, body=None,
                  max_bytes=PROBE_REQUEST_MAX_BYTES, timeout=None,
-                 https_only=False):
+                 https_only=False, allow_panel=False):
     """Fetch a public URL, re-validating every redirect hop against SSRF.
 
     https_only (script direct links) also refuses a redirect that
-    downgrades to http.
+    downgrades to http. allow_panel permits the panel host:port
+    on the first hop and on redirect hops alike; without it a
+    redirect onto the panel port is refused like a direct ask.
 
     The timeout is a TOTAL budget across redirect hops and body
     drip, not a per-hop inactivity allowance: httpx read timeouts
@@ -1344,7 +1524,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
         budget = PROBE_TIMEOUT.read
     # An explicit 0 budget is already spent, not the default.
     deadline = time.monotonic() + budget
-    current = validate_public_url(url)
+    panel_kw = {"allow_panel": True} if allow_panel else {}
+    current = validate_public_url(url, **panel_kw)
     if https_only and urlsplit(current).scheme != "https":
         raise ScriptError("只允许访问 https 地址")
     payload = body
@@ -1375,7 +1556,8 @@ def fetch_public(url, method="GET", headers=None, body=None,
                         if not location:
                             raise ScriptError("上游重定向无效", status=502,
                                               kind="dead")
-                        target = validate_public_url(urljoin(current, location))
+                        target = validate_public_url(
+                            urljoin(current, location), **panel_kw)
                         if https_only and urlsplit(target).scheme != "https":
                             raise ScriptError("脚本直链重定向到非 https 地址，已拒绝")
                         # Credentials belong to the host they were
@@ -1573,15 +1755,36 @@ def _js_number_str(value):
 
 
 def probe_request(url, method, headers, body, form, form_data=None,
-                  binary=False, timeout_ms=0):
+                  binary=False, timeout_ms=0, source_id=None,
+                  purpose=None):
     """Forward one lx.request from the probe sandbox, client-host shaped.
 
     Mirrors LXScriptRuntime.perform: script headers pass through, a dict
     body is JSON, form/formData are urlencoded, binary answers come back
-    base64, and the script's own timeout is honoured (capped)."""
+    base64, and the script's own timeout is honoured (capped).
+    source_id/purpose identify the calling source for the panel
+    allowance (see _panel_request_allowed); lx_runtime does not
+    pass them yet, so the forwarding worker is identified from
+    the call stack as a fallback."""
     method = str(method or "GET").upper()
     if method not in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"):
         raise ScriptError("请求方法无效")
+    # Panel host:port is purpose-scoped, not a global allowance:
+    # only the panel-owning source's own lx.request (Hei pulling
+    # its runtime config) may reach it; another script asking
+    # for the same IP:5000 is refused before any fetch.
+    allow_panel = False
+    try:
+        _parts = urlsplit(str(url or ""))
+        _panel = _is_panel_host_port(_parts.hostname, _parts.port)
+    except ValueError:
+        _panel = False
+    if _panel:
+        if not _panel_request_allowed(url, method,
+                                      source_id=source_id,
+                                      purpose=purpose):
+            raise ScriptError("拒绝访问该音源面板地址")
+        allow_panel = True
     # Shapes the workers already refuse must not silently
     # degrade to a bodyless request here (the admin probe API
     # takes these fields from JSON directly): a list formData
@@ -1698,8 +1901,12 @@ def probe_request(url, method, headers, body, form, form_data=None,
         capped = float(timeout_ms) > 30_000
         seconds = min(float(timeout_ms) / 1000, 30.0)
         timeout = httpx.Timeout(seconds, connect=min(5.0, seconds))
-    result = fetch_public(url, method=method, headers=cleaned, body=payload,
-                          timeout=timeout)
+    # Only pass allow_panel when earned: the default call shape
+    # stays exactly what it was for every non-panel request.
+    result = fetch_public(
+        url, method=method, headers=cleaned, body=payload,
+        timeout=timeout,
+        **({"allow_panel": True} if allow_panel else {}))
     raw = result.pop("body")
     if binary:
         import base64

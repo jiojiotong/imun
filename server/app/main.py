@@ -11,7 +11,7 @@ from typing import Annotated
 from .admin_auth import router as auth_routes
 from .admin import router as admin_routes
 from .ops import AUTH_WRITE_LOCK, TokenSession, runtime
-from .licensed import reload_exports
+from .licensed import mode_info as _partner_mode_info, reload_exports
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -509,6 +509,41 @@ async def controls(request, call_next):
     return reply
 
 
+# HEAD support for /healthz and the admin static files: FastAPI
+# GET routes no longer answer HEAD implicitly (405), which broke
+# health probes and cache validators that HEAD first. Rewrite
+# those exact paths to GET and strip the body, keeping the GET
+# headers (content-length/etag) intact. Other paths keep their
+# real method semantics.
+_HEAD_AS_GET_PATHS = frozenset({
+    '/healthz', '/admin', '/admin/', '/admin/app.js',
+    '/admin/probe.js', '/admin/probe-worker.js',
+    '/admin/screen.css'})
+
+
+class _HeadAsGet:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http' \
+                or scope.get('method') != 'HEAD' \
+                or _route_path(scope) not in _HEAD_AS_GET_PATHS:
+            await self.app(scope, receive, send)
+            return
+        scope = dict(scope, method='GET')
+
+        async def send_head(message):
+            if message['type'] == 'http.response.body':
+                message = dict(message, body=b'')
+            await send(message)
+
+        await self.app(scope, receive, send_head)
+
+
+app.add_middleware(_HeadAsGet)
+
+
 _FIELD_LABELS = {
     "email": "邮箱", "password": "密码", "current": "原密码",
     "title": "标题", "subtitle": "副标题", "remote_id": "歌曲编号",
@@ -651,7 +686,76 @@ async def unhandled_error(request, exc):
                         status_code=500)
 
 
-@app.get("/healthz")
+def _health_observability():
+    """NAS mount / disk free / partner-export status for healthz.
+
+    Observability only, never a death sentence: a down NAS, a
+    filling disk or an expired partner export must be visible
+    here without 503ing (restarting fixes none of them and
+    would loop). Nothing here stats the NAS itself -- a dead
+    CIFS mount can hang a stat; /proc/mounts answers from the
+    kernel's table instead."""
+    import os
+    import shutil
+    fields = {"nas_mounted": False, "disk_free_bytes": None,
+              "partners": {}}
+    nas_dir = (settings.song_cache_nas_dir or "").strip()
+    if nas_dir:
+        try:
+            with open("/proc/mounts", encoding="utf-8") as handle:
+                mounts = {}
+                for line in handle:
+                    parts = line.split()
+                    if len(parts) > 2:
+                        mounts[parts[1].replace("\\040", " ")] = \
+                            parts[2]
+            # An ancestor tmpfs/overlay mount (e.g. /tmp) is not
+            # the NAS: count a network filesystem anywhere above
+            # the dir, or a mount exactly at the dir / its
+            # parent (the container's /mnt/nas-music bind).
+            target = os.path.abspath(nas_dir)
+            near = {target, os.path.dirname(target)}
+            path = target
+            while path != "/":
+                fstype = mounts.get(path)
+                if fstype and (path in near or fstype in (
+                        "cifs", "smb3", "nfs", "nfs4",
+                        "fuse.sshfs")):
+                    fields["nas_mounted"] = True
+                    break
+                path = os.path.dirname(path)
+        except OSError:
+            # Non-Linux dev host: fall back to ismount on the
+            # configured dir and its parent only (still no
+            # listing, and no ancestor-mount false positive).
+            target = os.path.abspath(nas_dir)
+            fields["nas_mounted"] = bool(
+                os.path.ismount(target)
+                or os.path.ismount(os.path.dirname(target)))
+    try:
+        cache_dir = settings.song_cache_dir
+        probe = cache_dir
+        while probe and not os.path.isdir(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        fields["disk_free_bytes"] = \
+            shutil.disk_usage(probe or "/").free
+    except OSError:
+        fields["disk_free_bytes"] = None
+    partners = {}
+    for provider in ("netease", "qishui"):
+        try:
+            partners[provider] = \
+                _partner_mode_info(provider).get("status")
+        except Exception:
+            partners[provider] = "unknown"
+    fields["partners"] = partners
+    return fields
+
+
+@app.api_route("/healthz", methods=["GET", "HEAD"])
 def healthz():
     # Real check, still light. Counting sqlite_master was not
     # enough: if the DB file is lost, SQLite recreates an empty
@@ -664,7 +768,7 @@ def healthz():
     # ride along as observability only: a full cache disk must
     # not restart-loop the container.
     import os
-    checks = {"database": "error"}
+    checks = {"database": "error", **_health_observability()}
     # Observability only, like song_cache_writable below: a
     # missing Node/worker must be visible here (it used to boot
     # green while every resolve failed), but must not 503 --

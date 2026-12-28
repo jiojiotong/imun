@@ -2486,6 +2486,29 @@ async def _ensure_account():
         return _default
 
 
+def _warm_failure_kind(exc):
+    """Classify a warm failure for the one-line log: a signer
+    that answers wrongly (incomplete signature, HTTP error) is
+    a real fault to fix; a timeout/connect failure at startup
+    is usually the signer still coming up and the first real
+    page simply signs cold."""
+    message = str(exc)
+    if "signer incomplete" in message:
+        return "signer-incomplete"
+    status = getattr(getattr(exc, "response", None),
+                     "status_code", None)
+    if isinstance(status, int):
+        return f"signer-http-{status}"
+    name = type(exc).__name__
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) \
+            or "Timeout" in name:
+        return "transient-timeout"
+    if isinstance(exc, (ConnectionError, OSError)) \
+            or "Connect" in name:
+        return "transient-connect"
+    return "error"
+
+
 async def warm_account() -> bool:
     """Restore the saved session at process startup, off the
     first tap.
@@ -2515,9 +2538,16 @@ async def warm_account() -> bool:
     try:
         if account.context:
             await account._cookie_header()
-    except Exception:
-        log.warning('qishui account warm cookie refill failed',
-                    exc_info=True)
+    except Exception as exc:
+        # One line, no traceback: warm is best-effort at every
+        # startup, and a full traceback per boot (500+ lines
+        # with chained signer/transport frames) buried the log
+        # lines that matter. kind= distinguishes a real signer
+        # fault from a startup transient.
+        log.warning('qishui account warm cookie refill failed '
+                    'kind=%s error=%s: %s',
+                    _warm_failure_kind(exc), type(exc).__name__,
+                    str(exc).replace("\n", " ")[:160])
     # One throwaway signature warms the signer client/process
     # (sign_ms=582 cold, 40-107ms warm). No cookie rides along:
     # the signer only signs the URL/body shape. A warm failure
@@ -2534,11 +2564,13 @@ async def warm_account() -> bool:
              'Content-Type': 'application/json; charset=utf-8'},
             method='POST', body='{}')
         sign_ms = int((time.monotonic() - sign_started) * 1000)
-    except Exception:
+    except Exception as exc:
         account._sign_failed_at = cooldown_before
         sign_ms = -1
-        log.warning('qishui account warm signer failed; '
-                    'first page signs cold', exc_info=True)
+        log.warning('qishui account warm signer failed kind=%s '
+                    'error=%s: %s; first page signs cold',
+                    _warm_failure_kind(exc), type(exc).__name__,
+                    str(exc).replace("\n", " ")[:160])
     log.info('qishui account warm ready ms=%d sign_ms=%d',
              int((time.monotonic() - started) * 1000), sign_ms)
     return True

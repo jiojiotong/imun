@@ -10,10 +10,12 @@ race falls back to other sources instead of playing a trial clip.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -33,41 +35,147 @@ QUALITY_FLOOR = {"128k": 96_000, "320k": 200_000, "flac": 700_000,
 QUALITY_ORDER = ["128k", "320k", "flac", "flac24bit"]
 
 _token_cache: str | None = None
+_token_lock = threading.Lock()
 _hits: dict[str, deque] = defaultdict(deque)
+# Last auth-failure log time per client, so a guessing flood is
+# visible without one log line per attempt.
+_auth_fail_logged: dict[str, float] = {}
 _lock = asyncio.Lock()
 # Short URL cache: CDN links are signed per request but stay valid a
 # while; racing tiers ask for the same track seconds apart.
 _cache: dict[str, tuple[float, list]] = {}
 
 
+@contextlib.contextmanager
+def _token_file_lock():
+    """Cross-process lock around token read/generate.
+
+    Two workers (or a worker plus an admin script) racing first
+    use used to both generate and truncate-write the file, so
+    the script injected with one token could be served by a
+    process holding the other. flock on a sidecar file makes
+    read-or-create one atomic step; the in-process lock in
+    own_token covers threads. Best-effort where flock is
+    unavailable: the O_EXCL create below still prevents a
+    silent overwrite."""
+    lock_path = TOKEN_PATH.with_name(TOKEN_PATH.name + ".lock")
+    try:
+        TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        import fcntl
+        handle = open(lock_path, "a+")
+    except (ImportError, OSError):
+        yield
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _read_token_file() -> str:
+    try:
+        return TOKEN_PATH.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _create_token_file(value: str) -> bool:
+    """Atomically create the token file; False if it appeared."""
+    try:
+        fd = os.open(TOKEN_PATH,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, (value + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _replace_token_file(value: str) -> None:
+    """Atomically replace a corrupt/short token file (0600)."""
+    tmp = TOKEN_PATH.with_name(
+        f".{TOKEN_PATH.name}.{os.getpid()}."
+        f"{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (value + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, TOKEN_PATH)
+
+
 def own_token() -> str:
-    """The bearer token, from env or the 0600 file (created once)."""
+    """The bearer token, from env or the 0600 file (created once).
+
+    Thread- and process-safe: concurrent first callers all end
+    up with the one token that landed in the file, never two
+    divergent generations."""
     global _token_cache
     if _token_cache:
         return _token_cache
-    env = os.getenv("IMUN_OWN_SOURCE_TOKEN", "").strip()
-    if env:
-        _token_cache = env
-        return env
-    try:
-        value = TOKEN_PATH.read_text().strip()
-    except OSError:
-        value = ""
-    if len(value) < 24:
-        value = secrets.token_urlsafe(32)
-        TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, (value + "\n").encode())
-        finally:
-            os.close(fd)
-        log.info("own source token generated at %s", TOKEN_PATH)
-    _token_cache = value
-    return value
+    with _token_lock:
+        if _token_cache:
+            return _token_cache
+        env = os.getenv("IMUN_OWN_SOURCE_TOKEN", "").strip()
+        if env:
+            _token_cache = env
+            return env
+        with _token_file_lock():
+            value = _read_token_file()
+            if len(value) < 24:
+                generated = secrets.token_urlsafe(32)
+                if value or TOKEN_PATH.exists():
+                    # Present but unusable (truncated/corrupt):
+                    # replace atomically, never truncate in
+                    # place where a reader could see half a
+                    # token.
+                    _replace_token_file(generated)
+                    value = generated
+                elif _create_token_file(generated):
+                    value = generated
+                else:
+                    # Lost the create race despite the lock
+                    # (flock unavailable): the winner's token
+                    # is the token.
+                    value = _read_token_file()
+                    if len(value) < 24:
+                        _replace_token_file(generated)
+                        value = generated
+                log.info("own source token generated at %s",
+                         TOKEN_PATH)
+        _token_cache = value
+        return value
+
+
+def _prune_hits(now: float, window: float) -> None:
+    """Drop rate-limit buckets whose hits all expired.
+
+    _hits is keyed by client IP (authfail:/ok:): without a
+    sweep every distinct source IP ever seen pinned an entry
+    for the process lifetime."""
+    stale = [key for key, bucket in _hits.items()
+             if not bucket or bucket[-1] <= now - window]
+    for key in stale:
+        del _hits[key]
+    stale_logs = [key for key, at in _auth_fail_logged.items()
+                  if at <= now - 3600]
+    for key in stale_logs:
+        del _auth_fail_logged[key]
 
 
 def _rate_ok(key: str, limit: int, window: float = 60.0) -> bool:
     now = time.monotonic()
+    if len(_hits) > 512:
+        _prune_hits(now, window)
     bucket = _hits[key]
     while bucket and bucket[0] <= now - window:
         bucket.popleft()
@@ -75,6 +183,21 @@ def _rate_ok(key: str, limit: int, window: float = 60.0) -> bool:
         return False
     bucket.append(now)
     return True
+
+
+def _log_auth_failure(client: str, reason: str,
+                      rate_limited: bool) -> None:
+    """Auth failures are logged (client + reason only, never
+    the presented token), throttled to one line per client per
+    minute so guessing floods stay visible, not deafening."""
+    now = time.monotonic()
+    if len(_auth_fail_logged) > 512:
+        _prune_hits(now, 60.0)
+    if now - _auth_fail_logged.get(client, 0.0) < 60:
+        return
+    _auth_fail_logged[client] = now
+    log.warning("own source auth failed client=%s reason=%s "
+                "rate_limited=%s", client, reason, rate_limited)
 
 
 def pick_stream(streams: list, quality: str):
@@ -111,7 +234,11 @@ async def qs_music_url(request: Request, body: MusicUrlRequest):
     auth = request.headers.get("authorization", "")
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     if not token or not hmac.compare_digest(token, own_token()):
-        if not _rate_ok(f"authfail:{client}", 30):
+        limited = not _rate_ok(f"authfail:{client}", 30)
+        _log_auth_failure(client,
+                          "missing" if not token else "mismatch",
+                          limited)
+        if limited:
             return JSONResponse({"error": "rate limited"}, status_code=429)
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not _rate_ok(f"ok:{client}", 120):

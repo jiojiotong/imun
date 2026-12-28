@@ -198,8 +198,12 @@ class OccupancyTests(unittest.IsolatedAsyncioTestCase):
 
     def test_unsupported_probe_interval_stretches_with_streak(self):
         source = {"id": 201, "name": "s201", "script_hash": "h201"}
+        # At the long-bench streak there is no half-open
+        # probe inside the 7-day bench at all.
         expected = {1: 60, 2: 120, 3: 240, 4: 480, 5: 960,
-                    6: 1800, 14: 1800}
+                    6: 1800, 9: 1800,
+                    10: R.SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS,
+                    14: R.SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS}
         for streak, seconds in expected.items():
             R._search_unsupported_streak[
                 (201, "h201", "tx", "search")] = streak

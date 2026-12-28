@@ -104,9 +104,19 @@ class Pass1FakeTierTest(StateMixin):
         source = {"id": 1, "name": "s", "script_hash": "h"}
         R._note_fake_tier(source, "wy", "flac", "320k", "A")
         entry = R._fake_tier[(1, "h", "wy")]["flac"]
+        # Strike memory outlives the bench: a repeat fake just
+        # past the bench still counts as the second strike.
         entry["last_at"] = time.monotonic() - (
             R.FAKE_TIER_BENCH_SECONDS + 1)
+        entry["until"] = 0.0
         R._note_fake_tier(source, "wy", "flac", "320k", "B")
+        self.assertEqual(entry["strikes"], 2)
+        self.assertTrue(R._fake_tier_benched(source, "wy", "flac"))
+        # Past the strike memory it is a lone strike again.
+        entry["last_at"] = time.monotonic() - (
+            R.FAKE_TIER_STRIKE_MEMORY_SECONDS + 1)
+        entry["until"] = 0.0
+        R._note_fake_tier(source, "wy", "flac", "320k", "C")
         self.assertEqual(entry["strikes"], 1)
         self.assertFalse(R._fake_tier_benched(source, "wy", "flac"))
 

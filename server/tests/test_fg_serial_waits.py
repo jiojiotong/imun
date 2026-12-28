@@ -246,28 +246,38 @@ class QsFirstTests(StateMixin):
             if client is not None and client is not saved:
                 client.close()
 
-    def test_qs_confirmed_does_not_wait_higher_tier(self):
-        # qs 320k live at ~0.15s; a cross-platform flac would
-        # land at 0.5s, inside the background grace/exposure.
-        # qs wins outright now, race ends at the qs win.
-        async def run():
+    def test_qs_low_win_waits_short_grace_for_higher_tier(self):
+        # qs 320k live at ~0.15s; a cross-platform flac lands
+        # at ~0.5s. The qs win no longer breaks outright over
+        # a pending higher tier: the short background grace
+        # (1.2s, no 4.5s exposure floor) lets the flac win.
+        async def run(flac_sleep):
             t0 = time.monotonic()
             buckets = {
                 0: [cand(2, "flac", 0, 0.0, platform="kw")],
                 2: [cand(1, "320k", 2, 0.0, platform="qs")]}
             behaviour = lambda i, t: (  # noqa: E731
                 (0.1, "https://cdn.example/x.mp3") if t == "320k"
-                else (0.45, "https://cdn.example/x.flac"))
+                else (flac_sleep, "https://cdn.example/x.flac"))
             with patch.object(R.pool, "call",
                               fake_pool(behaviour)), \
                     patch.object(R, "_probe", ok_probe):
                 outcome = await R._race_buckets(
                     buckets, req(), t0 + 9, [], background=True)
             return outcome, time.monotonic() - t0
-        outcome, elapsed = asyncio.run(run())
+        outcome, elapsed = asyncio.run(run(0.45))
+        self.assertEqual(outcome[0].platform, "kw")
+        self.assertEqual(outcome[0].token, "flac")
+        self.assertLess(elapsed, 1.0, elapsed)
+        # Flac slower than the short grace: qs settles at the
+        # grace, far inside the 4.5s exposure floor a non-qs
+        # low win would have held.
+        outcome, elapsed = asyncio.run(run(3.0))
         self.assertEqual(outcome[0].platform, "qs")
         self.assertEqual(outcome[0].token, "320k")
-        self.assertLess(elapsed, 0.4, elapsed)
+        self.assertLess(elapsed, 2.0, elapsed)
+        self.assertGreaterEqual(
+            elapsed, R.QS_BACKGROUND_HIGHER_TIER_GRACE)
 
 
 class QsPhaseDelayTests(StateMixin):

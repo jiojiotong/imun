@@ -862,7 +862,8 @@ class _Worker:
                     message.get("url"), message.get("method"),
                     message.get("headers"), body, message.get("form"),
                     message.get("formData"), bool(message.get("binary")),
-                    message.get("timeout") or 0)
+                    message.get("timeout") or 0,
+                    source_id=self.source_id)
             try:
                 concurrent = FORWARD_EXECUTOR.submit(
                     fetch,

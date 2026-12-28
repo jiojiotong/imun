@@ -175,7 +175,8 @@ FAKE_TIER_STRIKES = 2       # proven claimed>actual verdicts on
                                 # the fake, and its fast 320k bytes
                                 # armed the grace clock against the
                                 # genuine flac24bit candidate.
-FAKE_TIER_BENCH_SECONDS = 1800  # the proven-fake claimed tier
+FAKE_TIER_BENCH_SECONDS = 24 * 3600
+                                # the proven-fake claimed tier
                                 # is not raced for this source+
                                 # platform; every other tier still
                                 # races (the flac it really serves
@@ -183,7 +184,19 @@ FAKE_TIER_BENCH_SECONDS = 1800  # the proven-fake claimed tier
                                 # at that tier clears its strikes
                                 # and bench at once; a genuine
                                 # lower tier clears nothing above
-                                # itself.
+                                # itself. 1800s expired during any
+                                # idle half hour, so the fake tier
+                                # re-entered the first wave on the
+                                # next listening session and paid
+                                # the same verdict again.
+FAKE_TIER_STRIKE_MEMORY_SECONDS = 7 * 86400
+                                # strikes outlive the bench: a
+                                # repeat fake days later is the
+                                # same pattern, not a fresh lone
+                                # catalogue gap. Only a genuine
+                                # delivery (or a script-hash
+                                # change, part of the key) clears
+                                # them sooner.
 WAVE_DELAY = 1.0                  # second wave only if first wave has not won by then
 BACKGROUND_WAVE_DELAY = 0.35      # prefetch/upgrade: a second-wave flac
                                 # source (index>=4 or demoted) launching
@@ -219,9 +232,38 @@ UPGRADE_TOTAL_BUDGET = 20.0     # upgrade: file lookup (2s) + identity
 LOAD_DEADLINE = 1.5                        # only for sources with no declared capabilities
 CANDIDATE_TIMEOUT = 5.0                    # server upstreams are slower than phone-local
 PROBE_TIMEOUT = 1.0
+QS_PROBE_TIMEOUT = 1.8          # qs foreground only: the Qishui CDN
+                                # cold probe measured 2.48s (0.26s
+                                # on keepalive reuse), so the 1.0s
+                                # cap left 7/8 cold qs winners
+                                # unconfirmed and every one then
+                                # paid the 0.7s fallback grace for
+                                # nothing. 1.8s confirms the warm-
+                                # ish band inside the race; the
+                                # truly cold tail still falls back
+                                # unconfirmed. Other platforms keep
+                                # 1.0s, background keeps 2.0s, and
+                                # the race budget still caps it --
+                                # the extra wait is only spent when
+                                # qs is the candidate in hand.
 BACKGROUND_PROBE_TIMEOUT = 2.0  # prefetch has no listener waiting: a slow
                                 # CDN probe must not turn a playable
                                 # address into an unconfirmed fallback
+QS_HIGHER_TIER_GRACE = 0.5      # a confirmed qs win BELOW the best
+                                # pending tier no longer ends the
+                                # race outright: a 128k-only qs
+                                # source (or a demoted fake
+                                # flac24bit) confirming first used
+                                # to cut a genuine flac already in
+                                # flight. It gets this short grace
+                                # to confirm; a qs win at the best
+                                # pending tier still wins at once.
+QS_BACKGROUND_HIGHER_TIER_GRACE = 1.2
+                                # prefetch: the normal tier grace,
+                                # but without the 4.5s exposure
+                                # floor -- qs direct still settles
+                                # fast, it just may not pre-empt a
+                                # higher tier already racing.
 FALLBACK_GRACE = 0.7   # unconfirmed address wins if nothing confirms within this
 PHASE_FALLBACK_GRACE = 0.5  # sibling phase's extra grace after a fallback;
                             # stacked on FALLBACK_GRACE it used to hold an
@@ -515,6 +557,17 @@ SEARCH_UNSUPPORTED_PROVEN_STREAK = 3  # consecutive unsupported
                                    # so recovery is bench expiry or a
                                    # script-hash change, not a
                                    # half-open drumbeat
+SEARCH_UNSUPPORTED_LONG_STREAK = 10
+                                   # at/above this many consecutive
+                                   # unsupported verdicts the bench
+                                   # stops being 1800s: production
+                                   # 裤佬 reached streak 55 by being
+                                   # re-probed every 30 minutes for
+                                   # a capability it provably does
+                                   # not have. Recovery is the long
+                                   # bench below or a script-hash
+                                   # change (the hash is in the key).
+SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS = 7 * 86400
 HEDGE_MIN_WINDOW_SECONDS = 1.6     # a hedge launched with less than
                                    # this left before the keyword cap
                                    # cannot answer (kw search takes
@@ -1819,6 +1872,47 @@ def _is_search_unsupported(exc):
     return bool(_SEARCH_UNSUPPORTED_RE.search(str(exc)))
 
 
+_QUALITY_REFUSAL_RE = re.compile(
+    # A musicUrl refusal naming the QUALITY itself: the script
+    # was asked for a tier above what it serves and errors
+    # instead of returning the lower-tier address (which the
+    # probe would demote and strike). Song/region/VIP refusals
+    # ("不支持播放", "地区不支持", "需要会员") are not tier
+    # verdicts and must not strike.
+    r"不支持[^，。;；]{0,6}(?:音质|无损|高品质|flac|320k|128k)"
+    r"|(?:音质|无损|高品质|flac)[^，。;；]{0,6}(?:不支持|不可用|不存在|无此|没有)"
+    r"|(?:该|此)?音质(?:不可用|不存在|无|没有)"
+    r"|无(?:此|该)?音质|没有(?:此|该)?音质"
+    r"|(?:quality|lossless|flac)[^a-z]{0,4}"
+    r"(?:not supported|unsupported|unavailable)"
+    r"|(?:unsupported|not support(?:ed)?)[^a-z]{0,4}"
+    r"(?:quality|lossless|flac)",
+    re.I)
+
+
+def _note_downgrade_refusal(candidate, req, exc):
+    """Strike a claimed tier the script refuses by name.
+
+    Returning lower-tier bytes for a claimed tier strikes via
+    _demote_to_actual; erroring "不支持该音质" for the same
+    claim struck nothing, so the source kept its first-wave
+    slot at a tier it never serves and paid a dead call on
+    every song. Same distinct-song accounting as a proven
+    fake: one song may lack the tier upstream, a pattern
+    benches it. The actual tier is unknown -- the cap records
+    the tier below the claim, the most it could serve."""
+    claimed = candidate.claimed_token
+    if candidate.undeclared or claimed not in TOKEN_ORDER:
+        return False
+    index = TOKEN_ORDER.index(claimed)
+    if index == 0 or not _QUALITY_REFUSAL_RE.search(str(exc)):
+        return False
+    _note_fake_tier(candidate.source, candidate.platform,
+                    claimed, TOKEN_ORDER[index - 1],
+                    _identity_key(req, include_duration=False))
+    return True
+
+
 def _search_effective_actions(actions):
     """Spellings to try for one declared searcher, best first.
 
@@ -1836,13 +1930,31 @@ def _search_effective_actions(actions):
     return ()
 
 
+def _search_unsupported_until_effective(key):
+    """Bench expiry for one unsupported key, long-bench aware.
+
+    A streak already at SEARCH_UNSUPPORTED_LONG_STREAK when the
+    long bench landed (production streak 55, benched 1800s at a
+    time) is extended from its last note without paying one
+    more probe to learn what 55 verdicts already proved."""
+    until = _search_unsupported_until.get(key, 0)
+    if _search_unsupported_streak.get(key, 0) >= \
+            SEARCH_UNSUPPORTED_LONG_STREAK:
+        noted = _search_bench_noted_at.get(key + ("unsupported",))
+        if noted is not None:
+            until = max(
+                until,
+                noted + SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS)
+    return until
+
+
 def _search_unsupported_benched(source, platform, action, now=None):
     _load_bench()
     if now is None:
         now = time.monotonic()
-    return _search_unsupported_until.get(
+    return _search_unsupported_until_effective(
         (source["id"], source.get("script_hash"), platform,
-         action), 0) > now
+         action)) > now
 
 
 def _search_unsupported_streak_value(source, platform, actions):
@@ -1881,6 +1993,12 @@ def _bench_probe_after(source, platform, kind, action=None):
     # streak-14 searcher (production 裤佬SVIP) every 8 minutes
     # inside its 30-minute bench, forever. Slow/error are
     # capable searchers recovering and keep the 480s cap.
+    # At the long-bench streak there is no half-open at all:
+    # the probe interval IS the long bench, so a depleted pool
+    # cannot resurrect a streak-55 searcher inside it.
+    if kind == "unsupported" and streak >= \
+            SEARCH_UNSUPPORTED_LONG_STREAK:
+        return SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS
     cap = (SEARCH_UNSUPPORTED_COOLDOWN_SECONDS
            if kind == "unsupported"
            else SEARCH_BENCH_PROBE_MAX_SECONDS)
@@ -1966,6 +2084,8 @@ def _note_search_unsupported(source, platform, action):
     _search_unsupported_streak[key] = streak
     duration = (SEARCH_UNSUPPORTED_FIRST_COOLDOWN_SECONDS
                 if streak == 1
+                else SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS
+                if streak >= SEARCH_UNSUPPORTED_LONG_STREAK
                 else SEARCH_UNSUPPORTED_COOLDOWN_SECONDS)
     _search_unsupported_until[key] = now + duration
     _search_bench_noted_at[key + ("unsupported",)] = now
@@ -2221,11 +2341,11 @@ def _note_fake_tier(source, platform, claimed, actual, title):
             "strikes": 0, "cap": actual, "until": 0.0,
             "songs": {}, "last_at": now})
         if entry["until"] <= now and now - entry.get(
-                "last_at", now) > FAKE_TIER_BENCH_SECONDS:
+                "last_at", now) > FAKE_TIER_STRIKE_MEMORY_SECONDS:
             # A lone strike from long ago is not a pattern with
-            # today's fake: the bench spell is also the strike
-            # memory. (A repeat fake right after a bench expires
-            # still re-benches at once -- last_at is fresh then.)
+            # today's fake. The memory outlives the bench: a
+            # repeat fake after an idle day still re-benches at
+            # once instead of starting the count over.
             entry["strikes"] = 0
             entry["songs"] = {}
         songs = entry.setdefault("songs", {})
@@ -2303,7 +2423,10 @@ def _fake_tier_benched(source, platform, token):
 # health/identity, load-once, debounced write; monotonic
 # expiries convert through wall clock, capped at the longest
 # bench any of these tables can hold.
-_BENCH_MAX_SECONDS = 1800.0
+# Longest bench any table can hold: the unsupported long
+# bench (fake tier is 24h). A smaller cap silently dropped
+# those expiries on restart, resurrecting proven verdicts.
+_BENCH_MAX_SECONDS = float(SEARCH_UNSUPPORTED_LONG_COOLDOWN_SECONDS)
 
 
 def _bench_path():
@@ -2441,7 +2564,7 @@ def _load_bench_locked():
         strikes = streak_of(row[4])
         last = mono(row[7])
         if not strikes or last is None \
-                or now_mono - last > FAKE_TIER_BENCH_SECONDS:
+                or now_mono - last > FAKE_TIER_STRIKE_MEMORY_SECONDS:
             continue
         songs = {}
         if isinstance(row[8], list):
@@ -2562,7 +2685,10 @@ def _bench_snapshot():
     unsupported = []
     for key in set(_search_unsupported_until) | \
             set(_search_unsupported_streak):
-        exp = _search_unsupported_until.get(key, 0)
+        # Effective expiry: a long-bench streak extended from
+        # its note must persist as the long bench, or a restart
+        # after the old 1800s expiry resurrects the searcher.
+        exp = _search_unsupported_until_effective(key)
         if exp <= now_mono and key not in \
                 _search_unsupported_streak:
             continue
@@ -2599,7 +2725,7 @@ def _bench_snapshot():
         host_items = list(_dead_hosts.items())
     for key, tier, entry in fake_items:
         if now_mono - entry.get("last_at", 0) \
-                > FAKE_TIER_BENCH_SECONDS:
+                > FAKE_TIER_STRIKE_MEMORY_SECONDS:
             continue
         fake.append([key[0], key[1], key[2], tier,
                      entry.get("strikes", 0), entry.get("cap"),
@@ -3691,6 +3817,10 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
     # field buys nothing; the sibling phase may still hold the
     # desired tier and its own delays apply there).
     upgrade_delays = tier_delays is UPGRADE_TIER_LAUNCH_DELAYS
+    # Kept before the no-desired-tier reset below: qs launch
+    # slimming must know this is an upgrade hunt even when no
+    # desired tier is present in this bucket set.
+    qs_upgrade = upgrade_delays
     desired_tokens = (("flac", "flac24bit") if req.quality == "auto"
                       else (req.quality,))
     present_tokens = {c.token for bucket in buckets.values()
@@ -3773,14 +3903,35 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                 # 128k/flac24bit wait 1.2s -- release_delayed
                 # wakes them early if the real tiers all fail,
                 # and a confirmed qs win ends the race before
-                # they ever fire. Explicit quality and the
-                # upgrade hunt keep their desired tier at 0.
-                if upgrade_delays or candidate.token in (
-                        ("flac", "320k") if req.quality == "auto"
-                        else (req.quality, "320k")):
-                    candidate.delay = 0.0
+                # they ever fire.
+                # Explicit flac24bit launches flac beside it,
+                # NOT 320k: the old (desired, 320k) pair left
+                # the genuine flac asleep for 1.2s while the
+                # 320k confirmed and ended the race -- the
+                # listener asked for the top tier and got the
+                # fallback the fake flac24bit already yields.
+                # The upgrade hunt launches only its desired
+                # real tier: upgrade_delays used to exempt qs
+                # from slimming entirely, firing all four
+                # tiers at t=0 on the one backend the slimming
+                # exists to protect. Fake/low tiers wait 1.2s
+                # and release early if the desired tier fails.
+                if qs_upgrade:
+                    qs_immediate = {
+                        "auto": ("flac",),
+                        "flac24bit": ("flac24bit",),
+                        "flac": ("flac",),
+                        "320k": ("320k",),
+                        "128k": ("128k",),
+                    }[req.quality]
+                elif req.quality in ("auto", "flac"):
+                    qs_immediate = ("flac", "320k")
+                elif req.quality == "flac24bit":
+                    qs_immediate = ("flac24bit", "flac")
                 else:
-                    candidate.delay = 1.2
+                    qs_immediate = (req.quality,)
+                candidate.delay = 0.0 if candidate.token in \
+                    qs_immediate else 1.2
     # A qs source declaring ONLY a delayed tier (Feichangdao
     # qs is 128k-only) must not sit out the delay: it is that
     # source's whole qs offer.
@@ -3792,7 +3943,12 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                     candidate.source["id"], []).append(candidate)
     for group in qs_by_source.values():
         if all(c.delay > 0 for c in group):
-            min(group, key=lambda c: c.rank).delay = 0.0
+            # Prefer a real tier over the claimed fake one:
+            # an upgrade source declaring only flac24bit+320k
+            # used to launch the fake first by rank.
+            real = [c for c in group
+                    if c.token in ("flac", "320k")]
+            min(real or group, key=lambda c: c.rank).delay = 0.0
     return buckets
 
 
@@ -4196,7 +4352,9 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             return ("unreachable", url, "验活未确认",
                     int((time.monotonic() - started) * 1000))
         verdict = await _probe(url, req.duration_ms, min(
-            BACKGROUND_PROBE_TIMEOUT if background else PROBE_TIMEOUT,
+            BACKGROUND_PROBE_TIMEOUT if background
+            else QS_PROBE_TIMEOUT if candidate.platform == "qs"
+            else PROBE_TIMEOUT,
             remaining))
         ms = int((time.monotonic() - started) * 1000)
         if verdict.get("ok"):
@@ -4237,6 +4395,7 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
         if _is_busy(exc):
             return ("busy", "", "音源繁忙",
                     int((time.monotonic() - started) * 1000))
+        _note_downgrade_refusal(candidate, req, exc)
         return ("dead", "", _clean_reason(exc),
                 int((time.monotonic() - started) * 1000))
     except Exception as exc:
@@ -4494,21 +4653,49 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
             now = time.monotonic()
             if live:
                 best_rank = min(item[0] for item in live)
-                if not prefer_tier_over_confirmed and any(
-                        item[3][0].platform == "qs"
-                        for item in live):
-                    # qs confirmed wins outright (owner decision
-                    # 2026-12-27): no tier grace/exposure floor
-                    # holding it for a claimed higher tier --
-                    # in the carried race that higher tier is
-                    # usually Molan's own fake flac. Upgrade
-                    # (prefer_tier_over_confirmed) still waits.
-                    break
                 if not any(c.rank < best_rank for c in pending.values()):
+                    # Best confirmed tier is at/above everything
+                    # still racing -- a qs win here (owner
+                    # decision 2026-12-27, qs direct first)
+                    # wins at once, no grace owed.
                     break
+                # A qs win BELOW a pending higher tier used to
+                # break outright regardless of rank: a 128k-only
+                # qs source, or Molan's fake flac24bit demoted
+                # to 320k, confirming first cut a genuine flac
+                # already in flight. It now gets only a short
+                # grace (no exposure floor) for that higher
+                # tier to confirm. A non-qs best win keeps the
+                # normal grace/exposure below, and the upgrade
+                # hunt (prefer_tier_over_confirmed) is exempt.
+                qs_grace_end = None
+                if not prefer_tier_over_confirmed:
+                    best_items = [item for item in live
+                                  if item[0] == best_rank]
+                    if all(item[3][0].platform == "qs"
+                           for item in best_items):
+                        grace = (QS_HIGHER_TIER_GRACE
+                                 if not background
+                                 or queue_pressure()
+                                 else QS_BACKGROUND_HIGHER_TIER_GRACE)
+                        qs_grace_end = min(
+                            item[1] for item in best_items) + grace
+                        if now >= qs_grace_end:
+                            break
+                        # Judge the higher tier, do not let it
+                        # sleep through the short grace in its
+                        # launch delay (second wave / qs tier
+                        # slimming): release it now.
+                        for candidate in pending.values():
+                            if candidate.rank < best_rank and \
+                                    candidate.launch_event \
+                                    is not None:
+                                candidate.launch_event.set()
                 if grace_since is None:
                     grace_since = min(item[1] for item in live)
-                if pressure_shrinkable:
+                if qs_grace_end is not None:
+                    grace_end = qs_grace_end
+                elif pressure_shrinkable:
                     # Recompute from the current pending set +
                     # current pressure every wake: promotion
                     # (earliest higher candidate gone) can push
@@ -5757,9 +5944,9 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
                 # EVERY spelling's bench is old enough: probing
                 # re-asks the first spelling, then the second.
                 until = min(
-                    _search_unsupported_until.get(
+                    _search_unsupported_until_effective(
                         (source["id"], source.get("script_hash"),
-                         platform, a), now)
+                         platform, a)) or now
                     for a in effective)
                 aged = all(
                     _bench_probe_aged(source, platform,
@@ -7424,8 +7611,33 @@ def _dedupe_key(req, upgrade=False):
     # exists to prevent. Title core + version + artist already
     # identify the take for a concurrent merge; the caches
     # keep their duration checks on hits.
-    return (f"{_identity_key(req, include_duration=False)}"
-            f"|{req.quality}|{'u' if upgrade else ''}")
+    #
+    # Quality is bucketed, not literal: catalog warm runs auto
+    # and the client's next-track prefetch runs explicit flac
+    # for the same song, and the two keys ran the whole race
+    # twice. Auto's desired tier IS flac, so they merge.
+    # Explicit low tiers (320k/128k) and flac24bit keep their
+    # own keys -- an auto race must not swallow a request that
+    # asked for a different ceiling. A foreground explicit
+    # flac follower that inherits an auto leader's flac24bit
+    # body is guarded in _resolve_track (above-ceiling).
+    #
+    # A carried qs ID identifies the recording by itself: the
+    # warm item's artist metadata may be empty (identity then
+    # fell back to the carried ID) while the client's carries
+    # the artist, and title version tags can differ between
+    # the two spellings of one catalog entry -- both forked
+    # the key for one recording. Non-qs requests keep the
+    # title/artist identity, so same-title different-artist
+    # takes still never merge.
+    carried = _carried_ids(req)
+    if carried.get("qs"):
+        identity = f"qs:{carried['qs']}"
+    else:
+        identity = _identity_key(req, include_duration=False)
+    quality = "flac" if req.quality in ("auto", "flac") \
+        else req.quality
+    return f"{identity}|{quality}|{'u' if upgrade else ''}"
 
 
 async def _resolve_track(req, user_id, log=True, background=False,
@@ -7691,6 +7903,34 @@ async def _resolve_track(req, user_id, log=True, background=False,
         # the own-race branch without a result being collected.
         status, body = 404, {
             "detail": "全部音源都没有返回可播地址", "attempts": []}
+    if status == 200 and not background and not leader \
+            and not own_raced and req.quality != "auto" \
+            and body.get("quality") in TOKEN_ORDER \
+            and TOKEN_ORDER.index(body["quality"]) \
+            > TOKEN_ORDER.index(req.quality):
+        # Auto and explicit flac share a dedupe bucket now: an
+        # auto leader can land flac24bit, above an explicit
+        # flac follower's ceiling (its own race and the caches
+        # never serve above the asked tier). Race our own
+        # resolve inside the remaining budget; only if that
+        # fails is the above-ceiling body served rather than
+        # no playback at all.
+        remaining = started + TOTAL_BUDGET - time.monotonic()
+        if remaining > 0.5:
+            own_task, _registered = register_own_race(remaining)
+            try:
+                own_status, own_body = await asyncio.wait_for(
+                    asyncio.shield(own_task), remaining)
+            except asyncio.TimeoutError:
+                own_status, own_body = None, None
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                own_status, own_body = None, None
+            finally:
+                release_own_race(own_task)
+            if own_status == 200:
+                status, body = own_status, own_body
     if not background and status == 200:
         # Closest proxy for "now playing": keep this song's
         # queued whole-song download alive when the next
@@ -8501,29 +8741,50 @@ async def _resolve_track_inner(req, user_id, background=False,
             if confirmed:
                 best = min(confirmed,
                            key=lambda o: (o[0].rank, o[3]))
+                # qs direct first (owner decision 2026-12-27),
+                # but a below-desired qs win no longer cancels
+                # the sibling phase outright: the identity
+                # phase may already be racing a genuine flac.
+                # It gets the same short grace as inside a
+                # race -- not the background exposure floor,
+                # and not zero. A desired-tier qs win still
+                # breaks at once via _below_desired. Upgrade
+                # still waits the sibling out entirely.
+                qs_below = (not upgrade
+                            and best[0].platform == "qs"
+                            and _below_desired(req, best[0].token))
                 if not pending \
                         or not _below_desired(req, best[0].token) \
-                        or (phase_grace is None and not upgrade) \
-                        or (not upgrade
-                            and best[0].platform == "qs"):
-                    # qs confirmed wins outright (owner decision
-                    # 2026-12-27): no cross-phase higher-tier
-                    # grace holding playback/prefetch for a
-                    # cross-platform flac. Upgrade still waits
-                    # the sibling out -- hunting that tier is
-                    # its whole job.
+                        or (phase_grace is None and not upgrade
+                            and not qs_below):
                     break
-                if phase_grace is not None:
+                grace = phase_grace
+                if qs_below:
+                    grace = (QS_BACKGROUND_HIGHER_TIER_GRACE
+                             if background
+                             else QS_HIGHER_TIER_GRACE)
+                    if background and _prefetch_queue_pressure():
+                        grace = QS_HIGHER_TIER_GRACE
+                if grace is not None:
+                    now = time.monotonic()
                     if fallback_deadline is None:
-                        fallback_since = time.monotonic()
-                        grace = phase_grace
+                        fallback_since = now
                         if background and not upgrade \
+                                and not qs_below \
                                 and _prefetch_queue_pressure():
                             grace = min(
                                 grace,
                                 BACKGROUND_PRESSURE_PHASE_GRACE)
                         fallback_deadline = fallback_since + grace
-                    elif time.monotonic() >= fallback_deadline:
+                    elif qs_below:
+                        # Shrink an earlier, longer sibling
+                        # deadline to the qs grace; never
+                        # extend one already running.
+                        fallback_deadline = min(
+                            fallback_deadline, now + grace)
+                        if now >= fallback_deadline:
+                            break
+                    elif now >= fallback_deadline:
                         break
                 continue
             if fallback_deadline is None and any(
@@ -9292,7 +9553,12 @@ def _prefetch_satisfied_key(req):
     # Global (no user): the address/file caches it guards are
     # global, and the server warm-up (user 0) satisfying a song
     # must also satisfy the client's rewarm of the same song.
-    return f"{_song_digest(req, include_duration=False)}|{req.quality}"
+    # The dedupe key carries the quality bucket (auto/flac
+    # merge) and qs-ID identity; _prefetch_satisfied_warm
+    # still re-checks the warm address against THIS request's
+    # quality, so a low auto win cannot satisfy explicit flac
+    # beyond what its own peek accepts.
+    return _dedupe_key(req)
 
 
 def _prefetch_satisfied_warm(req):
@@ -9371,16 +9637,15 @@ async def _already_cached(req):
 
 
 def _prefetch_key(req, user_id=None):
-    # Quality and user in the key: the digest alone made a 128k
-    # prefetch block an auto prefetch of the same song (reported
-    # inflight, never queued), and one user's queued prefetch
-    # reported another user's identical request inflight even
-    # though generation/stale-drop are per user.
-    # No-duration digest, matching the dedupe key: bucket-
-    # boundary duration jitter must not queue the same song
-    # twice under two prefetch keys either.
-    return (f"{user_id}|{_song_digest(req, include_duration=False)}"
-            f"|{req.quality}")
+    # User in the key: one user's queued prefetch reported
+    # another user's identical request inflight even though
+    # generation/stale-drop are per user. The song part is the
+    # dedupe key itself -- quality bucketed (auto/flac merge,
+    # explicit low tiers separate, so a 128k prefetch still
+    # cannot block an auto one), qs-ID identity, no duration
+    # bucket -- so the queue key and the race key can never
+    # fork apart again.
+    return f"{user_id}|{_dedupe_key(req)}"
 
 
 async def _prefetch_one(req, user_id, generation=0,

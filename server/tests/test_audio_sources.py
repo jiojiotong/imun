@@ -19,7 +19,8 @@ class AudioSourceTests(unittest.TestCase):
                            env={**os.environ, 'DATABASE_URL': f'sqlite:///{root}/audio.db',
                                 'REGISTER_ENABLED': 'true',
                                 'JWT_SECRET': secrets.token_urlsafe(44),
-                                'TEST_AUDIO_DIR': root})
+                                'TEST_AUDIO_DIR': root,
+                                'IMUN_SOURCE_UPDATE_STATE_FILE': root + '/update-state.json'})
 
 
 class ProbeHarnessTests(unittest.TestCase):
@@ -154,7 +155,9 @@ def exercise():
         assert first['created_at'].endswith('Z') and first['updated_at'].endswith('Z')
         assert set(first) == {'id', 'name', 'version', 'script', 'enabled',
                               'source_url', 'capabilities', 'created_at',
-                              'updated_at', 'script_sha256', 'git_blob_sha'}
+                              'updated_at', 'script_sha256', 'git_blob_sha',
+                              'update_check'}
+        assert first['update_check'] is None  # never auto-checked
         assert first['capabilities'] is None  # never probed: unknown
         assert len(first['script_sha256']) == 64 and len(first['git_blob_sha']) == 40
 
@@ -414,8 +417,9 @@ def exercise():
 
             # A non-GitHub https URL is a script direct link, not a bad
             # repository (covered in the direct-link section below).
-            for bad_repo in ('https://github.com/pdone/lx-music-source/tree/main',
-                             'https://github.com/pdone/lx-music-source?x=1',
+            # A /tree/<branch> address-bar URL names the same
+            # repository and is accepted (dig 71-80 r2).
+            for bad_repo in ('https://github.com/pdone/lx-music-source?x=1',
                              'https://github.com/onlyowner',
                              'owner/repo/extra',
                              '-bad/repo',

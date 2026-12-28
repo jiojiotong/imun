@@ -37,6 +37,7 @@ def _client(streams):
     account_qishui.track_streams = fake
     own_source._cache.clear()
     own_source._hits.clear()
+    own_source._auth_fail_logged.clear()
     app = FastAPI()
     app.include_router(own_source.router)
     return TestClient(app)
@@ -99,6 +100,87 @@ class OwnSourceTest(unittest.TestCase):
         r = c.post("/source/qs/music-url",
                    json={"track_id": "123"}, headers=AUTH)
         self.assertEqual(r.status_code, 429)
+
+
+class AuthLogAndPruneTest(unittest.TestCase):
+    def test_auth_failure_logged_without_token(self):
+        c = _client(PLAIN)
+        with self.assertLogs("imun.own_source", level="WARNING") \
+                as logs:
+            r = c.post("/source/qs/music-url",
+                       json={"track_id": "123"},
+                       headers={"Authorization":
+                                "Bearer wrong-secret-value"})
+        self.assertEqual(r.status_code, 401)
+        joined = "\n".join(logs.output)
+        self.assertIn("auth failed", joined)
+        self.assertIn("mismatch", joined)
+        self.assertNotIn("wrong-secret-value", joined)
+        # Throttled: a second failure within a minute from the
+        # same client adds no line.
+        with self.assertNoLogs("imun.own_source", level="WARNING"):
+            c.post("/source/qs/music-url",
+                   json={"track_id": "123"},
+                   headers={"Authorization": "Bearer nope-again"})
+
+    def test_rate_table_prunes_expired_ips(self):
+        own_source._hits.clear()
+        own_source._auth_fail_logged.clear()
+        import time as _time
+        stale = _time.monotonic() - 3600
+        for i in range(600):
+            own_source._hits[f"ok:10.0.0.{i}"].append(stale)
+        self.assertTrue(own_source._rate_ok("ok:192.0.2.1", 120))
+        # Sweep dropped every expired bucket.
+        self.assertEqual(list(own_source._hits), ["ok:192.0.2.1"])
+
+
+class TokenRaceTest(unittest.TestCase):
+    def setUp(self):
+        self._saved_path = own_source.TOKEN_PATH
+        self._saved_cache = own_source._token_cache
+        self._saved_env = os.environ.pop("IMUN_OWN_SOURCE_TOKEN",
+                                         None)
+        self.tmp = tempfile.mkdtemp(prefix="imun-own-token-")
+        from pathlib import Path
+        own_source.TOKEN_PATH = Path(self.tmp) / "own-source-token"
+        own_source._token_cache = None
+
+    def tearDown(self):
+        own_source.TOKEN_PATH = self._saved_path
+        own_source._token_cache = self._saved_cache
+        if self._saved_env is not None:
+            os.environ["IMUN_OWN_SOURCE_TOKEN"] = self._saved_env
+
+    def test_concurrent_first_use_one_token(self):
+        import threading
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(own_source.own_token()))
+            for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(set(results)), 1)
+        token = results[0]
+        self.assertGreaterEqual(len(token), 24)
+        self.assertEqual(
+            own_source.TOKEN_PATH.read_text().strip(), token)
+        self.assertEqual(
+            own_source.TOKEN_PATH.stat().st_mode & 0o777, 0o600)
+
+    def test_existing_valid_token_kept_corrupt_replaced(self):
+        own_source.TOKEN_PATH.write_text("x" * 40 + "\n")
+        self.assertEqual(own_source.own_token(), "x" * 40)
+        own_source._token_cache = None
+        own_source.TOKEN_PATH.write_text("short\n")
+        token = own_source.own_token()
+        self.assertGreaterEqual(len(token), 24)
+        self.assertEqual(
+            own_source.TOKEN_PATH.read_text().strip(), token)
+        self.assertEqual(
+            own_source.TOKEN_PATH.stat().st_mode & 0o777, 0o600)
 
 
 class ParseTest(unittest.TestCase):

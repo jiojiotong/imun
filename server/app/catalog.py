@@ -314,9 +314,24 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     # fails is stale for every kind (the refresh used to 502 away
     # a shelf that was inside its TTL). Serving stale is always
     # degraded, whatever the original draw was.
+    # Stale-while-revalidate for the shelves: an expired
+    # playlist shelf / radios entry (TTL shelf_seconds, 300s)
+    # used to revalidate synchronously in front of the tap --
+    # 1.2-1.4s cold every TTL expiry for a list the client
+    # already rendered. Serve the expired copy at once and
+    # refresh in the background (single-flight via _pending);
+    # the next tap gets the fresh draw. Explicit refresh still
+    # revalidates synchronously, no-cache still fetches
+    # synchronously, and an entry expired over an hour is too
+    # old to serve stale (same bound as stale-if-error below).
+    swr = bool(hit and not refresh
+               and hit[0] <= time.monotonic() < hit[0] + 3600
+               and len(key) >= 3
+               and (key[2] == 'list'
+                    or key[1:3] == ('qishui', 'radios')))
     stale = None
     if hit and (hit[0] > time.monotonic()
-                or (len(key) >= 3 and (key[2] == 'detail'
+                or (len(key) >= 3 and (key[2] in ('detail', 'list')
                                        or key[1:3] in (('qishui', 'radios'),
                                                        ('qishui', 'modes'))))):
         stale = hit[1]
@@ -327,6 +342,10 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # Pre-(rows,degraded) cache shape.
             stale = (stale, True)
     if key in _pending:
+        if swr and stale is not None:
+            # A revalidation is already in flight; the stale
+            # copy answers now instead of queueing behind it.
+            return stale
         if refresh:
             # A refresh joining a draw an ordinary request
             # started still observed its failure: without this
@@ -335,7 +354,7 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # next refresh tap re-hammered the upstream.
             _pending_refresh.add(key)
         return await asyncio.shield(_pending[key])
-    if len(_pending) >= 32:
+    if len(_pending) >= 32 and not swr:
         raise HTTPException(503, '目录繁忙，请稍后再试',
                             headers={'Retry-After': '2'})
 
@@ -445,6 +464,28 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             _pending.pop(key, None)
             _pending_refresh.discard(key)
 
+    if swr and stale is not None:
+        if len(_pending) < 32 and time.monotonic() \
+                - _refresh_failed.get(key, -3600.0) >= 30:
+            async def revalidate():
+                try:
+                    await perform()
+                except Exception as exc:
+                    # Nobody is waiting on this draw: stamp the
+                    # cooldown so the next tap serves stale
+                    # without respawning, and keep it to one
+                    # line (perform's stale-if-error paths
+                    # already returned quietly where they could).
+                    _refresh_failed[key] = time.monotonic()
+                    while len(_refresh_failed) > 128:
+                        _refresh_failed.pop(
+                            next(iter(_refresh_failed)))
+                    log.info('catalog background revalidate '
+                             'failed key=%s error=%s',
+                             key[1:], type(exc).__name__)
+
+            _pending[key] = asyncio.create_task(revalidate())
+        return stale
     task = asyncio.create_task(perform())
     _pending[key] = task
     return await asyncio.shield(task)
