@@ -1040,6 +1040,18 @@ def _drop_resolved(source_id, script=None):
     resolve.evict_resolved_for_source(source_id, digest)
 
 
+def _mark_source_due(source):
+    """Newly enabled source with a URL is due its first update
+    check now (source_updates.mark_due_now wakes the loop)."""
+    if source.enabled and (source.source_url or "").strip():
+        try:
+            from . import source_updates
+            source_updates.mark_due_now(source.id)
+        except Exception:
+            log.warning("mark source due failed id=%s",
+                        source.id, exc_info=True)
+
+
 # Audio-source writes are check-then-write (duplicate name/script,
 # same-name upgrade, edit-vs-toggle) from the sync threadpool with
 # no unique constraint behind them: two concurrent imports of the
@@ -1165,7 +1177,13 @@ def _store_imported(db, script, name, version, source_url, enabled,
         downgrade, warning = _downgrade_warning(previous_version, version)
         same_name.script = script
         same_name.version = version
-        same_name.source_url = source_url
+        # A paste import carries no source_url; overwriting
+        # with "" silently killed auto-update for sources
+        # whose URL cannot be re-entered in the UI (Hei's
+        # http panel address). Keep the standing URL unless
+        # the import actually brings a new one.
+        if source_url:
+            same_name.source_url = source_url
         # The script always differs here (identical bytes 409 above),
         # so unobserved capabilities clear to unknown: see docstring.
         same_name.capabilities = capabilities
@@ -1548,11 +1566,19 @@ def probe_audio_source_media(value: AudioSourceProbeMedia):
 
 @router.post('/audio-sources/check-updates')
 async def check_audio_source_updates(value: EmptyBody):
-    # Manual round of the 6h auto-update check: re-fetch every
-    # enabled source with a stored source_url, store only a
-    # changed script that passes validation + server-side probe.
+    # Manual round of the 6h auto-update check, as a background
+    # task: the synchronous round held the request ~29s and a
+    # slow round past the proxy's 100s cap 524'd mid-flight.
+    # Returns at once; the console polls the status endpoint
+    # (and each source's update_check in the list) for results.
     from . import source_updates
-    return await source_updates.check_all()
+    return source_updates.start_manual_check()
+
+
+@router.get('/audio-sources/check-updates/status')
+def audio_source_update_status():
+    from . import source_updates
+    return source_updates.manual_check_status()
 
 
 @router.post('/audio-sources/test')
@@ -1611,9 +1637,11 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
         _reject_duplicate(db, source.script, name, source.version,
                           exclude_id=source.id, check_script=False)
         source.name = name
+    newly_enabled = False
     if 'enabled' in fields and value.enabled is not None:
         if source.enabled and not value.enabled:
             drop_resolved = True
+        newly_enabled = bool(value.enabled) and not source.enabled
         source.enabled = value.enabled
     if before == (source.name, source.script, source.version,
                   bool(source.enabled), source.source_url or '',
@@ -1628,6 +1656,8 @@ def update_audio_source(source_id: IdPath, value: AudioSourceUpdate, db: Session
     db.refresh(source)
     if drop_resolved:
         _drop_resolved(source.id, retired_script)
+    if newly_enabled:
+        _mark_source_due(source)
     return audio_sources.serialize(source, admin=True)
 
 
@@ -1647,6 +1677,8 @@ def audio_source_state(source_id: IdPath, value: AudioSourceState, db: Session =
         db.refresh(source)
         if not value.enabled:
             _drop_resolved(source.id, source.script)
+        else:
+            _mark_source_due(source)
     return audio_sources.serialize(source, admin=True)
 
 

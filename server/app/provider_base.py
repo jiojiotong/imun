@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from .schemas import CatalogDetail, CatalogItem
+from .schemas import CatalogDetail, CatalogItem, clean_url
 
 
 class ProviderNotConfigured(RuntimeError):
@@ -271,75 +271,11 @@ def image_url(value: Any, _depth: int = 0) -> str:
         # candidate; an overlong cover is a missing cover.
         return ""
     url = string(value)
-    # Whitespace/control/backslash anywhere is not a usable
-    # address (the schema's clean_url bar): returning it as
-    # usable suppressed every later candidate, then the schema
-    # blanked it and the row lost its cover entirely (measured).
-    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7f
-                          for ch in url):
-        return ""
-    if url.startswith("//"):
-        # Protocol-relative is the same https cover, not a
-        # missing one; a bare // or ///path has no host.
-        if not re.match(r"//[A-Za-z0-9.-]+(?::[0-9]+)?/", url):
-            return ""
-        url = "https:" + url
-    # Upper-case scheme is the same address; rejecting it
-    # blanked covers every caller that did not pre-normalize.
-    match = re.match(r"(https?)://", url, re.IGNORECASE)
-    if not match:
-        return ""
-    url = match.group(1).lower() + url[match.end(1):]
-    # Authority must be a real host[:port]: https:///x.jpg (no
-    # host), https://user:pass@cdn/x.jpg (credentials riding
-    # into responses/logs) and https://cdn:99999/x.jpg all read
-    # as usable covers, suppressing the fallback/cover-fill,
-    # then failed to load on the client (measured).
-    authority = url.split("://", 1)[1].split("/", 1)[0] \
-        .split("?", 1)[0].split("#", 1)[0]
-    host_port = re.fullmatch(
-        r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?",
-        authority)
-    if not host_port or not any(ch.isalnum()
-                                for ch in host_port.group(1)):
-        return ""
-    # ".cdn" / "cdn.." / "-cdn-" are not hosts a client can
-    # resolve; returning them suppressed the usable fallback.
-    host_name = host_port.group(1)
-    if not host_name.startswith("["):
-        if host_name.endswith(".."):
-            return ""
-        labels = host_name.removesuffix(".").split(".")
-        if any(not re.fullmatch(
-                r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?",
-                label) for label in labels):
-            return ""
-    if host_port.group(2) and not 1 <= int(host_port.group(2)) <= 65535:
-        return ""
-    # NetEase's cover CDN serves the same object over https; the plain-http
-    # form it still returns for most playlists is blocked by ATS on iOS
-    # and blanked by the licensed export, so upgrade it here once.
-    if url.startswith("http://"):
-        host = url[7:].split("/", 1)[0].split(":", 1)[0].lower()
-        if host == "music.126.net" or host.endswith(".music.126.net"):
-            # http://p1.music.126.net:80/… upgraded to
-            # https://…:80/… (TLS to the plain-http port, dead
-            # cover); a nonstandard port is a different service
-            # entirely, not this cover over https.
-            port = host_port.group(2)
-            if port and int(port) != 80:
-                return ""
-            tail = url[7:]
-            cut = min((tail.find(ch) for ch in "/?#"
-                       if tail.find(ch) >= 0), default=len(tail))
-            url = "https://" + host + tail[cut:]
-        else:
-            # Any other plain-http cover is blocked by ATS exactly
-            # the same way, but a non-empty cover_url suppressed
-            # every fill/fallback downstream. Report it missing so
-            # the next candidate (or the cover-fill batch) runs.
-            return ""
-    return url
+    # One bar for every cover (schemas.clean_url): this function
+    # used to carry its own copy of the rules and the two drifted
+    # (dig round 4). string() above still strips format/control
+    # characters from upstream text before the bar judges it.
+    return clean_url(url)
 
 
 def cover_url(*values: Any) -> str:

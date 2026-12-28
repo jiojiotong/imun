@@ -169,6 +169,13 @@ _download_segment_slots = threading.Semaphore(16)
 # whole allowance, with half the connections crowding the
 # shared pool.
 BACKGROUND_DOWNLOAD_RATE_BYTES = 2048 * 1024
+# Inside that aggregate, next-track (normal-priority tap/prefetch)
+# downloads hold a guaranteed share and tier-upgrade downloads
+# share the remainder (dig round 4): one aggregate bucket let a
+# 40MB upgrade file take half the allowance from the song that
+# plays next. Either class alone still borrows the full rate.
+BACKGROUND_NEXT_TRACK_RATE_BYTES = int(1.2 * 1024 * 1024)
+BACKGROUND_HEAD_RATE_BYTES = int(0.5 * 1024 * 1024)
 BACKGROUND_DOWNLOAD_SEGMENTS = 3
 COPY_DEADLINE_SECONDS = 300.0  # NAS copy cap, checked per chunk:
                               # shutil.copyfile over a hung relay
@@ -320,11 +327,21 @@ class _PriorityExecutor:
                 thread.join()
 
 
-# Download priorities: a tap/prefetch file (the next switch wants
-# it on disk) outranks a tier-upgrade file (a playable low-tier
-# copy already exists; only a future play benefits).
-DOWNLOAD_PRIORITY_NORMAL = 0
+# Download priorities, three classes (dig round 5): the
+# next-track window (the switch is imminent) outranks playlist
+# head / catalog preheat (nobody pressed play yet), which
+# outranks a tier-upgrade file (a playable low-tier copy
+# already exists; only a future play benefits). Head and
+# next used to share NORMAL, so a head batch's downloads
+# queued FIFO ahead of the actual next track's. Within the
+# next window the queue position rides as a fractional part
+# (next + position*0.1, capped below head) so the immediate
+# next song lands before the one after it however their
+# resolves finished.
+DOWNLOAD_PRIORITY_NEXT = 0
+DOWNLOAD_PRIORITY_HEAD = 5
 DOWNLOAD_PRIORITY_UPGRADE = 10
+DOWNLOAD_PRIORITY_NORMAL = DOWNLOAD_PRIORITY_NEXT
 
 # Downloads and NAS sync get separate pools: a download used to
 # hold one of only two workers through its whole NAS copy (a
@@ -465,6 +482,8 @@ _MAX_PENDING_SYNCS = 64
 # (same shape as the startup-sync worker).
 _MAX_DEFERRED_SYNCS = 4096
 _sync_deferred = set()       # filenames waiting for a sync slot
+_cache_bytes_value = None    # healthz observability cache
+_cache_bytes_at = 0.0
 _sync_deferred_running = False
 _SYNC_DEFERRED_POLL_SECONDS = 2.0
 # Directory index: digest -> [info]. lookup() used to listdir both
@@ -1110,6 +1129,48 @@ def warm_index():
         log.warning("song cache index warm spawn failed")
 
 
+def observability():
+    """healthz fields (dig round 5): local cache bytes from
+    the already-built index (never a directory walk on the
+    health path; None until the index exists), and NAS sync
+    backlog (deferred + queued + backing-off failures) --
+    a silently growing archive gap was invisible while
+    healthz stayed green."""
+    # Index entries carry no size; stat the indexed local
+    # paths (~2k files, local disk) at most once a minute.
+    global _cache_bytes_value, _cache_bytes_at
+    cache_bytes = _cache_bytes_value
+    with _lock:
+        entry = _index.get(str(_local_dir()))
+        deferred = len(_sync_deferred)
+        failed = len(_sync_failed)
+    if entry is not None and \
+            time.monotonic() - _cache_bytes_at > 60:
+        total = 0
+        seen_inodes = set()
+        for infos in entry[1].values():
+            for info in infos:
+                path = info.get("path")
+                if path is None:
+                    continue
+                try:
+                    stat = os.stat(path)
+                except OSError:
+                    continue
+                # Digest aliases are hardlinks to one inode;
+                # count the bytes once.
+                inode = (stat.st_dev, stat.st_ino)
+                if inode in seen_inodes:
+                    continue
+                seen_inodes.add(inode)
+                total += stat.st_size
+        _cache_bytes_value = cache_bytes = total
+        _cache_bytes_at = time.monotonic()
+    return {"cache_bytes": cache_bytes,
+            "nas_pending": deferred
+            + _pending_count("_sync_to_nas") + failed}
+
+
 def _invalidate_index(directory=None):
     # Full drop: restart/test semantics and local-dir mutations
     # whose rebuild is a ~2ms local listdir. NAS mutations use
@@ -1633,8 +1694,8 @@ def _schedule(fn, *args, executor=None, max_pending=None):
     if fn.__name__ == "_download" and args \
             and isinstance(args[0], dict):
         try:
-            priority = int(args[0].get("_priority",
-                                       DOWNLOAD_PRIORITY_NORMAL))
+            priority = float(args[0].get(
+                "_priority", DOWNLOAD_PRIORITY_NORMAL))
         except (TypeError, ValueError):
             priority = DOWNLOAD_PRIORITY_NORMAL
     queued_at = time.monotonic()
@@ -1739,7 +1800,7 @@ def _schedule(fn, *args, executor=None, max_pending=None):
                         _inflight.discard(old_key)
                         log.info("song download queue full, "
                                  "evicted stale queued key=%s "
-                                 "priority=%d", old_key[1],
+                                 "priority=%g", old_key[1],
                                  old_priority)
                         evicted = True
                         break
@@ -2329,6 +2390,255 @@ def _file_magic(part):
         return "", b""
 
 
+def _actual_duration_ms(part, ext, total):
+    """Measured duration of the landed bytes, or 0 unknown.
+
+    The sidecar used to copy the REQUEST duration, so a wrong
+    take (production 光年之外: 217.5s 热爱版 filed under the
+    235.5s studio digest, sidecar claiming 235505) passed every
+    later duration check against its own lie. Parse the
+    container header (FLAC STREAMINFO / MP4 mvhd / WAV fmt+data
+    / AIFF COMM / MP3 frame walk / ADTS frame walk); unknown
+    stays 0 and the caller falls back to the request value
+    rather than inventing one."""
+    try:
+        with open(part, "rb") as source:
+            head = source.read(64)
+            offset = 0
+            if head.startswith(b"ID3") and len(head) >= 10 \
+                    and not any(b & 0x80 for b in head[6:10]):
+                size = 0
+                for byte in head[6:10]:
+                    size = (size << 7) | (byte & 0x7F)
+                offset = 10 + size + (10 if head[5] & 0x10 else 0)
+            if ext == "flac":
+                source.seek(offset)
+                block = source.read(42)
+                if block[:4] != b"fLaC" or len(block) < 42:
+                    return 0
+                info = block[8:42]
+                rate = int.from_bytes(info[10:13], "big") >> 4
+                samples = int.from_bytes(info[13:18], "big") \
+                    & ((1 << 36) - 1)
+                if rate and samples:
+                    return int(samples * 1000 / rate)
+                return 0
+            if ext == "wav":
+                source.seek(0)
+                riff = source.read(12)
+                if riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+                    return 0
+                byte_rate = data_bytes = 0
+                for _ in range(64):
+                    header = source.read(8)
+                    if len(header) < 8:
+                        break
+                    size = int.from_bytes(header[4:8], "little")
+                    if header[:4] == b"fmt ":
+                        fmt = source.read(min(size, 16))
+                        if len(fmt) >= 12:
+                            byte_rate = int.from_bytes(
+                                fmt[8:12], "little")
+                        source.seek(size - len(fmt)
+                                    + (size & 1), 1)
+                    elif header[:4] == b"data":
+                        data_bytes = size
+                        break
+                    else:
+                        source.seek(size + (size & 1), 1)
+                if byte_rate and data_bytes:
+                    return int(data_bytes * 1000 / byte_rate)
+                return 0
+            if ext == "aiff":
+                source.seek(0)
+                form = source.read(12)
+                if form[:4] != b"FORM" \
+                        or form[8:12] not in (b"AIFF", b"AIFC"):
+                    return 0
+                for _ in range(64):
+                    header = source.read(8)
+                    if len(header) < 8:
+                        break
+                    size = int.from_bytes(header[4:8], "big")
+                    if header[:4] == b"COMM" and size >= 18:
+                        comm = source.read(18)
+                        frames = int.from_bytes(comm[2:6], "big")
+                        # 80-bit IEEE extended sample rate.
+                        exp = int.from_bytes(comm[6:8], "big") \
+                            & 0x7FFF
+                        mantissa = int.from_bytes(
+                            comm[8:16], "big")
+                        rate = mantissa * 2.0 ** (exp - 16383 - 63) \
+                            if exp else 0
+                        if rate and frames:
+                            return int(frames * 1000 / rate)
+                        return 0
+                    source.seek(size + (size & 1), 1)
+                return 0
+            if ext == "m4a":
+                def walk(start, end, depth):
+                    pos = start
+                    while pos + 8 <= end and depth < 6:
+                        source.seek(pos)
+                        header = source.read(8)
+                        if len(header) < 8:
+                            return 0
+                        size = int.from_bytes(header[0:4], "big")
+                        kind = header[4:8]
+                        header_len = 8
+                        if size == 1:
+                            size = int.from_bytes(
+                                source.read(8), "big")
+                            header_len = 16
+                        elif size == 0:
+                            size = end - pos
+                        if size < header_len:
+                            return 0
+                        if kind == b"mvhd":
+                            body = source.read(
+                                min(size - header_len, 32))
+                            if len(body) < 20:
+                                return 0
+                            if body[0] == 1:
+                                if len(body) < 32:
+                                    return 0
+                                scale = int.from_bytes(
+                                    body[20:24], "big")
+                                duration = int.from_bytes(
+                                    body[24:32], "big")
+                            else:
+                                scale = int.from_bytes(
+                                    body[12:16], "big")
+                                duration = int.from_bytes(
+                                    body[16:20], "big")
+                            if scale and duration:
+                                return int(duration * 1000 / scale)
+                            return 0
+                        if kind in (b"moov", b"trak", b"mdia"):
+                            found = walk(pos + header_len,
+                                         pos + size, depth + 1)
+                            if found:
+                                return found
+                        pos += size
+                    return 0
+                return walk(0, total, 0)
+            if ext == "mp3":
+                return _mp3_duration_ms(source, offset, total)
+            if ext == "aac":
+                return _adts_duration_ms(source, offset, total)
+    except (OSError, ValueError, OverflowError):
+        return 0
+    return 0
+
+
+_MP3_BITRATES = {
+    # Layer III only (the walk rejects other layers):
+    # MPEG1, then MPEG2/2.5.
+    (3, 1): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160,
+             192, 224, 256, 320),
+    (2, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112,
+             128, 144, 160),
+    (0, 1): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112,
+             128, 144, 160),
+}
+_MP3_RATES = {3: (44100, 48000, 32000),
+              2: (22050, 24000, 16000),
+              0: (11025, 12000, 8000)}
+
+
+def _mp3_duration_ms(source, offset, total):
+    """Frame-walk duration: sum samples per frame. Bounded;
+    a walk that loses sync returns 0 (unknown), never a guess
+    from the first frame's bitrate (VBR lies)."""
+    pos = offset
+    samples = 0
+    rate = 0
+    frames = 0
+    while pos + 4 <= total and frames < 200000:
+        source.seek(pos)
+        header = source.read(4)
+        if len(header) < 4:
+            break
+        word = int.from_bytes(header, "big")
+        if word >> 21 != 0x7FF:
+            if frames:
+                break
+            # Hunt the first sync inside a small window (junk
+            # prefix); past that the bytes are not plain MP3.
+            if pos - offset > 65536:
+                return 0
+            pos += 1
+            continue
+        version = (word >> 19) & 3
+        layer = (word >> 17) & 3
+        bitrate_index = (word >> 12) & 15
+        rate_index = (word >> 10) & 3
+        padding = (word >> 9) & 1
+        if version == 1 or layer != 1 or bitrate_index in (0, 15) \
+                or rate_index == 3:
+            if frames:
+                break
+            pos += 1
+            continue
+        # layer bits 01 = Layer III (checked above).
+        table = _MP3_BITRATES.get((version, 1))
+        if table is None:
+            return 0
+        bitrate = table[bitrate_index] * 1000
+        frame_rate = _MP3_RATES[version][rate_index]
+        if not rate:
+            rate = frame_rate
+        elif frame_rate != rate:
+            break
+        frame_samples = 1152 if version == 3 else 576
+        frame_len = (144 if version == 3 else 72) * bitrate \
+            // frame_rate + padding
+        if frame_len < 4:
+            break
+        samples += frame_samples
+        frames += 1
+        pos += frame_len
+    if rate and frames >= 10 and pos >= total - 4096:
+        return int(samples * 1000 / rate)
+    return 0
+
+
+_ADTS_RATES = (96000, 88200, 64000, 48000, 44100, 32000,
+               24000, 22050, 16000, 12000, 11025, 8000, 7350)
+
+
+def _adts_duration_ms(source, offset, total):
+    pos = offset
+    samples = 0
+    rate = 0
+    frames = 0
+    while pos + 7 <= total and frames < 400000:
+        source.seek(pos)
+        header = source.read(7)
+        if len(header) < 7 or header[0] != 0xFF \
+                or header[1] & 0xF0 != 0xF0:
+            break
+        rate_index = (header[2] >> 2) & 15
+        if rate_index >= len(_ADTS_RATES):
+            break
+        frame_rate = _ADTS_RATES[rate_index]
+        if not rate:
+            rate = frame_rate
+        elif frame_rate != rate:
+            break
+        frame_len = ((header[3] & 3) << 11) \
+            | (header[4] << 3) | (header[5] >> 5)
+        if frame_len < 7:
+            break
+        blocks = (header[6] & 3) + 1
+        samples += 1024 * blocks
+        frames += 1
+        pos += frame_len
+    if rate and frames >= 10 and pos >= total - 4096:
+        return int(samples * 1000 / rate)
+    return 0
+
+
 def _flac_bits_per_sample(head):
     # One STREAMINFO parser for probe and landing alike
     # (audio_sources.flac_bits_per_sample).
@@ -2488,51 +2798,133 @@ def _download_segment_count(remainder, cap=None):
 
 class _RateLimiter:
     """Aggregate token bucket shared by every background
-    download (see BACKGROUND_DOWNLOAD_RATE_BYTES).
+    download (see BACKGROUND_DOWNLOAD_RATE_BYTES), with a
+    weighted split between download classes.
 
-    GCRA-style reservation: each acquire() books its bytes
-    against a virtual clock under the lock, then sleeps the
-    deficit OUTSIDE the lock, so segment threads of several
-    downloads space their chunk pulls evenly instead of
-    serializing on the lock. Debt is bounded by the chunks
-    already in flight (workers x segments x 256KiB), so the
-    longest wait stays ~1s and an abort/shutdown noticed in
-    the sliced sleep never waits out a long reservation.
-    Sleeping between chunk pulls is what backpressures the
-    CDN connection: the socket read timeout bounds silence
-    from the CDN, and bytes already buffered by TCP make the
-    next read return at once after the sleep. A one-second
-    burst allowance (2MB aggregate, not per download) keeps
-    a small file's landing off the limiter entirely; the
-    sustained rate is what yields, a brief aggregate burst
-    is what the foreground buffer absorbs."""
+    Classes: "next" (tap/next-track window) is guaranteed
+    BACKGROUND_NEXT_TRACK_RATE_BYTES of the aggregate while
+    classes are backlogged, "head" (playlist/catalog preheat)
+    BACKGROUND_HEAD_RATE_BYTES, "upgrade" (tier-upgrade, a
+    playable copy already exists) the remainder. Any class
+    alone borrows the whole allowance. Fairness is
+    deficit-style on bytes served per class weight, reset when
+    the limiter drains, so a long upgrade cannot bank priority
+    over a next-track download that arrives later.
+
+    Tokens may go negative (debt bounded by chunks in flight):
+    a chunk is granted once the bucket is back to >= 0 and the
+    class is not ahead of its weighted share. A one-second
+    burst allowance keeps a small file's landing off the
+    limiter entirely; the sustained rate is what yields.
+    Waiters poll in <=0.25s slices so abort/shutdown interrupt
+    a wait instead of waiting out a long reservation."""
 
     def __init__(self, now=time.monotonic, sleep=time.sleep,
                  burst_seconds=1.0):
         self._lock = threading.Lock()
-        self._next_free = 0.0
         self._now = now
         self._sleep = sleep
         self._burst_seconds = burst_seconds
+        self._tokens = None      # None until first acquire
+        self._last_refill = 0.0
+        self._served = {}        # class -> bytes granted
+        self._waiters = {}       # class -> waiting threads
 
-    def acquire(self, nbytes, abort=None, rate=None):
+    def acquire(self, nbytes, abort=None, rate=None,
+                download_class="next"):
         if rate is None:
             rate = BACKGROUND_DOWNLOAD_RATE_BYTES
         if rate <= 0 or nbytes <= 0:
             return
+        cls = download_class if download_class in (
+            "next", "head", "upgrade") else "next"
+        # Weights are the guaranteed shares at the production
+        # aggregate (next 1.2 / head 0.5 / upgrade remainder of
+        # 2.0 MiB/s); scale with an overridden rate (tests).
+        share_next = rate * BACKGROUND_NEXT_TRACK_RATE_BYTES \
+            / BACKGROUND_DOWNLOAD_RATE_BYTES
+        share_head = rate * BACKGROUND_HEAD_RATE_BYTES \
+            / BACKGROUND_DOWNLOAD_RATE_BYTES
+        weights = {"next": share_next, "head": share_head,
+                   "upgrade": max(1.0, rate - share_next
+                                  - share_head)}
+        burst = rate * self._burst_seconds
         with self._lock:
-            start = max(self._now() - self._burst_seconds,
-                        self._next_free)
-            self._next_free = start + nbytes / rate
-        while True:
-            wait = start - self._now()
-            if wait <= 0:
-                return
-            if abort is not None and abort.is_set():
-                raise _SegmentFallback("aborted")
-            if _shutdown.is_set():
-                raise _DownloadFail("shutdown")
-            self._sleep(min(wait, 0.25))
+            if not any(self._waiters.values()):
+                self._served = {}
+            elif cls not in self._served and any(
+                    self._served.get(c, 0) > 0
+                    for c in weights if c != cls):
+                # A class arriving mid-stream starts even with
+                # the incumbents, not behind their whole
+                # history: otherwise an upgrade that ran alone
+                # for a minute would monopolize the bucket
+                # catching a next-track download up to its
+                # served total.
+                self._served[cls] = max(
+                    self._served.get(c, 0) / weights[c]
+                    for c in weights if c != cls) * weights[cls]
+            self._waiters[cls] = self._waiters.get(cls, 0) + 1
+            if self._tokens is None:
+                self._tokens = burst
+                self._last_refill = self._now()
+        try:
+            while True:
+                with self._lock:
+                    now = self._now()
+                    if now > self._last_refill:
+                        self._tokens = min(
+                            burst, self._tokens
+                            + (now - self._last_refill) * rate)
+                        self._last_refill = now
+                    ahead = any(
+                        self._waiters.get(c, 0) > 0
+                        and self._served.get(cls, 0) / weights[cls]
+                        > self._served.get(c, 0) / weights[c]
+                        + nbytes / weights[cls]
+                        for c in weights if c != cls)
+                    if self._tokens >= 0 and not ahead:
+                        self._tokens -= nbytes
+                        self._served[cls] = \
+                            self._served.get(cls, 0) + nbytes
+                        if len(self._served) >= 2 and min(
+                                self._served.values()) \
+                                > 64 * 1024 * 1024:
+                            # Keep the fairness counters bounded
+                            # on a never-draining limiter.
+                            base = min(
+                                self._served[c] / weights[c]
+                                for c in self._served)
+                            for c in self._served:
+                                self._served[c] -= base * weights[c]
+                        return
+                    wait = (-self._tokens / rate
+                            if self._tokens < 0 else 0.02)
+                if abort is not None and abort.is_set():
+                    raise _SegmentFallback("aborted")
+                if _shutdown.is_set():
+                    raise _DownloadFail("shutdown")
+                self._sleep(min(max(wait, 0.001), 0.25))
+        finally:
+            with self._lock:
+                self._waiters[cls] -= 1
+
+
+def _meta_priority(meta):
+    try:
+        return float(meta.get("_priority",
+                              DOWNLOAD_PRIORITY_NORMAL))
+    except (TypeError, ValueError):
+        return DOWNLOAD_PRIORITY_NORMAL
+
+
+def _download_class(meta):
+    priority = _meta_priority(meta)
+    if priority >= DOWNLOAD_PRIORITY_UPGRADE:
+        return "upgrade"
+    if priority >= DOWNLOAD_PRIORITY_HEAD:
+        return "head"
+    return "next"
 
 
 _background_download_limiter = _RateLimiter()
@@ -2625,11 +3017,7 @@ def _fetch_song_file(meta, part, started, title,
                 or total <= _UPGRADE_DOWNLOAD_MAX_BYTES:
             return
         upgrade_size_checked.append(True)
-        try:
-            priority = int(meta.get(
-                "_priority", DOWNLOAD_PRIORITY_NORMAL))
-        except (TypeError, ValueError):
-            priority = DOWNLOAD_PRIORITY_NORMAL
+        priority = _meta_priority(meta)
         if priority < DOWNLOAD_PRIORITY_UPGRADE:
             return
         if _playable_copy_on_disk(meta.get("digest", "")):
@@ -2751,7 +3139,8 @@ def _fetch_song_file(meta, part, started, title,
                 # against the one aggregate allowance before
                 # the next chunk is pulled.
                 _background_download_limiter.acquire(
-                    len(chunk), abort=abort)
+                    len(chunk), abort=abort,
+                    download_class=_download_class(meta))
             check_limits()
             if hash_body:
                 digest.update(chunk)
@@ -3302,16 +3691,34 @@ def _download(meta):
             return fail("unplayable-container")
         if total < audio_sources.PROBE_PLACEHOLDER_FLOOR:
             return fail("placeholder-floor")
-        if meta["duration_ms"] and meta["duration_ms"] > 0 \
-                and total * 8 / (meta["duration_ms"] / 1000) \
+        # Measured duration vs the request's: a far-off file is
+        # a different take landing under this song's digest
+        # (production 光年之外 热爱版 217.5s under the 235.5s
+        # studio digest, sidecar copying the request duration
+        # so every later check believed it). Reject the landing
+        # (the address still streams this once; the download
+        # backoff stops re-landing the same wrong bytes), and
+        # write the MEASURED duration into the sidecar below.
+        actual_duration_ms = _actual_duration_ms(part, ext, total)
+        if actual_duration_ms and meta["duration_ms"] \
+                and abs(actual_duration_ms
+                        - meta["duration_ms"]) > 15000:
+            log.warning(
+                "song download duration mismatch title=%s "
+                "actual_ms=%d request_ms=%d",
+                title, actual_duration_ms, meta["duration_ms"])
+            return fail("duration-mismatch")
+        _floor_duration = actual_duration_ms or meta["duration_ms"]
+        if _floor_duration and _floor_duration > 0 \
+                and total * 8 / (_floor_duration / 1000) \
                 < audio_sources.PROBE_MIN_BITRATE:
             return fail("bitrate-floor")
         # Land under the tier the bytes actually are (see
         # _actual_quality): filename, sidecar and log all carry
         # the corrected tier, so auto/upgrade logic sees truth.
-        quality = _actual_quality(meta["quality"], ext,
-                                  effective_head,
-                                  total, meta["duration_ms"])
+        quality = _actual_quality(
+            meta["quality"], ext, effective_head, total,
+            actual_duration_ms or meta["duration_ms"])
         if quality != meta["quality"]:
             log.info("song download quality corrected title=%s "
                      "claimed=%s actual=%s ext=%s bytes=%d",
@@ -3385,7 +3792,12 @@ def _download(meta):
         os.replace(part, target)
         sidecar = {**{k: meta[k] for k in
                       ("title", "artist", "platform", "song_id",
-                       "duration_ms", "source_name")},
+                       "source_name")},
+                   # Measured, not the request's claim (see
+                   # duration-mismatch above); unknown keeps
+                   # the request value as the only estimate.
+                   "duration_ms": (actual_duration_ms
+                                   or meta["duration_ms"]),
                    "quality": quality,
                    "filename": filename, "size": total,
                    "sha256": sha256,
@@ -3438,12 +3850,11 @@ def _download(meta):
         # 2.5Mbps in production log reviews.
         log.info("song download landed title=%s quality=%s bytes=%d "
                  "ms=%d queue_ms=%d mb_s=%.2f host=%s segments=%d "
-                 "priority=%d background=%d",
+                 "priority=%g background=%d",
                  title, quality, total, elapsed_ms,
                  max(0, int((started - queued_at) * 1000)),
                  total / elapsed_ms / 1000, host, segments,
-                 int(meta.get("_priority",
-                              DOWNLOAD_PRIORITY_NORMAL)),
+                 _meta_priority(meta),
                  1 if meta.get("_background") else 0)
         # The host just served a whole song: its timeout record
         # (and any open breaker from sibling failures) clears.
@@ -4445,6 +4856,16 @@ def sync_missing_to_nas():
     global _startup_sync_running
     if _shutdown.is_set():
         return
+    # Local stale .part sweep at startup: prune only ran on a
+    # download landing, so a restart that killed in-flight
+    # downloads left ~79MB of parts lying until the next song
+    # landed (idle server: forever). _prune_local sweeps
+    # parts untouched >600s and enforces the cap.
+    try:
+        _prune_local(force=True)
+    except Exception:
+        log.warning("song cache startup prune failed",
+                    exc_info=True)
     local, nas = _local_dir(), _nas_dir()
     if nas is None or not _ready(local):
         return

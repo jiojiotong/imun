@@ -179,6 +179,41 @@ def session_fresh() -> bool:
         == _session_verified_uid
 
 
+def session_unverified() -> bool:
+    """Cookie present, freshness window lapsed, but no profile
+    check has CONFIRMED it dead. Distinct from session_stale
+    (dig round 6): search/detail used to stamp every answer
+    degraded the moment the 30min fresh window expired, so a
+    perfectly live session served degraded headers + short
+    TTLs until something re-verified it. Unverified answers
+    are not degraded; they trigger a throttled reverify."""
+    return bool(_read()) and not session_fresh() \
+        and not session_stale()
+
+
+def note_unverified():
+    """Schedule one throttled profile reverify for a lapsed
+    freshness window (the unverified counterpart of
+    note_degraded's streak)."""
+    global _last_reverify_at, _reverify_task
+    if session_fresh() or session_stale() or not _read():
+        return
+    now = time.monotonic()
+    if now - _last_reverify_at < 300:
+        return
+    if _reverify_task is not None and not _reverify_task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _last_reverify_at = now
+    _reverify_task = loop.create_task(_reverify_session())
+    _reverify_task.add_done_callback(
+        lambda task: task.exception()
+        if not task.cancelled() else None)
+
+
 def session_stale() -> bool:
     if not _session_stale:
         return False

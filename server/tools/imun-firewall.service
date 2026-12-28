@@ -1,0 +1,12 @@
+[Unit]
+Description=Block direct external access to imun catalog port 18123 (nginx localhost only)
+After=network-pre.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/imun-firewall-18123.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,7 @@ from itertools import zip_longest
 import time
 import types
 import unicodedata
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from .config import settings
 from .providers import PROVIDERS
@@ -14,6 +14,7 @@ from .schemas import CatalogItem, CatalogDetail, clean_text
 from .transport import UpstreamProviderError
 from .licensed import backend, mode_info
 from .ops import runtime
+from .security import optional_user
 from . import music_index as library
 
 router = APIRouter(prefix='/v1/catalog')
@@ -148,6 +149,16 @@ def _adapter(name):
         raise HTTPException(404, '不支持的目录平台')
     runtime.available(name)
     return backend(name)
+
+
+def _effective_refresh(refresh, user):
+    """refresh bypasses the cache onto the upstream: logged-in
+    users only. Anonymous clients keep browsing the cached
+    catalog exactly as before (the App's unlogged-in shelf
+    must not break); their refresh is ignored, not 401ed.
+    Direct test callers pass no user (the Depends default
+    object has no id) and read as anonymous."""
+    return bool(refresh) and getattr(user, 'id', None) is not None
 
 
 _LEGACY_DEGRADED = {'playlists': 'degraded_shelf',
@@ -351,17 +362,38 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
     # revalidates synchronously, no-cache still fetches
     # synchronously, and an entry expired over an hour is too
     # old to serve stale (same bound as stale-if-error below).
-    swr = bool(hit and not refresh
+    # A degraded (anonymous/generic) shelf/radios/modes entry does
+    # NOT ride SWR (dig round 4): its short TTL exists so recovery
+    # is noticed fast, and serving it stale while revalidating in
+    # the background pinned the generic draw for another tap cycle
+    # past every expiry. Expired degraded entries revalidate
+    # synchronously (stale-if-error below still covers a failure).
+    # Modes join SWR like radios: the mode list is a shelf the
+    # client already rendered, and its expiry used to revalidate
+    # synchronously in front of the tap.
+    _cached_degraded = bool(
+        hit and isinstance(hit[1], tuple) and len(hit[1]) == 2
+        and hit[1][1] is True)
+    swr = bool(hit and not refresh and not _cached_degraded
                and hit[0] <= time.monotonic() < hit[0] + 3600
                and len(key) >= 3
                and (key[2] == 'list'
-                    or key[1:3] == ('qishui', 'radios')))
+                    or key[1:3] in (('qishui', 'radios'),
+                                    ('qishui', 'modes'))))
     stale = None
     stale_swr = None
     if hit and (hit[0] > time.monotonic()
                 or (len(key) >= 3 and (key[2] in ('detail', 'list')
                                        or key[1:3] in (('qishui', 'radios'),
-                                                       ('qishui', 'modes'))))):
+                                                       ('qishui', 'modes'))))
+                # Search pages: stale-if-error only (no SWR --
+                # the client caches what it is served, and a
+                # stale search page must not be re-stored as
+                # fresh). Expired search used to revalidate
+                # synchronously 2.0-3.5s and 502 on upstream
+                # failure despite holding a usable page.
+                or (len(key) >= 3 and key[2] == 'songs'
+                    and hit[0] > time.monotonic() - 3600)):
         raw = hit[1]
         if isinstance(raw, tuple) and len(raw) >= 2 \
                 and isinstance(raw[-1], bool):
@@ -420,6 +452,24 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
             # content for the full TTL.
             ttl = seconds(result) if callable(seconds) else seconds
             _refresh_failed.pop(key, None)
+            # A degraded draw (anonymous/corpus fallback) must
+            # not overwrite an unexpired healthy entry: a
+            # refresh during an account hiccup replaced the
+            # healthy search page with the degraded one for
+            # its whole short TTL, and every later tap served
+            # the fallback instead of the good page still in
+            # hand. Serve the healthy entry; the degraded
+            # result is dropped, not cached.
+            def _is_degraded(value):
+                return isinstance(value, tuple) and len(value) >= 2 \
+                    and value[-1] is True
+            current = _cache.get(key)
+            if _is_degraded(result) and current is not None \
+                    and current[0] > time.monotonic() \
+                    and not _is_degraded(current[1]):
+                log.info('catalog degraded draw kept healthy '
+                         'cache key=%s', key[1:])
+                return current[1]
             _cache[key] = time.monotonic() + ttl, result, time.monotonic()
             if key in _cache:
                 _cache.move_to_end(key)
@@ -435,7 +485,16 @@ async def _cached(key, seconds, fetch, refresh=False, timeout=18):
                     and (hit[0] > time.monotonic()
                          or isinstance(exc, TimeoutError)
                          or exc.status_code is None
+                         # 401/403: an expired account session /
+                         # limiter refusal on search blanked a
+                         # usable cached page (dig round 4); the
+                         # stale copy is served degraded, exactly
+                         # like a 429/5xx, and the refresh stamp
+                         # stops a retry hammer.
                          or exc.status_code == 429
+                         or (exc.status_code in (401, 403)
+                             and len(key) >= 3
+                             and key[2] == 'songs')
                          or exc.status_code >= 500)):
                 # Keep the original expiry; errors must not renew
                 # stale entries. Stamp the failed refresh so the
@@ -613,7 +672,9 @@ async def indexed(adapter,kind,fetch,remote='shelf',limit=0,fresh_local=True):
 @router.get('/playlists', response_model=list[CatalogItem])
 async def playlists(response: Response, provider: str,
                     limit: int = Query(30, ge=1, le=100),
-                    refresh: bool = False):
+                    refresh: bool = False,
+                    user=Depends(optional_user)):
+    refresh = _effective_refresh(refresh, user)
     # Same normalization search already did: " Qishui " 404'd
     # here while search accepted it.
     provider = provider.strip().lower()
@@ -677,7 +738,9 @@ def _catalog_remote_id(remote_id, detail):
 
 @router.get('/playlists/{provider}/{remote_id}', response_model=CatalogDetail)
 async def playlist(response: Response, provider: str, remote_id: str,
-                   refresh: bool = False):
+                   refresh: bool = False,
+                   user=Depends(optional_user)):
+    refresh = _effective_refresh(refresh, user)
     provider = provider.strip().lower()
     adapter = _adapter(provider)
     provider = adapter.name
@@ -721,7 +784,8 @@ async def playlist(response: Response, provider: str, remote_id: str,
     started = time.monotonic()
     _result = await _cached(
         (provider, 'detail', remote_id),
-        lambda pair: 60 if pair[1] else runtime.controls.detail_seconds,
+        lambda pair: 60 if pair[1] or not pair[0].items
+        else runtime.controls.detail_seconds,
         lambda: indexed(adapter, 'detail', fetch_detail,
                         remote_id, fresh_local=False),
         refresh=refresh)
@@ -788,7 +852,9 @@ def _clean_search_text(q: str) -> str:
 async def search(response: Response, q: str = Query(min_length=1),
                  provider: str | None = None, limit: int = Query(30, ge=1, le=100),
                  offset: int = Query(0, ge=0, le=100000),
-                 refresh: bool = False):
+                 refresh: bool = False,
+                 user=Depends(optional_user)):
+    refresh = _effective_refresh(refresh, user)
     text = _clean_search_text(q)
     if not text:
         raise HTTPException(422, '请输入关键词')
@@ -1107,7 +1173,9 @@ def public_feeds():
 @router.get('/radios', response_model=list[CatalogItem])
 async def radios(response: Response,
                  limit: int = Query(100, ge=1, le=100),
-                 refresh: bool = False):
+                 refresh: bool = False,
+                 user=Depends(optional_user)):
+    refresh = _effective_refresh(refresh, user)
     feeds = public_feeds()
     # Same operator cap as the playlist shelf (no offset
     # arithmetic here, so capping cannot skip rows).
@@ -1194,7 +1262,9 @@ _BUILTIN_MODES = [{'id': 'default', 'title': '默认推荐', 'scene': ''},
 
 
 @router.get('/modes')
-async def modes(response: Response = None, refresh: bool = False):
+async def modes(response: Response = None, refresh: bool = False,
+                user=Depends(optional_user)):
+    refresh = _effective_refresh(refresh, user)
     modes_started = time.monotonic()
     feeds = public_feeds()
     try:

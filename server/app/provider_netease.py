@@ -513,9 +513,16 @@ class NeteaseCatalog(CatalogProvider):
         # profile-verified session counts healthy; unverified/stale
         # answers are degraded (short TTL + header) and feed the
         # reverify streak. A known-stale cookie is not sent at all.
-        degraded = bool(cookies) and not account_netease.session_fresh()
-        if cookies and account_netease.session_stale():
+        # Only a CONFIRMED stale session degrades the answer;
+        # a lapsed freshness window is unverified, not degraded
+        # (dig round 6) -- it schedules a reverify instead of
+        # stamping degraded headers on a live session's rows.
+        degraded = bool(cookies) \
+            and account_netease.session_stale()
+        if cookies and degraded:
             cookies = {}
+        elif cookies:
+            account_netease.note_unverified()
         self.degraded_search = degraded
         client = self.shared_client(settings.request_timeout_seconds)
 
@@ -726,9 +733,16 @@ class NeteaseCatalog(CatalogProvider):
         # degraded (short TTL), like search.
         from . import account_netease
         cookies = account_netease.saved_cookies()
-        degraded = bool(cookies) and not account_netease.session_fresh()
-        if cookies and account_netease.session_stale():
+        # Only a CONFIRMED stale session degrades the answer;
+        # a lapsed freshness window is unverified, not degraded
+        # (dig round 6) -- it schedules a reverify instead of
+        # stamping degraded headers on a live session's rows.
+        degraded = bool(cookies) \
+            and account_netease.session_stale()
+        if cookies and degraded:
             cookies = {}
+        elif cookies:
+            account_netease.note_unverified()
         try:
             data = await self._get("/v6/playlist/detail",
                                    cookies=cookies or None,

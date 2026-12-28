@@ -184,6 +184,7 @@ class QishuiAccount:
         self._save_lock = asyncio.Lock()
         self._state_revoked = False
         self._sign_failed_at = -3600.0
+        self._sign_last_ok_at = None  # wall time, healthz
         # Shared httpx clients (signer + signed feed): a fresh
         # AsyncClient per page paid a new TLS handshake to
         # api.qishui.com on every familiar/fresh draw, serially
@@ -1425,13 +1426,21 @@ class QishuiAccount:
             log.warning("qishui playlist detail status_code=%s",
                         data.get('status_code'))
             return None
+        media = data.get('media_resources')
+        if isinstance(media, dict):
+            media = list(media.values())
         if not data.get('playlist') \
-                and not isinstance(data.get('media_resources'),
-                                   (list, dict)):
+                and not isinstance(media, (list, dict)) \
+                or (not cursor and isinstance(media, list)
+                    and not media):
             # Shell page (stale session): returning it as healthy
             # cleared the degraded streak so reverify never
             # triggered, and the provider then failed the whole
-            # detail instead of falling back anonymous.
+            # detail instead of falling back anonymous. A first
+            # page with a summary but zero tracks is the same
+            # shell (track_count=0 read as healthy-empty and
+            # pinned 600s, dig round 5): no _note_healthy, the
+            # provider falls back anonymous and marks degraded.
             log.warning("qishui playlist detail shell page "
                         "playlist=%s", remote_id)
             return None
@@ -1565,6 +1574,7 @@ class QishuiAccount:
         if not signed.get("x-helios") or not signed.get("x-medusa"):
             self._sign_failed_at = time.monotonic()
             raise RuntimeError("qishui signer incomplete")
+        self._sign_last_ok_at = time.time()
         result = {"x-helios": signed["x-helios"], "x-medusa": signed["x-medusa"]}
         for field, key in (("ms_token", "_ms_token"), ("a_bogus", "_a_bogus")):
             value = reply.get(field)
@@ -2339,6 +2349,8 @@ def signer_observability():
         != "",
         "cooldown_seconds": round(cooldown, 1),
         "cooling_down": cooldown > 0,
+        "last_ok_at": (getattr(_default, "_sign_last_ok_at", None)
+                       if _default is not None else None),
     }
 
 
@@ -2581,11 +2593,34 @@ async def warm_account() -> bool:
     sign_started = time.monotonic()
     cooldown_before = account._sign_failed_at
     try:
+        # Real search shape: the bare feed/song-tab POST {}
+        # warm payload was rejected by the signer with HTTP
+        # 500 on every boot (3/3 measured), so the signer was
+        # never actually warmed. Sign the same URL/headers
+        # shape search_page sends (device params + cookie).
+        jar_header = await account._cookie_header() \
+            if account.context else ''
+        params = [
+            ('aid', '386088'), ('app_name', 'luna_pc'),
+            ('device_id', account.device_id),
+            ('iid', account.install_id),
+            ('version_name', '3.7.0'),
+            ('version_code', '30070000'),
+            ('device_platform', 'windows'),
+            ('fp', account.device_id), ('q', 'warm'),
+            ('cursor', '0'), ('count', '1'),
+            ('_rticket', str(int(time.time() * 1000))),
+        ]
         await account._sign(
-            ORIGIN + '/luna/pc/feed/song-tab?aid=386088',
-            {'User-Agent': 'LunaPC/3.3.0(359450208)',
-             'Content-Type': 'application/json; charset=utf-8'},
-            method='POST', body='{}')
+            ORIGIN + '/luna/pc/search/track?'
+            + urlencode(params, quote_via=quote),
+            {'User-Agent': 'LunaPC/3.7.0(452316191)',
+             'Accept': 'application/json',
+             'Accept-Encoding': 'identity',
+             'X-Luna-Background-Type': 'foreground',
+             'X-Luna-Is-Background-Req': '0',
+             'X-Luna-Is-Local-User': '0',
+             'Cookie': jar_header})
         sign_ms = int((time.monotonic() - sign_started) * 1000)
     except Exception as exc:
         account._sign_failed_at = cooldown_before

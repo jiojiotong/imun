@@ -569,13 +569,18 @@ class QishuiCatalog(CatalogProvider):
                         if song:
                             page_songs.append(song)
                 effective = item or summary
+                # First page with zero songs is a shell whatever
+                # the summary claims: track_count=0 shells used
+                # to read as a healthy empty playlist and pin
+                # for the full 600s detail TTL (sampled 2 of 5
+                # details empty-but-healthy, dig round 5). A
+                # genuinely empty playlist pays the same path --
+                # anonymous fallback, then degraded short TTL --
+                # which is the safe side to err on.
                 shell = (
                     effective is None
-                    or (not isinstance(media, list)
-                        and not songs and effective.track_count)
-                    or (isinstance(media, list) and not page_songs
-                        and not songs and effective.track_count
-                        and not is_true(data.get('has_more'))))
+                    or (not songs and not page_songs
+                        and summary is None))
                 if shell and from_account and attempt == 0:
                     log.warning('qishui playlist detail account '
                                 'shell page; anonymous fallback '
@@ -599,6 +604,11 @@ class QishuiCatalog(CatalogProvider):
                 break
             if data is None:
                 break
+            if shell:
+                # Anonymous page is a shell too (or the account
+                # shell had no fallback): the empty detail must
+                # not enter the healthy cache.
+                degraded = True
             if item:
                 if summary is None:
                     summary = item
@@ -670,6 +680,8 @@ class QishuiCatalog(CatalogProvider):
             degraded = True
         if summary is None or (summary.track_count and not songs):
             raise UpstreamProviderError(self.name, 'No available public tracks')
+        if not songs:
+            degraded = True
         if summary.track_count > len(ordered):
             # Truncated/unavailable remainder (garbage final
             # page, stalled cursor, null page): the partial
@@ -1718,9 +1730,20 @@ class QishuiCatalog(CatalogProvider):
     def _feed_soft_stop(self, collected_count, started) -> bool:
         """Usable batch in hand and the soft assembly budget spent:
         another serial page (~1.5s for 6 songs) delays the first
-        song more than the extra queue depth is worth."""
-        return collected_count >= self._FEED_SOFT_TARGET \
-            and time.monotonic() - started >= self._FEED_SOFT_DEADLINE
+        song more than the extra queue depth is worth.
+
+        Widened single draw (dig round 5): a repeat-heavy first
+        page yielding 3-5 fresh songs used to pay a second
+        serial draw in front of the tap to reach 6. Three-plus
+        fresh songs is a playable batch; the background
+        prefetch/refill tops the queue up while they play. Only
+        after a real page's worth of time, so a fast page still
+        tops up in the same assembly."""
+        if collected_count >= self._FEED_SOFT_TARGET:
+            return time.monotonic() - started \
+                >= self._FEED_SOFT_DEADLINE
+        return collected_count >= 3 \
+            and time.monotonic() - started >= 1.2
 
     @staticmethod
     def _played(seen) -> list[dict]:

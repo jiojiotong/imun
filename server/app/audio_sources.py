@@ -756,6 +756,30 @@ def _iso_epoch(value):
         .isoformat().replace("+00:00", "Z")
 
 
+def sanitize_update_message(message):
+    """Update-check message safe to persist/log/show (dig round 4).
+
+    Fetch/probe errors can embed the source_url (panel key
+    included) or a bare key=value pair a script threw
+    (``key=...``, ``token: ...``, ``Authorization: Bearer ...``):
+    the persisted/admin-visible message keeps the reason, never
+    the credential. Applied on write (source_updates) AND on
+    read (last_update_check), so a state file written by an older
+    build is re-sanitized before it reaches the admin list.
+    """
+    text = re.sub(r"https?://\S+", "<url>", str(message or ""))
+    # Bare host/path?key=... shapes (no scheme) leak the same key.
+    text = re.sub(r"[\w-]+(?:\.[\w-]+)+(?::\d+)?/\S+", "<url>", text)
+    text = re.sub(r"(?i)\b(bearer)\s+\S+", r"\1 <redacted>", text)
+    text = re.sub(
+        r"(?i)\b(access[_-]?key|api[_-]?key|auth[_-]?token|"
+        r"refresh[_-]?token|token|secret|password|passwd|pwd|"
+        r"cookie|session|authorization|sign|key)"
+        r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)",
+        r"\1\2<redacted>", text)
+    return text[:300]
+
+
 def last_update_check(source_id):
     """Sanitized last auto-update outcome for one source, or None.
 
@@ -794,7 +818,7 @@ def last_update_check(source_id):
     return {
         "checked_at": _iso_epoch(entry.get("last_check_at")),
         "status": status,
-        "message": str(entry.get("message") or "")[:300],
+        "message": sanitize_update_message(entry.get("message")),
         "consecutive_failures": failures,
         "next_due_at": _iso_epoch(entry.get("next_due_at")),
         "version": str(entry.get("version") or "")[:64],
@@ -2219,6 +2243,12 @@ def probe_media(url, duration_ms=0, timeout_seconds=6.0):
             and mime != "video/mp4":
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": "地址不是音频"}
+    if (result.get("body") or b"").startswith(b"OggS"):
+        # Ogg/Opus bytes under a generic mime and a suffixless
+        # URL slipped past the suffix/mime refusals above and
+        # read as a generic not_audio; name the container.
+        return {"ok": False, "kind": "not_audio", "status": status,
+                "message": "地址是 ogg 容器，iOS 无法播放"}
     if not _audio_magic(result.get("body") or b""):
         return {"ok": False, "kind": "not_audio", "status": status,
                 "message": "地址不是音频"}

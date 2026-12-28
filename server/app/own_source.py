@@ -40,7 +40,7 @@ _hits: dict[str, deque] = defaultdict(deque)
 # Last auth-failure log time per client, so a guessing flood is
 # visible without one log line per attempt.
 _auth_fail_logged: dict[str, float] = {}
-_lock = asyncio.Lock()
+_inflight: dict[str, asyncio.Task] = {}  # per-track single-flight
 # Short URL cache: CDN links are signed per request but stay valid a
 # while; racing tiers ask for the same track seconds apart.
 _cache: dict[str, tuple[float, list]] = {}
@@ -126,9 +126,13 @@ def own_token() -> str:
         if _token_cache:
             return _token_cache
         env = os.getenv("IMUN_OWN_SOURCE_TOKEN", "").strip()
-        if env:
+        if env and len(env) >= 24:
             _token_cache = env
             return env
+        if env:
+            # Same floor as the file path: a short env token
+            # must not silently become a guessable bearer.
+            log.warning("own source env token too short; ignoring")
         with _token_file_lock():
             value = _read_token_file()
             if len(value) < 24:
@@ -261,17 +265,42 @@ async def qs_music_url(request: Request, body: MusicUrlRequest):
     if hit and hit[0] > time.monotonic():
         streams = hit[1]
     else:
-        from . import account_qishui
-        try:
-            async with asyncio.timeout(10):
-                streams = await account_qishui.track_streams(track_id)
-        except Exception:
-            log.warning("own source track_streams failed", exc_info=True)
-            streams = None
-        if streams:
-            if len(_cache) > 512:
-                _cache.clear()
-            _cache[track_id] = (time.monotonic() + 600, streams)
+        # Per-track single-flight: flac+320k tiers racing the
+        # same track used to fire two signed upstream calls;
+        # the second now awaits the first. Negative results
+        # cache 60s so encrypted/preview-only tracks do not
+        # re-hit upstream on every tier of every race.
+        task = _inflight.get(track_id)
+        if task is None:
+            async def fetch():
+                # (streams, definitive): an upstream exception /
+                # timeout is NOT proof the track has no stream
+                # (dig round 4) -- it used to negative-cache for
+                # the same 60s as an explicit empty answer, so a
+                # transient qishui hiccup refused the track on
+                # every tier of every race for a minute.
+                from . import account_qishui
+                try:
+                    async with asyncio.timeout(10):
+                        return await account_qishui.track_streams(
+                            track_id), True
+                except Exception:
+                    log.warning("own source track_streams failed",
+                                exc_info=True)
+                    return None, False
+            task = asyncio.ensure_future(fetch())
+            _inflight[track_id] = task
+            task.add_done_callback(
+                lambda _t, tid=track_id: _inflight.pop(tid, None))
+        streams, definitive = await asyncio.shield(task)
+        if len(_cache) > 512:
+            _cache.clear()
+        # Positive 600s; explicit no-stream 60s; transient
+        # failure only 5s (single-flight already dedupes the
+        # racing tiers, so this just absorbs the immediate retry
+        # burst without pinning the refusal).
+        ttl = 600 if streams else 60 if definitive else 5
+        _cache[track_id] = (time.monotonic() + ttl, streams or [])
     if not streams:
         return JSONResponse({"error": "no stream"}, status_code=502)
     picked = pick_stream(streams, quality)

@@ -155,6 +155,23 @@ def current_user(
     return user
 
 
+def optional_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    db: Session = Depends(db_session),
+) -> User | None:
+    """Logged-in user or None, never 401: catalog browsing stays
+    open to anonymous clients, but refresh=true (which bypasses
+    the cache and hits the upstream) only takes effect for a
+    logged-in user -- anonymous refresh was a free upstream
+    hammer anyone could drive per key every 30s."""
+    if credentials is None:
+        return None
+    try:
+        return current_user(credentials, db)
+    except HTTPException:
+        return None
+
+
 def verified_subject(token: str) -> int | None:
     """User id of a genuinely issued token, ignoring expiry.
 

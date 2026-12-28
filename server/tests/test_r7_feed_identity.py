@@ -97,12 +97,13 @@ class FeedSoftStopTest(unittest.IsolatedAsyncioTestCase):
                              lambda: 'a1'):
             rows, _degraded = await catalog.feed_with_status(
                 mode=FAMILIAR)
-        # Below the 6-song soft target paging continues: the
-        # repeat page does not stop the draw, page 3 tops the
-        # batch up to 6 fresh, page 4 is not fetched.
-        self.assertEqual(calls['n'], 3)
+        # Dig round 5 widened single draw: 3 fresh songs after
+        # a real page's latency is a playable batch -- the tap
+        # no longer pays serial repeat pages to reach 6; the
+        # background refill tops the queue up while they play.
+        self.assertEqual(calls['n'], 1)
         self.assertEqual([r.id for r in rows],
-                         [str(i) for i in range(1, 7)])
+                         [str(i) for i in range(1, 4)])
 
     async def test_fast_pages_also_return_first_page(self):
         clock = FakeClock()

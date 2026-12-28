@@ -37,11 +37,25 @@ class HealthzHeadTest(unittest.TestCase):
         self.assertIs(body["nas_mounted"], False)
         self.assertIsInstance(body["disk_free_bytes"], int)
         self.assertGreater(body["disk_free_bytes"], 0)
-        self.assertEqual(set(body["partners"]),
+        # Round 5: "partners: absent" read as both platforms
+        # down; it is partner EXPORTS now, plus real platform
+        # account/degraded status and backup/cache fields.
+        self.assertNotIn("partners", body)
+        self.assertEqual(set(body["partner_exports"]),
                          {"netease", "qishui"})
-        for status in body["partners"].values():
-            self.assertIn(status, ("valid", "expired", "invalid",
-                                   "absent", "unknown"))
+        for info in body["partner_exports"].values():
+            self.assertIn(info["status"],
+                          ("valid", "expired", "invalid",
+                           "absent", "unknown"))
+            self.assertIsInstance(info["licensed"], bool)
+        self.assertEqual(set(body["platforms"]),
+                         {"netease", "qishui"})
+        for info in body["platforms"].values():
+            self.assertIsInstance(info["account"], bool)
+            self.assertIsInstance(info["degraded"], bool)
+        self.assertIn("backup_age_hours", body)
+        self.assertIn("cache_bytes", body)
+        self.assertIsInstance(body["nas_pending"], int)
 
     def test_head_healthz_and_admin_static(self):
         for path in ("/healthz", "/admin/", "/admin/app.js",

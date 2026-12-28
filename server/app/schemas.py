@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import re as _re
 import logging
 from typing import Any, Literal
 
@@ -17,13 +18,82 @@ FavoriteKind = Literal["song", "playlist", "album", "artist", "radio"]
 
 
 def clean_url(value: str) -> str:
-    # Control characters / spaces / backslashes in a stored cover
-    # URL broke clients and log lines downstream; such a value is
-    # not a usable address, drop it like an overlong one.
-    if (len(value) > 4096 or "\\" in value
-            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in value)):
+    """Usable cover URL or "" -- the SAME bar provider_base.image_url
+    applies upstream (dig round 4: the two disagreed, so a plain-http
+    or credentialed/bad-host cover the provider side reported missing
+    was stored verbatim from a client payload, then blanked by ATS /
+    the licensed export while suppressing every cover fill; an
+    upper-case scheme or protocol-relative cover the provider side
+    accepted was blanked here). One implementation lives here;
+    image_url delegates its string case to it.
+    """
+    if not isinstance(value, str):
         return ""
-    return value if value.startswith(("https://", "http://")) else ""
+    url = value.strip()
+    if (len(url) > 4096 or "\\" in url
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in url)):
+        return ""
+    if url.startswith("//"):
+        # Protocol-relative is the same https cover; a bare // or
+        # ///path has no host.
+        if not _re.match(r"//[A-Za-z0-9.-]+(?::[0-9]+)?/", url):
+            return ""
+        url = "https:" + url
+    match = _re.match(r"(https?)://", url, _re.IGNORECASE)
+    if not match:
+        return ""
+    url = match.group(1).lower() + url[match.end(1):]
+    # Authority must be a real host[:port]: no host, credentials
+    # riding into responses/logs, or an out-of-range port all read
+    # as usable covers that then fail to load on the client.
+    authority = url.split("://", 1)[1].split("/", 1)[0] \
+        .split("?", 1)[0].split("#", 1)[0]
+    host_port = _re.fullmatch(
+        r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?",
+        authority)
+    if not host_port or not any(ch.isalnum()
+                                for ch in host_port.group(1)):
+        return ""
+    host_name = host_port.group(1)
+    if not host_name.startswith("["):
+        if host_name.endswith(".."):
+            return ""
+        labels = host_name.removesuffix(".").split(".")
+        if any(not _re.fullmatch(
+                r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?",
+                label) for label in labels):
+            return ""
+    if host_port.group(2) and not 1 <= int(host_port.group(2)) <= 65535:
+        return ""
+    if url.startswith("http://"):
+        host = url[7:].split("/", 1)[0].split(":", 1)[0].lower()
+        if host == "music.126.net" or host.endswith(".music.126.net"):
+            # NetEase cover CDN serves the same object over https;
+            # a nonstandard port is a different service entirely.
+            port = host_port.group(2)
+            if port and int(port) != 80:
+                return ""
+            tail = url[7:]
+            cut = min((tail.find(ch) for ch in "/?#"
+                       if tail.find(ch) >= 0), default=len(tail))
+            url = "https://" + host + tail[cut:]
+        else:
+            # Any other plain-http cover is blocked by ATS; report
+            # it missing so the fill/fallback runs.
+            return ""
+    return url
+
+
+def prefer_cover(new: str, old: str) -> str:
+    """Merge rule for stored covers: a plain-http (or unusable) new
+    cover never overwrites a stored https one (dig round 4). Both
+    sides pass clean_url first, so a legacy stored http value is
+    judged by the same bar; an https new cover still wins."""
+    cleaned_new = clean_url(new or "")
+    cleaned_old = clean_url(old or "")
+    if cleaned_new:
+        return cleaned_new
+    return cleaned_old
 
 
 # --- Shared sanitize-then-store rules for favorites & playlist songs ---
@@ -33,8 +103,6 @@ def clean_url(value: str) -> str:
 # clean control characters, truncate overlong display fields, drop
 # unknown/empty metadata keys, and only reject what cannot be stored at
 # all (an empty remote id, a provider/kind mismatch) -- with a reason.
-import re as _re
-
 # Beyond C0/DEL controls: invisible format characters and bidi
 # overrides. A display name or playlist title made only of
 # zero-width spaces stored as an invisible name (profile rename

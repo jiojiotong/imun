@@ -43,7 +43,7 @@ from .schemas import (METADATA_KEYS, CatalogItem, Credentials,
                       ProfileResponse, ProfileUpdate, TokenResponse,
                       clean_display_name, clean_metadata, clean_payload,
                       clean_remote_id, clean_subtitle, clean_text,
-                      clean_title, clean_url)
+                      clean_title, clean_url, prefer_cover)
 from .security import (current_user, hash_password, issue_token,
                        password_has_invisible_edge, same_password,
                        verified_subject, verify_password)
@@ -698,7 +698,9 @@ def _health_observability():
     import os
     import shutil
     fields = {"nas_mounted": False, "disk_free_bytes": None,
-              "partners": {}}
+              "backup_age_hours": None, "cache_bytes": None,
+              "nas_pending": None, "platforms": {},
+              "partner_exports": {}}
     nas_dir = (settings.song_cache_nas_dir or "").strip()
     if nas_dir:
         try:
@@ -762,14 +764,68 @@ def _health_observability():
             source_updates.update_observability()
     except Exception:
         fields["source_updates"] = {"running": False}
-    partners = {}
+    # Partner EXPORTS (optional signed catalog files), not
+    # platform health: the old "partners: absent" read as
+    # both platforms down while they were fine. Named for
+    # what it is, with the licensed flag that decides
+    # whether absence matters at all.
+    partner_exports = {}
     for provider in ("netease", "qishui"):
         try:
-            partners[provider] = \
-                _partner_mode_info(provider).get("status")
+            info = _partner_mode_info(provider)
+            partner_exports[provider] = {
+                "status": info.get("status"),
+                "licensed": bool(info.get("licensed"))}
         except Exception:
-            partners[provider] = "unknown"
-    fields["partners"] = partners
+            partner_exports[provider] = {
+                "status": "unknown", "licensed": False}
+    fields["partner_exports"] = partner_exports
+    # Platform account/degraded status (no account ids): a
+    # logged-out qishui/netease silently serving anonymous
+    # draws was invisible here.
+    platforms = {}
+    try:
+        from . import account_qishui, account_netease
+        from .providers import PROVIDERS
+        for name, account in (("qishui", account_qishui),
+                              ("netease", account_netease)):
+            adapter = PROVIDERS.get(name)
+            platforms[name] = {
+                "account": bool(account.account_identity()),
+                "degraded": bool(
+                    getattr(adapter, "degraded_shelf", False)
+                    or getattr(adapter, "degraded_search",
+                               False)
+                    or getattr(adapter, "degraded_radios",
+                               False)
+                    or getattr(adapter, "degraded_modes",
+                               False))}
+    except Exception:
+        platforms = {}
+    fields["platforms"] = platforms
+    # Newest auto DB backup age: the daily backup silently
+    # stopping was invisible until a restore was needed.
+    try:
+        import glob as _glob
+        import time as _time_mod
+        db_path = settings.database_url.split("sqlite:///", 1)[-1]
+        backup_dir = os.path.join(
+            os.path.dirname(db_path), "backups") \
+            if db_path and not db_path.startswith(":") else ""
+        stamps = [os.path.getmtime(path) for path in
+                  _glob.glob(os.path.join(
+                      backup_dir, "imun-auto-*.db"))]
+        if stamps:
+            fields["backup_age_hours"] = round(
+                max(0.0, (_time_mod.time() - max(stamps)) / 3600),
+                2)
+    except Exception:
+        fields["backup_age_hours"] = None
+    try:
+        from . import song_cache
+        fields.update(song_cache.observability())
+    except Exception:
+        pass
     return fields
 
 
@@ -1511,8 +1567,11 @@ def _refresh_favorite(existing: Favorite, value: FavoriteCreate, db: Session) ->
         existing.title = value.title
     if value.subtitle:
         existing.subtitle = value.subtitle
-    if value.cover_url:
-        existing.cover_url = value.cover_url
+    # A plain-http cover from an older client never overwrites a
+    # stored https one (prefer_cover/clean_url bar).
+    merged_cover = prefer_cover(value.cover_url, existing.cover_url)
+    if merged_cover:
+        existing.cover_url = merged_cover
     try:
         merged = json.loads(existing.payload or "{}")
         if not isinstance(merged, dict):
@@ -1649,7 +1708,12 @@ def delete_favorite(favorite_id: IdPath, user: User = Depends(current_user), db:
     with _write_lock:
         _require_active_user(db, user.id)
         favorite = db.scalar(select(Favorite).where(and_(Favorite.id == favorite_id, Favorite.user_id == user.id)))
-        if favorite is None: raise HTTPException(404, "收藏不存在")
+        if favorite is None:
+            # Idempotent delete (dig round 6): a repeat delete
+            # (another device already removed it, a sync retry)
+            # has reached the desired state -- 204, not 404,
+            # matching delete_playlist_song.
+            return
         # Legacy variant rows of the same song ("0123" or " 123 "
         # beside "123") read back as one favorite; deleting only
         # the named row let the variant reappear on the next
@@ -2151,7 +2215,7 @@ def _merge_song(existing: PlaylistSong, value: SongCreate, db: Session) -> SongC
     merged = old.model_copy(update={
         "title": value.title if value.title != "未知标题" else old.title,
         "subtitle": value.subtitle or old.subtitle,
-        "cover_url": value.cover_url or old.cover_url,
+        "cover_url": prefer_cover(value.cover_url, old.cover_url),
         "duration_ms": value.duration_ms or old.duration_ms,
         "play_count": value.play_count or old.play_count,
         "track_count": value.track_count or old.track_count,
@@ -2381,10 +2445,19 @@ def delete_playlist_song(provider: Literal["netease", "qishui", "qq", "kugou", "
 
 
 @app.delete("/v1/me/playlists/{playlist_id}", status_code=204)
-def delete_playlist(playlist: Playlist = Depends(owned_playlist), db: Session = Depends(db_session)):
+def delete_playlist(playlist_id: IdPath, user: User = Depends(current_user), db: Session = Depends(db_session)):
+    # Idempotent (dig round 6): no owned_playlist dependency --
+    # it 404ed a repeat delete before the handler ran. A
+    # playlist that is gone (or was never this user's) is the
+    # desired end state: 204 either way, nothing deleted.
     with _write_lock:
-        current = _fresh_playlist(db, playlist.id, playlist.user_id)
-        db.execute(sql_delete(PlaylistSong).where(PlaylistSong.playlist_id == playlist.id))
+        _require_active_user(db, user.id)
+        current = db.scalar(select(Playlist).where(
+            Playlist.id == playlist_id,
+            Playlist.user_id == user.id))
+        if current is None:
+            return
+        db.execute(sql_delete(PlaylistSong).where(PlaylistSong.playlist_id == playlist_id))
         db.delete(current)
         db.commit()
-    log.info("playlist deleted id=%s", playlist.id)
+    log.info("playlist deleted id=%s", playlist_id)

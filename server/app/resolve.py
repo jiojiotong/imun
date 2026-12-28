@@ -38,6 +38,7 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Literal
@@ -728,7 +729,22 @@ SEARCH_BENCH_PROBE_MAX_SECONDS = 480  # cap on the doubling probe
                                    # still gets a recovery chance
                                    # inside its longest bench, just
                                    # not one costly timeout a minute
-DEAD_ENDPOINT_BENCH_SECONDS = 1800  # a source+platform whose returned
+DEAD_ENDPOINT_BENCH_SECONDS = 1800  # first offence; repeats escalate
+DEAD_ENDPOINT_BENCH_LADDER = (1800, 7200, 86400, 7 * 86400)
+GRACE_CUT_BENCH_THRESHOLD = 8   # consecutive grace cuts (called,
+                                # fair exposure, no delivery) before
+                                # a source+platform benches: grace
+                                # cuts recorded no health verdict,
+                                # so 杰翔 was cut 54 races running
+                                # and kept launching first-wave
+                                # (dig round 6; the dead-endpoint
+                                # ladder is the model)
+GRACE_CUT_BENCH_LADDER = (600, 1800, 7200)
+GRACE_CUT_FAIR_SECONDS = 0.8    # exposure a cut candidate must
+                                # have had to count (a qs win at
+                                # 0.7s + 0.3s grace is not evidence)
+GRACE_CUT_STREAK_MEMORY_SECONDS = 7 * 86400
+DEAD_STREAK_MEMORY_SECONDS = 7 * 86400  # a source+platform whose returned
                                    # address host is NXDOMAIN (域名不存在)
                                    # does not race at all for this long
                                    # (_build_buckets drops it, and a
@@ -851,12 +867,22 @@ _search_active = {}        # (source_id, platform) -> identity
 _dead_endpoints = {}       # (source_id, script_hash, platform)
                                # -> (monotonic expiry, host): returned
                                # address host proven NXDOMAIN
+_grace_cut_until = {}      # (source_id, script_hash, platform)
+                           # -> monotonic bench expiry
+_grace_cut_streak = {}     # same key -> (streak, last monotonic)
 _maintenance_until = {}    # (source_id, script_hash) -> monotonic
                            # expiry: the source's backend said
                            # it is under maintenance (Hei panel
                            # message); bench the whole source
                            # for the window instead of health-
                            # failing every candidate it refuses
+_dead_streak = {}          # (source_id, script_hash, platform)
+                           # -> (streak, last monotonic): repeat
+                           # NXDOMAIN verdicts escalate the bench
+                           # (30m -> 2h -> 24h -> 7d) instead of
+                           # re-paying a musicUrl+probe every 30m
+                           # forever (huanyin dead host since
+                           # 2026-12-19)
 _dead_hosts = {}           # host -> monotonic expiry (NXDOMAIN is a
                                # property of the host, whoever returns it)
 _fake_tier = {}            # (source_id, script_hash, platform) ->
@@ -865,6 +891,17 @@ _fake_tier = {}            # (source_id, script_hash, platform) ->
                                # claimed>actual verdicts per tier
                                # (see FAKE_TIER_STRIKES)
 _bench_loaded = False       # bench tables below persist across
+_bench_file_mtime = None    # mtime of resolve-bench.json as last
+                            # loaded/flushed by THIS process: a
+                            # deploy overlap (old+new container
+                            # sharing the cache volume) used to
+                            # lose whichever side flushed last --
+                            # each process loaded once and its
+                            # snapshot overwrote the other's newer
+                            # benches. A changed mtime now reloads
+                            # (merge: longer expiry / higher streak
+                            # wins) before the next flush.
+_bench_mtime_checked_at = 0.0
 _bench_timer = None         # restarts (resolve-bench.json): a
 _bench_pending = None       # deploy used to re-ask every dead
                             # searcher, re-race every fake tier
@@ -1206,6 +1243,11 @@ _prefetch_owner_var = contextvars.ContextVar(
 PREFETCH_PRIORITY_UPGRADE = 2
 _background_priority_var = contextvars.ContextVar(
     "imun_background_priority", default=PREFETCH_PRIORITY_HEAD)
+# Position inside its prefetch batch (0 = immediate next):
+# download priority within the next window follows queue
+# order, not resolve-finish order (dig round 5).
+_prefetch_position_var = contextvars.ContextVar(
+    "imun_prefetch_position", default=0)
 
 
 def _prefetch_queue_pressure():
@@ -1257,7 +1299,8 @@ def _prefetch_queue_pressure():
     return running >= 2
 
 
-def _queue_prefetch(req, user_id, generation, priority):
+def _queue_prefetch(req, user_id, generation, priority,
+                    position=0):
     """Register + spawn one prefetch item under an owner token.
 
     The token rides a ContextVar (copied into the spawned task)
@@ -1272,10 +1315,12 @@ def _queue_prefetch(req, user_id, generation, priority):
         "protect_user": None, "protect_key": None}
     token = _prefetch_owner_var.set(owner)
     priority_token = _background_priority_var.set(priority)
+    position_token = _prefetch_position_var.set(position)
     try:
         _spawn(_prefetch_one(req, user_id, generation,
                              priority=priority))
     finally:
+        _prefetch_position_var.reset(position_token)
         _background_priority_var.reset(priority_token)
         _prefetch_owner_var.reset(token)
 
@@ -2339,13 +2384,24 @@ def _note_dead_endpoint(source, platform, host):
                           if until <= now]:
             del _dead_hosts[dead_host]
         fresh = key not in _dead_endpoints
-        _dead_endpoints[key] = (now + DEAD_ENDPOINT_BENCH_SECONDS, host)
-        _dead_hosts[host] = now + DEAD_ENDPOINT_BENCH_SECONDS
+        streak, last = _dead_streak.get(key, (0, 0.0))
+        if fresh:
+            # Only a fresh verdict (bench had expired) counts
+            # as a repeat; concurrent candidates of the same
+            # race noting the same host must not escalate.
+            streak = streak + 1 \
+                if now - last <= DEAD_STREAK_MEMORY_SECONDS else 1
+            _dead_streak[key] = (streak, now)
+        bench = DEAD_ENDPOINT_BENCH_LADDER[
+            min(max(streak, 1), len(DEAD_ENDPOINT_BENCH_LADDER)) - 1]
+        _dead_endpoints[key] = (now + bench, host)
+        _dead_hosts[host] = max(
+            _dead_hosts.get(host, 0.0), now + bench)
     _schedule_bench_flush()
     if fresh:
         log.info("dead endpoint benched source=%s platform=%s host=%s "
-                 "for %ds", source.get("name"), platform, host,
-                 DEAD_ENDPOINT_BENCH_SECONDS)
+                 "streak=%d for %ds", source.get("name"), platform,
+                 host, streak, bench)
 
 
 def _dead_endpoint_benched(source, platform):
@@ -2368,11 +2424,13 @@ def _maintenance_bench_seconds(text, now_wall=None):
 
     "预计2小时后完成" / "预计30分钟" parse as durations,
     "预计 14:30 完成" as a local clock time (today, or
-    tomorrow when already past). Floor 1h whatever the
-    message claims -- panels routinely overrun their own
-    estimate, and re-asking inside the window only collects
-    the same refusal; cap 24h so a garbled date cannot bench
-    a source for a week."""
+    tomorrow when already past). Floor 1h when the message
+    gives no explicit end; when it does (a duration or a
+    clock time still ahead), the floor never exceeds the
+    announced remainder -- min(3600, remaining) -- or Hei
+    stayed benched up to an hour past its own announced
+    recovery (dig round 6). Cap 24h so a garbled date cannot
+    bench a source for a week."""
     text = str(text or "")
     seconds = None
     match = re.search(
@@ -2390,19 +2448,86 @@ def _maintenance_bench_seconds(text, now_wall=None):
         match = re.search(r"(\d{1,2})[:：](\d{2})", text)
         if match and int(match.group(1)) < 24 \
                 and int(match.group(2)) < 60:
+            # Panel messages are written in China time; the
+            # container runs UTC, so interpreting "12:00" as
+            # container-local benched Hei until 20:00 CST --
+            # 8h past the announced end. Parse an explicit
+            # date when present, else today/tomorrow, always
+            # in Asia/Shanghai (fixed +08, no DST).
             now_wall = time.time() if now_wall is None \
                 else now_wall
-            local = time.localtime(now_wall)
-            target = time.mktime((
-                local.tm_year, local.tm_mon, local.tm_mday,
-                int(match.group(1)), int(match.group(2)), 0,
-                0, 0, -1))
-            if target <= now_wall:
-                target += 86400
-            seconds = target - now_wall
+            tz = timezone(timedelta(hours=8))
+            now_local = datetime.fromtimestamp(now_wall, tz)
+            date_match = re.search(
+                r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text) \
+                or re.search(r"(\d{1,2})月(\d{1,2})日", text)
+            try:
+                if date_match and len(date_match.groups()) == 3:
+                    target = datetime(
+                        int(date_match.group(1)),
+                        int(date_match.group(2)),
+                        int(date_match.group(3)),
+                        int(match.group(1)),
+                        int(match.group(2)), tzinfo=tz)
+                elif date_match:
+                    target = datetime(
+                        now_local.year,
+                        int(date_match.group(1)),
+                        int(date_match.group(2)),
+                        int(match.group(1)),
+                        int(match.group(2)), tzinfo=tz)
+                    if target <= now_local:
+                        # Cross-year (dig round 4): "1月1日 12:00"
+                        # announced on Dec 31 parsed into the
+                        # past and benched only the 1h floor.
+                        # Roll to next year when that lands
+                        # within a few days; a date long past
+                        # stays past (stale message, floor).
+                        rolled = target.replace(
+                            year=now_local.year + 1)
+                        if rolled - now_local <= timedelta(days=7):
+                            target = rolled
+                else:
+                    # Relative day words (dig round 4): "明天
+                    # 14:30完成" used to parse as TODAY 14:30
+                    # (or tomorrow only when already past), and
+                    # "后天" the same -- the bench expired a day
+                    # or two before the announced end.
+                    rel = re.search(
+                        r"大后天|后天|明天|明日|今天|今日", text)
+                    rel_days = {"大后天": 3, "后天": 2, "明天": 1,
+                                "明日": 1, "今天": 0,
+                                "今日": 0}.get(
+                                    rel.group(0)) if rel else None
+                    target = now_local.replace(
+                        hour=int(match.group(1)),
+                        minute=int(match.group(2)),
+                        second=0, microsecond=0)
+                    if rel_days is not None:
+                        target += timedelta(days=rel_days)
+                        if target <= now_local:
+                            target += timedelta(days=1)
+                    elif target <= now_local:
+                        target += timedelta(days=1)
+                seconds = target.timestamp() - now_wall
+                if seconds <= 0:
+                    seconds = MAINTENANCE_MIN_BENCH_SECONDS
+            except ValueError:
+                seconds = None
+    if seconds is None:
+        # Relative day with no clock/duration ("预计明天恢复"):
+        # bench to that day (capped at 24h below), not the 1h
+        # floor that re-asked hourly through the announced spell.
+        rel = re.search(r"大后天|后天|明天|明日", text)
+        if rel:
+            days = {"大后天": 3, "后天": 2}.get(rel.group(0), 1)
+            seconds = days * 24 * 3600
+    announced = seconds is not None and seconds > 0
     if seconds is None:
         seconds = MAINTENANCE_MIN_BENCH_SECONDS
-    return int(max(MAINTENANCE_MIN_BENCH_SECONDS,
+    floor = (min(MAINTENANCE_MIN_BENCH_SECONDS, seconds)
+             if announced else MAINTENANCE_MIN_BENCH_SECONDS)
+    return int(max(floor,
                    min(MAINTENANCE_MAX_BENCH_SECONDS, seconds)))
 
 
@@ -2449,6 +2574,64 @@ def _maintenance_benched(source):
         until = _maintenance_until.get(
             (source["id"], source.get("script_hash")), 0)
     return until > time.monotonic()
+
+
+def _grace_cut_benched(source, platform):
+    _load_bench()
+    if not source or source.get("id") is None:
+        return False
+    with _dead_lock:
+        until = _grace_cut_until.get(
+            (source["id"], source.get("script_hash"), platform), 0)
+    return until > time.monotonic()
+
+
+def _note_grace_cut(candidate):
+    """One fair-exposure grace cut for this source+platform.
+
+    Counted once per race by the caller. At the threshold the
+    source+platform benches on the ladder; a delivery (live or
+    unconfirmed) clears the streak via _clear_grace_cut."""
+    source = candidate.source
+    if not source or source.get("id") is None \
+            or candidate.undeclared or candidate.delivered:
+        return
+    if candidate.called_at is None or time.monotonic() \
+            - candidate.called_at < GRACE_CUT_FAIR_SECONDS:
+        return
+    _load_bench()
+    now = time.monotonic()
+    key = (source["id"], source.get("script_hash"),
+           candidate.platform)
+    with _dead_lock:
+        streak, last = _grace_cut_streak.get(key, (0, 0.0))
+        streak = streak + 1 \
+            if now - last <= GRACE_CUT_STREAK_MEMORY_SECONDS else 1
+        _grace_cut_streak[key] = (streak, now)
+        bench = 0
+        if streak >= GRACE_CUT_BENCH_THRESHOLD:
+            bench = GRACE_CUT_BENCH_LADDER[min(
+                streak - GRACE_CUT_BENCH_THRESHOLD,
+                len(GRACE_CUT_BENCH_LADDER) - 1)]
+            _grace_cut_until[key] = max(
+                _grace_cut_until.get(key, 0), now + bench)
+    _schedule_bench_flush()
+    if bench:
+        log.info("grace-cut bench source=%s platform=%s "
+                 "streak=%d for %ds", source.get("name"),
+                 candidate.platform, streak, bench)
+
+
+def _clear_grace_cut(source, platform):
+    if not source or source.get("id") is None:
+        return
+    key = (source["id"], source.get("script_hash"), platform)
+    with _dead_lock:
+        changed = _grace_cut_streak.pop(key, None) is not None
+        changed = _grace_cut_until.pop(key, None) is not None \
+            or changed
+    if changed:
+        _schedule_bench_flush()
 
 
 def _fake_tier_key(source, platform):
@@ -2610,17 +2793,40 @@ def _load_bench():
     # Whole load under the lock: a concurrent benched-check
     # returning early mid-merge read "not benched" for a
     # searcher the file was about to restore.
+    global _bench_mtime_checked_at
     if _bench_loaded:
+        # Deploy-overlap reload: another process sharing the
+        # cache volume flushed newer benches after our load.
+        # Stat at most every 5s (this runs on hot paths); a
+        # changed mtime re-merges the file so neither side's
+        # verdicts are lost to the other's snapshot.
+        now = time.monotonic()
+        if now - _bench_mtime_checked_at < 5.0:
+            return
+        _bench_mtime_checked_at = now
+        try:
+            mtime = _bench_path().stat().st_mtime
+        except OSError:
+            return
+        if _bench_file_mtime is not None \
+                and mtime <= _bench_file_mtime:
+            return
+        with _bench_lock:
+            _load_bench_locked(reload=True)
         return
     with _bench_lock:
         _load_bench_locked()
 
 
-def _load_bench_locked():
-    global _bench_loaded
-    if _bench_loaded:
+def _load_bench_locked(reload=False):
+    global _bench_loaded, _bench_file_mtime
+    if _bench_loaded and not reload:
         return
     _bench_loaded = True
+    try:
+        _bench_file_mtime = _bench_path().stat().st_mtime
+    except OSError:
+        pass
     if not _bench_persist_ready():
         return
     try:
@@ -2697,12 +2903,15 @@ def _load_bench_locked():
         # from both.
         noted = mono(row[6])
         if streak:
-            _search_unsupported_streak.setdefault(key, streak)
+            _search_unsupported_streak[key] = max(
+                _search_unsupported_streak.get(key, 0), streak)
         if noted is not None and noted <= now_mono:
-            _search_bench_noted_at.setdefault(
-                key + ("unsupported",), noted)
+            _search_bench_noted_at[key + ("unsupported",)] = max(
+                _search_bench_noted_at.get(
+                    key + ("unsupported",), 0), noted)
         if exp is not None:
-            _search_unsupported_until.setdefault(key, exp)
+            _search_unsupported_until[key] = max(
+                _search_unsupported_until.get(key, 0), exp)
             restored += 1
         elif _search_unsupported_until_effective(key) \
                 > now_mono:
@@ -2724,12 +2933,13 @@ def _load_bench_locked():
             # worse, lost the streak's age entirely.
             noted = mono(row[5])
             if streak:
-                streaks.setdefault(key, streak)
+                streaks[key] = max(streaks.get(key, 0), streak)
             if noted is not None and noted <= now_mono:
-                _search_bench_noted_at.setdefault(
-                    key + (kind,), noted)
+                _search_bench_noted_at[key + (kind,)] = max(
+                    _search_bench_noted_at.get(key + (kind,), 0),
+                    noted)
             if exp is not None:
-                untils.setdefault(key, exp)
+                untils[key] = max(untils.get(key, 0), exp)
                 restored += 1
     for row in (data.get("fake") or [])[-512:]:
         key = key_of(row, 9)
@@ -2753,34 +2963,69 @@ def _load_bench_locked():
                  "until": until(row[6]) or 0.0,
                  "songs": songs, "last_at": last}
         with _dead_lock:
-            _fake_tier.setdefault(key, {}).setdefault(
-                row[3], entry)
+            tiers = _fake_tier.setdefault(key, {})
+            current = tiers.get(row[3])
+            if current is None or entry["strikes"] > \
+                    current.get("strikes", 0) or (
+                    entry["strikes"] == current.get("strikes", 0)
+                    and entry["until"] > current.get("until", 0)):
+                tiers[row[3]] = entry
         restored += 1
     for row in (data.get("dead") or [])[-512:]:
-        key = key_of(row, 5)
+        key = key_of(row, 7) or key_of(row, 5)
         exp = until(row[3]) if key else None
-        if key is None or exp is None \
-                or not isinstance(row[4], str) or not row[4]:
+        # Streak-only rows (bench expired, streak memory alive)
+        # carry an empty host (dig round 4): they restore the
+        # ladder position without resurrecting the bench.
+        if key is None or not isinstance(row[4], str):
             continue
+        if exp is not None and not row[4]:
+            continue
+        streak = streak_of(row[5]) if len(row) == 7 else 0
+        last = mono(row[6]) if len(row) == 7 else None
         with _dead_lock:
-            _dead_endpoints.setdefault(key, (exp, row[4][:253]))
-        restored += 1
+            if exp is not None and exp > \
+                    _dead_endpoints.get(key, (0, ""))[0]:
+                _dead_endpoints[key] = (exp, row[4][:253])
+                restored += 1
+            if streak and last is not None \
+                    and now_mono - last <= DEAD_STREAK_MEMORY_SECONDS \
+                    and streak > _dead_streak.get(key, (0, 0))[0]:
+                _dead_streak[key] = (streak, last)
     for row in (data.get("dead_hosts") or [])[-512:]:
         if isinstance(row, list) and len(row) == 2 \
                 and isinstance(row[0], str) and row[0]:
             exp = until(row[1])
             if exp is not None:
                 with _dead_lock:
-                    _dead_hosts.setdefault(row[0][:253], exp)
+                    _dead_hosts[row[0][:253]] = max(
+                        _dead_hosts.get(row[0][:253], 0), exp)
     for row in (data.get("maintenance") or [])[-512:]:
         key = key_of(row, 4)
         exp = until(row[3]) if key else None
         if key is None or exp is None:
             continue
         with _dead_lock:
-            _maintenance_until.setdefault(
-                (key[0], key[1]), exp)
+            _maintenance_until[(key[0], key[1])] = max(
+                _maintenance_until.get((key[0], key[1]), 0), exp)
         restored += 1
+    for row in (data.get("grace_cut") or [])[-512:]:
+        key = key_of(row, 6)
+        if key is None:
+            continue
+        exp, streak = until(row[3]), streak_of(row[4])
+        last = mono(row[5])
+        with _dead_lock:
+            if exp is not None:
+                _grace_cut_until[key] = max(
+                    _grace_cut_until.get(key, 0), exp)
+                restored += 1
+            if streak and last is not None \
+                    and now_mono - last \
+                    <= GRACE_CUT_STREAK_MEMORY_SECONDS \
+                    and streak > _grace_cut_streak.get(
+                        key, (0, 0))[0]:
+                _grace_cut_streak[key] = (streak, last)
     for row in (data.get("tier_latency") or [])[-512:]:
         key = key_of(row, 5)
         if key is None or row[3] not in TOKEN_ORDER \
@@ -2791,7 +3036,9 @@ def _load_bench_locked():
                    and not isinstance(value, bool)
                    and math.isfinite(value) and 0 < value <= 30]
         if samples:
-            _tier_latency.setdefault(key + (row[3],), samples)
+            if len(samples) > len(
+                    _tier_latency.get(key + (row[3],), [])):
+                _tier_latency[key + (row[3],)] = samples
             restored += 1
     if restored:
         log.info("bench state restored entries=%d", restored)
@@ -2855,6 +3102,36 @@ def _trim_bench_tables(now_mono):
                     in _dead_endpoints.items()
                     if until <= now_mono]:
             _dead_endpoints.pop(key, None)
+        # Streak memory outlives the bench (that is its point),
+        # but not forever: past the memory window a repeat
+        # counts as a first verdict anyway.
+        for key in [k for k, (_streak, last)
+                    in _dead_streak.items()
+                    if now_mono - last
+                    > DEAD_STREAK_MEMORY_SECONDS]:
+            _dead_streak.pop(key, None)
+        if len(_dead_streak) > 512:
+            ranked = sorted(
+                _dead_streak,
+                key=lambda k: _dead_streak[k][1], reverse=True)
+            for key in ranked[512:]:
+                _dead_streak.pop(key, None)
+        for key in [k for k, until in _grace_cut_until.items()
+                    if until <= now_mono]:
+            _grace_cut_until.pop(key, None)
+        for key in [k for k, (_streak, last)
+                    in _grace_cut_streak.items()
+                    if now_mono - last
+                    > GRACE_CUT_STREAK_MEMORY_SECONDS]:
+            _grace_cut_streak.pop(key, None)
+        if len(_grace_cut_streak) > 512:
+            ranked = sorted(
+                _grace_cut_streak,
+                key=lambda k: _grace_cut_streak[k][1],
+                reverse=True)
+            for key in ranked[512:]:
+                _grace_cut_streak.pop(key, None)
+                _grace_cut_until.pop(key, None)
 
 
 def _bench_snapshot():
@@ -2919,10 +3196,29 @@ def _bench_snapshot():
                       list((entry.get("songs") or {}).items())[-32:]]])
     fake.sort(key=lambda row: row[7], reverse=True)
     payload["fake"] = fake[:512]
+    with _dead_lock:
+        dead_streak_items = dict(_dead_streak)
+    # Union of live benches and streak-only rows (dig round 4):
+    # snapshotting only unexpired benches dropped the streak
+    # the moment a bench expired, so a restart inside the 7-day
+    # streak memory reset the ladder to the 30-minute first
+    # rung. Streak-only rows carry expiry 0 + empty host.
+    dead_rows = {}
+    for key, (exp, host) in dead_items:
+        if exp > now_mono:
+            streak, last = dead_streak_items.get(key, (0, 0.0))
+            dead_rows[key] = [key[0], key[1], key[2], wall(exp),
+                              host, streak, wall(last)]
+    for key, (streak, last) in dead_streak_items.items():
+        if key in dead_rows or not streak:
+            continue
+        if now_mono - last > DEAD_STREAK_MEMORY_SECONDS:
+            continue
+        dead_rows[key] = [key[0], key[1], key[2], 0.0, "",
+                          streak, wall(last)]
     payload["dead"] = sorted(
-        ([key[0], key[1], key[2], wall(exp), host]
-         for key, (exp, host) in dead_items if exp > now_mono),
-        key=lambda row: row[3], reverse=True)[:512]
+        dead_rows.values(),
+        key=lambda row: (row[3], row[6]), reverse=True)[:512]
     payload["dead_hosts"] = sorted(
         ([host, wall(exp)] for host, exp in host_items
          if exp > now_mono),
@@ -2931,6 +3227,25 @@ def _bench_snapshot():
         ([key[0], key[1], "-", wall(exp)]
          for key, exp in maintenance_items if exp > now_mono),
         key=lambda row: row[3], reverse=True)[:512]
+    with _dead_lock:
+        grace_items = dict(_grace_cut_until)
+        grace_streaks = dict(_grace_cut_streak)
+    grace_rows = {}
+    for key, exp in grace_items.items():
+        if exp > now_mono:
+            streak, last = grace_streaks.get(key, (0, 0.0))
+            grace_rows[key] = [key[0], key[1], key[2], wall(exp),
+                               streak, wall(last)]
+    for key, (streak, last) in grace_streaks.items():
+        if key in grace_rows or not streak:
+            continue
+        if now_mono - last > GRACE_CUT_STREAK_MEMORY_SECONDS:
+            continue
+        grace_rows[key] = [key[0], key[1], key[2], 0.0,
+                           streak, wall(last)]
+    payload["grace_cut"] = sorted(
+        grace_rows.values(),
+        key=lambda row: (row[3], row[5]), reverse=True)[:512]
     payload["tier_latency"] = [
         [key[0], key[1], key[2], key[3],
          list(samples[-TIER_LATENCY_SAMPLES:])]
@@ -2964,7 +3279,8 @@ def _schedule_bench_flush():
 
 
 def _flush_bench():
-    global _bench_timer, _bench_pending
+    global _bench_timer, _bench_pending, _bench_file_mtime
+    global _bench_mtime_checked_at
     with _bench_lock:
         if not _bench_pending:
             return
@@ -2974,6 +3290,12 @@ def _flush_bench():
             _bench_timer = None
     if not _bench_persist_ready():
         return
+    # Merge any newer file from an overlapping process before
+    # snapshotting, or this flush overwrites its benches with
+    # our older tables (the deploy-overlap loss). Force the
+    # mtime check past its 5s throttle.
+    _bench_mtime_checked_at = 0.0
+    _load_bench()
     payload = None
     for _attempt in range(3):
         try:
@@ -3004,6 +3326,10 @@ def _flush_bench():
             f"{path.name}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, path)
+        try:
+            _bench_file_mtime = path.stat().st_mtime
+        except OSError:
+            pass
     except OSError as exc:
         failed = True
         _warn_persist("bench-flush",
@@ -3884,7 +4210,8 @@ class _Candidate:
     __slots__ = ("source", "platform", "token", "info", "delay",
                  "started", "called", "called_at", "rank", "seq",
                  "undeclared", "claimed_token", "delivered",
-                 "launch_event")
+                 "launch_event", "size_bytes", "ext",
+                 "qs_gate_wait_ms")
 
     def __init__(self, source, platform, token, info, rank=0):
         self.source = source
@@ -3918,9 +4245,18 @@ class _Candidate:
         # Asked at 128k despite declaring no tier (see _tokens):
         # its result is never health-accounted.
         self.undeclared = False
+        # Measured address facts from the probe verdict
+        # (total bytes + container ext), for the resolve
+        # reply's size_bytes/ext on cold/address hits.
+        self.size_bytes = None
+        self.ext = ""
+        # qs rate-gate wait (our pacing, excluded from attempt
+        # duration): recorded so a slow qs win can be told
+        # apart from gate queueing in the playback log.
+        self.qs_gate_wait_ms = 0
 
     def attempt(self, result, reason, duration_ms):
-        return {
+        row = {
             "source_name": self.source["name"],
             "source_id": self.source["id"],
             "platform": self.platform,
@@ -3929,6 +4265,9 @@ class _Candidate:
             "reason": reason,
             "duration_ms": duration_ms,
         }
+        if self.qs_gate_wait_ms:
+            row["qs_gate_wait_ms"] = self.qs_gate_wait_ms
+        return row
 
 
 def _cancel_background(tasks):
@@ -3980,6 +4319,12 @@ def _build_buckets(req, sources, capabilities, ids, extra_by_platform=None,
                 _warn_throttled(
                     f"dead-bench-skip:{source['id']}:{platform}",
                     "dead endpoint bench skip source=%s platform=%s",
+                    source.get("name"), platform)
+                continue
+            if _grace_cut_benched(source, platform):
+                _warn_throttled(
+                    f"grace-cut-bench-skip:{source['id']}:{platform}",
+                    "grace-cut bench skip source=%s platform=%s",
                     source.get("name"), platform)
                 continue
             for token in tokens:
@@ -4382,6 +4727,32 @@ async def _unwrap_endpoint(url, timeout, source_name="",
         return url
 
 
+
+def _stamp_probe_facts(candidate, verdict, url):
+    """size_bytes/ext from a probe verdict: total is the
+    measured Content-Range/Content-Length total, ext from
+    content_type (falling back to the URL suffix). Only
+    plausible values stamp; unknown stays None/"" so the
+    client never sizes a download off a lying header the
+    probe itself distrusted."""
+    total = verdict.get("total")
+    if isinstance(total, int) and not isinstance(total, bool) \
+            and 0 < total <= 256 * 1024 * 1024:
+        candidate.size_bytes = total
+    content_type = str(verdict.get("content_type") or "") \
+        .split(";")[0].strip().lower()
+    ext = song_cache.CTYPE_EXT.get(content_type, "")
+    if not ext:
+        try:
+            suffix = urlsplit(url).path.rsplit(".", 1)[-1].lower()
+        except ValueError:
+            suffix = ""
+        if suffix in song_cache.PLAYABLE_EXTS:
+            ext = suffix
+    if ext:
+        candidate.ext = ext
+
+
 def _demote_to_actual(candidate, verdict, req):
     """Re-tier a candidate to the tier its probed bytes prove
     (probe_actual_quality), when that is below the claimed
@@ -4424,6 +4795,52 @@ def _demote_to_actual(candidate, verdict, req):
     return True
 
 
+_LOSSLESS_EXTS = frozenset(
+    ("flac", "wav", "wave", "aiff", "aif", "ape", "wv", "alac"))
+_UNPLAYABLE_SUFFIXES = (".ogg", ".opus", ".ogv", ".webm")
+
+
+def _unplayable_suffix(url):
+    try:
+        path = urlsplit(url).path.lower()
+    except ValueError:
+        return False
+    return path.endswith(_UNPLAYABLE_SUFFIXES)
+
+
+def _demote_unconfirmed(candidate, req, url=""):
+    """An unreachable (probe-unconfirmed) winner must not
+    report a lossless tier it never proved (dig round 6:
+    海阔天空 claimed flac, the address was ogg, probe timed
+    out, and the unreachable fallback won AS flac with empty
+    size/ext -- cached and reported lossless, no upgrade
+    scheduled). Without container evidence (a lossless ext
+    from the probe, or a .flac/.wav URL suffix) a claimed
+    flac/flac24bit competes and reports as 320k; the address
+    still serves, the confirm re-probe can still prove it,
+    and the upgrade spell stays honest. Returns True when
+    demoted."""
+    if candidate.token not in ("flac", "flac24bit"):
+        return False
+    if candidate.ext in _LOSSLESS_EXTS:
+        return False
+    try:
+        suffix = urlsplit(url).path.rsplit(".", 1)[-1].lower() \
+            if url else ""
+    except ValueError:
+        suffix = ""
+    if suffix in _LOSSLESS_EXTS:
+        candidate.ext = candidate.ext or suffix
+        return False
+    log.info("unconfirmed quality demoted title=%s claimed=%s "
+             "reported=320k source=%s platform=%s",
+             req.title[:64], candidate.token,
+             candidate.source.get("name"), candidate.platform)
+    candidate.token = "320k"
+    candidate.rank = _rank(req.quality, "320k", ["320k"])
+    return True
+
+
 def _normalize_music_url(url):
     """Canonicalise a source-returned address before probe/cache/
     phone: padded and protocol-relative spellings are playable
@@ -4462,8 +4879,13 @@ def _normalize_music_url(url):
 # candidate waits (bounded) while the same source's flac+320k
 # are in flight, since 128k is the fallback tier and its call
 # only competes with the tiers that would beat it.
-QS_GATE_RATE_PER_SECOND = 3.0
-QS_GATE_BURST = 3.0
+# Sliding window, not a token bucket: burst=3 + 3/s refill
+# admitted 6 starts inside one second (3 at t=0 plus refills
+# at .33/.66/.99), over the upstream "3 per second" limit
+# the gate exists to respect. At most QS_GATE_MAX_STARTS
+# starts in any QS_GATE_WINDOW_SECONDS window.
+QS_GATE_MAX_STARTS = 3
+QS_GATE_WINDOW_SECONDS = 1.05
 QS_GATE_MAX_INFLIGHT = 6
 QS_GATE_BG_MAX_INFLIGHT_WITH_FG = 4
 QS_GATE_LOW_TIER_WAIT_SECONDS = 1.2
@@ -4476,8 +4898,7 @@ def _qs_gate_state(source_id):
     if state is None:
         if len(_qs_gate) >= 128:
             _qs_gate.pop(next(iter(_qs_gate)), None)
-        state = {"tokens": QS_GATE_BURST,
-                 "updated": time.monotonic(),
+        state = {"starts": [],
                  "inflight": {}, "fg_inflight": 0,
                  "fg_waiters": 0}
         _qs_gate[source_id] = state
@@ -4490,6 +4911,7 @@ async def _qs_gate_acquire(candidate, background, deadline_at):
             or candidate.source.get("id") is None:
         return True
     state = _qs_gate_state(candidate.source["id"])
+    gate_started = time.monotonic()
     if not background:
         state["fg_waiters"] += 1
     low_wait_until = time.monotonic() \
@@ -4497,11 +4919,9 @@ async def _qs_gate_acquire(candidate, background, deadline_at):
     try:
         while True:
             now = time.monotonic()
-            state["tokens"] = min(
-                QS_GATE_BURST,
-                state["tokens"] + (now - state["updated"])
-                * QS_GATE_RATE_PER_SECOND)
-            state["updated"] = now
+            starts = state["starts"]
+            while starts and starts[0] <= now - QS_GATE_WINDOW_SECONDS:
+                starts.pop(0)
             inflight = state["inflight"]
             total = sum(inflight.values())
             cap = QS_GATE_MAX_INFLIGHT
@@ -4515,16 +4935,27 @@ async def _qs_gate_acquire(candidate, background, deadline_at):
                 and now < low_wait_until)
             # Prefetch yields the next token to a waiting tap.
             fg_blocked = background and state["fg_waiters"] > 0
-            if state["tokens"] >= 1.0 and total < cap \
+            if len(starts) < QS_GATE_MAX_STARTS and total < cap \
                     and not low_blocked and not fg_blocked:
-                state["tokens"] -= 1.0
+                starts.append(now)
                 inflight[candidate.token] = \
                     inflight.get(candidate.token, 0) + 1
                 if not background:
                     state["fg_inflight"] += 1
+                candidate.qs_gate_wait_ms = int(
+                    (now - gate_started) * 1000)
+                if candidate.qs_gate_wait_ms >= 200:
+                    log.info("qs gate wait source=%s token=%s "
+                             "wait_ms=%d background=%s",
+                             candidate.source.get("name"),
+                             candidate.token,
+                             candidate.qs_gate_wait_ms,
+                             background)
                 return True
             remaining = deadline_at - now
             if remaining < 0.25:
+                candidate.qs_gate_wait_ms = int(
+                    (now - gate_started) * 1000)
                 return False
             await asyncio.sleep(min(0.05, remaining))
     finally:
@@ -4581,6 +5012,15 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # just collected the maintenance refusal): never
             # asked, no health failure.
             return ("maintenance", "", "音源维护中", 0)
+        if _fake_tier_benched(candidate.source,
+                              candidate.platform,
+                              candidate.token):
+            # Built before the bench landed (a concurrent race
+            # just proved this tier fake on distinct songs):
+            # do not pay the musicUrl call for known fake bytes
+            # (dig round 4; maintenance/dead already re-checked
+            # here, fake only filtered at bucket build).
+            return ("truncated", "", "音质档位已证伪", 0)
         if _dead_endpoint_benched(candidate.source,
                                   candidate.platform):
             # Built before the bench landed (a concurrent race
@@ -4590,6 +5030,9 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # non-verdict for the pick (the ID may be fine, the
             # source's host is what is dead).
             return ("truncated", "", "地址域名不存在", 0)
+        if _grace_cut_benched(candidate.source,
+                              candidate.platform):
+            return ("truncated", "", "高档等待超时", 0)
         if deadline_at - time.monotonic() < 0.25:
             # Launch floor (the search side has one; the race did
             # not): a second-wave candidate whose delay overshot
@@ -4659,6 +5102,10 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
         # it unconfirmed instead of verifying past budget.
         remaining = deadline_at - time.monotonic()
         if remaining <= 0.05:
+            if _unplayable_suffix(url):
+                return ("dead", "", "地址容器 iOS 无法播放",
+                        int((time.monotonic() - started) * 1000))
+            _demote_unconfirmed(candidate, req, url)
             return ("unreachable", url, "验活未确认",
                     int((time.monotonic() - started) * 1000))
         url = await _unwrap_endpoint(
@@ -4670,6 +5117,10 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
         url = _normalize_music_url(url)
         remaining = deadline_at - time.monotonic()
         if remaining <= 0.05:
+            if _unplayable_suffix(url):
+                return ("dead", "", "地址容器 iOS 无法播放",
+                        int((time.monotonic() - started) * 1000))
+            _demote_unconfirmed(candidate, req, url)
             return ("unreachable", url, "验活未确认",
                     int((time.monotonic() - started) * 1000))
         verdict = await _probe(url, req.duration_ms, min(
@@ -4679,6 +5130,7 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             remaining))
         ms = int((time.monotonic() - started) * 1000)
         if verdict.get("ok"):
+            _stamp_probe_facts(candidate, verdict, url)
             _demote_to_actual(candidate, verdict, req)
             return ("live", url, "", ms)
         if verdict.get("kind") == "dead" and "域名不存在" in str(
@@ -4699,7 +5151,11 @@ async def _run_candidate(candidate, req, deadline_at, background=False):
             # proven-lossy container demotes even here, or the
             # upgrade race's prefer-tier rule crowns a fake flac
             # over a confirmed 320k.
-            _demote_to_actual(candidate, verdict, req)
+            _stamp_probe_facts(candidate, verdict, url)
+            if not _demote_to_actual(candidate, verdict, req):
+                # No proven tier either: an unconfirmed lossless
+                # claim with empty size/ext does not report flac.
+                _demote_unconfirmed(candidate, req, url)
             return ("unreachable", url, _clean_reason(verdict.get("message")), ms)
         return ("dead", "", _clean_reason(verdict.get("message")), ms)
     except asyncio.CancelledError:
@@ -5159,6 +5615,10 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                              candidate.source.get("script_hash")))
                     continue
                 kind, url, reason, ms = task.result()
+                if kind in ("live", "unreachable") \
+                        and not candidate.undeclared:
+                    _clear_grace_cut(candidate.source,
+                                     candidate.platform)
                 if kind == "live":
                     _note_tier_latency(candidate, ms)
                     live.append((candidate.rank, batch_at, candidate.seq,
@@ -5284,7 +5744,13 @@ async def _race_buckets(buckets, req, budget_end, attempts, wait_cap=None,
                      effective_grace, tier_grace,
                      time.monotonic() - race_started,
                      effective_exposure(), background)
+            noted_cut = set()
             for candidate in cut:
+                cut_key = (candidate.source.get("id"),
+                           candidate.platform)
+                if candidate.called and cut_key not in noted_cut:
+                    noted_cut.add(cut_key)
+                    _note_grace_cut(candidate)
                 # A fallback winner at budget end already rowed
                 # these as 超时未响应 above; a second
                 # 高档等待超时 row for the same candidate
@@ -5941,10 +6407,91 @@ def _guest_billing_ok(req, hit):
     return True
 
 
+def _extra_guest_billing(req, hit):
+    """Hit singer column bills someone the request does not.
+
+    The title-feat check only reads feat spellings in the
+    title; a guest billed in the singer column (光年之外 kw
+    热爱版: 邓紫棋、艾热 for a solo 邓紫棋 request) passed
+    _artist_matches on the main artist alone. Each billed part
+    must match the request billing (artists + title guests);
+    an alias part (Jay Chou beside 周杰伦) also counts extra,
+    so callers only use this as a far-off-duration corroborator,
+    never as a standalone reject."""
+    billing = "、".join([*(req.artists or []),
+                         *_title_feat_artists(req.title)])
+    if not billing.strip():
+        return False
+    for part in re.split(r"[/、,&]|\bfeat\.?\b|\bft\.?\b"
+                         r"|\bfeaturing\b",
+                         hit.get("singer") or "", flags=re.I):
+        part = part.strip()
+        if part and not _single_artist_matches(part, billing) \
+                and not _artist_matches(req.artists, part):
+            return True
+    return False
+
+
+_KNOWN_VERSION_CLAIMS = frozenset(
+    list(_CN_VERSION_BAN_SUFFIXES)
+    + [marker for _tag, markers in
+       _VERSION_MARKERS + _VERSION_MARKERS_R6
+       for marker in markers])
+
+
+def _unknown_version_claim(req, hit):
+    """Hit title carries a version claim the tables do not know
+    and the request does not carry either (光年之外（热爱版）:
+    the parenthetical strips from the core and no marker tags
+    it, so it exact-matched the studio cut). Known claims are
+    already separated by _version_tag; an unknown X版 claim in
+    a parenthetical or suffix is a different take until proven
+    otherwise. A claim the request itself carries is the same
+    take."""
+    name = hit.get("name") or ""
+    claims = []
+    for inner in re.findall(r"[\(\[（【]([^\)\]）】]*)[\)\]）】]",
+                            name):
+        claims.extend(re.split(r"[\s\-–—/]+", inner.strip()))
+    rest = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]", "", name)
+    tokens = re.split(r"[\s\-–—/]+", rest.strip())
+    claims.extend(tokens[1:])
+    # Glued suffix behind a separator-less core tail is already
+    # a different core; only parenthetical/suffix claims hide.
+    req_folded = unicodedata.normalize(
+        "NFKC", req.title or "").casefold()
+    for claim in claims:
+        claim = claim.strip().casefold()
+        if not claim.endswith("版") or len(claim) < 3:
+            continue
+        if claim in _KNOWN_VERSION_CLAIMS \
+                or claim[:-1] in _KNOWN_VERSION_CLAIMS:
+            continue
+        if re.fullmatch(r"(?:19|20)\d{2}版", claim):
+            continue
+        if claim in req_folded:
+            continue
+        return True
+    return False
+
+
 def _identity_confident(req, hit):
     """Exact title + artist, duration not wildly off: safe to stop
-    searching instead of waiting for the slowest searcher."""
-    if not _guest_billing_ok(req, hit):
+    searching instead of waiting for the slowest searcher.
+
+    Confident must never outrun acceptable (dig round 6): the
+    热爱版 hit (unknown version claim + extra guest, duration
+    metadata lying close) was acceptable=False under the
+    two-signal rule yet confident=True, so the search stopped
+    early on a pick it then refused -- and never waited for the
+    studio cut still in flight. Any different-take signal
+    (unknown claim, extra guest) also bars confident on its
+    own: stopping the search is a stronger claim than serving
+    the pick once."""
+    if not _identity_acceptable(req, hit):
+        return False
+    if _unknown_version_claim(req, hit) \
+            or _extra_guest_billing(req, hit):
         return False
     if not _artist_matches(req.artists, hit["singer"]):
         return False
@@ -5972,6 +6519,29 @@ def _identity_acceptable(req, hit):
         # Artist-confirmed: a far-off duration alone does not
         # reject (queue duration metadata can be off; the
         # version tag already separates Live/童声版 takes).
+        # But far-off PLUS a corroborating different-take
+        # signal -- an extra guest in the singer column, or an
+        # unknown version claim in the title -- is not the
+        # requested recording however well the main artist
+        # matches (production 光年之外 235.5s picked the kw
+        # 热爱版 217.5s billed 邓紫棋、艾热 on the singer
+        # alone, and the wrong take landed under the studio
+        # digest). Duration >15s off must not pass on the
+        # singer alone when the billing/title say otherwise.
+        unknown_claim = _unknown_version_claim(req, hit)
+        extra_guest = _extra_guest_billing(req, hit)
+        if unknown_claim and extra_guest:
+            # Both signals together are a different take
+            # whatever the search metadata claims for duration
+            # (production re-check 2026-12-28: kw's 热爱版 hit
+            # carried a close/unknown duration, passed the
+            # far-off gate, and only the landing duration
+            # check caught the 217.5s file).
+            return False
+        if hit["duration_ms"] and req.duration_ms and abs(
+                hit["duration_ms"] - req.duration_ms) > 15000 \
+                and (extra_guest or unknown_claim):
+            return False
         return True
     if req.artists and hit["singer"].strip():
         return False
@@ -5990,6 +6560,11 @@ def _identity_cacheable(req, hit):
     # naming only one artist likewise serves once, uncached.
     if hit["duration_ms"] and req.duration_ms and abs(
             hit["duration_ms"] - req.duration_ms) > 15000:
+        return False
+    if _unknown_version_claim(req, hit):
+        # An unknown version claim (热爱版) is a different take
+        # until proven otherwise: serve once if acceptable,
+        # never file it as the studio cut for 24h.
         return False
     if req.duration_ms and not hit["duration_ms"]:
         # The request knows its duration, the hit does not:
@@ -6267,7 +6842,16 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     restorable = []  # (until, kind, source, platform, action,
                      #  effective, probe_aged)
     now = time.monotonic()
+    maintenance_benched = 0
     for source in sources:
+        if _maintenance_benched(source):
+            # Declared downtime: the race buckets already skip
+            # it, but identity search kept asking it to search
+            # (and health-failing the refusal). Not restorable
+            # either -- maintenance ends at bench expiry or a
+            # script change, not by probing.
+            maintenance_benched += 1
+            continue
         caps = capabilities.get(source["id"]) or {}
         for platform in platforms:
             actions = (caps.get(platform) or {}).get("actions", [])
@@ -6446,14 +7030,17 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
     restored = ",".join(
         f"{item[2].get('name')}/{item[3]}/{item[1]}"
         for item in restored_items) or None
-    if slow_benched or unsupported_benched or error_benched:
+    if slow_benched or unsupported_benched or error_benched \
+            or maintenance_benched:
         log.info("identity searchers declared=%d searchers=%d "
                  "slow_benched=%d unsupported_benched=%d "
-                 "error_benched=%d restored=%s probe_claimed=%d "
+                 "error_benched=%d maintenance_benched=%d "
+                 "restored=%s probe_claimed=%d "
                  "background=%s",
                  declared, len(searchers) + len(restored_items),
                  slow_benched, unsupported_benched,
-                 error_benched, restored or "-", probe_claimed,
+                 error_benched, maintenance_benched,
+                 restored or "-", probe_claimed,
                  background)
     if not searchers and not restored_items:
         # Nobody declares search, or every declared searcher is
@@ -6781,7 +7368,15 @@ async def _search_identity_inner(req, sources, capabilities, platforms,
         # raceable pick, build zero buckets, and fail the whole
         # identity phase -- then cache that pick for 24h.
         raceable = 0 if hit["platform"] in platform_health else 1
-        return (raceable, 0 if artist_ok else 1, duration_tier,
+        # Unknown version claim / extra guest: a different take
+        # until proven otherwise. It may still serve when it is
+        # the only acceptable pick, but never outrank a clean
+        # hit on platform health (dig round 6: the 热爱版 pick
+        # beat the studio cut this way).
+        suspect = 1 if (_unknown_version_claim(req, hit)
+                        or _extra_guest_billing(req, hit)) else 0
+        return (raceable, suspect, 0 if artist_ok else 1,
+                duration_tier,
                 -platform_health.get(hit["platform"], -10 ** 9),
                 platform_pref.get(hit["platform"], 9), duration_gap)
 
@@ -8397,7 +8992,8 @@ async def _resolve_track_inner(req, user_id, background=False,
     def elapsed_ms():
         return int((time.monotonic() - started) * 1000)
 
-    async def finish(outcome, cached=False, entry=None):
+    async def finish(outcome, cached=False, entry=None,
+                     file_info=None):
         candidate, url, confirmed, ms = outcome
 
         def guard(label, fn, default=None):
@@ -8465,9 +9061,24 @@ async def _resolve_track_inner(req, user_id, background=False,
                 if candidate.token == "128k"
                 else UPGRADE_RETRY_SECONDS_320K),
             default=False)
+        # Unconfirmed low-tier address hit while an upgrade
+        # race for this song is already running: downloading
+        # the low bytes duplicates work the upgrade will
+        # supersede (and contends with its download). Skip;
+        # if the upgrade fails, a later confirmed hit
+        # re-ensures the low download.
+        unconfirmed_low_upgrade_running = (
+            cached and not confirmed and not upgrade
+            and candidate.source["id"] is not None
+            and _below_desired(req, candidate.token)
+            and _song_digest(req) in _upgrade_inflight)
         if upgrade_scheduled and not cached:
             log.info("low-tier win %s: upgrade race scheduled, "
                      "low download skipped title=%s",
+                     candidate.token, req.title[:64])
+        elif unconfirmed_low_upgrade_running:
+            log.info("unconfirmed low-tier hit %s: upgrade "
+                     "running, low download skipped title=%s",
                      candidate.token, req.title[:64])
         else:
             guard("schedule-download", lambda:
@@ -8481,8 +9092,21 @@ async def _resolve_track_inner(req, user_id, background=False,
                 # (a playable low-tier copy exists); it queues
                 # behind tap/prefetch downloads for the next
                 # switch.
-                priority=song_cache.DOWNLOAD_PRIORITY_UPGRADE
-                if upgrade else song_cache.DOWNLOAD_PRIORITY_NORMAL,
+                # Three download classes (dig round 5):
+                # upgrade < head preheat < next window, and
+                # inside the window queue order (position)
+                # decides, not resolve-finish order. A
+                # foreground tap is the playing song: next.
+                priority=(
+                    song_cache.DOWNLOAD_PRIORITY_UPGRADE
+                    if upgrade
+                    else song_cache.DOWNLOAD_PRIORITY_HEAD
+                    + min(_prefetch_position_var.get(), 20) * 0.1
+                    if background and _background_priority_var.get()
+                    >= PREFETCH_PRIORITY_HEAD
+                    else song_cache.DOWNLOAD_PRIORITY_NEXT
+                    + (min(_prefetch_position_var.get(), 20) * 0.1
+                       if background else 0)),
                 # Every whole-song download is background
                 # relative to playback -- the address in hand
                 # already plays, the file serves a switch or
@@ -8556,6 +9180,19 @@ async def _resolve_track_inner(req, user_id, background=False,
                     else "address")
         return {
             "hit_kind": hit_kind,
+            # Measured facts (dig rounds 4-5): file hit from
+            # disk, cold/address hit from the probe verdict's
+            # total + content_type. The client could not tell
+            # a 7MB 320k file from a 40MB flac24bit one before
+            # downloading/streaming. Unknown stays null/"".
+            "size_bytes": (int(file_info["size"])
+                           if file_info
+                           and isinstance(file_info.get("size"), int)
+                           and file_info["size"] > 0
+                           else candidate.size_bytes),
+            "ext": (str(file_info.get("ext") or "")
+                    if file_info and file_info.get("ext")
+                    else candidate.ext),
             "url": url,
             "source_name": candidate.source["name"],
             "source_id": candidate.source["id"],
@@ -8734,7 +9371,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             info["quality"], {"songmid": info["song_id"]})
         return 200, await finish(
             (candidate, song_cache.stream_url(info["filename"]),
-             True, elapsed_ms()), cached=True)
+             True, elapsed_ms()), cached=True, file_info=info)
 
     # 30-minute resolved cache: an address verified within
     # RESOLVED_FRESH_SECONDS (the prefetch-to-tap window) is served
@@ -8794,7 +9431,7 @@ async def _resolve_track_inner(req, user_id, background=False,
             info["quality"], {"songmid": info["song_id"]})
         return 200, await finish(
             (candidate, song_cache.stream_url(info["filename"]),
-             True, elapsed_ms()), cached=True)
+             True, elapsed_ms()), cached=True, file_info=info)
 
     loop = asyncio.get_running_loop()
     sources = await loop.run_in_executor(EXECUTOR, _load_sources)
@@ -9305,6 +9942,10 @@ def _store_resolved(req, candidate, url, confirmed):
         # re-ensures the download for (finish()).
         "songmid": str(candidate.info.get("songmid") or
                        candidate.info.get("id") or ""),
+        # Measured address facts so an address hit can answer
+        # size_bytes/ext without re-probing (dig round 5).
+        "size_bytes": candidate.size_bytes,
+        "ext": candidate.ext,
     }
     keys = list(dict.fromkeys((
         _cache_key(req, quality=candidate.token),
@@ -9452,6 +10093,11 @@ async def _confirm_unconfirmed(req, candidate, url, entry,
     # Demote BEFORE health/winner accounting: a fake-tier
     # address confirms playable but must not earn the success
     # or the winner boost (see _race_buckets / finish).
+    _stamp_probe_facts(candidate, verdict, url)
+    if candidate.size_bytes:
+        entry["size_bytes"] = candidate.size_bytes
+    if candidate.ext:
+        entry["ext"] = candidate.ext
     demoted = _demote_to_actual(candidate, verdict, req)
     # The unconfirmed winner earned no health success in its
     # race (the probe had not verified it); confirmation is
@@ -9729,6 +10375,16 @@ async def _probe_resolved_entry(cached, req, timeout, _retried=False):
                             if _resolved_cache.get(
                                     alias_key) is None:
                                 _resolved_cache[alias_key] = cached
+                    _total = verdict.get("total")
+                    if isinstance(_total, int) \
+                            and not isinstance(_total, bool) \
+                            and 0 < _total <= 256 * 1024 * 1024:
+                        cached["size_bytes"] = _total
+                    _ctype = str(verdict.get("content_type")
+                                 or "").split(";")[0].strip().lower()
+                    _ext = song_cache.CTYPE_EXT.get(_ctype, "")
+                    if _ext:
+                        cached["ext"] = _ext
                     now = time.monotonic()
                     cached["verified_at"] = now
                     # Just verified: the TTL restarts from
@@ -9820,6 +10476,10 @@ async def _resolved_cache_hit(req, background=False):
                                cached["quality"],
                                {"songmid": cached.get("songmid", "")})
         candidate.undeclared = bool(cached.get("undeclared"))
+        _size = cached.get("size_bytes")
+        candidate.size_bytes = _size if isinstance(_size, int) \
+            and not isinstance(_size, bool) and _size > 0 else None
+        candidate.ext = str(cached.get("ext") or "")
         if not cached.get("confirmed", True):
             _touch_resolved(cached)
             return candidate, cached["url"], False, cached
@@ -10303,7 +10963,7 @@ def warm_catalog_songs(items, limit=6):
         priority=PREFETCH_PRIORITY_HEAD)
     _get_prefetch_gate().drop_stale()
     queued = 0
-    for req in requests:
+    for position, req in enumerate(requests):
         if len(_prefetch_inflight) + len(_upgrade_inflight) \
                 >= PREFETCH_QUEUE_LIMIT:
             break
@@ -10318,7 +10978,8 @@ def warm_catalog_songs(items, limit=6):
         # Head priority: nobody pressed play on these yet, so a
         # real next-track window always takes slots ahead of them.
         _queue_prefetch(req, 0, generation,
-                        PREFETCH_PRIORITY_HEAD)
+                        PREFETCH_PRIORITY_HEAD,
+                        position=position)
         queued += 1
     if queued:
         log.info("mode feed warm queued=%d titles=%s", queued,
@@ -10427,7 +11088,8 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
         *(check(req, satisfied)
           for req, satisfied in zip(requests, satisfied_flags)))
     queued = cached = inflight = dropped = 0
-    for req, is_cached in zip(requests, cached_flags):
+    for position, (req, is_cached) in enumerate(
+            zip(requests, cached_flags)):
         key = _prefetch_key(req, user.id)
         leader = _inflight.get(_dedupe_key(req))
         # A background leader (prefetch/upgrade) already warming
@@ -10453,7 +11115,8 @@ async def prefetch_tracks(payload=Body(...), user=Depends(current_user)):
                 >= PREFETCH_QUEUE_LIMIT:
             dropped += 1
         else:
-            _queue_prefetch(req, user.id, generation, priority)
+            _queue_prefetch(req, user.id, generation, priority,
+                            position=position)
             queued += 1
     # One line per warm request: whether the client's prefetch
     # reached the server at all, and why items were not queued,

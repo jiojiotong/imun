@@ -19,7 +19,9 @@ from .db import PlaybackLog
 
 # Retention: whichever bites first. Pruned on every write, so the
 # table stays bounded without a background job.
-MAX_ROWS = 1000
+# 5000 rows: 1000 held only ~9 days at current volume,
+# too short a window for source-health verdicts.
+MAX_ROWS = 5000
 MAX_AGE_DAYS = 30
 MAX_BATCH = 20
 

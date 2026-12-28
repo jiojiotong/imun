@@ -55,7 +55,10 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(filtered.status_code,200)
             self.assertNotIn('url', filtered.json()['payload'])
             self.assertEqual(c.get(path,headers=b).json(),[])
-            self.assertEqual(c.delete(path+'/'+str(first.json()['id']),headers=b).status_code,404)
+            # Dig round 6 idempotent delete: another user's
+            # favorite delete is 204 (desired state for B)
+            # and deletes nothing -- A's 10 rows verified below.
+            self.assertEqual(c.delete(path+'/'+str(first.json()['id']),headers=b).status_code,204)
         with TestClient(self.app) as c:
             again = auth(accounts[0],'login')
             rows = c.get(path,headers=again).json()

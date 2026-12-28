@@ -71,17 +71,39 @@ _PRESET_TRACKS = {
             "interval": "04:57"},
            {"id": "60054704382", "name": "东风破", "singer": "周杰伦",
             "interval": ""}],
+    # qs-only sources used to fail every probe (no preset track)
+    # and could never auto-update. Id proven in production
+    # cache (Molan qs flac win, 2026-12-27).
+    "qs": [{"id": "6726058369783711745", "name": "Always Online",
+            "singer": "林俊杰", "interval": "03:45"},
+           # Second qs preset (dig round 4), id/title proven in
+           # production cache (Molan qs flac win).
+           {"id": "6775814283264526337", "name": "病态",
+            "singer": "薛之谦", "interval": "04:40"}],
 }
 # kg first: the Hei panel source proved itself there, and kg ids
 # are hashes that need no search. Order only affects which
 # platform proves the script first; any one ok wins.
-_PLATFORM_ORDER = ("kg", "wy", "tx", "kw", "mg")
+_PLATFORM_ORDER = ("kg", "wy", "tx", "kw", "mg", "qs")
 _TOKEN_ORDER = ("128k", "320k", "flac", "flac24bit")
 
 # One check round at a time, process-wide: the timer and the admin
 # button must not fetch/probe the same sources concurrently.
 _check_lock = threading.Lock()
 _last_round = {"at": None, "counts": {}}
+# Which kind of round holds _check_lock right now ("manual" /
+# "timer" / None): the manual status used to present the last
+# manual round's results while a TIMER round was running, and
+# the console summarised that old ledger as the round the
+# admin had just asked for (dig round 6).
+_active_round_kind = None
+_loop_heartbeat_at = None   # monotonic, update_loop liveness
+_loop_restarts = 0
+
+
+def _set_active_round(kind):
+    global _active_round_kind
+    _active_round_kind = kind
 
 # --- Persisted per-source check state --------------------------------------
 # Last-check time/status/message, consecutive failures, next due
@@ -94,13 +116,30 @@ _last_round = {"at": None, "counts": {}}
 _state_lock = threading.Lock()
 _state_cache = None       # {"sources": {str(id): entry}}
 _state_cache_path = None
+_state_cache_stamp = None  # (mtime_ns, size) of the file as loaded
+
+
+def _state_stamp(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
 
 
 def _load_state_locked():
-    global _state_cache, _state_cache_path
+    global _state_cache, _state_cache_path, _state_cache_stamp
     path = audio_sources.update_state_path()
-    if _state_cache is not None and _state_cache_path == path:
+    stamp = _state_stamp(path)
+    if _state_cache is not None and _state_cache_path == path \
+            and _state_cache_stamp == stamp:
         return _state_cache
+    # Cross-process invalidation (dig round 6): a deploy overlap
+    # (old+new container sharing /data) or any external writer
+    # used to be invisible to this process forever -- it kept
+    # honouring its stale next_due_at (re-hitting Hei/杰翔
+    # panels early) and its next save rolled the other
+    # process's newer state back. A changed mtime/size reloads.
     data = {"sources": {}}
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -119,10 +158,12 @@ def _load_state_locked():
         log.warning("source update state unreadable at %s; "
                     "starting fresh", path)
     _state_cache, _state_cache_path = data, path
+    _state_cache_stamp = _state_stamp(path)
     return data
 
 
 def _save_state_locked():
+    global _state_cache_stamp
     path = audio_sources.update_state_path()
     try:
         directory = os.path.dirname(path) or "."
@@ -146,6 +187,10 @@ def _save_state_locked():
                 pass
             raise
         os.replace(tmp, path)
+        # Our own write is the new cache truth: refresh the
+        # stamp so the next load does not re-read (and lose
+        # in-memory entries not yet flushed) on our own mtime.
+        _state_cache_stamp = _state_stamp(path)
     except OSError:
         # In-memory state still governs this process; a read-only
         # /data must not fail the check round itself.
@@ -167,18 +212,16 @@ def _url_fingerprint(source_url):
 
 
 def _sanitize_message(message):
-    # Fetch errors can embed the source_url (panel key included);
-    # the persisted/admin-visible message keeps the reason, not
-    # the address.
-    text = re.sub(r"https?://\S+", "<url>", str(message or ""))
-    return text[:300]
+    # Shared with the read side (audio_sources.last_update_check
+    # re-sanitizes state written by older builds).
+    return audio_sources.sanitize_update_message(message)
 
 
 def _record(row_id, *, status, message, now, version="",
             url_fingerprint="", script_sha="", sha_history=None,
             failed=False, neutral=False,
             failed_candidate_sha=None,
-            failed_candidate_reason=None):
+            failed_candidate_reason=None, hotfix_sha=None):
     """Persist one check outcome; returns the stored entry."""
     with _state_lock:
         state = _load_state_locked()
@@ -229,6 +272,13 @@ def _record(row_id, *, status, message, now, version="",
                 previous.get("failed_candidate_reason", "")
                 if failed_candidate_reason is None
                 else failed_candidate_reason,
+            # Sha of a hand-pasted hotfix the admin stored over
+            # the auto-updated script (dig round 4): while the
+            # stored script is that hotfix, a same-version remote
+            # build must not auto-overwrite it.
+            "admin_hotfix_sha256":
+                previous.get("admin_hotfix_sha256", "")
+                if hotfix_sha is None else hotfix_sha,
         }
         state["sources"][str(row_id)] = entry
         if len(state["sources"]) > _STATE_MAX_SOURCES:
@@ -314,38 +364,49 @@ async def probe_script(script, name, version, source_id):
         encoded = audio_sources.encode_capabilities(capabilities)
         attempts = 0
         last = "探活没找到可测的歌"
+        # Round-robin by preset index (dig round 4): platform-major
+        # order spent the 8-attempt budget on kg/wy/tx/kw/mg first
+        # and second tracks, so qs -- 10th in line -- was never
+        # probed at all on a wide source and a qs-only breakage in
+        # the new build passed the gate. Every declared platform
+        # gets one attempt before any platform's second track.
+        rounds = []
         for platform in _PLATFORM_ORDER:
             entry = capabilities.get(platform)
             if not entry or "musicUrl" not in entry["actions"]:
                 continue
-            for hit in _PRESET_TRACKS.get(platform, []):
-                if attempts >= PROBE_MAX_ATTEMPTS \
-                        or time.monotonic() >= deadline:
-                    return False, encoded, last
-                attempts += 1
-                remaining = deadline - time.monotonic()
-                try:
-                    reply = await pool.call(
-                        source, platform, "musicUrl",
-                        {"type": _standard_token(entry["qualitys"]),
-                         "musicInfo": _music_info(platform, hit)},
-                        timeout=min(PROBE_CALL_TIMEOUT, remaining),
-                        background=True)
-                except Exception as exc:
-                    last = f"用《{hit['name']}》测：拿不到播放地址：{exc}"
-                    continue
-                url = reply.get("url") if isinstance(reply, dict) else ""
-                if not url or not str(url).strip():
-                    last = f"用《{hit['name']}》测：音源没有返回有效地址"
-                    continue
-                verdict = await asyncio.to_thread(
-                    audio_sources.probe_media, str(url).strip(),
-                    _duration_ms(hit))
-                if verdict.get("ok"):
-                    return True, encoded, (
-                        f"{platform}《{hit['name']}》地址验活通过")
-                last = (f"用《{hit['name']}》测："
-                        f"{verdict.get('message') or '播放地址已失效'}")
+            for index, hit in enumerate(
+                    _PRESET_TRACKS.get(platform, [])):
+                rounds.append((index, platform, entry, hit))
+        rounds.sort(key=lambda item: item[0])
+        for _index, platform, entry, hit in rounds:
+            if attempts >= PROBE_MAX_ATTEMPTS \
+                    or time.monotonic() >= deadline:
+                return False, encoded, last
+            attempts += 1
+            remaining = deadline - time.monotonic()
+            try:
+                reply = await pool.call(
+                    source, platform, "musicUrl",
+                    {"type": _standard_token(entry["qualitys"]),
+                     "musicInfo": _music_info(platform, hit)},
+                    timeout=min(PROBE_CALL_TIMEOUT, remaining),
+                    background=True)
+            except Exception as exc:
+                last = f"用《{hit['name']}》测：拿不到播放地址：{exc}"
+                continue
+            url = reply.get("url") if isinstance(reply, dict) else ""
+            if not url or not str(url).strip():
+                last = f"用《{hit['name']}》测：音源没有返回有效地址"
+                continue
+            verdict = await asyncio.to_thread(
+                audio_sources.probe_media, str(url).strip(),
+                _duration_ms(hit))
+            if verdict.get("ok"):
+                return True, encoded, (
+                    f"{platform}《{hit['name']}》地址验活通过")
+            last = (f"用《{hit['name']}》测："
+                    f"{verdict.get('message') or '播放地址已失效'}")
         return False, encoded, last
     finally:
         await pool.shutdown()
@@ -482,6 +543,17 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
     entry = _state_entry(row_id)
     history = [sha for sha in entry.get("sha_history") or []
                if isinstance(sha, str)]
+    # Hand-pasted hotfix detection (dig round 4): the stored
+    # script differs from the sha the last check recorded, or a
+    # previous round already flagged this stored sha as a hotfix.
+    # Either way the admin's bytes win over a same-version remote
+    # build; a genuinely newer version still updates.
+    if entry.get("script_sha256") not in ("", old_sha):
+        hotfix_sha = old_sha
+    elif entry.get("admin_hotfix_sha256") == old_sha:
+        hotfix_sha = old_sha
+    else:
+        hotfix_sha = ""
     if entry and (entry.get("source_url_sha256") not in ("", url_fp)
                   or entry.get("script_sha256")
                   not in ("", old_sha)):
@@ -495,7 +567,7 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
     def finish(status, message, failed=False, neutral=False,
                version=None, script_sha=None, sha_history=None,
                failed_candidate_sha=None,
-               failed_candidate_reason=None):
+               failed_candidate_reason=None, hotfix=None):
         recorded = _record(
             row_id, status=status, message=message, now=now,
             version=version if version is not None else old_version,
@@ -505,7 +577,8 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             else sha_history,
             failed=failed, neutral=neutral,
             failed_candidate_sha=failed_candidate_sha,
-            failed_candidate_reason=failed_candidate_reason)
+            failed_candidate_reason=failed_candidate_reason,
+            hotfix_sha=hotfix_sha if hotfix is None else hotfix)
         with SessionLocal() as db:
             row = db.get(AudioSource, row_id)
             return _result(row, status, message, version=version,
@@ -592,6 +665,29 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
             neutral=True,
             failed_candidate_sha=candidate_sha,
             failed_candidate_reason="downgrade")
+    same_version = (
+        _parse_version(old_version) is not None
+        and _parse_version(old_version)
+        == _parse_version(checked["version"])) or (
+        str(old_version).strip().lstrip("vV").casefold()
+        == str(checked["version"]).strip().lstrip("vV").casefold()
+        and str(old_version).strip() != "")
+    if hotfix_sha == old_sha and same_version:
+        # The admin hand-pasted this build over the auto-updated
+        # one; the remote same-version bytes would silently undo
+        # the hotfix (dig round 4). Skip + say so, and record the
+        # candidate sha in history so later rounds keep skipping
+        # even if the marker is lost. A newer remote version
+        # supersedes the hotfix normally.
+        log.info("source update hotfix preserved id=%s name=%s "
+                 "version=%s", row_id, name, old_version)
+        return finish(
+            "skipped",
+            f"库中是手动粘贴的同版本（{old_version}）修复版，"
+            "远端同版本脚本未自动覆盖；如需用远端版请手动导入",
+            neutral=True,
+            sha_history=(history + [candidate_sha])
+            [-_SHA_HISTORY_MAX:])
     if candidate_sha in history:
         # Flip-flop hysteresis: the remote is serving a build
         # this row already ran and moved away from, at no newer
@@ -611,7 +707,7 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
         script, checked["name"], checked["version"], row_id)
     if not ok:
         log.warning("source update probe failed id=%s name=%s: %s",
-                    row_id, name, message)
+                    row_id, name, _sanitize_message(message))
         return finish("failed",
                       f"新脚本探活未通过，保留旧版：{message}",
                       failed=True)
@@ -655,7 +751,8 @@ async def check_one(row_id, fetch=None, probe=None, manual=False,
                 f"{checked['version'] or '?'}（{message}）",
         now=now, version=checked["version"],
         url_fingerprint=url_fp, script_sha=candidate_sha,
-        sha_history=(history + [candidate_sha])[-_SHA_HISTORY_MAX:])
+        sha_history=(history + [candidate_sha])[-_SHA_HISTORY_MAX:],
+        hotfix_sha="")
     with SessionLocal() as db:
         row = db.get(AudioSource, row_id)
         result = _result(row, "updated", recorded["message"],
@@ -682,12 +779,18 @@ async def check_all(fetch=None, probe=None, manual=True, now=None):
     Skipped sources are reported, not silently dropped, so the
     admin can see why a source was not re-fetched."""
     if not _check_lock.acquire(blocking=False):
-        return {"running": True, "results": []}
+        return {"running": True, "results": [],
+                "round_kind": _active_round_kind}
+    _set_active_round("manual" if manual else "timer")
     try:
         with SessionLocal() as db:
-            ids = [row.id for row in db.scalars(
-                select(AudioSource).order_by(AudioSource.id))
-                if row.enabled and (row.source_url or "").strip()]
+            # Columns only: selecting whole rows loaded every
+            # stored script (up to 5MB each) just to list ids.
+            ids = [row_id for row_id, url in db.execute(
+                select(AudioSource.id, AudioSource.source_url)
+                .where(AudioSource.enabled.is_(True))
+                .order_by(AudioSource.id))
+                if (url or "").strip()]
         results = []
         for row_id in ids:
             try:
@@ -718,17 +821,136 @@ async def check_all(fetch=None, probe=None, manual=True, now=None):
             counts[result["status"]] = \
                 counts.get(result["status"], 0) + 1
         _last_round.update(at=time.time(), counts=counts)
-        return {"running": False, "results": results}
+        return {"running": False, "results": results,
+                "round_kind": "manual" if manual else "timer"}
     finally:
+        _set_active_round(None)
         _check_lock.release()
+
+
+# Manual round run as a background task (dig round 5): the
+# synchronous admin call held the HTTP request for the whole
+# serial round (measured 29s; past Cloudflare's 100s proxy
+# cap it 524s mid-round and the admin sees failure while the
+# round keeps applying updates). POST now starts the round
+# and returns at once; the console polls manual_check_status
+# (per-source update_check state in the list rides along).
+_manual_run = {"running": False, "started_at": None,
+               "finished_at": None, "results": [],
+               "error": "", "round_kind": None}
+_manual_task = None
+
+
+def manual_check_status():
+    manual_running = bool(_manual_run["running"])
+    lock_held = _check_lock.locked()
+    round_kind = ("manual" if manual_running
+                  else _active_round_kind if lock_held
+                  else _manual_run.get("round_kind"))
+    # A timer round in flight is not the manual round: its
+    # (not yet known) results must not be the previous manual
+    # round's ledger. Present no results and mark them stale;
+    # the console keys its summary off round_kind/started.
+    timer_running = lock_held and not manual_running
+    return {"running": bool(manual_running or lock_held),
+            "round_kind": round_kind,
+            "started_at": _iso(_manual_run["started_at"]),
+            "finished_at": _iso(_manual_run["finished_at"]),
+            "results": ([] if timer_running
+                        else list(_manual_run["results"])),
+            "results_stale": bool(timer_running
+                                  and _manual_run["results"]),
+            "error": _manual_run["error"]}
+
+
+def start_manual_check():
+    """Start one manual round in the background; returns the
+    status dict immediately. A round already running (manual
+    or timer) is reported, never duplicated."""
+    global _manual_task
+    if _manual_run["running"] or _check_lock.locked():
+        return {**manual_check_status(), "started": False}
+    _manual_run.update(running=True, started_at=time.time(),
+                       finished_at=None, results=[], error="",
+                       round_kind="manual")
+
+    async def run():
+        try:
+            outcome = await check_all(manual=True)
+            _manual_run["results"] = outcome.get("results") or []
+            if outcome.get("running"):
+                _manual_run["error"] = "已有一轮更新检查在进行中"
+        except Exception as exc:
+            log.warning("manual source update check failed",
+                        exc_info=True)
+            _manual_run["error"] = f"检查失败：{exc}"
+        finally:
+            _manual_run["running"] = False
+            _manual_run["finished_at"] = time.time()
+
+    _manual_task = asyncio.create_task(run())
+    return {**manual_check_status(), "started": True}
+
+
+def _source_id_sets():
+    """(existing_ids, live_ids) as str sets, or (None, None).
+
+    Columns only (dig round 4): healthz calls this on every hit
+    and selecting whole AudioSource rows loaded every stored
+    script (up to 5MB each) into memory per health check.
+    live = enabled with a source_url (the checkable set);
+    existing = every row still in the DB (the prune set)."""
+    try:
+        with SessionLocal() as db:
+            rows = db.execute(select(
+                AudioSource.id, AudioSource.enabled,
+                AudioSource.source_url)).all()
+    except Exception:
+        return None, None
+    existing = {str(row_id) for row_id, _en, _url in rows}
+    live = {str(row_id) for row_id, enabled, url in rows
+            if enabled and (url or "").strip()}
+    return existing, live
+
+
+def _live_source_ids():
+    return _source_id_sets()[1]
+
+
+def _prune_ghost_entries(existing_ids):
+    """Drop state only for sources deleted from the DB.
+
+    A disabled (or URL-cleared) source KEEPS its update state
+    (dig round 4): pruning it forgot the failure backoff and
+    sha history, so disable->enable re-hit a dead panel at once
+    and flip-flop hysteresis reset. healthz/loop counting
+    filters to the live set instead of deleting."""
+    if existing_ids is None:
+        return
+    with _state_lock:
+        state = _load_state_locked()
+        ghosts = [key for key in state["sources"]
+                  if key not in existing_ids]
+        if ghosts:
+            for key in ghosts:
+                del state["sources"][key]
+            _save_state_locked()
 
 
 def update_observability():
     """Update-round status for healthz: counts/times only,
-    no source names, messages or URLs."""
+    no source names, messages or URLs.
+
+    Read-only (dig round 4): healthz used to prune ghost state
+    (a file write on a GET, racing the check loop's own writes)
+    and count disabled sources' retained state as tracked/
+    backoff. Counting filters to the live set; pruning deleted
+    rows is the loop's job (_next_sleep_seconds)."""
+    _existing, live = _source_id_sets()
     with _state_lock:
-        entries = list(
-            _load_state_locked()["sources"].values())
+        sources = _load_state_locked()["sources"]
+        entries = [entry for key, entry in sources.items()
+                   if live is None or key in live]
     dues = []
     failures = 0
     for entry in entries:
@@ -743,8 +965,22 @@ def update_observability():
                 failures += 1
         except (TypeError, ValueError):
             pass
+    heartbeat_age = (None if _loop_heartbeat_at is None else
+                     max(0.0, time.monotonic()
+                         - _loop_heartbeat_at))
     return {
         "running": _check_lock.locked(),
+        "round_kind": _active_round_kind,
+        "loop_heartbeat_age_seconds": (
+            None if heartbeat_age is None
+            else round(heartbeat_age, 1)),
+        # A live loop beats at least every sleep slice round;
+        # >15min without a beat (and no round running) is a
+        # stall, surfaced instead of green silence.
+        "loop_stale": bool(heartbeat_age is not None
+                           and heartbeat_age > 900
+                           and not _check_lock.locked()),
+        "loop_restarts": _loop_restarts,
         "last_round_at": _iso(_last_round.get("at")),
         "last_round_counts": dict(_last_round.get("counts")
                                   or {}),
@@ -764,9 +1000,14 @@ def _next_sleep_seconds(now=None):
     means the round skipped it for a reason a tight loop
     would only re-hit), cap one normal interval."""
     now = time.time() if now is None else now
+    existing, live = _source_id_sets()
+    _prune_ghost_entries(existing)
     with _state_lock:
-        entries = list(
-            _load_state_locked()["sources"].values())
+        sources = _load_state_locked()["sources"]
+        # Only live (enabled+URL) dues wake the loop: a disabled
+        # source's retained expired due must not spin it.
+        entries = [entry for key, entry in sources.items()
+                   if live is None or key in live]
     dues = []
     for entry in entries:
         try:
@@ -781,17 +1022,57 @@ def _next_sleep_seconds(now=None):
                           min(dues) - now))
 
 
-async def update_loop():
-    """Lifespan background task: first round after warm-up.
+# Set by mark_due_now (admin enable) from a sync thread; the
+# loop's sleep polls it in slices so a newly enabled source is
+# checked now, not at the end of a 6h sleep.
+_wake_event = threading.Event()
 
-    Rounds honour the persisted due times, so the first round
-    after a restart skips sources checked <1h ago or sitting in
-    failure backoff instead of re-hammering a dead panel. The
-    sleep between rounds runs to the nearest next_due_at, so
-    failure backoff (1h doubling) is honoured on its own
-    schedule instead of the fixed 6h grid."""
-    await asyncio.sleep(FIRST_CHECK_DELAY_SECONDS)
+
+def mark_due_now(row_id):
+    """Newly enabled source with a URL: due for its first check
+    immediately (dig round 4), whatever backoff its retained
+    state carried from before it was disabled. Creates a stub
+    entry when none exists so the loop's sleep computation sees
+    the due time at all."""
+    now = time.time()
+    with _state_lock:
+        state = _load_state_locked()
+        entry = state["sources"].get(str(row_id))
+        if not isinstance(entry, dict):
+            entry = {"last_check_at": 0, "last_status": "",
+                     "message": "", "consecutive_failures": 0,
+                     "version": "", "source_url_sha256": "",
+                     "script_sha256": "", "sha_history": [],
+                     "failed_candidate_sha256": "",
+                     "failed_candidate_reason": ""}
+            state["sources"][str(row_id)] = entry
+        entry["next_due_at"] = now
+        _save_state_locked()
+    _wake_event.set()
+
+
+def _beat():
+    global _loop_heartbeat_at
+    _loop_heartbeat_at = time.monotonic()
+
+
+async def _sleep_wakeable(seconds):
+    deadline = time.monotonic() + max(0.0, seconds)
     while True:
+        _beat()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if _wake_event.is_set():
+            _wake_event.clear()
+            return
+        await asyncio.sleep(min(2.0, remaining))
+
+
+async def _update_loop_inner():
+    await _sleep_wakeable(FIRST_CHECK_DELAY_SECONDS)
+    while True:
+        _beat()
         sleep_for = None
         try:
             outcome = await check_all(manual=False)
@@ -810,5 +1091,49 @@ async def update_loop():
             log.warning("source update round failed", exc_info=True)
             sleep_for = 300.0
         if sleep_for is None:
-            sleep_for = _next_sleep_seconds()
-        await asyncio.sleep(sleep_for)
+            try:
+                sleep_for = _next_sleep_seconds()
+            except Exception:
+                # This used to sit outside the try: one bad
+                # state read killed the loop for the process
+                # lifetime and sources silently stopped
+                # updating (dig round 6).
+                log.warning("source update sleep computation "
+                            "failed", exc_info=True)
+                sleep_for = 300.0
+        _beat()
+        await _sleep_wakeable(sleep_for)
+
+
+async def update_loop():
+    """Lifespan background task: first round after warm-up.
+
+    Rounds honour the persisted due times, so the first round
+    after a restart skips sources checked <1h ago or sitting in
+    failure backoff instead of re-hammering a dead panel. The
+    sleep between rounds runs to the nearest next_due_at, so
+    failure backoff (1h doubling) is honoured on its own
+    schedule instead of the fixed 6h grid.
+
+    Outer restart wrapper (dig round 6): any escape from the
+    inner loop restarts it after a short backoff instead of
+    stalling updates until the next deploy; healthz carries
+    the heartbeat age + restart count so a stall is visible.
+    Cancellation (shutdown) still propagates."""
+    global _loop_restarts
+    _beat()
+    while True:
+        try:
+            await _update_loop_inner()
+            # Inner loop only returns if it ever gains an exit;
+            # treat that as a stall and restart it too.
+            raise RuntimeError("update loop exited")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _loop_restarts += 1
+            log.warning("source update loop restarting "
+                        "(restart %d)", _loop_restarts,
+                        exc_info=True)
+            _beat()
+            await _sleep_wakeable(60.0)

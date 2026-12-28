@@ -99,15 +99,19 @@ class SourceUpdateRound2Tests(unittest.TestCase):
 
     def test_sleep_runs_to_nearest_due_not_fixed_6h(self):
         now = 1_000_000.0
+        # Live rows: ghost entries (no enabled source) are
+        # pruned by _next_sleep_seconds since round 3.
+        first = _seed()
+        second = _seed()
         source_updates._record(
-            1, status="failed", message="x", now=now,
+            first, status="failed", message="x", now=now,
             failed=True)  # due now+3600
         self.assertAlmostEqual(
             source_updates._next_sleep_seconds(now), 3600,
             delta=1)
         # Floor 5min, cap 6h.
         source_updates._record(
-            2, status="unchanged", message="x", now=now)
+            second, status="unchanged", message="x", now=now)
         self.assertAlmostEqual(
             source_updates._next_sleep_seconds(now + 3590),
             300, delta=1)
@@ -257,9 +261,12 @@ class BenchRound2Tests(unittest.TestCase):
     def test_maintenance_bench_seconds(self):
         self.assertEqual(
             R._maintenance_bench_seconds("系统维护中"), 3600)
+        # Dig round 6: an explicit announced end caps the
+        # floor at the announced remainder (was 3600, benching
+        # Hei up to an hour past its own recovery).
         self.assertEqual(
             R._maintenance_bench_seconds(
-                "维护中，预计30分钟后完成"), 3600)
+                "维护中，预计30分钟后完成"), 1800)
         self.assertEqual(
             R._maintenance_bench_seconds(
                 "维护中，预计2小时后完成"), 7200)

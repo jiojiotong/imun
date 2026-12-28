@@ -206,10 +206,12 @@ class BackgroundDownloadTest(unittest.TestCase):
         real_acquire = \
             song_cache._background_download_limiter.acquire
 
-        def recording_acquire(nbytes, abort=None, rate=None):
+        def recording_acquire(nbytes, abort=None, rate=None,
+                              download_class="next"):
             booked.append(nbytes)
             return real_acquire(nbytes, abort=abort,
-                                rate=rate or 10 ** 12)
+                                rate=rate or 10 ** 12,
+                                download_class=download_class)
 
         with patch.multiple(
                 audio_sources,

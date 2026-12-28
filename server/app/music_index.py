@@ -8,7 +8,7 @@ from sqlalchemy import String, Text, Integer, JSON, delete as sql_delete, select
 from sqlalchemy.orm import mapped_column, Mapped
 from .db import Base, SessionLocal
 from .provider_base import clamp_int, search_tokens
-from .schemas import CatalogItem, CatalogDetail
+from .schemas import CatalogItem, CatalogDetail, prefer_cover
 
 
 class Entry(Base):
@@ -161,10 +161,15 @@ def store(provider,kind,value,limit=0):
             # it stayed unindexed on every later sighting too
             # (measured: the healthy second song never landed).
             # Only well-typed old fields merge back.
-            for field in ('cover_url','subtitle'):
-                if not new.get(field) and isinstance(
-                        old.get(field), str) and old[field]:
-                    new[field]=old[field]
+            # Cover merge: a poorer later sighting (plain-http
+            # cover) must not overwrite a stored https one, not
+            # only a missing one (dig round 4).
+            if isinstance(old.get('cover_url'), str) and old['cover_url']:
+                new['cover_url']=prefer_cover(
+                    new.get('cover_url') or '', old['cover_url'])
+            if not new.get('subtitle') and isinstance(
+                    old.get('subtitle'), str) and old['subtitle']:
+                new['subtitle']=old['subtitle']
             # Finite positive only: an inf/negative legacy
             # count merged back forever (JSON payload carried
             # Infinity, which strict parsers refuse).

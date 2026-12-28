@@ -145,8 +145,7 @@ async function api(path,body,signal){
  const abortMs=path==='backup'?120000
   :path==='audio-sources/probe-request'?45000
   :path==='audio-sources/repo-list'?50000
-  :path==='audio-sources/check-updates'?600000
-  :path.startsWith('song-cache')?120000
+    :path.startsWith('song-cache')?120000
   :path.startsWith('providers/')?30000
   :30000;
  const timer=setTimeout(()=>controller.abort(),abortMs);
@@ -1342,8 +1341,29 @@ async function sourceAction(action,id,el){
   state.sourceUpdateRun=true;state.sourceUpdateSummary='正在检查音源更新…';
   updateOwnedProbeBar();
   try{
-   const r=await api('audio-sources/check-updates',{});
-   if(r.running){state.sourceUpdateSummary='已有一轮更新检查在进行中';}
+   let r=await api('audio-sources/check-updates',{});
+   // started=false: another round (usually the timer) already
+   // holds the lock. Its results are not ours to summarise --
+   // the status used to hand back the previous manual round's
+   // ledger and the console reported that old账 as this round.
+   if(r.started===false){
+    state.sourceUpdateSummary=r.round_kind==='timer'
+     ?'定时更新检查正在后台进行中，稍后刷新查看各音源状态'
+     :'已有一轮更新检查在进行中，稍后刷新查看';
+    notify(state.sourceUpdateSummary);
+    return;
+   }
+   // Async round: poll status until it settles instead of
+   // holding one request for the whole serial check.
+   for(let i=0;r.running&&i<300;i++){
+    await new Promise(resolve=>setTimeout(resolve,2000));
+    r=await api('audio-sources/check-updates/status');
+    if(r.running)state.sourceUpdateSummary='正在检查音源更新…（后台进行中）';
+    updateOwnedProbeBar();
+   }
+   if(r.results_stale||r.round_kind==='timer'){state.sourceUpdateSummary='定时更新检查正在后台进行中，稍后刷新查看各音源状态';}
+   else if(r.error&&!r.results?.length){state.sourceUpdateSummary=r.error;}
+   else if(r.running){state.sourceUpdateSummary='更新检查仍在后台进行中，稍后刷新查看';}
    else{
     const updated=r.results.filter(x=>x.status==='updated');
     const failed=r.results.filter(x=>x.status==='failed');
