@@ -1106,6 +1106,7 @@ final class ImunServerAPI: ObservableObject {
         // margin covers the response trip on mobile without
         // spinning past the last answerable moment.
         let (data, _) = try await send("v1/catalog/modes/\(mode.id)",
+                                       authenticated: true,
                                        timeout: Self.feedTimeout)
         return try await decodeOffMain(data)
     }
@@ -1176,7 +1177,8 @@ final class ImunServerAPI: ObservableObject {
         // five seconds of margin keeps the partial page reachable
         // on weak networks instead of timing out as it answers.
         let (data, response) = try await send("v1/catalog/search/songs",
-                                              query: queryItems, timeout: 31,
+                                              query: queryItems,
+                                              authenticated: true, timeout: 31,
                                               surfaceDegraded: true)
         let items: [ImunCatalogItem] = try await decodeOffMain(data)
         let partial = response.value(forHTTPHeaderField: "X-Imun-Unavailable") ?? ""
@@ -1219,6 +1221,9 @@ final class ImunServerAPI: ObservableObject {
         // margin, not ten seconds of dead spinner.
         let (data, response) = try await send(
             "v1/catalog/" + route, query: query,
+            // Radio feed draws require imun login server-side
+            // (dig round 7); playlist detail stays anonymous.
+            authenticated: item.kind == "radio",
             timeout: item.kind == "radio" ? Self.feedTimeout : Self.catalogTimeout,
             surfaceDegraded: true)
         let value: ImunCatalogDetail = try await decodeOffMain(data)
