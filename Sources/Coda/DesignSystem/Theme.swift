@@ -95,6 +95,15 @@ enum Theme {
             Color.white.opacity(opacity)
             #endif
         }
+        /// PlatformColor twin of `ink()` for Core Text call sites
+        /// (RubyAttributedString.Style), which cannot take SwiftUI Color.
+        static var platformInk: PlatformColor {
+            #if os(tvOS)
+            PlatformColor(red: 0.10, green: 0.10, blue: 0.11, alpha: 1)
+            #else
+            PlatformColor.white
+            #endif
+        }
         /// Capsule/chip/panel fills behind ink.
         static func fill(_ opacity: Double) -> Color {
             #if os(tvOS)

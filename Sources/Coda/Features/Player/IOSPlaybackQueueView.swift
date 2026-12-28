@@ -37,7 +37,10 @@ struct IOSInlinePlaybackQueueView: View {
                     .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
+            #if !os(tvOS)
+            // scrollContentBackground is unavailable on tvOS.
             .scrollContentBackground(.hidden)
+            #endif
             #if os(iOS) || os(tvOS)
             #if !os(tvOS)
             .environment(\.editMode, .constant(.active))

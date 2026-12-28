@@ -144,7 +144,7 @@ private struct KaraokeLineContent {
                           rounded: rounded, width: proposed)
         if let cached = sizeCache[key] { return cached }
         let style = RubyAttributedString.Style(
-            size: size, weight: weight.platform, color: Theme.PlayerChrome.ink(), rubyColor: Theme.PlayerChrome.ink(),
+            size: size, weight: weight.platform, color: Theme.PlayerChrome.platformInk, rubyColor: Theme.PlayerChrome.platformInk,
             rubyScale: 0.5, alignment: alignment, rounded: rounded
         )
         let attributed = RubyAttributedString.make(segments, style: style)
