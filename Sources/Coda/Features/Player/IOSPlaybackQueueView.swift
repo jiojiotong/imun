@@ -136,6 +136,15 @@ struct IOSInlinePlaybackQueueView: View {
         }
         .buttonStyle(.plain)
         .tvFocusLift()
+        #if !os(tvOS)
+        .contextMenu {
+            Button(role: .destructive) {
+                player.removeUpcoming(at: upcomingIndex, matching: track.id)
+            } label: {
+                Label("从待播清单移除", systemImage: "minus.circle")
+            }
+        }
+        #endif
         #if os(tvOS)
         // Explicit menu instead of long-press context menu.
         Menu {
@@ -159,14 +168,6 @@ struct IOSInlinePlaybackQueueView: View {
         .buttonStyle(.plain)
         .tvFocusLift()
         .accessibilityLabel("更多操作：\(track.name)")
-        #else
-        .contextMenu {
-            Button(role: .destructive) {
-                player.removeUpcoming(at: upcomingIndex, matching: track.id)
-            } label: {
-                Label("从待播清单移除", systemImage: "minus.circle")
-            }
-        }
         #endif
         }
         .accessibilityActions {

@@ -113,19 +113,7 @@ struct EqualizerPanel: View {
                                    selected: equalizer.selectedPresetID == preset.id) {
                             equalizer.select(preset)
                         }
-                        #if os(tvOS)
-                        // Explicit menu instead of long-press.
-                        Menu {
-                            presetActions(preset)
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .tvFocusLift()
-                        .accessibilityLabel("预设操作：\(preset.name)")
-                        #else
+                        #if !os(tvOS)
                         .contextMenu {
                             if equalizer.isCustomPreset(preset) {
                                 Button("用当前曲线覆盖") {
@@ -138,6 +126,19 @@ struct EqualizerPanel: View {
                             }
                             Button("删除", role: .destructive) { deleteTarget = preset }
                         }
+                        #endif
+                        #if os(tvOS)
+                        // Explicit menu instead of long-press.
+                        Menu {
+                            presetActions(preset)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .tvFocusLift()
+                        .accessibilityLabel("预设操作：\(preset.name)")
                         #endif
                         }
                     }
