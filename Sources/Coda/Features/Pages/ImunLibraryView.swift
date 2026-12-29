@@ -1567,11 +1567,13 @@ struct ImunLikedSongsDetail: View {
             if songs.isEmpty {
                 #if os(tvOS)
                 Text("还没有喜欢的歌。在歌曲的更多操作中选择添加到「我喜欢」试试。")
-                #else
-                Text("还没有喜欢的歌。点歌曲旁的爱心试试。")
-                #endif
                     .font(.subheadline).foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Layout.contentInset)
+                #else
+                Text("还没有喜欢的歌。点歌曲旁的爱心试试。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                #endif
                 Spacer()
             } else {
                 ScrollView {

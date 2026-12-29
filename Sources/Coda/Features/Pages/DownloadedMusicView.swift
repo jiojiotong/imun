@@ -49,7 +49,7 @@ struct DownloadedMusicView: View {
     private var content: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
-        TrackListScrollView(trackIDs: visible.map(\.id), spacing: Theme.Spacing.component) {
+        return TrackListScrollView(trackIDs: visible.map(\.id), spacing: Theme.Spacing.component) {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
                 if !downloads.isReady && downloads.errorMessage == nil {
                     MusicLibraryHeaderSkeleton(showsSaveButton: false)

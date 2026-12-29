@@ -892,7 +892,9 @@ private struct AppleMusicLyricRow: View, Equatable {
     }
 
     private var annotationFont: Font {
+        #if !os(tvOS)
         let showsRomanization = settings.lyricsAnnotation == .romaji && line.romaji != nil
+        #endif
         #if os(tvOS)
         // Translation/romaji scale with the 10-foot main line
         // (44-58pt); title3 read as a footnote across the room.

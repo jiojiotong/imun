@@ -29,11 +29,15 @@ struct IOSInlinePlaybackQueueView: View {
                         .font(Theme.Typography.body)
                         .foregroundStyle(Theme.PlayerChrome.ink(0.55))
                         .frame(maxWidth: .infinity, minHeight: 140)
+                        #if !os(tvOS)
                         .listRowSeparator(.hidden)
+                        #endif
                         .listRowBackground(Color.clear)
                 }
                 PlaybackHandoffList()
+                    #if !os(tvOS)
                     .listRowSeparator(.hidden)
+                    #endif
                     .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
@@ -71,7 +75,7 @@ struct IOSInlinePlaybackQueueView: View {
         ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
             inlineRow(item.track, upcomingIndex: index)
                 .listRowInsets(EdgeInsets(top: 10, leading: flushPanelEdges ? 0 : 8, bottom: 10, trailing: flushPanelEdges ? 0 : 8))
-                .listRowSeparator(.hidden)
+                // listRowSeparator is unavailable on tvOS.
                 .listRowBackground(Color.clear)
         }
         #else

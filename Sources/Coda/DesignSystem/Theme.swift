@@ -90,7 +90,7 @@ enum Theme {
             #if os(tvOS)
             // Secondary ink needs a floor on the veiled backdrop:
             // white 0.25/0.55 would land at ~1.6/~3.2 contrast.
-            accentDeep.opacity(opacity >= 1 ? 1 : opacity <= 0 ? 0 : 0.35 + 0.65 * opacity)
+            Theme.accentDeep.opacity(opacity >= 1 ? 1 : opacity <= 0 ? 0 : 0.35 + 0.65 * opacity)
             #else
             Color.white.opacity(opacity)
             #endif
@@ -107,7 +107,7 @@ enum Theme {
         /// Capsule/chip/panel fills behind ink.
         static func fill(_ opacity: Double) -> Color {
             #if os(tvOS)
-            accentDeep.opacity(opacity * 0.45)
+            Theme.accentDeep.opacity(opacity * 0.45)
             #else
             Color.white.opacity(opacity)
             #endif
@@ -115,7 +115,7 @@ enum Theme {
         /// Hairline strokes around chips.
         static func stroke(_ opacity: Double) -> Color {
             #if os(tvOS)
-            accentDeep.opacity(opacity * 0.6)
+            Theme.accentDeep.opacity(opacity * 0.6)
             #else
             Color.white.opacity(opacity)
             #endif
@@ -123,7 +123,7 @@ enum Theme {
         /// Lyric glow / pressed-row wash.
         static func glow(_ opacity: Double) -> Color {
             #if os(tvOS)
-            accentDeep.opacity(opacity * 0.5)
+            Theme.accentDeep.opacity(opacity * 0.5)
             #else
             Color.white.opacity(opacity)
             #endif
