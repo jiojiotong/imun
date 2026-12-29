@@ -90,14 +90,15 @@ private struct TVFocusRing: ViewModifier {
             }
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.white.opacity(isFocused ? 1 : 0), lineWidth: 10)
+                    .strokeBorder(Color.white.opacity(isFocused ? 1 : 0), lineWidth: 14)
                     .allowsHitTesting(false)
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0), lineWidth: 5)
+                    .strokeBorder(Theme.accentDeep.opacity(isFocused ? 1 : 0), lineWidth: 7)
                     .allowsHitTesting(false)
             }
-            .scaleEffect(isFocused && !reduceMotion ? 1.03 : 1)
-            .shadow(color: .black.opacity(isFocused ? 0.28 : 0), radius: 14, y: 6)
+            .opacity(isFocused ? 1 : 0.82)
+            .scaleEffect(isFocused && !reduceMotion ? 1.06 : 1)
+            .shadow(color: .black.opacity(isFocused ? 0.4 : 0), radius: 18, y: 8)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isFocused)
     }
 }

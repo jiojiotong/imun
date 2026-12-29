@@ -120,9 +120,9 @@ enum TVLayout {
     static var sidebarWidth: CGFloat { isTV ? 400 : Theme.Layout.sidebarWidth }
     /// Cover card edge in shelves and grids: about five across the
     /// content column with a peek of the next card.
-    static var cardSize: CGFloat { isTV ? 300 : Theme.Layout.cardSize }
+    static var cardSize: CGFloat { isTV ? 220 : Theme.Layout.cardSize }
     /// Listening-mode tile edge in the double-row mode shelf.
-    static var modeTileSize: CGFloat { isTV ? 280 : 98 }
+    static var modeTileSize: CGFloat { isTV ? 168 : 98 }
     /// Home song-shelf column: wider rows, fewer columns across.
     static var songColumnWidth: CGFloat { isTV ? 440 : Theme.Layout.homeSongColumnWidth }
     /// Vertical room inside a horizontal shelf so the tvOS focus

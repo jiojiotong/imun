@@ -43,11 +43,11 @@ struct ListeningModeTile: View {
                                     .foregroundStyle(iconTint)
                             }
                         }
-                        .frame(width: TVLayout.isTV ? 44 : 28, height: TVLayout.isTV ? 44 : 28)
+                        .frame(width: TVLayout.isTV ? 32 : 28, height: TVLayout.isTV ? 32 : 28)
                         .accessibilityHidden(true)
 
                         Text(title)
-                            .font(TVLayout.isTV ? .headline : .subheadline.weight(.semibold))
+                            .font(TVLayout.isTV ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
                             .foregroundStyle(isSelected ? selectedForeground : Color.primary)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -64,6 +64,7 @@ struct ListeningModeTile: View {
         .buttonStyle(PressableButtonStyle(pressScale: 1))
         .hoverEffect(reduceMotion ? .highlight : .lift)
         #endif
+        .tvFocusLift(cornerRadius: Theme.Radius.panel)
         .accessibilityLabel(title)
         .accessibilityValue(isPending ? "正在加载" : (isSelected ? "已选中" : ""))
         .accessibilityHint(isPending ? "正在加载推荐歌曲" : "播放此场景的推荐歌曲")
