@@ -79,9 +79,9 @@ struct KaraokeGlyphRenderer {
             // and the one being sung pops with a warm glow.
             let kinetic = huiguang && !reduced
             let stagger = kinetic ? Self.stagger(tileIndex) : (scale: CGFloat(1), rise: CGFloat(0), tilt: CGFloat(0))
-            let pop = kinetic ? CGFloat(glow) * 0.22 : 0
+            let pop = kinetic ? CGFloat(glow) * 0.16 : 0
             let scale = stagger.scale * (1 + CGFloat(emphasis) * 0.075 + pop)
-            let rise = CGFloat(lift) * size * (kinetic ? 0.14 : 0.065) + stagger.rise * size
+            let rise = CGFloat(lift) * size * (kinetic ? 0.22 : 0.065) + stagger.rise * size
             // 绘光 bounds carry headroom above the typeset
             // text; centre the glyphs in it instead of hugging
             // the top, so jumps have room both ways.
@@ -98,15 +98,15 @@ struct KaraokeGlyphRenderer {
                 // Shadow is applied to the revealed layer, so unsung ink cannot glow.
                 // 绘光 glows warm and wide on the character being sung.
                 let singing = progress > 0 && progress < 1
-                let glowAlpha = huiguang ? max(glow, singing ? 0.85 : glow * 0.6) : glow
+                let glowAlpha = huiguang ? max(glow, singing ? 1.0 : glow * 0.75) : glow
                 context.setShadow(offset: .zero,
-                                  blur: size * (huiguang ? 0.5 : (Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.14 : 0.24)),
+                                  blur: size * (huiguang ? 0.42 : (Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.14 : 0.24)),
                                   color: {
                                       #if os(tvOS)
                                       PlatformColor.black.withAlphaComponent(glowAlpha * 0.35).cgColor
                                       #else
                                       (huiguang
-                                          ? PlatformColor(red: 1, green: 0.84, blue: 0.62, alpha: glowAlpha * 0.9)
+                                          ? PlatformColor(red: 1, green: 0.84, blue: 0.62, alpha: glowAlpha)
                                           : PlatformColor.white.withAlphaComponent(glowAlpha * 0.65)).cgColor
                                       #endif
                                   }())
@@ -129,8 +129,75 @@ struct KaraokeGlyphRenderer {
         }
     }
 
+        // 绘光 flare: thin lines crossing in the empty space
+        // below the line, not on a glyph — a fine horizontal
+        // hairline and a shallow chevron meeting at a small
+        // diamond core right of the character being sung.
+        // Lines stay thin and soft (shadow blur, fading ends)
+        // so the flare melts into the smoky background.
+        if huiguang && !reduced {
+            for tile in tiles {
+                let states = tile.timings.map { KaraokeGlyphVisualState.state(timing: $0, at: time) }
+                let progress = states.isEmpty ? 1 : states.map(\.reveal).reduce(0, +) / Double(states.count)
+                guard progress > 0, progress < 1 else { continue }
+                let intensity = max(0.35, states.map(\.glow).max() ?? 0.35)
+                let core = CGPoint(x: min(bounds.maxX - size * 0.8, tile.rect.midX + size * 1.7),
+                                   y: bounds.maxY - size * 0.16)
+                context.saveGState()
+                context.setBlendMode(.plusLighter)
+                context.setLineCap(.round)
+                context.setShadow(offset: .zero, blur: size * 0.16,
+                    color: PlatformColor(red: 1, green: 0.82, blue: 0.58, alpha: 0.85 * intensity).cgColor)
+                // Hairlines drawn in fading segments, brightest
+                // at the core.
+                func hairline(from: CGPoint, to: CGPoint, width: CGFloat, alpha: CGFloat) {
+                    let steps = 28
+                    for step in 0..<steps {
+                        let t0 = CGFloat(step) / CGFloat(steps)
+                        let t1 = CGFloat(step + 1) / CGFloat(steps)
+                        let fade = 1 - abs(t0 - 0.5) * 1.55
+                        guard fade > 0 else { continue }
+                        context.setStrokeColor(PlatformColor(red: 1, green: 0.90, blue: 0.74,
+                            alpha: alpha * intensity * fade).cgColor)
+                        context.setLineWidth(width)
+                        context.beginPath()
+                        context.move(to: CGPoint(x: from.x + (to.x - from.x) * t0,
+                                                 y: from.y + (to.y - from.y) * t0))
+                        context.addLine(to: CGPoint(x: from.x + (to.x - from.x) * t1,
+                                                    y: from.y + (to.y - from.y) * t1))
+                        context.strokePath()
+                    }
+                }
+                hairline(from: CGPoint(x: bounds.minX, y: core.y),
+                         to: CGPoint(x: bounds.maxX, y: core.y), width: 1.1, alpha: 0.75)
+                hairline(from: CGPoint(x: core.x - size * 4.6, y: core.y - size * 1.9),
+                         to: CGPoint(x: core.x + size * 0.4, y: core.y + size * 0.18),
+                         width: 1.3, alpha: 0.95)
+                hairline(from: CGPoint(x: core.x + size * 0.4, y: core.y - size * 0.18),
+                         to: CGPoint(x: core.x - size * 4.2, y: core.y + size * 1.15),
+                         width: 1.3, alpha: 0.85)
+                // Soft halo and small diamond core.
+                let halo = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: [PlatformColor(red: 1, green: 0.86, blue: 0.64, alpha: 0.42 * intensity).cgColor,
+                             PlatformColor(red: 1, green: 0.80, blue: 0.54, alpha: 0).cgColor] as CFArray,
+                    locations: [0, 1])!
+                context.drawRadialGradient(halo, startCenter: core, startRadius: 0,
+                    endCenter: core, endRadius: size * 1.35, options: [])
+                context.setFillColor(PlatformColor(red: 1, green: 0.93, blue: 0.80, alpha: 0.92 * intensity).cgColor)
+                context.beginPath()
+                context.move(to: CGPoint(x: core.x, y: core.y - size * 0.20))
+                context.addLine(to: CGPoint(x: core.x + size * 0.32, y: core.y))
+                context.addLine(to: CGPoint(x: core.x, y: core.y + size * 0.20))
+                context.addLine(to: CGPoint(x: core.x - size * 0.32, y: core.y))
+                context.closePath()
+                context.fillPath()
+                context.restoreGState()
+                break
+            }
+        }
+
     /// Deterministic per-glyph stagger for 绘光： sizes swing
-    /// roughly 0.74x-1.34x, baselines wander, glyphs tilt a few
+    /// roughly 0.55x-1.27x, fused with the line, baselines wander, glyphs tilt a few
     /// degrees. Adjacent indices use unrelated hash phases so
     /// neighbours rarely match.
     private static func stagger(_ index: Int) -> (scale: CGFloat, rise: CGFloat, tilt: CGFloat) {
@@ -139,9 +206,9 @@ struct KaraokeGlyphRenderer {
             return value - floor(value)
         }
         return (
-            scale: CGFloat(0.74 + phase(12.9898) * 0.60),
+            scale: CGFloat(0.55 + phase(12.9898) * 0.72),
             rise: CGFloat(phase(78.233) - 0.5) * 0.34,
-            tilt: CGFloat(phase(37.719) - 0.5) * 0.10
+            tilt: CGFloat(phase(37.719) - 0.5) * 0.09
         )
     }
 
