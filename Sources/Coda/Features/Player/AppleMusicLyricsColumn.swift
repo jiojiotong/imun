@@ -62,6 +62,7 @@ struct AppleMusicLyricsColumn: View {
     /// Only tap-to-seek needs the player. Observing it would re-run this body
     /// (and diff every row) on unrelated updates such as volume or buffering.
     private var player: PlayerService { .shared }
+    @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
@@ -76,8 +77,17 @@ struct AppleMusicLyricsColumn: View {
 #else
     private var centeredLyrics: Bool { false }
 #endif
+    /// 绘光 is an iOS-only opt-in style; other platforms keep
+    /// the classic column even if the preference syncs across.
+    private var huiguang: Bool {
+        #if os(iOS)
+        return settings.lyricsStyle == .huiguang
+        #else
+        return false
+        #endif
+    }
     private var stackAlignment: HorizontalAlignment {
-        centeredLyrics ? .center : .leading
+        centeredLyrics || huiguang ? .center : .leading
     }
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
@@ -136,7 +146,7 @@ struct AppleMusicLyricsColumn: View {
             let fontSize = primaryFontSize(width: viewport.size.width, referenceStyle: usesReferenceLyricsStyle)
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: stackAlignment, spacing: usesReferenceLyricsStyle ? 36 : 25 * fontSize / 36) {
+                    LazyVStack(alignment: stackAlignment, spacing: huiguang ? 14 : (usesReferenceLyricsStyle ? 36 : 25 * fontSize / 36)) {
                         Color.clear.frame(height: viewport.size.height * anchor.y)
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             let row = AppleMusicLyricRow(
@@ -146,7 +156,10 @@ struct AppleMusicLyricsColumn: View {
                                 isBrowsing: isBrowsingLyrics,
                                 isSeekTarget: seekFeedback?.index == index,
                                 fontSize: fontSize,
-                                viewportHeight: viewport.size.height
+                                viewportHeight: viewport.size.height,
+                                lyricsStyle: huiguang ? .huiguang : .classic,
+                                lineDuration: lyrics.lines.indices.contains(index + 1)
+                                    ? lyrics.lines[index + 1].time - line.time : nil
                             ) {
                                 seekFeedback = LyricSeekFeedback(
                                     index: index, revision: cursor.seekRevision &+ 1
@@ -193,7 +206,7 @@ struct AppleMusicLyricsColumn: View {
                         }
                         Color.clear.frame(height: viewport.size.height * (1 - anchor.y))
                     }
-                    .environment(\.lyricsCentered, centeredLyrics)
+                    .environment(\.lyricsCentered, centeredLyrics || huiguang)
                     .padding(.horizontal, flushPanelEdges ? 0 : 28)
                     .coordinateSpace(name: "appleMusicLyricContent")
                     .background {
@@ -842,6 +855,8 @@ private struct AppleMusicLyricRow: View, Equatable {
     let isSeekTarget: Bool
     let fontSize: CGFloat
     let viewportHeight: CGFloat
+    let lyricsStyle: LyricsStyle
+    let lineDuration: TimeInterval?
     let seek: () -> Void
 
     @EnvironmentObject private var settings: SettingsManager
@@ -865,7 +880,8 @@ private struct AppleMusicLyricRow: View, Equatable {
         lhs.line == rhs.line && lhs.isActive == rhs.isActive
             && lhs.visualDistance == rhs.visualDistance && lhs.isBrowsing == rhs.isBrowsing
             && lhs.isSeekTarget == rhs.isSeekTarget && lhs.fontSize == rhs.fontSize
-            && lhs.viewportHeight == rhs.viewportHeight
+            && lhs.viewportHeight == rhs.viewportHeight && lhs.lyricsStyle == rhs.lyricsStyle
+            && lhs.lineDuration == rhs.lineDuration
     }
 
     // Both blur and opacity have reached their limits by six rows away.
@@ -873,6 +889,12 @@ private struct AppleMusicLyricRow: View, Equatable {
 
     private var opacity: Double {
         if isActive || isSeekTarget || remoteFocused { return 1 }
+        if lyricsStyle == .huiguang {
+            // Neighbouring lines recede fast so the sung line owns
+            // the screen; browsing brings them back for reading.
+            if isBrowsing || contrast == .increased { return 0.72 }
+            return max(0.16, 0.52 - Double(abs(distance)) * 0.13)
+        }
         #if os(tvOS)
         if centered { return 0.55 }
         if isBrowsing || contrast == .increased { return 0.8 }
@@ -914,6 +936,37 @@ private struct AppleMusicLyricRow: View, Equatable {
         Theme.PlayerChrome.ink(isActive ? 0.76 : (contrast == .increased ? 0.72 : 0.25))
     }
 
+    /// 绘光 line: big centred kinetic glyphs for every row, not
+    /// just the sung one. Lines without verbatim timings get
+    /// even per-character timings across the line's span so the
+    /// glow still travels character by character.
+    @ViewBuilder
+    private var huiguangText: some View {
+        let words = line.words?.isEmpty == false ? (line.words ?? []) : pseudoWords
+        let size = min(44, fontSize * 1.5)
+        if isActive {
+            ActiveHuiguangLyricText(line: line, words: words, size: size)
+                .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+        } else {
+            KaraokeLyricLine(
+                line: line, words: words, size: size, weight: .bold,
+                alignment: .center, huiguang: true, playing: false
+            )
+            .padding(-8)
+            .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+        }
+    }
+
+    private var pseudoWords: [LyricWord] {
+        let characters = Array(line.text)
+        guard !characters.isEmpty else { return [] }
+        let span = min(max(lineDuration ?? 3, 0.8), 10)
+        let step = span / Double(characters.count)
+        return characters.enumerated().map { index, character in
+            LyricWord(text: String(character), start: line.time + Double(index) * step, duration: step)
+        }
+    }
+
     @ViewBuilder
     private var romanization: some View {
         if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
@@ -933,10 +986,14 @@ private struct AppleMusicLyricRow: View, Equatable {
                 romanization
                 // Keep the typesetting constant and animate a transform instead
                 // of changing the font size: wrapping stays stable on line changes.
-                LyricMainText(
-                    line: line, isActive: isActive, size: fontSize, weight: .bold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1, alignment: centered ? .center : .left
-                )
+                if lyricsStyle == .huiguang {
+                    huiguangText
+                } else {
+                    LyricMainText(
+                        line: line, isActive: isActive, size: fontSize, weight: .bold,
+                        verbatim: settings.verbatimLyrics, inactiveOpacity: 1, alignment: centered ? .center : .left
+                    )
+                }
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
                         .font(annotationFont)
@@ -949,7 +1006,7 @@ private struct AppleMusicLyricRow: View, Equatable {
             .multilineTextAlignment(centered ? .center : .leading)
             .fixedSize(horizontal: false, vertical: true)
             .opacity(opacity)
-            .scaleEffect(centered || isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: centered ? .center : .leading)
+            .scaleEffect(lyricsStyle == .huiguang ? (isActive ? 1.06 : 0.94) : (centered || isActive || isBrowsing || isSeekTarget ? 1 : 0.98), anchor: centered ? .center : .leading)
             // A transparent shadow still costs an offscreen pass per visible row.
             .shadow(color: Theme.PlayerChrome.glow(isActive && !centered ? 0.14 : 0), radius: isActive && !centered ? 12 : 0)
             .animation(reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 100, damping: 18),
@@ -999,3 +1056,27 @@ private struct LyricPressButtonStyle: ButtonStyle {
 }
 
 
+
+
+/// The sung 绘光 line, redrawn by the native display link inside
+/// `KaraokeLyricLine` while playback runs. Only the active row
+/// observes the player; neighbouring rows draw once, statically.
+private struct ActiveHuiguangLyricText: View {
+    let line: LyricLine
+    let words: [LyricWord]
+    let size: CGFloat
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+    @ObservedObject private var windowVisibility = MainWindowVisibility.shared
+    @Environment(\.nowPlayingLyricsPresented) private var lyricsPresented
+
+    var body: some View {
+        KaraokeLyricLine(
+            line: line, words: words, size: size, weight: .bold,
+            alignment: .center, huiguang: true,
+            playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible
+        )
+        .padding(-8)
+        .id(cursor.seekRevision)
+    }
+}

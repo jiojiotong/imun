@@ -29,6 +29,7 @@ extension SettingsManager {
             $appearance.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $showLyricsTranslation.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $lyricsAnnotation.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $lyricsStyle.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $verbatimLyrics.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $showMainWindowAmbientBackground.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $mainWindowAmbientBackgroundIntensity.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
@@ -43,6 +44,7 @@ extension SettingsManager {
          Keys.appearance: .string(appearance.rawValue),
          Keys.showTranslation: .boolean(showLyricsTranslation),
          Keys.annotation: .string(lyricsAnnotation.rawValue),
+         Keys.lyricsStyle: .string(lyricsStyle.rawValue),
          Keys.verbatimLyrics: .boolean(verbatimLyrics),
          Keys.mainWindowAmbientBackground: .boolean(showMainWindowAmbientBackground),
          Keys.mainWindowAmbientBackgroundIntensity: .number(mainWindowAmbientBackgroundIntensity)]
@@ -70,6 +72,8 @@ extension SettingsManager {
                 if let annotation = LyricsAnnotation(rawValue: value) {
                     lyricsAnnotation = annotation == .furigana ? .off : annotation
                 }
+            case (Keys.lyricsStyle, .string(let value)):
+                if let style = LyricsStyle(rawValue: value) { lyricsStyle = style }
             case (Keys.highestQuality, .boolean(let value)): alwaysHighestAudioQuality = value
             case (Keys.showTranslation, .boolean(let value)): showLyricsTranslation = value
             case (Keys.verbatimLyrics, .boolean): break // Word-by-word lyrics are always enabled.

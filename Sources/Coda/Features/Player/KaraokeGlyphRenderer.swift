@@ -16,9 +16,16 @@ struct KaraokeGlyphRenderer {
     private var timing: [LyricTimingTextAttribute] = []
     private var ranges: [NSRange] = []
     private var size: CGFloat = 0
+    /// 绘光 kinetic typesetting: staggered glyph sizes, baseline
+    /// offsets and slight rotation, with a warm glow and a pop on
+    /// the character being sung. Off keeps the classic wipe.
+    private var huiguang = false
+    /// Typeset text height inside the (taller, 绘光） bounds.
+    private var contentHeight: CGFloat = 0
 
     mutating func update(line: LyricLine, words: [LyricWord], segments: [RubySegment],
-                         style: RubyAttributedString.Style) {
+                         style: RubyAttributedString.Style, huiguang: Bool = false) {
+        self.huiguang = huiguang
         attributed = RubyAttributedString.make(segments, style: style)
         size = style.size
         cachedBounds = .null
@@ -59,29 +66,48 @@ struct KaraokeGlyphRenderer {
             return
         }
         let reduced = Platform.isReduceMotionEnabled
-        for tile in tiles {
+        for (tileIndex, tile) in tiles.enumerated() {
             let states = tile.timings.map { KaraokeGlyphVisualState.state(timing: $0, at: time) }
             let progress = states.isEmpty ? 1 : states.map(\.reveal).reduce(0, +) / Double(states.count)
             let lift = reduced ? 0 : (states.map(\.lift).max() ?? 0)
             let emphasis = reduced ? 0 : (states.map(\.emphasis).max() ?? 0)
             let glow = reduced ? 0 : (states.map(\.glow).max() ?? 0)
             context.saveGState()
-            let scale = 1 + CGFloat(emphasis) * 0.075
-            context.translateBy(x: tile.rect.midX, y: tile.rect.midY + CGFloat(lift) * size * 0.065)
+            // 绘光：each glyph keeps its own size/baseline/tilt for
+            // the whole line (deterministic in the tile index, so
+            // redraws never reshuffle), sung glyphs stay lifted,
+            // and the one being sung pops with a warm glow.
+            let kinetic = huiguang && !reduced
+            let stagger = kinetic ? Self.stagger(tileIndex) : (scale: CGFloat(1), rise: CGFloat(0), tilt: CGFloat(0))
+            let pop = kinetic ? CGFloat(glow) * 0.22 : 0
+            let scale = stagger.scale * (1 + CGFloat(emphasis) * 0.075 + pop)
+            let rise = CGFloat(lift) * size * (kinetic ? 0.14 : 0.065) + stagger.rise * size
+            // 绘光 bounds carry headroom above the typeset
+            // text; centre the glyphs in it instead of hugging
+            // the top, so jumps have room both ways.
+            let centreOffset = huiguang ? max(0, (bounds.height - contentHeight) / 2) : 0
+            context.translateBy(x: tile.rect.midX, y: tile.rect.midY + rise - centreOffset)
+            if stagger.tilt != 0 { context.rotate(by: stagger.tilt) }
             context.scaleBy(x: scale, y: scale)
             let rect = CGRect(x: -tile.rect.width / 2, y: -tile.rect.height / 2,
                               width: tile.rect.width, height: tile.rect.height)
-            context.setAlpha(Theme.PlayerChrome.karaokeFloor)
+            context.setAlpha(huiguang ? 0.32 : Theme.PlayerChrome.karaokeFloor)
             context.draw(tile.image, in: rect)
             if progress > 0 {
                 context.setAlpha(1)
                 // Shadow is applied to the revealed layer, so unsung ink cannot glow.
-                context.setShadow(offset: .zero, blur: size * (Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.14 : 0.24),
+                // 绘光 glows warm and wide on the character being sung.
+                let singing = progress > 0 && progress < 1
+                let glowAlpha = huiguang ? max(glow, singing ? 0.85 : glow * 0.6) : glow
+                context.setShadow(offset: .zero,
+                                  blur: size * (huiguang ? 0.5 : (Theme.PlayerChrome.karaokeFloor > 0.3 ? 0.14 : 0.24)),
                                   color: {
                                       #if os(tvOS)
-                                      PlatformColor.black.withAlphaComponent(glow * 0.35).cgColor
+                                      PlatformColor.black.withAlphaComponent(glowAlpha * 0.35).cgColor
                                       #else
-                                      PlatformColor.white.withAlphaComponent(glow * 0.65).cgColor
+                                      (huiguang
+                                          ? PlatformColor(red: 1, green: 0.84, blue: 0.62, alpha: glowAlpha * 0.9)
+                                          : PlatformColor.white.withAlphaComponent(glowAlpha * 0.65)).cgColor
                                       #endif
                                   }())
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -103,9 +129,26 @@ struct KaraokeGlyphRenderer {
         }
     }
 
-    private func makeTiles(_ string: NSAttributedString, bounds: CGRect) -> [Tile] {
+    /// Deterministic per-glyph stagger for 绘光： sizes swing
+    /// roughly 0.74x-1.34x, baselines wander, glyphs tilt a few
+    /// degrees. Adjacent indices use unrelated hash phases so
+    /// neighbours rarely match.
+    private static func stagger(_ index: Int) -> (scale: CGFloat, rise: CGFloat, tilt: CGFloat) {
+        func phase(_ seed: Double) -> Double {
+            let value = sin(Double(index + 1) * seed) * 43_758.5453
+            return value - floor(value)
+        }
+        return (
+            scale: CGFloat(0.74 + phase(12.9898) * 0.60),
+            rise: CGFloat(phase(78.233) - 0.5) * 0.34,
+            tilt: CGFloat(phase(37.719) - 0.5) * 0.10
+        )
+    }
+
+    private mutating func makeTiles(_ string: NSAttributedString, bounds: CGRect) -> [Tile] {
         let scale: CGFloat = 2
         let fitted = RubyAttributedString.fittedSize(string, width: bounds.width)
+        contentHeight = ceil(fitted.height)
         let height = max(bounds.height, ceil(fitted.height))
         let width = bounds.width
         guard width.isFinite, height.isFinite, width < 8192, height < 16384,

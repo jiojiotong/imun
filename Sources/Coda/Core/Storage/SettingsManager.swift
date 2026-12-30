@@ -96,6 +96,24 @@ enum LyricsAnnotation: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the now-playing lyrics are typeset. Classic is the
+/// Apple-Music-style column; huiguang （绘光） is the kinetic
+/// per-glyph style (staggered sizes, glow and lift on the sung
+/// characters). Opt-in only: classic stays the default.
+enum LyricsStyle: String, CaseIterable, Identifiable {
+    case classic
+    case huiguang
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .classic: return String(localized: "经典")
+        case .huiguang: return String(localized: "绘光")
+        }
+    }
+}
+
 @MainActor
 final class SettingsManager: ObservableObject {
     static let shared = SettingsManager()
@@ -110,6 +128,7 @@ final class SettingsManager: ObservableObject {
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
+        static let lyricsStyle = "settings.lyricsStyle"
         static let verbatimLyrics = "settings.verbatimLyrics"
         /// Volume / FM mode are session state, not settings; older builds
         /// persisted them and nothing reads them back.
@@ -252,6 +271,11 @@ final class SettingsManager: ObservableObject {
     /// the kanji, or nothing.
     @Published var lyricsAnnotation: LyricsAnnotation {
         didSet { UserDefaults.standard.set(lyricsAnnotation.rawValue, forKey: Keys.annotation) }
+    }
+
+    /// Now-playing lyric typesetting; see `LyricsStyle`.
+    @Published var lyricsStyle: LyricsStyle {
+        didSet { UserDefaults.standard.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
     }
 
     /// Karaoke-style word-by-word highlighting when the song has verbatim
@@ -402,6 +426,14 @@ final class SettingsManager: ObservableObject {
         // are rewritten with the folded/migrated spelling.
         if knownAnnotation != nil || storedAnnotationRaw == nil {
             defaults.set(annotation.rawValue, forKey: Keys.annotation)
+        }
+        // Default classic; a style this build does not know stays
+        // stored for the build that wrote it, like the annotation.
+        let storedStyleRaw = defaults.string(forKey: Keys.lyricsStyle)
+        let knownStyle = storedStyleRaw.flatMap(LyricsStyle.init)
+        lyricsStyle = knownStyle ?? .classic
+        if knownStyle != nil || storedStyleRaw == nil {
+            defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle)
         }
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacyUnblock.forEach(defaults.removeObject(forKey:))

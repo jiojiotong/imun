@@ -12,6 +12,8 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
     var color: Color = Theme.PlayerChrome.ink()
     var alignment: NSTextAlignment = .left
     var rounded: Bool = false
+    /// 绘光 kinetic typesetting (see `KaraokeGlyphRenderer`).
+    var huiguang: Bool = false
     /// The wipe only advances while this reads true; otherwise the line stays
     /// frozen exactly where it was.
     let playing: Bool
@@ -21,40 +23,40 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
         let view = KaraokeLineView()
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    huiguang: huiguang, playing: playing)
         return view
     }
 
     func updateNSView(_ view: KaraokeLineView, context: Context) {
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    huiguang: huiguang, playing: playing)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: KaraokeLineView, context: Context) -> CGSize? {
         KaraokeLineView.fittedSize(line: line, size: size, weight: weight,
                                    alignment: alignment, rounded: rounded,
-                                   width: proposal.width)
+                                   huiguang: huiguang, width: proposal.width)
     }
     #else
     func makeUIView(context: Context) -> KaraokeLineView {
         let view = KaraokeLineView()
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    huiguang: huiguang, playing: playing)
         return view
     }
 
     func updateUIView(_ view: KaraokeLineView, context: Context) {
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    huiguang: huiguang, playing: playing)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: KaraokeLineView, context: Context) -> CGSize? {
         KaraokeLineView.fittedSize(line: line, size: size, weight: weight,
                                    alignment: alignment, rounded: rounded,
-                                   width: proposal.width)
+                                   huiguang: huiguang, width: proposal.width)
     }
     #endif
 }
@@ -81,6 +83,7 @@ private struct KaraokeLineContent {
         let color: PlatformColor
         let alignment: NSTextAlignment
         let rounded: Bool
+        let huiguang: Bool
         let furigana: Bool
     }
 
@@ -88,9 +91,9 @@ private struct KaraokeLineContent {
     @discardableResult
     mutating func update(line: LyricLine, words: [LyricWord], size: CGFloat,
                          weight: Font.Weight, color: PlatformColor,
-                         alignment: NSTextAlignment, rounded: Bool) -> Bool {
+                         alignment: NSTextAlignment, rounded: Bool, huiguang: Bool = false) -> Bool {
         let next = Inputs(line: line, words: words, size: size, weight: weight, color: color,
-                          alignment: alignment, rounded: rounded,
+                          alignment: alignment, rounded: rounded, huiguang: huiguang,
                           furigana: SettingsManager.shared.lyricsAnnotation == .furigana)
         guard next != inputs else { return false }
         inputs = next
@@ -107,7 +110,7 @@ private struct KaraokeLineContent {
             rounded: rounded
         )
         if let style {
-            renderer.update(line: line, words: words, segments: Self.segments(for: line), style: style)
+            renderer.update(line: line, words: words, segments: Self.segments(for: line), style: style, huiguang: huiguang)
         }
         timing = TimedLyricTextBuilder.attributes(from: words.map {
             LyricSyllable(text: $0.text, startTime: $0.start, endTime: $0.end)
@@ -137,24 +140,28 @@ private struct KaraokeLineContent {
     /// SwiftUI asks for the size several times per layout pass, and the lazy
     /// stack measures again whenever a row re-enters the viewport.
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
-                           alignment: NSTextAlignment, rounded: Bool, width: CGFloat?) -> CGSize {
+                           alignment: NSTextAlignment, rounded: Bool, huiguang: Bool = false,
+                           width: CGFloat?) -> CGSize {
         let proposed = width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let segments = segments(for: line)
         let key = SizeKey(segments: segments, size: size, weight: weight, alignment: alignment,
-                          rounded: rounded, width: proposed)
+                          rounded: rounded, huiguang: huiguang, width: proposed)
         if let cached = sizeCache[key] { return cached }
         let style = RubyAttributedString.Style(
             size: size, weight: weight.platform, color: Theme.PlayerChrome.platformInk, rubyColor: Theme.PlayerChrome.platformInk,
             rubyScale: 0.5, alignment: alignment, rounded: rounded
         )
         let attributed = RubyAttributedString.make(segments, style: style)
+        // 绘光 glyphs scale past the typeset line and jump above
+        // it; reserve headroom so they are not clipped by the row.
+        let headroom: CGFloat = huiguang ? 1.45 : 1
         let result: CGSize
         if let proposed {
             let fitted = RubyAttributedString.fittedSize(attributed, width: proposed)
-            result = CGSize(width: proposed, height: ceil(fitted.height))
+            result = CGSize(width: proposed, height: ceil(fitted.height * headroom))
         } else {
             let fitted = RubyAttributedString.fittedSize(attributed, width: .greatestFiniteMagnitude)
-            result = CGSize(width: ceil(fitted.width), height: ceil(fitted.height))
+            result = CGSize(width: ceil(fitted.width), height: ceil(fitted.height * headroom))
         }
         if sizeCache.count >= 256 { sizeCache.removeAll(keepingCapacity: true) }
         sizeCache[key] = result
@@ -167,6 +174,7 @@ private struct KaraokeLineContent {
         let weight: Font.Weight
         let alignment: NSTextAlignment
         let rounded: Bool
+        let huiguang: Bool
         let width: CGFloat?
     }
 
@@ -200,10 +208,10 @@ final class KaraokeLineView: NSView {
 
     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
-                rounded: Bool, playing: Bool) {
+                rounded: Bool, huiguang: Bool = false, playing: Bool) {
         let typesettingChanged = content.update(
             line: line, words: words, size: size, weight: weight,
-            color: PlatformColor(color), alignment: alignment, rounded: rounded)
+            color: PlatformColor(color), alignment: alignment, rounded: rounded, huiguang: huiguang)
         let playingChanged = playing != self.playing
         if playingChanged {
             self.playing = playing
@@ -218,11 +226,11 @@ final class KaraokeLineView: NSView {
     }
 
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
-                           alignment: NSTextAlignment, rounded: Bool,
+                           alignment: NSTextAlignment, rounded: Bool, huiguang: Bool = false,
                            width: CGFloat?) -> CGSize? {
         let fitted = MainActor.assumeIsolated {
             KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
-                                          alignment: alignment, rounded: rounded,
+                                          alignment: alignment, rounded: rounded, huiguang: huiguang,
                                           width: width.map { max(1, $0 - 16) })
         }
         return CGSize(width: fitted.width + 16, height: fitted.height + 16)
@@ -310,10 +318,10 @@ final class KaraokeLineView: UIView {
 
     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
-                rounded: Bool, playing: Bool) {
+                rounded: Bool, huiguang: Bool = false, playing: Bool) {
         let typesettingChanged = content.update(
             line: line, words: words, size: size, weight: weight,
-            color: PlatformColor(color), alignment: alignment, rounded: rounded)
+            color: PlatformColor(color), alignment: alignment, rounded: rounded, huiguang: huiguang)
         let playingChanged = playing != self.playing
         if playingChanged {
             self.playing = playing
@@ -328,11 +336,11 @@ final class KaraokeLineView: UIView {
     }
 
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
-                           alignment: NSTextAlignment, rounded: Bool,
+                           alignment: NSTextAlignment, rounded: Bool, huiguang: Bool = false,
                            width: CGFloat?) -> CGSize? {
         let fitted = MainActor.assumeIsolated {
             KaraokeLineContent.fittedSize(line: line, size: size, weight: weight,
-                                          alignment: alignment, rounded: rounded,
+                                          alignment: alignment, rounded: rounded, huiguang: huiguang,
                                           width: width.map { max(1, $0 - 16) })
         }
         return CGSize(width: fitted.width + 16, height: fitted.height + 16)

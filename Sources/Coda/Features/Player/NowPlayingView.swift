@@ -1615,6 +1615,15 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private var lyricsAnnotationButtonContents: some View {
+        #if os(iOS)
+        iPadPanelButton("sparkles", label: "绘光歌词",
+                        selected: settings.lyricsStyle == .huiguang) {
+            settings.lyricsStyle = settings.lyricsStyle == .huiguang ? .classic : .huiguang
+        }
+        .accessibilityValue(settings.lyricsStyle == .huiguang ? "已开启" : "已关闭")
+        .accessibilityHint("切换绘光歌词样式")
+        .accessibilityIdentifier("lyricsStyleHuiguangButton")
+        #endif
         if hasLyricsRomaji {
             iPadPanelButton("", label: "罗马音",
                             selected: settings.lyricsAnnotation == .romaji,

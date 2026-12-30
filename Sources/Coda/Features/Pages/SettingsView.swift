@@ -71,6 +71,17 @@ struct SettingsView: View {
                 // live in the player (waveform button / more menu),
                 // where they can be auditioned against the song.
 
+                #if os(iOS)
+                Section("歌词") {
+                    Picker("歌词样式", selection: $settings.lyricsStyle) {
+                        ForEach(LyricsStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .accessibilityIdentifier("lyricsStylePicker")
+                }
+                #endif
+
                 #if os(macOS)
                 Section("外观") {
                     Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
