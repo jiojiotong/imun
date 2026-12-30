@@ -431,9 +431,10 @@ final class SettingsManager: ObservableObject {
         // stored for the build that wrote it, like the annotation.
         let storedStyleRaw = defaults.string(forKey: Keys.lyricsStyle)
         let knownStyle = storedStyleRaw.flatMap(LyricsStyle.init)
-        lyricsStyle = knownStyle ?? .classic
+        let style = knownStyle ?? .classic
+        lyricsStyle = style
         if knownStyle != nil || storedStyleRaw == nil {
-            defaults.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle)
+            defaults.set(style.rawValue, forKey: Keys.lyricsStyle)
         }
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacyUnblock.forEach(defaults.removeObject(forKey:))
@@ -451,10 +452,11 @@ final class SettingsManager: ObservableObject {
         // a non-numeric stored value used to read as the 2 GB default
         // here but as 0 = unlimited in the engine. Write the
         // normalized value back so both sides agree from now on.
-        audioCacheLimit = defaults.object(forKey: Keys.audioCacheLimit) != nil
+        let cacheLimit = defaults.object(forKey: Keys.audioCacheLimit) != nil
             ? max(0, Int64(defaults.integer(forKey: Keys.audioCacheLimit)))
             : Self.defaultAudioCacheLimit
-        defaults.set(audioCacheLimit, forKey: Keys.audioCacheLimit)
+        audioCacheLimit = cacheLimit
+        defaults.set(cacheLimit, forKey: Keys.audioCacheLimit)
         outputDeviceUID = defaults.string(forKey: Keys.outputDevice) ?? ""
         #endif
         desktopLyricsCentered = Self.storedBool(defaults.object(forKey: Keys.desktopLyricsCentered)) ?? false
