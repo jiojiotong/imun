@@ -127,7 +127,6 @@ struct KaraokeGlyphRenderer {
             }
             context.restoreGState()
         }
-    }
 
         // 绘光 flare: thin lines crossing in the empty space
         // below the line, not on a glyph — a fine horizontal
@@ -195,6 +194,7 @@ struct KaraokeGlyphRenderer {
                 break
             }
         }
+    }
 
     /// Deterministic per-glyph stagger for 绘光： sizes swing
     /// roughly 0.55x-1.27x, fused with the line, baselines wander, glyphs tilt a few
